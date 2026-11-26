@@ -248,3 +248,72 @@ async fn a_list_of_scalars_of_no_one_type_orders_by_type_rank_on_live_clickhouse
         "{got:?}"
     );
 }
+
+fn user_schema(table: &str) -> GraphSchema {
+    GraphSchemaConfig::from_yaml_str(&format!(
+        "graph_schema:\n  nodes:\n    - label: U\n      database: live_order\n      \
+         table: {table}\n      node_id: user_id\n      property_mappings:\n        \
+         user_id: user_id\n  edges: []\n"
+    ))
+    .unwrap()
+    .to_graph_schema()
+    .unwrap()
+}
+
+async fn user_rows(cypher: &str, table: &str) -> Vec<Value> {
+    let sql =
+        clickgraph::clickhouse_query_generator::cypher_to_sql(cypher, &user_schema(table)).unwrap();
+    let json: Value = serde_json::from_str(&post(&sql).await).unwrap();
+    json["data"].as_array().unwrap().clone()
+}
+
+/// #1588: a map key read through a list index orders and groups by its
+/// value. Only a live ClickHouse shows it: main fails with Code 44 (a
+/// `Dynamic` in the key), and no SQL text says whether the key is right.
+#[tokio::test]
+async fn a_map_keys_dynamic_value_orders_and_groups_on_live_clickhouse() {
+    if std::env::var("CLICKHOUSE_URL").is_err() {
+        println!("skipping: CLICKHOUSE_URL not set (offline suite)");
+        return;
+    }
+    for sql in [
+        "CREATE DATABASE IF NOT EXISTS live_order",
+        "DROP TABLE IF EXISTS live_order.m_users",
+        "CREATE TABLE live_order.m_users (user_id UInt64) ENGINE = MergeTree ORDER BY user_id",
+        "INSERT INTO live_order.m_users VALUES (1), (2), (3), (4), (5)",
+    ] {
+        post(sql).await;
+    }
+    // A string sorts before a number (type rank), then numbers ascending.
+    let got = user_rows(
+        "MATCH (u:U) WITH u, collect({a: CASE WHEN u.user_id % 2 = 0 THEN 'x' \
+         ELSE u.user_id END}) AS ms RETURN ms[0].a AS a ORDER BY a",
+        "m_users",
+    )
+    .await;
+    let values: Vec<Value> = got.iter().map(|r| r["a"].clone()).collect();
+    assert_eq!(
+        values,
+        [
+            serde_json::json!("x"),
+            serde_json::json!("x"),
+            serde_json::json!(1),
+            serde_json::json!(3),
+            serde_json::json!(5)
+        ],
+        "{got:?}"
+    );
+    // 1 and 1.0 are one group; '1' is another.
+    let got = user_rows(
+        "MATCH (u:U) WHERE u.user_id <= 3 \
+         WITH u, collect({a: CASE u.user_id WHEN 1 THEN 1 WHEN 2 THEN 1.0 ELSE '1' END}) AS ms \
+         WITH ms[0].a AS a, count(*) AS c RETURN a, c ORDER BY c DESC",
+        "m_users",
+    )
+    .await;
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(got[0]["c"], 2, "{got:?}");
+    assert!(got[0]["a"].is_number(), "{got:?}");
+    assert_eq!(got[1]["c"], 1, "{got:?}");
+    assert_eq!(got[1]["a"], "1", "{got:?}");
+}
