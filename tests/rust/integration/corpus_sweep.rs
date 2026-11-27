@@ -6,7 +6,7 @@
 //! (`tests/corpus/queries.jsonl` + `schema_map.json`: the queries harvested
 //! from the Python integration suite by `scripts/dev/harvest_corpus.py`, and
 //! the official LDBC queries and curated client queries added by
-//! `scripts/dev/corpus_add_ldbc.py`; 1548 entries). It is the net that keeps
+//! `scripts/dev/corpus_add_ldbc.py`; 1551 entries). It is the net that keeps
 //! the legacy pipeline's deletion (S14c…) from changing what the bound plan
 //! emits; until S14c0 it locked the legacy pipeline's SQL (it translated
 //! without the query text, which took the legacy route).

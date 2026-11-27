@@ -105,11 +105,98 @@ fn a_call_subquery_may_return_values_only() {
 }
 
 #[test]
-fn an_importing_with_in_a_call_subquery_is_not_bound_yet() {
-    assert!(matches!(
-        bind("MATCH (n:User) CALL { WITH n RETURN n.user_id AS id } RETURN id"),
-        Err(BindError::Unsupported(_))
-    ));
+fn an_importing_with_correlates_the_call_body() {
+    let s = ok("MATCH (n:User) CALL { WITH n RETURN n.user_id AS id } RETURN id");
+    let BoundOp::Project { input, .. } = &s.plan else {
+        panic!("{:?}", s.plan)
+    };
+    // The body's RETURN is a carrying WITH in the enclosing plan, not a
+    // BoundOp::Call with a CTE of its own.
+    assert!(matches!(&**input, BoundOp::Project { .. }), "{input:?}");
+    assert!(!has_call(&s.plan), "{:?}", s.plan);
+}
+
+/// Whether a CALL operator is anywhere in the plan.
+fn has_call(op: &BoundOp) -> bool {
+    match op {
+        BoundOp::Call { .. } => true,
+        BoundOp::Match { input, .. }
+        | BoundOp::Unwind { input, .. }
+        | BoundOp::Project { input, .. }
+        | BoundOp::Sort { input, .. }
+        | BoundOp::Filter { input, .. }
+        | BoundOp::Skip { input, .. }
+        | BoundOp::Limit { input, .. } => has_call(input),
+        BoundOp::Union { arms, .. } => arms.iter().any(has_call),
+        BoundOp::Unit => false,
+    }
+}
+
+#[test]
+fn a_correlated_call_returns_a_whole_node() {
+    // bi-16's shape: the body returns `person1`, which the outer WITH reads.
+    let s = ok("MATCH (n:User) CALL { WITH n RETURN n } RETURN n.name AS name");
+    let last = named(&s, "n").pop().expect("n");
+    assert!(
+        matches!(last.kind, BindingKind::Node { .. }),
+        "{:?}",
+        last.kind
+    );
+}
+
+#[test]
+fn a_correlated_call_returns_map_keys() {
+    ok("MATCH (n:User) CALL { WITH n RETURN {id: n.user_id} AS m } RETURN m.id AS id");
+}
+
+#[test]
+fn a_correlated_call_keeps_the_outer_names_after_it() {
+    // The body does not return `y`, but the outer scope keeps it.
+    ok("UNWIND [1, 2] AS x WITH x, 1 AS y \
+        CALL { WITH x RETURN x, count(*) AS c } RETURN x, y, c");
+}
+
+#[test]
+fn a_correlated_call_refuses_duplicate_outer_rows_under_an_aggregate() {
+    // Neo4j evaluates the body once per row: two `x` rows are two groups of
+    // `y`, four rows; inlining groups by `x` and folds them into two.
+    unsupported(
+        "UNWIND [1, 1] AS x CALL { WITH x UNWIND [1, 2] AS y \
+         RETURN y, count(*) AS c } RETURN x, y, c",
+    );
+}
+
+#[test]
+fn a_correlated_call_refuses_an_aggregate_with_no_grouping_key() {
+    // An empty group is one row in Neo4j (count 0); the inlined body has none.
+    unsupported(
+        "UNWIND [1] AS x CALL { WITH x MATCH (u:User) WHERE u.user_id > 99 \
+         RETURN count(u) AS c } RETURN x, c",
+    );
+}
+
+#[test]
+fn a_correlated_call_refuses_a_per_row_limit_over_several_rows() {
+    unsupported("UNWIND [1, 2] AS x CALL { WITH x RETURN x AS y ORDER BY y LIMIT 1 } RETURN y");
+}
+
+#[test]
+fn a_correlated_call_allows_distinct_literal_outer_rows() {
+    // bi-16's outer side: two written-out maps, distinct on the carried
+    // names, so inlining the aggregate is exact.
+    ok(
+        "UNWIND [{letter: 'A', c: 'USA'}, {letter: 'B', c: 'UK'}] AS p \
+        WITH p.letter AS l, p.c AS c \
+        CALL { WITH c MATCH (u:User) WHERE u.country = c RETURN u, count(*) AS k } \
+        RETURN l, u.name AS n, k",
+    );
+}
+
+#[test]
+fn a_correlated_call_after_a_limited_outer_query_binds() {
+    // The LIMIT is the outer query's, applied once; the body is not limited.
+    ok("MATCH (u:User) WITH u LIMIT 2 \
+         CALL { WITH u RETURN u.name AS n } RETURN n");
 }
 
 #[test]

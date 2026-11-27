@@ -1,0 +1,12 @@
+{
+ "columns": [
+  "x",
+  "c"
+ ],
+ "cypher": "UNWIND [1] AS x CALL { WITH x MATCH (u:User) WHERE u.user_id > 99 RETURN count(u) AS c } RETURN x, c",
+ "order_keys": null,
+ "rows": [
+  "{\"c\": 0, \"x\": 1}"
+ ],
+ "schema": "social_integration"
+}
