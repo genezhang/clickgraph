@@ -11,6 +11,25 @@
   "verdict": "CG_ERROR",
   "signature": "e0196d255b47b1ac"
  },
+ "social_integration/correlated_call_union_all": {
+  "verdict": "MATCH"
+ },
+ "social_integration/correlated_call_union_arm_distinct": {
+  "verdict": "CG_ERROR",
+  "signature": "6b910b7a652dbdfe"
+ },
+ "social_integration/correlated_call_union_arm_limit": {
+  "verdict": "CG_ERROR",
+  "signature": "36b36aa9c8793475"
+ },
+ "social_integration/correlated_call_union_bool_number": {
+  "verdict": "CG_ERROR",
+  "signature": "468307bbcdc3e1ce"
+ },
+ "social_integration/correlated_call_union_random_prefix": {
+  "verdict": "CG_ERROR",
+  "signature": "f44cefbc052da466"
+ },
  "social_integration/test_1214__with_node_and_count_then_match_social": {
   "verdict": "MATCH"
  },

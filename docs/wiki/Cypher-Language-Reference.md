@@ -456,9 +456,20 @@ names are grouping keys, so the body is exact only when the outer rows are at
 most one or provably distinct on those names (a literal `UNWIND` of maps), the
 body has no `DISTINCT` / `SKIP` / `LIMIT` over several rows, and every
 aggregate has a grouping key. The shapes inlining cannot reproduce (repeated
-outer rows, an empty group, a per-row top-n) are refused loudly. Not supported
-yet (a "Not supported" error or a syntax error): `CALL (x) { }`, a `UNION`
-inside the body, a unit subquery (no `RETURN`) and writes.
+outer rows, an empty group, a per-row top-n) are refused loudly.
+
+A body may also be a `UNION` / `UNION ALL` whose arms open `WITH <outer names>`
+(as bi-4 does). Each arm reads the outer rows, the arms' columns are matched by
+name, and the UNION is read as a CTE by the enclosing plan; a returned node
+keeps its kind and a value column keeps the arms' common type. The UNION's
+columns replace the outer scope, so an outer name a later clause needs must be
+returned by every arm (Neo4j keeps it). `UNION ALL` over several outer rows is
+lowered; a plain `UNION`, an arm with `DISTINCT`, `SKIP` or `LIMIT`, and an
+aggregate arm over several outer rows need one outer row. A `Bool` and a number
+in one column are refused (ClickHouse's common type reads the number as `true`),
+as is a `UNION` body after a `rand()` / `randomUUID()` call (each arm would
+draw its own). Not supported yet (a "Not supported" error or a syntax error):
+`CALL (x) { }`, a unit subquery (no `RETURN`) and writes.
 
 ---
 

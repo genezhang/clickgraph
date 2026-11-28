@@ -292,13 +292,24 @@ impl Binder {
         // A correlated body reads the outer rows and keeps the outer names in
         // scope through every projection: they are grouping keys when the body
         // aggregates, so each outer row is one body evaluation.
-        let carry: Option<Vec<String>> = inline.as_ref().map(|(scope, _)| {
+        let carry = inline.as_ref().map(|(scope, _)| {
             scope
                 .entries()
                 .iter()
                 .map(|(name, _)| name.clone())
                 .collect()
         });
+        self.bind_clauses_from(q, inline, carry)
+    }
+
+    /// [`Self::bind_clauses`] with the names every projection carries: a
+    /// `CALL { }` body's outer names, or none (one arm of a UNION body).
+    fn bind_clauses_from(
+        &mut self,
+        q: &ClauseQuery<'_>,
+        inline: Option<(Scope, BoundOp)>,
+        carry: Option<Vec<String>>,
+    ) -> Result<BoundClauses, BindError> {
         let (mut scope, mut op) = match inline {
             Some((scope, op)) => (scope, op),
             None => (Scope::default(), BoundOp::Unit),
@@ -516,15 +527,45 @@ impl Binder {
                         ));
                     }
                     // A leading WITH of outer names imports them (the
-                    // deprecated form the LDBC queries use): the next slice.
-                    let imports = c.query.clauses.first().is_some_and(|clause| match clause {
-                        Clause::With(w) => w.items.iter().any(|i| {
-                            matches!(&i.expression, Expression::Variable(v)
-                                if scope.lookup(v).is_some())
-                        }),
-                        _ => false,
-                    });
-                    if imports {
+                    // deprecated form the LDBC queries use).
+                    let imports =
+                        c.query
+                            .first
+                            .clauses
+                            .first()
+                            .is_some_and(|clause| match clause {
+                                Clause::With(w) => w.items.iter().any(|i| {
+                                    matches!(&i.expression, Expression::Variable(v)
+                                    if scope.lookup(v).is_some())
+                                }),
+                                _ => false,
+                            });
+                    if !c.query.unions.is_empty() {
+                        if !imports {
+                            return Err(BindError::Unsupported(
+                                "a CALL { } subquery with UNION that does not import outer \
+                                 names"
+                                    .to_string(),
+                            ));
+                        }
+                        // Every arm is bound on its own copy of the outer
+                        // plan: a non-deterministic call in it would be drawn
+                        // once per arm, where Neo4j draws it once.
+                        if !matches!(op, BoundOp::Unit)
+                            && crate::bound_plan::lower::calls_non_deterministic(&op)
+                        {
+                            return Err(BindError::Unsupported(
+                                "a CALL { } subquery with UNION after a non-deterministic call \
+                                 (rand, randomUUID): each arm would evaluate it again"
+                                    .to_string(),
+                            ));
+                        }
+                        let single = Self::at_most_one_row(&op);
+                        let (body, body_scope) =
+                            self.bind_union_body(&c.query, scope, op, single)?;
+                        op = body;
+                        scope = body_scope;
+                    } else if imports {
                         // Inline the body on the outer rows: its leading WITH
                         // is a projection over them and its RETURN becomes a
                         // carrying WITH. No CTE export, so a whole node or map
@@ -539,7 +580,7 @@ impl Binder {
                         // their LIMIT is applied once, as Neo4j does.
                         let prefix_ops = Self::op_depth(&op);
                         let (body, body_scope, _) =
-                            self.bind_clauses(&c.query, Some((scope, op)))?;
+                            self.bind_clauses(&c.query.first, Some((scope, op)))?;
                         let body_ops = Self::op_depth(&body) - prefix_ops;
                         if let Some(why) =
                             Self::inexact_correlated_body(&body, body_ops, single, distinct)
@@ -550,7 +591,7 @@ impl Binder {
                         scope = body_scope;
                     } else {
                         // A fresh scope: the body reads no outer variable.
-                        let (plan, outputs) = self.bind_query(&c.query)?;
+                        let (plan, outputs) = self.bind_query(&c.query.first)?;
                         if outputs.is_empty() {
                             return Err(BindError::Invalid(
                                 "A CALL { } subquery must conclude with RETURN".to_string(),
@@ -591,6 +632,161 @@ impl Binder {
         }
         // The clause-list parser guarantees a final RETURN / CALL / update.
         Err(BindError::Unsupported("query without RETURN".to_string()))
+    }
+
+    /// Bind the arms of a `CALL { }` body's UNION on the outer rows: each arm
+    /// reads them and returns its columns. The UNION's columns are the first
+    /// arm's, and its rows replace the outer ones: an outer name a later
+    /// clause needs must be returned by every arm.
+    fn bind_union_body(
+        &mut self,
+        q: &ClauseStatement<'_>,
+        scope: Scope,
+        input: BoundOp,
+        single: bool,
+    ) -> Result<(BoundOp, Scope), BindError> {
+        let all = matches!(q.unions[0].0, UnionType::All);
+        if q.unions
+            .iter()
+            .any(|(t, _)| matches!(t, UnionType::All) != all)
+        {
+            return Err(BindError::Invalid(
+                "Invalid combination of UNION and UNION ALL".to_string(),
+            ));
+        }
+        // Each arm is lowered once over all outer rows at once, not once per
+        // row: an arm that aggregates without an outer name among its
+        // grouping keys would fold the rows together, and UNION (not ALL)
+        // de-duplicates across them. Both need one outer row.
+        if !all && !single {
+            return Err(BindError::Unsupported(
+                "a CALL { } subquery with UNION (not ALL) over several outer rows".to_string(),
+            ));
+        }
+        let prefix_ops = Self::op_depth(&input);
+        let mut first: Option<Vec<(String, VarId)>> = None;
+        let mut arms = Vec::new();
+        let mut arm_columns = Vec::new();
+        for arm in std::iter::once(&q.first).chain(q.unions.iter().map(|(_, q)| q)) {
+            let (plan, _, cols) =
+                self.bind_clauses_from(arm, Some((scope.clone(), input.clone())), None)?;
+            if let Some(why) =
+                Self::inexact_union_arm(&plan, Self::op_depth(&plan) - prefix_ops, single)
+            {
+                return Err(BindError::Unsupported(why));
+            }
+            if let Some(p) = Self::final_projection(&plan) {
+                let groups_outer = p
+                    .items
+                    .iter()
+                    .any(|i| !i.aggregate && scope.entries().iter().any(|(_, v)| *v == i.var));
+                if p.aggregates() && !groups_outer && !single {
+                    return Err(BindError::Unsupported(
+                        "a CALL { } subquery with UNION whose arm aggregates over several \
+                         outer rows without returning an outer name"
+                            .to_string(),
+                    ));
+                }
+            }
+            let Some(names) = &first else {
+                arm_columns.push(cols.iter().map(|(_, v)| *v).collect());
+                first = Some(cols);
+                arms.push(plan);
+                continue;
+            };
+            // Matched by name, in the first arm's order.
+            let aligned: Option<Vec<VarId>> = names
+                .iter()
+                .map(|(n, _)| cols.iter().find(|(m, _)| m == n).map(|(_, v)| *v))
+                .collect();
+            match aligned {
+                Some(vars) if cols.len() == names.len() => arm_columns.push(vars),
+                _ => {
+                    return Err(BindError::Invalid(
+                        "All sub queries in an UNION must have the same return column names"
+                            .to_string(),
+                    ))
+                }
+            }
+            arms.push(plan);
+        }
+        let columns = first.unwrap_or_default();
+        if columns.is_empty() {
+            return Err(BindError::Invalid(
+                "A CALL { } subquery must conclude with RETURN".to_string(),
+            ));
+        }
+        let mut out = Scope::default();
+        for (name, var) in &columns {
+            out.insert(name, *var);
+        }
+        Ok((
+            BoundOp::Union {
+                arms,
+                arm_columns,
+                all,
+            },
+            out,
+        ))
+    }
+
+    /// The RETURN a `CALL { }` arm ends in (under its SKIP / LIMIT).
+    fn final_projection(op: &BoundOp) -> Option<&Projection> {
+        match op {
+            BoundOp::Project { projection, .. } => Some(projection),
+            BoundOp::Sort { input, .. }
+            | BoundOp::Skip { input, .. }
+            | BoundOp::Limit { input, .. } => Self::final_projection(input),
+            _ => None,
+        }
+    }
+
+    /// Why a UNION arm's row-shaping clauses are not per outer row, if they
+    /// are not: the arm is lowered once over all the outer rows. `body_ops`
+    /// stops at the outer plan, which is evaluated once as Neo4j does.
+    fn inexact_union_arm(op: &BoundOp, body_ops: usize, single: bool) -> Option<String> {
+        if body_ops == 0 {
+            return None;
+        }
+        let rest = body_ops - 1;
+        match op {
+            BoundOp::Project { input, projection } => {
+                if !single && projection.distinct {
+                    return Some(
+                        "a CALL { } subquery with UNION whose arm is DISTINCT over several \
+                         outer rows"
+                            .to_string(),
+                    );
+                }
+                if !single && (projection.skip.is_some() || projection.limit.is_some()) {
+                    return Some(
+                        "a CALL { } subquery with UNION whose arm has SKIP or LIMIT over \
+                         several outer rows"
+                            .to_string(),
+                    );
+                }
+                Self::inexact_union_arm(input, rest, single)
+            }
+            BoundOp::Skip { input, .. } | BoundOp::Limit { input, .. } => {
+                if !single {
+                    return Some(
+                        "a CALL { } subquery with UNION whose arm has SKIP or LIMIT over \
+                         several outer rows"
+                            .to_string(),
+                    );
+                }
+                Self::inexact_union_arm(input, rest, single)
+            }
+            BoundOp::Match { input, .. }
+            | BoundOp::Unwind { input, .. }
+            | BoundOp::Sort { input, .. }
+            | BoundOp::Filter { input, .. }
+            | BoundOp::Call { input, .. } => Self::inexact_union_arm(input, rest, single),
+            BoundOp::Union { arms, .. } => arms
+                .iter()
+                .find_map(|a| Self::inexact_union_arm(a, rest, single)),
+            BoundOp::Unit => None,
+        }
     }
 
     /// Whether `op` has at most one row, whatever rows its input has.

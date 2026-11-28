@@ -1,0 +1,1 @@
+parse error: Parsing Failure: OpenCypherParsingError { errors: [("CALL { WITH x RETURN DISTINCT 5 AS c UNION ALL WITH x RETURN 6 AS c } RETURN c", "Unexpected tokens after query"), ("CALL { WITH x RETURN DISTINCT 5 AS c UNION ALL WITH x RETURN 6 AS c } RETURN c", "Unparsed input")] }

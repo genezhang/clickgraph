@@ -1,0 +1,12 @@
+{
+ "columns": [
+  "v"
+ ],
+ "cypher": "UNWIND [1] AS x CALL { WITH x RETURN true AS v UNION ALL WITH x RETURN 5 AS v } RETURN v",
+ "order_keys": null,
+ "rows": [
+  "{\"v\": 5}",
+  "{\"v\": true}"
+ ],
+ "schema": "social_integration"
+}

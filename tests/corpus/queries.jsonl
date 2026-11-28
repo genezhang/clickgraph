@@ -1549,3 +1549,8 @@
 {"cypher": "UNWIND [1, 1] AS x CALL { WITH x UNWIND [1, 2] AS y RETURN y, count(*) AS c } RETURN x, y, c", "name": "correlated_call_duplicate_outer_rows", "schema": "social_integration"}
 {"cypher": "UNWIND [1] AS x CALL { WITH x MATCH (u:User) WHERE u.user_id > 99 RETURN count(u) AS c } RETURN x, c", "name": "correlated_call_empty_group", "schema": "social_integration"}
 {"cypher": "UNWIND [1, 2, 3] AS x CALL { WITH x RETURN x AS y ORDER BY y DESC LIMIT 1 } RETURN x, y", "name": "correlated_call_per_row_limit", "schema": "social_integration"}
+{"cypher": "UNWIND [1, 2] AS x CALL { WITH x RETURN x AS y UNION ALL WITH x RETURN x + 10 AS y } RETURN y", "name": "correlated_call_union_all", "schema": "social_integration"}
+{"cypher": "UNWIND [1, 1] AS x CALL { WITH x RETURN DISTINCT 5 AS c UNION ALL WITH x RETURN 6 AS c } RETURN c", "name": "correlated_call_union_arm_distinct", "schema": "social_integration"}
+{"cypher": "UNWIND [1, 2, 3] AS x CALL { WITH x RETURN x AS y ORDER BY y DESC LIMIT 1 UNION ALL WITH x RETURN 0 AS y } RETURN y", "name": "correlated_call_union_arm_limit", "schema": "social_integration"}
+{"cypher": "UNWIND [1] AS x CALL { WITH x RETURN true AS v UNION ALL WITH x RETURN 5 AS v } RETURN v", "name": "correlated_call_union_bool_number", "schema": "social_integration"}
+{"cypher": "UNWIND range(1, 3) AS i WITH i, rand() AS r CALL { WITH r RETURN r AS v UNION ALL WITH r RETURN r AS v } RETURN count(DISTINCT v) AS d", "name": "correlated_call_union_random_prefix", "schema": "social_integration"}

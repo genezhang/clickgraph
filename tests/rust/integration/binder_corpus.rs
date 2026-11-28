@@ -112,8 +112,10 @@ fn the_corpus_lowers_on_databricks() {
 /// pipeline's deletion must not change it. A slice that lowers more raises
 /// it (with the corpus goldens, `corpus_sweep.rs`). #1413: `COUNT()` (no
 /// argument), `test_invalid_aggregation`, is refused as in Neo4j.
-/// #1594: `ldbc_official/bi_bi_16` (a correlated CALL).
-const LOWERED: usize = 1477;
+/// #1594: `ldbc_official/bi_bi_16` (a correlated CALL); #1595:
+/// `ldbc_official/bi_bi_4` (a `UNION` body) and
+/// `social_integration/correlated_call_union_all`.
+const LOWERED: usize = 1479;
 
 /// The census of the corpus (not of `CENSUS_CORPUS`) lowers [`LOWERED`].
 fn locked(lowered: usize) {
