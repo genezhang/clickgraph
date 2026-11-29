@@ -189,10 +189,12 @@ class TestBrowserDirectionValidation:
         assert data["results"][0]["count"] > 0
     
     def test_invalid_direction_post_to_user(self):
-        """Post→User for LIKED should return error (schema doesn't define this direction)"""
+        """Post→User for LIKED matches nothing (schema only defines User→Post)"""
         response = query("MATCH (p:Post)-[r:LIKED]->(u:User) RETURN count(*) as count")
-        # Returns 400 because schema only defines User→Post for LIKED
-        assert response.status_code == 400
+        # An impossible pattern is no rows, as in Cypher, not an error
+        # (docs/design/EXPLICIT_SCOPE.md, S1/S10; #1598).
+        assert response.status_code == 200
+        assert response.json()["results"] == [{"count": 0}]
     
     def test_undirected_respects_schema_direction(self):
         """Undirected LIKED should only match User→Post, not reverse"""
@@ -240,12 +242,17 @@ class TestBrowserErrorCases:
     def test_nonexistent_label(self):
         """Browser: User types invalid label"""
         response = query("MATCH (n:NonExistent) RETURN n")
-        assert response.status_code == 400  # Planning error: label not found
-    
+        # An unknown label matches nothing, as in Cypher, not an error
+        # (docs/design/EXPLICIT_SCOPE.md, S1/S10; #1598).
+        assert response.status_code == 200
+        assert response.json()["results"] == []
+
     def test_nonexistent_relationship_type(self):
         """Browser: User types invalid relationship type"""
         response = query("MATCH ()-[r:NONEXISTENT]->() RETURN r")
-        assert response.status_code == 400  # Planning error: relationship type not found
+        # An unknown relationship type matches nothing, as in Cypher.
+        assert response.status_code == 200
+        assert response.json()["results"] == []
     
     def test_impossible_pattern(self):
         """Browser: Pattern that violates schema"""

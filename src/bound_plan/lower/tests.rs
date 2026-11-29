@@ -459,6 +459,61 @@ fn embedded(q: &str) -> String {
     lowered(q, &embedded_schema(), &LowerOptions::default())
 }
 
+/// Sets `CLICKHOUSE_DATABASE` and puts it back when dropped, so a failed
+/// assert cannot leak it into another test.
+struct DatabaseVariable(Option<std::ffi::OsString>);
+
+impl DatabaseVariable {
+    fn set(value: &str) -> Self {
+        let previous = std::env::var_os("CLICKHOUSE_DATABASE");
+        // SAFETY: the tests that use this are `#[serial]`, so no other test
+        // that mutates the environment runs at the same time.
+        unsafe { std::env::set_var("CLICKHOUSE_DATABASE", value) };
+        Self(previous)
+    }
+}
+
+impl Drop for DatabaseVariable {
+    fn drop(&mut self) {
+        // SAFETY: as in `set`.
+        unsafe {
+            match &self.0 {
+                Some(value) => std::env::set_var("CLICKHOUSE_DATABASE", value),
+                None => std::env::remove_var("CLICKHOUSE_DATABASE"),
+            }
+        }
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn a_walk_over_an_embedded_label_reads_its_relation_bare_whatever_the_database_variable() {
+    // #1598: the walk generator once put `CLICKHOUSE_DATABASE` in front of
+    // every table name without a dot. The embedded label's relation is a CTE
+    // of the query, with no database: `somedb.__cg_nodes_Airport` is a table
+    // ClickHouse does not have (Code 60). The schema's own tables carry their
+    // database and are printed as they are.
+    let _database = DatabaseVariable::set("somedb");
+    for q in [
+        "MATCH (a:Airport)-[:FLIGHT*2]->(b:Airport) RETURN a.code, b.code",
+        "MATCH (a:Airport)-[:FLIGHT*1..2]->(b:Airport) RETURN count(*)",
+        "MATCH (a:Airport)-[:FLIGHT*0..2]->(b:Airport) RETURN count(*)",
+        "MATCH p = (a:Airport)-[:FLIGHT*1..2]->(b:Airport) RETURN length(p)",
+    ] {
+        let got = embedded(q);
+        assert!(!got.contains("somedb"), "{q}\n{got}");
+        assert!(
+            got.contains("FROM __cg_nodes_Airport AS start_node"),
+            "{q}\n{got}"
+        );
+        assert!(
+            got.contains("JOIN __cg_nodes_Airport AS end_node"),
+            "{q}\n{got}"
+        );
+        assert!(got.contains("db.fl AS rel"), "{q}\n{got}");
+    }
+}
+
 #[test]
 fn an_embedded_label_is_a_relation_of_its_roles() {
     // Its nodes: the distinct ids its roles hold, each property the value
