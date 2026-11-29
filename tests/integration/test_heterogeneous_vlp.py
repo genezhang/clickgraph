@@ -58,14 +58,20 @@ class TestHeterogeneousMultiTypeVLP:
         assert len(data["results"]) >= 3
 
     def test_heterogeneous_vlp_return_relationship_type(self):
-        """Test heterogeneous multi-type VLP returning relationship type."""
+        """Test heterogeneous multi-type VLP returning relationship type.
+
+        `r` is the walk's list of relationships (`type(r)` of a list is a type
+        error, in Neo4j as here), so the types are read from the returned list.
+        """
         response = self.query(
             "MATCH (u:User)-[r:FOLLOWS|AUTHORED*1..1]->(neighbor) "
             "WHERE u.user_id = 1 "
-            "RETURN type(r) as rel_type "
-            "LIMIT 5"
+            "RETURN r "
+            "LIMIT 20"
         )
         assert response.status_code == 200, f"Query failed: {response.text}"
+        types = {rel["type"] for row in response.json()["results"] for rel in row["r"]}
+        assert types == {"FOLLOWS", "AUTHORED"}
 
     @pytest.mark.xfail(reason="Multi-type VLP execution generates invalid table reference")
     def test_homogeneous_multi_type_vlp(self):

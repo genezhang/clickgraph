@@ -150,9 +150,11 @@ def test_multiple_unwind_sql_generation():
     
     sql = result.get("generated_sql", "")
     
-    # Should have two ARRAY JOIN clauses
+    # Should have two ARRAY JOIN clauses, one per UNWIND, each over its own list
+    # (each also carries the element's position, so the rows keep their order)
     assert sql.count("ARRAY JOIN") == 2
-    assert "ARRAY JOIN [1, 2] AS x" in sql or "ARRAY JOIN [10, 20] AS y" in sql
+    assert "ARRAY JOIN [1, 2] AS" in sql
+    assert "ARRAY JOIN [10, 20] AS" in sql
     
     # Should use system.one as dummy table
     assert "system.one" in sql

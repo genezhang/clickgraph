@@ -96,22 +96,29 @@ class TestGraphRAGPatterns:
         results = result["results"]
         assert len(results) >= 1
 
+    # In a variable-length pattern `r` is the LIST of the walk's relationships
+    # (so `type(r)` is a type error, in Neo4j as here). These tests read the
+    # types out of the returned list: one element per hop, each with its type.
+
+    @staticmethod
+    def hop_types(row):
+        return [rel["type"] for rel in row["r"]]
+
     def test_multi_edge_heterogeneous_vlp(self):
         """Test: Heterogeneous multi-type with VLP"""
         result = self.query(
             "MATCH (start:User)-[r:FOLLOWS|AUTHORED*1..1]->(neighbor) "
             "WHERE start.user_id = 1 "
-            "RETURN type(r), labels(neighbor) LIMIT 5"
+            "RETURN r, labels(neighbor) AS neighbor_labels LIMIT 20"
         )
-        assert "results" in result
+        assert "results" in result, result
         results = result["results"]
-        # Should have both User (FOLLOWS) and Post (AUTHORED) targets
-        labels_found = set()
-        for r in results:
-            for label in r.get("labels(neighbor)", []):
-                labels_found.add(label)
-        # Should have both User and Post
-        assert "User" in labels_found or "Post" in labels_found
+        # FOLLOWS reaches a User, AUTHORED a Post, and user 1 has both
+        target_of = {"FOLLOWS": ["User"], "AUTHORED": ["Post"]}
+        for row in results:
+            [hop] = self.hop_types(row)
+            assert row["neighbor_labels"] == target_of[hop], row
+        assert {self.hop_types(row)[0] for row in results} == {"FOLLOWS", "AUTHORED"}
 
     # ============================================
     # Variable-Length Path (VLP) Tests
@@ -143,27 +150,40 @@ class TestGraphRAGPatterns:
         result = self.query(
             "MATCH (start:User)-[r:FOLLOWS|AUTHORED*1..1]->(neighbor) "
             "WHERE start.user_id = 1 "
-            "RETURN type(r), labels(neighbor) LIMIT 5"
+            "RETURN r, labels(neighbor) AS neighbor_labels LIMIT 5"
         )
-        assert "results" in result
+        assert "results" in result, result
+        assert len(result["results"]) >= 1
+        for row in result["results"]:
+            assert len(row["r"]) == 1, row
+            assert self.hop_types(row)[0] in ("FOLLOWS", "AUTHORED"), row
 
     def test_vlp_multi_type_2hop(self):
         """Test: VLP multi-type, 1-2 hops"""
         result = self.query(
             "MATCH (start:User)-[r:FOLLOWS|AUTHORED*1..2]->(neighbor) "
             "WHERE start.user_id = 1 "
-            "RETURN type(r), labels(neighbor) LIMIT 5"
+            "RETURN r, labels(neighbor) AS neighbor_labels LIMIT 20"
         )
-        assert "results" in result
+        assert "results" in result, result
+        assert len(result["results"]) >= 1
+        for row in result["results"]:
+            assert 1 <= len(row["r"]) <= 2, row
+            assert set(self.hop_types(row)) <= {"FOLLOWS", "AUTHORED"}, row
+            # a Post has no outgoing relationship: only the last hop can be AUTHORED
+            assert "AUTHORED" not in self.hop_types(row)[:-1], row
 
     def test_vlp_return_edge(self):
         """Test: VLP with RETURN r (edge return)"""
         result = self.query(
             "MATCH (start:User)-[r:FOLLOWS*1..1]->(neighbor:User) "
             "WHERE start.user_id = 1 "
-            "RETURN type(r) AS rel_type, neighbor.user_id LIMIT 3"
+            "RETURN [x IN r | type(x)] AS rel_types, neighbor.user_id LIMIT 3"
         )
-        assert "results" in result
+        assert "results" in result, result
+        assert len(result["results"]) >= 1
+        for row in result["results"]:
+            assert row["rel_types"] == ["FOLLOWS"], row
 
     # ============================================
     # Generic Edge Pattern Tests

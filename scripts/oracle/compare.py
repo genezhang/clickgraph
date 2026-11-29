@@ -28,7 +28,8 @@ Entities
     relationship by its properties and its endpoints (the loader's
     `__cg_from` / `__cg_to` on Neo4j, the ids in ClickGraph's
     `startNodeElementId` / `endNodeElementId`), a path element by element.
-    Labels and element ids are not compared (engine-internal).
+    Labels and element ids are not compared (engine-internal): neither in
+    these, nor as the `col.elementId` column of a flattened entity.
   * ClickGraph's unlabeled multi-label node encoding (`x.__label__`, ...) is
     compared by row count only; equal counts are INCOMPARABLE, not MATCH.
 
@@ -245,6 +246,13 @@ def cg_rows(results, neo_columns):
                 out[key] = canon_graph(val)
                 continue
             entity = next((c for c in neo_columns if key.startswith(c + ".") and c not in rec), None)
+            if entity is not None and key == entity + ".elementId":
+                # The entity's element id, a column ClickGraph adds to a returned
+                # relationship whose schema declares an `edge_id`, and to a node of
+                # a Float, FixedString, 128-bit or wide Decimal id (ELEMENT_IDENTITY.md
+                # I3a, I7). Element ids are engine-internal, as in a path. (No
+                # entity of the corpus has a property named `elementId`.)
+                continue
             if entity is not None and val is None:
                 continue
             out[key] = norm_value(val)
@@ -392,6 +400,9 @@ def signature(verdict, detail, cg_results):
     if cg_results is not None:
         text = verdict + "|" + "\n".join(canon([{k: norm_value(v) for k, v in r.items()} for r in cg_results]))
     else:
-        # error text: generated aliases and numbers vary, the error kind does not
+        # error text: generated aliases and numbers vary, the error kind does not.
+        # Nor does the ClickHouse version's way of wrapping the error: 25.8 sends
+        # `bad response: {"exception": "Code: 47. ...`, 26.x `bad response: Code: 47. ...`.
+        detail = re.sub(r'(bad response: )\{"exception": "', r"\1", detail)
         text = verdict + "|" + re.sub(r"\d+", "N", detail)[:160]
     return hashlib.sha1(text.encode()).hexdigest()[:16]

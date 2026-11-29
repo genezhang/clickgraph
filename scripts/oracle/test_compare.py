@@ -40,6 +40,22 @@ def test_relationship_endpoints_are_compared():
     assert verdict(q, result, [{"r.from_id": 8, "r.to_id": 7, "r.since": 1}]) == "MISMATCH"
 
 
+def test_an_entitys_element_id_column_is_not_compared():
+    q = "MATCH ()-[r]->() RETURN r"
+    rel = {"since": 1, "__cg_from": "[7]", "__cg_to": "[8]"}
+    result = neo(["r"], [[(rel, {"type": "relationship"})]])
+    cg = {"r.from_id": 7, "r.to_id": 8, "r.since": 1, "r.elementId": "T:3:7->8-"}
+    assert verdict(q, result, [cg]) == "MATCH"
+    # only that column is skipped: a wrong endpoint or property is still wrong
+    assert verdict(q, result, [{**cg, "r.to_id": 9}]) == "MISMATCH"
+    assert verdict(q, result, [{**cg, "r.since": 2}]) == "MISMATCH"
+    # and so is a node's
+    node = neo(["u"], [[({"name": "A"}, {"type": "node"})]])
+    assert verdict("MATCH (u) RETURN u", node, [{"u.name": "A", "u.elementId": "L:1.5-"}]) == "MATCH"
+    # a column of the same name that is not an entity's stays a column
+    assert verdict("RETURN 1 AS x", scalar_rows("x", [1]), [{"x": 1, "y.elementId": "a"}]) == "MISMATCH"
+
+
 def test_composite_relationship_endpoints_are_folded_and_compared():
     q = "MATCH ()-[r]->() RETURN r"
     rel = {"__cg_from": '["eu", 1]', "__cg_to": '["us", 2]'}
@@ -108,6 +124,18 @@ def test_wrong_outcome_signature_is_stable_and_specific():
     assert a == compare.signature("MISMATCH", "y", [{"n": 1}])
     assert a != compare.signature("MISMATCH", "x", [{"n": 2}])
     assert compare.signature("CG_ERROR", "Code 47 t12", None) == compare.signature("CG_ERROR", "Code 47 t3", None)
+
+
+def test_an_error_signature_does_not_depend_on_how_clickhouse_wraps_the_error():
+    # ClickHouse 25.8 sends the error as JSON, 26.x as plain text (the nightly runs
+    # 25.8, a developer's server is often newer): the same error, the same signature.
+    text = "Code: 47. DB::Exception: Identifier 'e.nope' cannot be resolved from table with name e. In scope SELECT 1"
+    plain = f"HTTP 500: Executor error: I/O error while reading results: bad response: {text}"
+    wrapped = f'HTTP 500: Executor error: I/O error while reading results: bad response: {{"exception": "{text}'
+    assert compare.signature("CG_ERROR", plain, None) == compare.signature("CG_ERROR", wrapped, None)
+    # a different error is still a different signature
+    other = plain.replace("cannot be resolved", "does not exist")
+    assert compare.signature("CG_ERROR", plain, None) != compare.signature("CG_ERROR", other, None)
 
 
 def _node(i, **props):

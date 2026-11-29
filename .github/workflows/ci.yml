@@ -243,6 +243,7 @@ jobs:
     - name: Install pytest
       run: pip install pytest
 
-    # scripts/ci holds what the workflows run (the nightly's issue reporter).
+    # scripts/ci holds what the workflows run (the nightly's issue reporter);
+    # scripts/oracle's comparator rules are tested offline (no Neo4j or server).
     - name: Test the CI scripts
-      run: pytest scripts/ci -q
+      run: pytest scripts/ci scripts/oracle -q

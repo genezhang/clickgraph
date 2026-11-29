@@ -6,10 +6,24 @@ Tests that property mappings are correctly applied in WITH clause expressions.
 For example: MATCH (u:User) WITH u.name AS userName should map 'name' -> 'full_name'
 based on the schema configuration.
 """
+import re
+
 import pytest
 import requests
 
 BASE_URL = "http://localhost:7475"
+
+
+def occurs(pattern: str, sql: str) -> bool:
+    """A plain pattern is a substring; `re:<regex>` is a regular expression.
+
+    The regexes name the mapped column and the alias the query asked for, and
+    leave the planner's own table and CTE-column aliases (`v0`, `v1`, `w1`)
+    free to change.
+    """
+    if pattern.startswith("re:"):
+        return re.search(pattern[3:], sql) is not None
+    return pattern in sql
 
 
 def check_query(query: str, expected_patterns: list, forbidden_patterns: list = None) -> tuple[bool, str]:
@@ -29,8 +43,8 @@ def check_query(query: str, expected_patterns: list, forbidden_patterns: list = 
         result = resp.json()
         sql = result.get("generated_sql", result.get("body", ""))
         
-        missing = [p for p in expected_patterns if p not in sql]
-        found_forbidden = [p for p in forbidden_patterns if p in sql]
+        missing = [p for p in expected_patterns if not occurs(p, sql)]
+        found_forbidden = [p for p in forbidden_patterns if occurs(p, sql)]
         
         if missing or found_forbidden:
             msg = f"Query: {query}\n"
@@ -107,7 +121,7 @@ class TestNestedFunctions:
         """Test: substring(u.name, 1, 5)."""
         success, msg = check_query(
             "MATCH (u:User) WITH substring(u.name, 1, 5) AS prefix RETURN prefix LIMIT 1",
-            ["substringUTF8(u.full_name"],
+            [r"re:substringUTF8\(\w+\.full_name,"],
             ["substring(u.name"]
         )
         assert success, msg
@@ -116,7 +130,7 @@ class TestNestedFunctions:
         """Test: toLower(u.name)."""
         success, msg = check_query(
             "MATCH (u:User) WITH toLower(u.name) AS lowerName RETURN lowerName LIMIT 1",
-            ["lowerUTF8(u.full_name"],
+            [r"re:lowerUTF8\(\w+\.full_name\)"],
             ["lower(u.name"]
         )
         assert success, msg
@@ -125,7 +139,7 @@ class TestNestedFunctions:
         """Test: toUpper(u.email)."""
         success, msg = check_query(
             "MATCH (u:User) WITH toUpper(u.email) AS upperEmail RETURN upperEmail LIMIT 1",
-            ["upperUTF8(u.email_address"],
+            [r"re:upperUTF8\(\w+\.email_address\)"],
             ["upper(u.email)"]
         )
         assert success, msg
@@ -160,7 +174,8 @@ class TestMultipleProperties:
         """Test: u.name AS n, u.email AS e, u.user_id AS id."""
         success, msg = check_query(
             "MATCH (u:User) WITH u.name AS n, u.email AS e, u.user_id AS id RETURN n, e, id LIMIT 1",
-            ["full_name AS \"n\"", "email_address AS \"e\"", "user_id AS \"id\""],
+            [r're:\.full_name AS "\w+"', r're:\.email_address AS "\w+"', r're:\.user_id AS "\w+"',
+             'AS "n"', 'AS "e"', 'AS "id"'],
             []
         )
         assert success, msg
@@ -235,7 +250,7 @@ class TestRelationshipPatterns:
         """Test: a.name, b.name from both nodes."""
         success, msg = check_query(
             "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a.name AS aName, b.name AS bName RETURN aName, bName LIMIT 3",
-            ["full_name AS \"aName\"", "full_name AS \"bName\""],
+            [r're:\.full_name AS "\w+"', 'AS "aName"', 'AS "bName"'],
             []
         )
         assert success, msg
@@ -297,7 +312,8 @@ class TestEdgeCases:
         """Test: Multiple references to same property."""
         success, msg = check_query(
             "MATCH (u:User) WITH u.name AS n1, u.name AS n2, toLower(u.name) AS lower_n RETURN n1, n2, lower_n LIMIT 1",
-            ["full_name AS \"n1\"", "full_name AS \"n2\"", "lowerUTF8(u.full_name"],
+            [r're:\.full_name AS "\w+"', 'AS "n1"', 'AS "n2"', 'AS "lower_n"',
+             r"re:lowerUTF8\(\w+\.full_name\)"],
             []
         )
         assert success, msg

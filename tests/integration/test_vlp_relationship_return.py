@@ -53,11 +53,15 @@ class TestVLPRelationshipReturn:
         assert "results" in data
         assert len(data["results"]) > 0
         
-        # Verify r columns exist
+        # `r` of a variable-length pattern is the list of the walk's
+        # relationships, one per hop, each a relationship value with its type
+        # and ends (not the old flattened r.type / r.from_id columns).
         result = data["results"][0]
         assert "neighbor.user_id" in result
-        # r should have type info
-        assert "r.type" in result or "r.from_id" in result
+        [rel] = result["r"]
+        assert rel["type"] == "FOLLOWS"
+        assert rel["startNodeElementId"] == "User:1-"
+        assert rel["endNodeElementId"] == f"User:{result['neighbor.user_id']}-"
 
     def test_single_type_vlp_depth_2_return_r(self):
         """Test single-type VLP depth=2 with RETURN r."""
