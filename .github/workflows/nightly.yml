@@ -131,14 +131,63 @@ jobs:
         # Using --ignore (not --continue-on-collection-errors) keeps the run's
         # exit code a true pass/fail signal: a collection error would leave
         # pytest exiting non-zero every night regardless of real regressions.
+        #
+        # --junitxml: the `report` job reads the failing tests from it.
         pytest tests/integration/ -v \
+          --junitxml=pytest-report.xml \
           --ignore=tests/integration/bolt/test_graph_notebook_compatibility.py
+
+    - name: Keep the pytest report for the report job
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: pytest-report
+        path: pytest-report.xml
+        if-no-files-found: ignore
+        retention-days: 3
 
     - name: Cleanup
       if: always()
       run: |
         pkill -f clickgraph || true
         docker compose -f docker-compose.test.yaml down
+
+  # Keeps one issue (label `nightly-failure`) in step with the suite: opens it
+  # on the first red night, comments only when the set of failing tests
+  # changes, closes it on a green night (scripts/ci/nightly_report.py). Only
+  # for the scheduled run and a manual run on main, so a manual run on a
+  # branch cannot report that branch's failures as the nightly's.
+  report:
+    name: Report the nightly result
+    needs: full-integration
+    if: >-
+      always()
+      && (needs.full-integration.result == 'success' || needs.full-integration.result == 'failure')
+      && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+      actions: read
+    concurrency:
+      group: nightly-report
+      cancel-in-progress: false
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Fetch the pytest report
+      uses: actions/download-artifact@v4
+      continue-on-error: true  # absent when the suite failed before pytest
+      with:
+        name: pytest-report
+        path: report
+
+    - name: Open, update or close the tracking issue
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        NIGHTLY_RESULT: ${{ needs.full-integration.result }}
+        JUNIT_XML: report/pytest-report.xml
+      run: python3 scripts/ci/nightly_report.py
 
   # ---------------------------------------------------------------------------
   # Databricks parity sweep (scripts/ldbc_parity_sweep.py) — STUB, disabled.
