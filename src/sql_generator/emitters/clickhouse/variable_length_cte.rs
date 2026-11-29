@@ -317,7 +317,15 @@ fn dedup_node_properties(properties: Vec<NodeProperty>) -> Vec<NodeProperty> {
         .collect()
 }
 
-/// Generates recursive CTE SQL for variable-length path traversal
+/// Generates recursive CTE SQL for variable-length path traversal.
+///
+/// The node and edge tables are printed exactly as given. A schema table
+/// arrives as `database.table` (`database` is required in the YAML); a node
+/// embedded in an edge table arrives as `__cg_nodes_<label>`, a CTE of the
+/// query that has no database and must stay bare. The generator must not add
+/// one: it once prefixed every undotted name with `CLICKHOUSE_DATABASE`, which
+/// made that CTE `<db>.__cg_nodes_<label>` (ClickHouse Code 60) wherever the
+/// variable was set (#1598).
 pub struct VariableLengthCteGenerator<'a> {
     pub schema: &'a GraphSchema, // Schema for constraint compilation and property resolution
     pub spec: VariableLengthSpec,
@@ -335,7 +343,6 @@ pub struct VariableLengthCteGenerator<'a> {
     pub start_cypher_alias: String, // Original Cypher query alias (e.g., "u1")
     pub end_cypher_alias: String,   // Original Cypher query alias (e.g., "u2")
     pub properties: Vec<NodeProperty>, // Properties to include in the CTE
-    pub database: Option<String>,   // Optional database prefix
     pub start_node_filters: Option<String>, // WHERE clause for start node (e.g., "start_node.full_name = 'Alice'")
     pub relationship_filters: Option<String>, // WHERE clause for relationship (e.g., "rel.weight > 0.5")
     pub relationship_types: Option<Vec<String>>, // Relationship type labels (e.g., ["FOLLOWS", "FRIENDS_WITH"])
@@ -408,9 +415,6 @@ impl<'a> VariableLengthCteGenerator<'a> {
         relationship_types: Option<Vec<String>>,
         edge_id: Option<Identifier>,
     ) -> Self {
-        // Try to get database from environment
-        let database = std::env::var("CLICKHOUSE_DATABASE").ok();
-
         Self {
             schema,
             spec,
@@ -428,28 +432,12 @@ impl<'a> VariableLengthCteGenerator<'a> {
             start_cypher_alias: start_alias.to_string(),
             end_cypher_alias: end_alias.to_string(),
             properties: dedup_node_properties(properties),
-            database,
             start_node_filters,
             relationship_filters,
             relationship_types,
             edge_id,
             path_values: PathValues::default(),
             walk_relation: None,
-        }
-    }
-
-    /// Helper to format table name with optional database prefix
-    /// If table already contains a dot (already qualified), return as-is
-    fn format_table_name(&self, table: &str) -> String {
-        // If table is already qualified (contains a dot), don't add prefix again
-        if table.contains('.') {
-            return table.to_string();
-        }
-
-        if let Some(db) = &self.database {
-            format!("{}.{}", db, table)
-        } else {
-            table.to_string()
         }
     }
 
@@ -652,7 +640,7 @@ impl<'a> VariableLengthCteGenerator<'a> {
     fn rel_source(&self) -> String {
         match &self.walk_relation {
             Some(relation) => relation.clone(),
-            None => self.format_table_name(&self.relationship_table),
+            None => self.relationship_table.clone(),
         }
     }
 
@@ -860,9 +848,7 @@ impl<'a> VariableLengthCteGenerator<'a> {
         // Build the zero-hop query - just select from start table.
         let mut query = format!(
             "    SELECT \n        {}\n    FROM {} AS {}",
-            select_clause,
-            self.format_table_name(&self.start_node_table),
-            self.start_node_alias
+            select_clause, self.start_node_table, self.start_node_alias
         );
 
         // Apply start_node_filters (WHERE clause)
@@ -1022,9 +1008,9 @@ impl<'a> VariableLengthCteGenerator<'a> {
             start = self.start_node_alias,
             end = self.end_node_alias,
             rel = self.relationship_alias,
-            start_table = self.format_table_name(&self.start_node_table),
+            start_table = self.start_node_table,
             rel_table = self.rel_source(),
-            end_table = self.format_table_name(&self.end_node_table),
+            end_table = self.end_node_table,
             join_on_rel = join_on_rel,
             join_on_end = join_on_end
         );
@@ -1272,7 +1258,7 @@ impl<'a> VariableLengthCteGenerator<'a> {
             cte_name = cte_name, // Use the passed parameter instead of self.cte_name
             rel_table = self.rel_source(),
             rel = self.relationship_alias,
-            end_table = self.format_table_name(&self.end_node_table),
+            end_table = self.end_node_table,
             join_on_rel = join_on_rel,
             join_on_end = join_on_end,
             where_clause = where_clause
