@@ -33,7 +33,10 @@ jobs:
         files=$(gh api --paginate "repos/${{ github.repository }}/pulls/$PR/files" --jq '.[] | .filename, (.previous_filename // empty)')
         echo "Changed files:"
         echo "$files"
-        if echo "$files" | grep -qE '^\.github/'; then
+        # Never auto-approve .github/ (this workflow, CI) or helm/ (the chart's
+        # .yaml templates and values change what runs in a cluster: ports, env,
+        # probes, so they are config that needs a human read, not docs).
+        if echo "$files" | grep -qE '^(\.github|helm)/'; then
           echo "only_changed=false" >> "$GITHUB_OUTPUT"
         elif echo "$files" | grep -qvE '\.(md|ya?ml)$|^docs/'; then
           echo "only_changed=false" >> "$GITHUB_OUTPUT"
