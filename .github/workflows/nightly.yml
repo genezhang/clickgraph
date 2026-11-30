@@ -133,7 +133,14 @@ jobs:
         # pytest exiting non-zero every night regardless of real regressions.
         #
         # --junitxml: the `report` job reads the failing tests from it.
+        #
+        # --maxfail: pytest.ini stops a run after 20 failures, which suits
+        # a PR gate but not this job. Capped, the nightly lists the first 20
+        # failures it meets, the count reads 20 whether 21 or 200 tests fail,
+        # and the list shifts as tests are fixed (#1598). A later --maxfail
+        # on the command line overrides the one in addopts.
         pytest tests/integration/ -v \
+          --maxfail=1000000 \
           --junitxml=pytest-report.xml \
           --ignore=tests/integration/bolt/test_graph_notebook_compatibility.py
 
