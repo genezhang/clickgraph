@@ -177,8 +177,6 @@ class TestSingleHopPropertySelection:
     
     @pytest.mark.parametrize("schema_name", list(SCHEMAS.keys()))
     def test_single_hop_with_property_filter(self, server_running, schema_name):
-        if schema_name == 'group_membership':
-            pytest.xfail("Code bug: group_membership schema generates invalid SQL for single-hop queries")
         """
         Test: MATCH (a)-[r]->(b) WHERE a.prop = value RETURN a.prop, b.prop
         
@@ -224,8 +222,6 @@ class TestSingleHopPropertySelection:
     
     @pytest.mark.parametrize("schema_name", list(SCHEMAS.keys()))
     def test_single_hop_edge_property(self, server_running, schema_name):
-        if schema_name == 'group_membership':
-            pytest.xfail("Code bug: group_membership schema generates invalid SQL for single-hop queries")
         """
         Test: MATCH (a)-[r]->(b) RETURN r.prop
         
@@ -259,8 +255,6 @@ class TestSingleHopPropertySelection:
     
     @pytest.mark.parametrize("schema_name", list(SCHEMAS.keys()))
     def test_single_hop_mixed_properties(self, server_running, schema_name):
-        if schema_name == 'group_membership':
-            pytest.xfail("Code bug: group_membership schema generates invalid SQL for single-hop queries")
         """
         Test: MATCH (a)-[r]->(b) RETURN a.prop1, r.prop2, b.prop3
         

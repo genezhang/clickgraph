@@ -137,7 +137,6 @@ class TestLengthFunction:
         # Should have paths of various lengths (1, 2, possibly 3)
         assert isinstance(response["results"], list)
     
-    @pytest.mark.xfail(reason="Path functions with VLP have SQL generation issues - KNOWN_ISSUES")
     def test_length_filter(self, simple_graph):
         """Test filtering paths by length."""
         response = execute_cypher(
@@ -151,15 +150,13 @@ class TestLengthFunction:
         )
         
         assert_query_success(response)
-        # Only 2-hop paths
-        results = response["results"]
-        for row in results:
-            if isinstance(row, dict):
-                assert row["path_length"] == 2
-            else:
-                col_idx = response["columns"].index("path_length")
-                assert row[col_idx] == 2
-    
+        # Only the 2-hop paths: Alice->Bob->Charlie, Alice->Bob->Diana, Alice->Charlie->Diana
+        assert response["results"] == [
+            {"a.name": "Alice", "b.name": "Charlie", "path_length": 2},
+            {"a.name": "Alice", "b.name": "Diana", "path_length": 2},
+            {"a.name": "Alice", "b.name": "Diana", "path_length": 2},
+        ]
+
     def test_length_in_aggregation(self, simple_graph):
         """Test aggregating path lengths."""
         response = execute_cypher(
@@ -220,7 +217,6 @@ class TestNodesFunction:
                 col_idx = response["columns"].index("node_count")
                 assert row[col_idx] == 3
     
-    @pytest.mark.xfail(reason="nodes() with VLP has SQL generation issues - KNOWN_ISSUES")
     def test_nodes_with_variable_length(self, simple_graph):
         """Test nodes() on variable-length paths."""
         response = execute_cypher(
@@ -234,14 +230,12 @@ class TestNodesFunction:
         )
         
         assert_query_success(response)
-        # All 2-hop paths should have 3 nodes
-        results = response["results"]
-        for row in results:
-            if isinstance(row, dict):
-                assert row["node_count"] == 3
-            else:
-                col_idx = response["columns"].index("node_count")
-                assert row[col_idx] == 3
+        # The three 2-hop paths from Alice (Bob->Charlie, Bob->Diana, Charlie->Diana), 3 nodes each
+        assert response["results"] == [
+            {"a.name": "Alice", "b.name": "Charlie", "node_count": 3},
+            {"a.name": "Alice", "b.name": "Diana", "node_count": 3},
+            {"a.name": "Alice", "b.name": "Diana", "node_count": 3},
+        ]
 
 
 class TestRelationshipsFunction:
@@ -263,7 +257,6 @@ class TestRelationshipsFunction:
         # Should return array with one relationship
         assert_column_exists(response, "path_rels")
     
-    @pytest.mark.xfail(reason="relationships() has SQL generation issues - KNOWN_ISSUES")
     def test_relationships_count(self, simple_graph):
         """Test counting relationships in path."""
         response = execute_cypher(
@@ -277,15 +270,13 @@ class TestRelationshipsFunction:
         )
         
         assert_query_success(response)
-        # 2-hop paths should have 2 relationships
-        results = response["results"]
-        for row in results:
-            if isinstance(row, dict):
-                assert row["rel_count"] == 2
-            else:
-                col_idx = response["columns"].index("rel_count")
-                assert row[col_idx] == 2
-    
+        # The three 2-hop paths from Alice, 2 relationships each
+        assert response["results"] == [
+            {"a.name": "Alice", "b.name": "Charlie", "rel_count": 2},
+            {"a.name": "Alice", "b.name": "Diana", "rel_count": 2},
+            {"a.name": "Alice", "b.name": "Diana", "rel_count": 2},
+        ]
+
     def test_relationships_equals_length(self, simple_graph):
         """Test that length(relationships(p)) equals length(p)."""
         response = execute_cypher(
@@ -488,7 +479,6 @@ class TestPathEdgeCases:
         # No paths from Eve to Alice
         assert_row_count(response, 0)
     
-    @pytest.mark.xfail(reason="length(p) not resolved for undirected non-VLP paths")
     def test_path_undirected(self, simple_graph):
         """Test path functions on undirected patterns."""
         response = execute_cypher(
@@ -502,11 +492,8 @@ class TestPathEdgeCases:
         )
         
         assert_query_success(response)
-        # Undirected single-hop paths
-        results = response["results"]
-        for row in results:
-            if isinstance(row, dict):
-                assert row["path_length"] == 1
-            else:
-                col_idx = response["columns"].index("path_length")
-                assert row[col_idx] == 1
+        # Alice follows Bob and Charlie and nobody follows her: two one-hop paths
+        assert response["results"] == [
+            {"b.name": "Bob", "path_length": 1},
+            {"b.name": "Charlie", "path_length": 1},
+        ]

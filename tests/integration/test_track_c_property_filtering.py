@@ -151,7 +151,6 @@ class TestPropertyFilteringRelationships:
 class TestUnionAllSupport:
     """Test property-based filtering for UNION ALL queries"""
 
-    @pytest.mark.xfail(reason="UNION ALL type mismatch - incompatible value column types across branches")
     def test_union_node_and_relationship(self):
         """
         Query: UNION ALL with different property filters per branch
@@ -180,7 +179,6 @@ class TestUnionAllSupport:
         entities = {row["entity"] for row in result["results"]}
         assert "node" in entities or "relationship" in entities
 
-    @pytest.mark.xfail(reason="UNION ALL type mismatch - incompatible value column types across branches")
     def test_union_both_branches_filtered(self):
         """
         Test Neo4j Browser pattern: both branches use property filtering

@@ -155,8 +155,6 @@ class TestBasicPatterns:
         assert result["success"], f"Query failed: {query}\nResult: {result['body']}"
     
     def test_simple_edge(self, server_running, schema_config, query_generator):
-        if schema_config.name == 'group_membership':
-            pytest.xfail("Code bug: group_membership schema generates invalid SQL")
         """Test: MATCH (a)-[r]->(b) RETURN ..."""
         query = query_generator.simple_edge()
         result = execute_query(query, schema_name=schema_config.name)
@@ -169,8 +167,6 @@ class TestBasicPatterns:
         assert result["success"], f"Query failed: {query}\nResult: {result['body']}"
     
     def test_filtered_edge(self, server_running, schema_config, query_generator):
-        if schema_config.name == 'group_membership':
-            pytest.xfail("Code bug: group_membership schema generates invalid SQL")
         """Test: MATCH (a)-[r]->(b) WHERE ... RETURN ..."""
         query = query_generator.filtered_edge()
         result = execute_query(query, schema_name=schema_config.name)
@@ -182,24 +178,18 @@ class TestMultiHopPatterns:
     
     def test_two_hop(self, server_running, schema_config, query_generator):
         """Test: (a)-[]->(b)-[]->(c)"""
-        if schema_config.name == 'group_membership':
-            pytest.xfail("Code bug: multi-hop with group_membership schema generates invalid SQL")
         query = query_generator.two_hop()
         result = execute_query(query, schema_name=schema_config.name)
         assert result["success"], f"Query failed: {query}\nResult: {result['body']}"
     
     def test_two_hop_with_cross_filter(self, server_running, schema_config, query_generator):
         """Test: (a)-[r1]->(b)-[r2]->(c) WHERE r1.prop < r2.prop"""
-        if schema_config.name == 'group_membership':
-            pytest.xfail("Code bug: multi-hop with group_membership schema generates invalid SQL")
         query = query_generator.two_hop_with_cross_filter()
         result = execute_query(query, schema_name=schema_config.name)
         assert result["success"], f"Query failed: {query}\nResult: {result['body']}"
     
     def test_three_hop(self, server_running, schema_config, query_generator):
         """Test: (a)-[]->(b)-[]->(c)-[]->(d)"""
-        if schema_config.name == 'group_membership':
-            pytest.xfail("Code bug: multi-hop with group_membership schema generates invalid SQL")
         query = query_generator.three_hop()
         result = execute_query(query, schema_name=schema_config.name)
         assert result["success"], f"Query failed: {query}\nResult: {result['body']}"
@@ -210,8 +200,6 @@ class TestVariableLengthPaths:
 
     def test_vlp_star(self, server_running, schema_config, query_generator):
         """Test: (a)-[*]->(b)"""
-        if schema_config.name == 'filesystem':
-            pytest.xfail("VLP CTE property propagation: end_type not in recursive CTE for filesystem")
         query = query_generator.vlp_star()
         result = execute_query(query, schema_name=schema_config.name)
         assert result["success"], f"Query failed: {query}\nResult: {result['body']}"
@@ -226,8 +214,6 @@ class TestVariableLengthPaths:
     @pytest.mark.parametrize("min_hops,max_hops", [(1, 2), (1, 3), (2, 4), (1, 5)])
     def test_vlp_range(self, server_running, schema_config, query_generator, min_hops, max_hops):
         """Test: (a)-[*min..max]->(b)"""
-        if schema_config.name == 'filesystem':
-            pytest.xfail("VLP CTE property propagation: end_type not in recursive CTE for filesystem")
         query = query_generator.vlp_range(min_hops, max_hops)
         result = execute_query(query, schema_name=schema_config.name)
         assert result["success"], f"Query failed: {query}\nResult: {result['body']}"
@@ -240,8 +226,6 @@ class TestVariableLengthPaths:
         Note: Open-ended VLP patterns can cause memory issues on large graphs
         because they default to max_hops=10 which can generate billions of paths.
         """
-        if schema_config.name == 'filesystem':
-            pytest.xfail("VLP CTE property propagation: end_type not in recursive CTE for filesystem")
         query = query_generator.vlp_open_end(min_hops)
         result = execute_query(query, schema_name=schema_config.name, timeout=15)  # Shorter timeout
         assert result["success"], f"Query failed: {query}\nResult: {result['body']}"
@@ -252,16 +236,12 @@ class TestShortestPath:
     
     def test_shortest_path(self, server_running, schema_config, query_generator):
         """Test: shortestPath((a)-[*]->(b))"""
-        if schema_config.name == 'filesystem':
-            pytest.xfail("shortestPath VLP CTE references non-existent table for filesystem")
         query = query_generator.shortest_path()
         result = execute_query(query, schema_name=schema_config.name)
         assert result["success"], f"Query failed: {query}\nResult: {result['body']}"
 
     def test_all_shortest_paths(self, server_running, schema_config, query_generator):
         """Test: allShortestPaths((a)-[*]->(b))"""
-        if schema_config.name == 'filesystem':
-            pytest.xfail("allShortestPaths VLP CTE references non-existent table for filesystem")
         query = query_generator.all_shortest_paths()
         result = execute_query(query, schema_name=schema_config.name)
         assert result["success"], f"Query failed: {query}\nResult: {result['body']}"
@@ -271,16 +251,12 @@ class TestOptionalMatch:
     """Test OPTIONAL MATCH patterns"""
     
     def test_optional_match_simple(self, server_running, schema_config, query_generator):
-        if schema_config.name == 'group_membership':
-            pytest.xfail("Code bug: group_membership schema generates invalid SQL")
         """Test: MATCH (a) OPTIONAL MATCH (a)-[]->(b)"""
         query = query_generator.optional_match()
         result = execute_query(query, schema_name=schema_config.name)
         assert result["success"], f"Query failed: {query}\nResult: {result['body']}"
     
     def test_optional_match_with_filter(self, server_running, schema_config, query_generator):
-        if schema_config.name == 'group_membership':
-            pytest.xfail("Code bug: group_membership schema generates invalid SQL")
         """Test: MATCH (a) WHERE ... OPTIONAL MATCH ..."""
         query = query_generator.optional_with_filter()
         result = execute_query(query, schema_name=schema_config.name)
@@ -294,16 +270,12 @@ class TestWithChaining:
     """
     
     def test_with_simple(self, server_running, schema_config, query_generator):
-        if schema_config.name == 'group_membership':
-            pytest.xfail("Code bug: group_membership schema generates invalid SQL")
         """Test: MATCH ... WITH ... RETURN"""
         query = query_generator.with_simple()
         result = execute_query(query, schema_name=schema_config.name)
         assert result["success"], f"Query failed: {query}\nResult: {result['body']}"
     
     def test_with_aggregation(self, server_running, schema_config, query_generator):
-        if schema_config.name == 'group_membership':
-            pytest.xfail("Code bug: group_membership schema generates invalid SQL")
         """Test: WITH ... count() ... WHERE cnt > X"""
         query = query_generator.with_aggregation()
         result = execute_query(query, schema_name=schema_config.name)
@@ -311,10 +283,6 @@ class TestWithChaining:
     
     def test_with_cross_table(self, server_running, schema_config, query_generator):
         """Test: MATCH ... WITH ... MATCH ... WHERE correlation"""
-        if schema_config.name == 'social_integration':
-            pytest.xfail("Code bug: WITH cross-table correlation fails on social_integration")
-        if schema_config.name == 'group_membership':
-            pytest.xfail("Code bug: group_membership schema generates invalid SQL")
         query = query_generator.with_cross_table()
         result = execute_query(query, schema_name=schema_config.name)
         assert result["success"], f"Query failed: {query}\nResult: {result['body']}"
@@ -399,10 +367,6 @@ class TestMultiplePatterns:
         Note: Works on filesystem and group_membership schemas.
         Social_integration needs UNION handling for multiple relationship types.
         """
-        if schema_config.name == 'social_integration':
-            pytest.xfail("Code bug: multi-type relationship UNION CTE type mismatch on social_integration")
-        if schema_config.name == 'group_membership':
-            pytest.xfail("Code bug: group_membership schema generates invalid SQL for multi-rel type")
         query = query_generator.multi_rel_type()
         result = execute_query(query, schema_name=schema_config.name)
         assert result["success"], f"Query failed: {query}\nResult: {result['body']}"
@@ -413,8 +377,6 @@ class TestExpressions:
     
     def test_arithmetic_in_where(self, server_running, schema_config, query_generator):
         """Test: WHERE r1.prop + N <= r2.prop"""
-        if schema_config.name == 'group_membership':
-            pytest.xfail("Code bug: arithmetic WHERE with group_membership schema generates invalid SQL")
         query = query_generator.arithmetic_in_where()
         result = execute_query(query, schema_name=schema_config.name)
         assert result["success"], f"Query failed: {query}\nResult: {result['body']}"
@@ -460,8 +422,6 @@ class TestFunctions:
         assert result["success"], f"Query failed: {query}\nResult: {result['body']}"
     
     def test_type_function(self, server_running, schema_config, query_generator):
-        if schema_config.name == 'group_membership':
-            pytest.xfail("Code bug: group_membership schema generates invalid SQL")
         """Test: type(r)"""
         query = query_generator.type_function()
         result = execute_query(query, schema_name=schema_config.name)
@@ -479,8 +439,6 @@ class TestPathVariables:
     
     def test_path_variable(self, server_running, schema_config, query_generator):
         """Test: p = (a)-[*]->(b)"""
-        if schema_config.name in ('filesystem', 'social_integration'):
-            pytest.xfail("Path variable RETURN p generates non-JSON response for this schema")
         query = query_generator.path_variable()
         result = execute_query(query, schema_name=schema_config.name)
         assert result["success"], f"Query failed: {query}\nResult: {result['body']}"
@@ -491,8 +449,6 @@ class TestPathVariables:
         Note: Works on filesystem schema.
         social_integration times out due to large dataset with VLP recursion.
         """
-        if schema_config.name == 'social_integration':
-            pytest.xfail("VLP query times out on social_integration due to large dataset")
         query = query_generator.path_length()
         result = execute_query(query, schema_name=schema_config.name)
         assert result["success"], f"Query failed: {query}\nResult: {result['body']}"
@@ -657,8 +613,6 @@ class TestCrossTableExpressions:
     
     def test_equality_across_relationships(self, server_running, schema_config, query_generator):
         """Test: r1.prop = r2.prop"""
-        if schema_config.name == 'group_membership':
-            pytest.xfail("Code bug: cross-table expression with group_membership generates invalid SQL")
         # MULTI_TABLE_LABEL schemas don't support RETURN a, c (full node expansion)
         if schema_config.schema_type == SchemaType.MULTI_TABLE_LABEL:
             pytest.skip(f"Full node RETURN not supported for MULTI_TABLE_LABEL schema type ({schema_config.name})")
@@ -729,8 +683,6 @@ RETURN a, c LIMIT 10
     
     def test_multiple_cross_conditions(self, server_running, schema_config, query_generator):
         """Test: r1.prop1 = r2.prop1 AND r1.prop2 < r2.prop2"""
-        if schema_config.name == 'group_membership':
-            pytest.xfail("Code bug: cross-table expression with group_membership generates invalid SQL")
         # MULTI_TABLE_LABEL schemas don't support RETURN a, c (full node expansion)
         if schema_config.schema_type == SchemaType.MULTI_TABLE_LABEL:
             pytest.skip(f"Full node RETURN not supported for MULTI_TABLE_LABEL schema type ({schema_config.name})")
