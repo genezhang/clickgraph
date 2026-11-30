@@ -241,7 +241,6 @@ class TestVariableLengthPaths:
 class TestSecurityQueries:
     """Complex security analysis queries."""
     
-    @pytest.mark.xfail(reason="#827 defect (a)+(b) and #836 all FIXED: the polymorphic `target` fixed hop after the MEMBER_OF VLP now emits BOTH per-label arms (object_type='File' AND object_type='Folder') with correct per-arm discriminators — no more first-label clobber (verified by the corpus golden). Remaining blocker is TEST INFRASTRUCTURE, not translation: this case needs a live server + a data_security fixture WITH a Group→Group membership row and CONTENT assertions (the current status==200-only check can't detect the historical row-drop). Un-xfail once that live oracle exists.")
     def test_external_users_with_access(self):
         """Find external users with any access permissions."""
         response = execute_cypher(
@@ -253,8 +252,20 @@ class TestSecurityQueries:
             """
         )
         assert response.status_code == 200
-        data = response.json()
-        # External contractors should have access via External-Contractors group
+        pairs = {(r["u.name"], r["via_group"]) for r in response.json()["results"]}
+        # ds_memberships has User_105 in Group_5, Group_5 in Group_10 and Group_10 in
+        # Group_15 (Group->Group rows), and each of the three has access: a walk that
+        # drops the nested hops, or the access arm of one of them, loses a pair.
+        assert {("User_105", "Group_5"), ("User_105", "Group_10"), ("User_105", "Group_15")} <= pairs
+        # only external users are listed
+        external = {
+            r["u.name"]
+            for r in execute_cypher(
+                "MATCH (u:User) WHERE u.exposure = 'external' RETURN u.name"
+            ).json()["results"]
+        }
+        assert {u for u, _ in pairs} <= external
+        assert "User_1" not in {u for u, _ in pairs}  # User_1 is internal
     
     def test_who_can_access_sensitive_folder(self):
         """Find who can access the secrets folder."""
@@ -330,7 +341,6 @@ class TestAggregations:
         # Should have 'internal' and 'external' counts
         assert len(data["results"]) == 2
     
-    @pytest.mark.xfail(reason="Intermittent: collect_set/DISTINCT group member types sometimes returns empty", strict=False)
     def test_distinct_group_types(self):
         """Find distinct groups that have members."""
         response = execute_cypher(
@@ -480,19 +490,15 @@ class TestTypeMismatches:
         # Should error - User is not valid target for MEMBER_OF
         assert response.status_code in [400, 500] or len(response.json().get("results", [])) == 0
     
-    @pytest.mark.xfail(reason="Code bug: File CONTAINS returns results because denormalized schema has CONTAINS from all fs_objects including Files")
     def test_file_contains_folder(self):
         """Files don't contain folders - schema doesn't allow this."""
         response = execute_cypher(
             "MATCH (f:File)-[:CONTAINS]->(folder:Folder) RETURN f.name"
         )
-        # Should error or return empty - File is not valid source for CONTAINS
-        # Currently returns 200 with incorrect results due to missing schema validation
-        if response.status_code == 200:
-            # If it succeeds, it should at least return empty (which it doesn't currently)
-            assert len(response.json().get("results", [])) == 0, "Should reject or return empty for invalid relationship direction"
-        else:
-            assert response.status_code in [400, 500]
+        # File is not a valid source for CONTAINS: the pattern matches nothing, as in
+        # Cypher, and is not an error (docs/design/EXPLICIT_SCOPE.md S1/S10).
+        assert response.status_code == 200
+        assert response.json()["results"] == []
     
     def test_user_contains_file(self):
         """Users don't contain files - not a valid relationship."""
@@ -1014,7 +1020,6 @@ class TestAggregateNegativeTests:
         # Nested aggregates are typically invalid
         assert response.status_code in [400, 500]
     
-    @pytest.mark.xfail(reason="Code bug: COUNT in WHERE should be rejected but returns 200")
     def test_aggregate_in_where_clause(self):
         """Aggregate in WHERE clause (should use HAVING pattern)."""
         response = execute_cypher(

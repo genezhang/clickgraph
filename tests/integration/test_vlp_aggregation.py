@@ -148,7 +148,6 @@ class TestVLPAggregation:
             assert any(err in error_msg for err in acceptable_errors), \
                 f"Unexpected error (possible scoping bug): {result.get('error')}"
 
-    @pytest.mark.xfail(reason="VLP WITH clause CTE column resolution (end_user_id not in CTE)")
     def test_vlp_bidirectional_with_aggregate(self):
         """Test bidirectional VLP pattern (generates UNION) with aggregate."""
         cypher = """
@@ -163,7 +162,6 @@ class TestVLPAggregation:
         result = execute_query(cypher)
         assert result["success"], f"Query failed: {result.get('error')}"
 
-    @pytest.mark.xfail(reason="VLP WITH clause CTE column resolution (end_user_id not in CTE)")
     def test_vlp_with_having_equivalent(self):
         """Test VLP + GROUP BY + WHERE filter on aggregate (HAVING equivalent)."""
         cypher = """

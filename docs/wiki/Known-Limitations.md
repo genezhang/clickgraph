@@ -303,6 +303,22 @@ A list of values with no common type (`[1, 'a']`, `[n.name, n.age]`) is an `Arra
 - **`ORDER BY` of such a list** is by Cypher's element order (a string before a number, then the value). Where the elements are not known to be one type, the element key orders them; `ORDER BY x` of a bare unwound `Variant` value (`UNWIND [1, 'a'] AS x RETURN x ORDER BY x`) is still refused by ClickHouse (Code 44).
 - **`x IN [1, 'a']`** of literals of no common type still fails in ClickHouse (Code 53).
 
+### ClickHouse 25.8: a function of a column from each end of a walk (Code 49)
+
+**Severity**: LOW (a ClickHouse bug; ClickHouse 26.7 does not have it)
+
+On ClickHouse 25.8 (25.8.12 and 25.8.33 tried) a filter that applies a function to a property of each of a walk's two ends fails with `Code: 49 ... Cannot find column __tableN.user_id in actions DAG (LOGICAL_ERROR)`:
+
+```cypher
+MATCH (a:User)-[:FOLLOWS*1..2]->(b:User)
+WHERE toString(a.user_id) = toString(b.user_id)
+RETURN a.user_id
+```
+
+The SQL ClickGraph prints for it is valid: the walk's CTE joined with two instances of the `users` table and `WHERE toString(v0.user_id) = toString(v2.user_id)`. ClickHouse 25.8's planner cannot resolve the column of the second instance. Other queries that print the same shape (a CTE joined with one table twice, and a function of a column of each in `WHERE`) may meet it.
+
+**Workaround**: run on ClickHouse 26.x, or set `query_plan_use_new_logical_join_step = 0` (a ClickHouse setting; tried as a query setting on 25.8.12, where the query above then returns its rows). ClickGraph does not set it. The nightly runs ClickHouse 25.8.12, so the Neo4j result goldens list this query (`standard/test_1169__fn_both_endpoints_std`) as an expected failure on 25.8 only (`CLICKHOUSE_BUGS` in `tests/integration/test_neo4j_result_goldens.py`); on any other version it must pass.
+
 ### Integration Test Status
 
 **100% Pass Rate (1,378/1,378)**

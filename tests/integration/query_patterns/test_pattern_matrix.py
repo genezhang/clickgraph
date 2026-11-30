@@ -29,6 +29,13 @@ def execute_query(query: str, schema_name: str = None) -> dict:
     return response.json() if response.status_code == 200 else {"error": response.text}
 
 
+def assert_matches_nothing(result: dict):
+    """A pattern the schema can never match is no rows, as in Cypher, not an error
+    (docs/design/EXPLICIT_SCOPE.md S1/S10; #1598)."""
+    assert "error" not in result, f"Query failed: {result}"
+    assert result.get("results") == [], f"Expected no rows, got: {result}"
+
+
 class TestStandardSchema:
     """Tests for standard schema type"""
 
@@ -1577,65 +1584,59 @@ class TestCoupledSchema:
         result = execute_query(query, "zeek_dns")
         assert "error" not in result, f"Query failed: {result}"
 
-    @pytest.mark.xfail(reason="Schema has no cyclic relationships for homogeneous multi-hop")
     def test_multi_hop_0(self):
         """
         Multi-hop traversal
-        Schema: zeek_dns
+        Schema: zeek_dns (REQUESTED goes IP -> Domain: this pattern cannot match)
         """
         query = "MATCH (a:IP)-[r1:REQUESTED]->(b:IP)-[r2:REQUESTED]->(c:IP) RETURN a.ip_address, c.ip_address LIMIT 5"
         result = execute_query(query, "zeek_dns")
-        assert "error" not in result, f"Query failed: {result}"
+        assert_matches_nothing(result)
 
-    @pytest.mark.xfail(reason="Schema has no cyclic relationships for homogeneous multi-hop")
     def test_multi_hop_1(self):
         """
         Multi-hop traversal
-        Schema: zeek_dns
+        Schema: zeek_dns (REQUESTED goes IP -> Domain: this pattern cannot match)
         """
         query = "MATCH (a:Domain)-[r1:REQUESTED]->(b:Domain)-[r2:REQUESTED]->(c:Domain) RETURN a.domain_name, c.domain_name LIMIT 5"
         result = execute_query(query, "zeek_dns")
-        assert "error" not in result, f"Query failed: {result}"
+        assert_matches_nothing(result)
 
-    @pytest.mark.xfail(reason="Schema has no cyclic relationships for homogeneous multi-hop")
     def test_multi_hop_2(self):
         """
         Multi-hop traversal
-        Schema: zeek_dns
+        Schema: zeek_dns (REQUESTED goes IP -> Domain: this pattern cannot match)
         """
         query = "MATCH (a:Domain)-[r1:REQUESTED]->(b:Domain)-[r2:REQUESTED]->(c:Domain) RETURN a.domain_name, c.domain_name LIMIT 5"
         result = execute_query(query, "zeek_dns")
-        assert "error" not in result, f"Query failed: {result}"
+        assert_matches_nothing(result)
 
-    @pytest.mark.xfail(reason="Schema has no cyclic relationships for VLP")
     def test_vlp_exact_0(self):
         """
         Variable-length path with exact hops
-        Schema: zeek_dns
+        Schema: zeek_dns (REQUESTED goes IP -> Domain: this pattern cannot match)
         """
         query = "MATCH (a:IP)-[:REQUESTED*2]->(b:IP) RETURN a.ip_address, b.ip_address LIMIT 10"
         result = execute_query(query, "zeek_dns")
-        assert "error" not in result, f"Query failed: {result}"
+        assert_matches_nothing(result)
 
-    @pytest.mark.xfail(reason="Schema has no cyclic relationships for VLP")
     def test_vlp_exact_1(self):
         """
         Variable-length path with exact hops
-        Schema: zeek_dns
+        Schema: zeek_dns (REQUESTED goes IP -> Domain: this pattern cannot match)
         """
         query = "MATCH (a:ResolvedIP)-[:REQUESTED*2]->(b:ResolvedIP) RETURN a.resolved_ip, b.resolved_ip LIMIT 10"
         result = execute_query(query, "zeek_dns")
-        assert "error" not in result, f"Query failed: {result}"
+        assert_matches_nothing(result)
 
-    @pytest.mark.xfail(reason="Schema has no cyclic relationships for VLP")
     def test_vlp_exact_2(self):
         """
         Variable-length path with exact hops
-        Schema: zeek_dns
+        Schema: zeek_dns (REQUESTED goes IP -> Domain: this pattern cannot match)
         """
         query = "MATCH (a:Domain)-[:REQUESTED*2]->(b:Domain) RETURN a.domain_name, b.domain_name LIMIT 10"
         result = execute_query(query, "zeek_dns")
-        assert "error" not in result, f"Query failed: {result}"
+        assert_matches_nothing(result)
 
     def test_vlp_range_0(self):
         """
@@ -1646,25 +1647,23 @@ class TestCoupledSchema:
         result = execute_query(query, "zeek_dns")
         assert "error" not in result, f"Query failed: {result}"
 
-    @pytest.mark.xfail(reason="Schema has no cyclic relationships for VLP")
     def test_vlp_range_1(self):
         """
         Variable-length path with range
-        Schema: zeek_dns
+        Schema: zeek_dns (REQUESTED goes IP -> Domain: this pattern cannot match)
         """
         query = "MATCH (a:Domain)-[:REQUESTED*1..3]->(b:Domain) RETURN a.domain_name, b.domain_name LIMIT 10"
         result = execute_query(query, "zeek_dns")
-        assert "error" not in result, f"Query failed: {result}"
+        assert_matches_nothing(result)
 
-    @pytest.mark.xfail(reason="Schema has no cyclic relationships for VLP")
     def test_vlp_range_2(self):
         """
         Variable-length path with range
-        Schema: zeek_dns
+        Schema: zeek_dns (REQUESTED goes IP -> Domain: this pattern cannot match)
         """
         query = "MATCH (a:IP)-[:REQUESTED*1..3]->(b:IP) RETURN a.ip_address, b.ip_address LIMIT 10"
         result = execute_query(query, "zeek_dns")
-        assert "error" not in result, f"Query failed: {result}"
+        assert_matches_nothing(result)
 
     def test_vlp_path_var_0(self):
         """
@@ -1882,34 +1881,31 @@ class TestCoupledSchema:
         result = execute_query(query, "zeek_dns")
         assert "error" not in result, f"Query failed: {result}"
 
-    @pytest.mark.xfail(reason="Schema has no cyclic relationships for shortest path")
     def test_shortest_path_0(self):
         """
         Shortest path query
-        Schema: zeek_dns
+        Schema: zeek_dns (REQUESTED goes IP -> Domain: this pattern cannot match)
         """
         query = "MATCH p = shortestPath((a:ResolvedIP)-[:REQUESTED*1..5]->(b:ResolvedIP)) WHERE a.resolved_ip <> b.resolved_ip RETURN length(p) LIMIT 5"
         result = execute_query(query, "zeek_dns")
-        assert "error" not in result, f"Query failed: {result}"
+        assert_matches_nothing(result)
 
-    @pytest.mark.xfail(reason="Schema has no cyclic relationships for shortest path")
     def test_shortest_path_1(self):
         """
         Shortest path query
-        Schema: zeek_dns
+        Schema: zeek_dns (REQUESTED goes IP -> Domain: this pattern cannot match)
         """
         query = "MATCH p = shortestPath((a:IP)-[:REQUESTED*1..5]->(b:IP)) WHERE a.ip_address <> b.ip_address RETURN length(p) LIMIT 5"
         result = execute_query(query, "zeek_dns")
-        assert "error" not in result, f"Query failed: {result}"
+        assert_matches_nothing(result)
 
-    @pytest.mark.xfail(reason="Schema has no cyclic relationships for shortest path")
     def test_shortest_path_2(self):
         """
         Shortest path query
-        Schema: zeek_dns
+        Schema: zeek_dns (REQUESTED goes IP -> Domain: this pattern cannot match)
         """
         query = "MATCH p = shortestPath((a:ResolvedIP)-[:REQUESTED*1..5]->(b:ResolvedIP)) WHERE a.resolved_ip <> b.resolved_ip RETURN length(p) LIMIT 5"
         result = execute_query(query, "zeek_dns")
-        assert "error" not in result, f"Query failed: {result}"
+        assert_matches_nothing(result)
 
 

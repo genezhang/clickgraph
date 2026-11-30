@@ -322,7 +322,6 @@ def query_graphrag(query: str, schema_name: str, view_parameters: dict = None, m
 class TestGraphRAGWithParameterizedViews:
     """Test GraphRAG queries with tenant-isolated parameterized views."""
     
-    @pytest.mark.xfail(reason="Code bug: VLP with parameterized views generates invalid SQL")
     def test_vlp_with_single_tenant(self, graphrag_parameterized_schema):
         """Test variable-length path within single tenant's graph."""
         result = query_graphrag(
@@ -346,7 +345,6 @@ class TestGraphRAGWithParameterizedViews:
         # Should NOT find tenant_b entities
         assert "Cancer" not in names, "Should not see tenant_b entities"
     
-    @pytest.mark.xfail(reason="Code bug: VLP with parameterized views generates invalid SQL")
     def test_multi_hop_entity_relationships_tenant_isolated(self, graphrag_parameterized_schema):
         """Test multi-hop entity traversal respects tenant isolation."""
         result = query_graphrag(
@@ -367,7 +365,6 @@ class TestGraphRAGWithParameterizedViews:
         names = [r["e2.name"] for r in rows]
         assert "Transformer" in names or "Attention" in names, f"Expected related entities: {names}"
     
-    @pytest.mark.xfail(reason="Code bug: VLP with parameterized views generates invalid SQL")
     def test_cross_entity_type_vlp_with_max_inferred_types(self, graphrag_parameterized_schema):
         """Test VLP across different relationship types with configurable limit."""
         result = query_graphrag(
@@ -409,7 +406,6 @@ class TestGraphRAGWithParameterizedViews:
         assert not any("LLM" in title for title in doc_titles), \
             "Should not see tenant_a documents"
     
-    @pytest.mark.xfail(reason="Code bug: VLP with parameterized views generates invalid SQL")
     def test_vlp_with_property_filtering_and_params(self, graphrag_parameterized_schema):
         """Test VLP with WHERE clause on properties + tenant isolation."""
         result = query_graphrag(
@@ -424,11 +420,13 @@ class TestGraphRAGWithParameterizedViews:
             view_parameters={"tenant_id": "tenant_a"}
         )
         
-        rows = result["results"]
-        # Should filter by both date and entity type
-        if len(rows) > 0:
-            assert all(r["e.name"] in ["Transformer", "LLM"] for r in rows), \
-                "Should only return Technology entities"
+        # tenant_a's documents from 2024-02-01 on are doc2 and doc3; the Technology
+        # entities are LLM (e1) and Transformer (e2). doc2 mentions Transformer and
+        # doc3 mentions LLM (and Prompt Engineering, a Technique), one hop each.
+        assert result["results"] == [
+            {"d.title": "Neural Network Architectures", "e.name": "Transformer", "hops": 1},
+            {"d.title": "Prompt Engineering Guide", "e.name": "LLM", "hops": 1},
+        ]
 
 
 class TestGraphRAGParameterizedPerformance:
