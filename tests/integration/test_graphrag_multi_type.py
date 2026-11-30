@@ -7,6 +7,8 @@ Tests for variable-length paths with multiple relationship types:
 - UNION ALL SQL generation verification
 """
 
+import re
+
 import pytest
 from conftest import (
     execute_cypher,
@@ -130,12 +132,14 @@ class TestMultiTypeRecursivePatterns:
         
         # Should mention both relationship tables
         assert "user_follows_bench" in sql or "follows" in sql.lower(), "Should use FOLLOWS table"
-        
-        # Multi-type VLP uses "WITH ... UNION ALL" NOT "WITH RECURSIVE"
-        # because we're combining different node types, not recursing through same type
-        assert "WITH vlp_multi_type" in sql, "Multi-type VLP should use multi-type CTE"
-        # Should NOT be recursive for multi-type VLP
-        assert "WITH RECURSIVE" not in sql, "Multi-type VLP should NOT use recursive CTE (uses UNION ALL instead)"
+        assert "posts_test" in sql, "Should use the AUTHORED table"
+
+        # One walk covers both types: it carries each relationship's type, so a
+        # hop can continue from a User reached by FOLLOWS but not from a Post.
+        # (The walk is a recursive CTE over the union of the types' tables; it
+        # was once a non-recursive per-hop UNION ALL, which this test pinned.)
+        assert "'FOLLOWS'" in sql and "'AUTHORED'" in sql, "Both types should be walked"
+        assert "WITH RECURSIVE" in sql, "A *1..2 walk is a recursive CTE"
     
     def test_multi_type_exact_paths(self):
         """Test specific path results from multi-type VLP."""
@@ -536,11 +540,11 @@ class TestMultiTypePropertyExtraction:
             assert result["x.name"] == "" or result["x.name"] is None
     
     def test_json_extraction_sql_generation(self):
-        """Verify SQL uses JSONExtractString() for multi-type VLP, direct column access for single-type.
+        """Single-type VLP reads properties as direct columns, multi-type VLP per end label.
 
-        Note: the generator uses ClickHouse-native JSONExtractString(col, 'key'), not the
-        SQL-standard JSON_VALUE(col, '$.key') syntax -- both are valid JSON extraction, this
-        just documents the actual (ClickHouse-dialect) function used.
+        The single-type half checks the SQL: no JSON extraction (neither the
+        ClickHouse-native JSONExtractString nor JSON_VALUE). The multi-type half
+        checks the rows.
         """
         import requests
 
@@ -563,15 +567,18 @@ class TestMultiTypePropertyExtraction:
         result = response.json()
         sql = result.get("sql", "") or result.get("generated_sql", "")
 
-        # Single-type VLP should use direct column access (NOT JSON extraction) -- the
-        # recursive CTE selects the mapped DB columns directly (full_name, email_address)
-        # and the outer SELECT references them via the CTE's end_name/end_email aliases.
-        assert "end_node.full_name as end_name" in sql, "Should use direct column access for single-type VLP"
-        assert "end_node.email_address as end_email" in sql, "Should use direct column access for single-type VLP"
+        # Single-type VLP should use direct column access (NOT JSON extraction): the
+        # end node is joined and its mapped DB columns (full_name, email_address) are
+        # selected under the names the query returns.
+        assert re.search(r'\.full_name AS "x\.name"', sql), "Should use direct column access for single-type VLP"
+        assert re.search(r'\.email_address AS "x\.email"', sql), "Should use direct column access for single-type VLP"
         assert "JSON_VALUE" not in sql, "Should NOT use JSON_VALUE for single-type VLP"
         assert "JSONExtractString" not in sql, "Should NOT use JSON extraction for single-type VLP"
 
-        # Multi-type VLP SHOULD use JSON extraction (properties vary per end-node type)
+        # Multi-type VLP: the end node is a User or a Post, so each property is
+        # read from the end node's own label. Asserted on the rows, not the SQL
+        # (it once read them out of a JSON column and no longer does). User 1
+        # follows users 2, 3 and 5 and authored posts 1 and 11.
         response_multi = requests.post(
             "http://localhost:7475/query",
             json={
@@ -580,20 +587,20 @@ class TestMultiTypePropertyExtraction:
                     MATCH (u:User)-[:FOLLOWS|AUTHORED*1]->(x)
                     WHERE u.user_id = 1
                     RETURN x.name, x.content
-                    LIMIT 3
+                    ORDER BY x.name, x.content
                 """,
-                "sql_only": True
             }
         )
 
-        assert response_multi.status_code == 200
-        result_multi = response_multi.json()
-        sql_multi = result_multi.get("sql", "") or result_multi.get("generated_sql", "")
-
-        # Multi-type VLP should use JSONExtractString for property extraction
-        assert "JSONExtractString" in sql_multi, "Should use JSONExtractString for multi-type VLP"
-        assert "end_properties" in sql_multi, "Should extract from end_properties JSON column"
-        assert "'name'" in sql_multi or "'content'" in sql_multi, "Should use JSON key for properties"
+        assert response_multi.status_code == 200, response_multi.text
+        rows = [(r["x.name"], r["x.content"]) for r in response_multi.json()["results"]]
+        assert rows == [
+            ("Bob Smith", None),
+            ("Carol White", None),
+            ("Eve Davis", None),
+            (None, "Hello everyone!"),
+            (None, "Latest blockbuster"),
+        ], "A User has a name and no content; a Post has content and no name"
     
     def test_cte_columns_direct_access(self):
         """Verify properties use direct column access for single-type VLP."""
@@ -617,10 +624,10 @@ class TestMultiTypePropertyExtraction:
         result = response.json()
         sql = result.get("sql", "") or result.get("generated_sql", "")
 
-        # Single-type VLP should use direct column access (NOT JSON) -- the recursive CTE
-        # selects the mapped DB columns directly (full_name, city) via end_name/end_city.
-        assert "end_node.full_name as end_name" in sql, "x.name should use direct column access for single-type VLP"
-        assert "end_node.city as end_city" in sql, "x.city should use direct column access for single-type VLP"
+        # Single-type VLP should use direct column access (NOT JSON): the end node's
+        # mapped DB columns (full_name, city) are selected under the returned names.
+        assert re.search(r'\.full_name AS "x\.name"', sql), "x.name should use direct column access for single-type VLP"
+        assert re.search(r'\.city AS "x\.city"', sql), "x.city should use direct column access for single-type VLP"
         assert "JSON_VALUE" not in sql, "Should NOT use JSON extraction for single-type VLP"
         assert "JSONExtractString" not in sql, "Should NOT use JSON extraction for single-type VLP"
 

@@ -13,6 +13,11 @@ needed here.
     is regenerated, so every flip is recorded. If it drifts to a DIFFERENT
     wrong answer, the test fails too. Otherwise it is reported as xfail.
 
+An entry in `CLICKHOUSE_BUGS` is a query whose SQL a ClickHouse version
+cannot run (a ClickHouse bug, not a wrong answer): on that version, and only
+with that error, it is an xfail; on any other version it is held to its
+scorecard verdict as usual.
+
 The ClickHouse fixture data must be the data the goldens were generated
 from: each schema's `_graph.json` (node and relationship counts) is checked
 first.
@@ -41,9 +46,31 @@ CLICKHOUSE_PASSWORD = os.getenv("CLICKHOUSE_PASSWORD", "test_pass")
 EXPECTED_DIR = os.path.join(REPO, "tests", "corpus", "expected")
 KNOWN_WRONG = ("MISMATCH", "CG_ERROR")
 
+# key -> (the affected ClickHouse (major, minor), a text of its error, why).
+CLICKHOUSE_BUGS = {
+    "standard/test_1169__fn_both_endpoints_std": (
+        (25, 8),
+        "Cannot find column __table",
+        "ClickHouse 25.8 LOGICAL_ERROR (Code 49, 'Cannot find column __tableN.c in actions DAG') on a "
+        "filter that applies a function to a column of each of two joined tables, over a CTE "
+        "(reproduced on 25.8.12 and 25.8.33; 26.7 runs it; the SQL is sound and "
+        "`query_plan_use_new_logical_join_step = 0` avoids the error)",
+    ),
+}
+
 
 def _scorecard():
     return json.load(open(os.path.join(EXPECTED_DIR, "scorecard.json")))
+
+
+@pytest.fixture(scope="module")
+def clickhouse_version():
+    """The ClickHouse server's (major, minor)."""
+    [row] = graph_loader.ch_rows(
+        CLICKHOUSE_URL.rstrip("/") + "/", CLICKHOUSE_USER, CLICKHOUSE_PASSWORD, "SELECT version() AS v"
+    )
+    major, minor = row["v"].split(".")[:2]
+    return int(major), int(minor)
 
 
 @pytest.fixture(scope="module")
@@ -88,12 +115,16 @@ def _run(schema_name, cypher):
 
 
 @pytest.mark.parametrize("key", sorted(_scorecard()))
-def test_rows_match_neo4j(key, oracle_schemas):
+def test_rows_match_neo4j(key, oracle_schemas, clickhouse_version):
     recorded = _scorecard()[key]
     schema, name = key.split("/", 1)
     expected = json.load(open(os.path.join(EXPECTED_DIR, schema, name + ".json")))
     cypher = expected["cypher"]
     rows, err = _run(oracle_schemas[schema], cypher)
+    if key in CLICKHOUSE_BUGS:
+        version, error_text, why = CLICKHOUSE_BUGS[key]
+        if err is not None and clickhouse_version == version and error_text in err:
+            pytest.xfail(f"ClickHouse bug: {why}")
     if err is not None:
         verdict, detail = "CG_ERROR", err
     else:
