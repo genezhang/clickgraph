@@ -486,7 +486,11 @@ impl Lowerer<'_> {
                     (
                         LogicalExpr::TableAlias(lx::TableAlias(n)),
                         LogicalExpr::Literal(lx::Literal::String(k)),
-                    ) => parse_var(n).and_then(|v| self.map_key(v, k)),
+                    ) => parse_var(n).and_then(|v| {
+                        // The literal is Cypher text; a key is its value
+                        // (`m['a\\b']` reads the key `a\b`).
+                        self.map_key(v, &crate::utils::sql_literal::cypher_string_value(k))
+                    }),
                     _ => None,
                 };
                 match key {

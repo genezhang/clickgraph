@@ -877,6 +877,23 @@ RETURN q.query, d.name, resolved_ip
 
 **Note**: UNWIND on array columns generates ClickHouse `ARRAY JOIN` for optimal performance.
 
+### Map Elements
+
+When the list is written out, `m.key` and `m['key']` read a key of each unwound map, as the type the list gives it, and a key a row's map lacks is NULL:
+
+```cypher
+UNWIND [{id: 1, tag: 'a'}, {id: 2}] AS m
+MATCH (u:User) WHERE u.user_id = m.id
+RETURN u.name, m.tag ORDER BY m.id
+
+MATCH (p:Person)
+WITH collect({id: p.id, weight: p.score}) AS rows
+UNWIND rows AS r
+RETURN r.id, r.weight ORDER BY r.weight DESC
+```
+
+The list is a list of map literals, a `collect()` of a map literal (also through a `WITH`), or a map literal. A key's values must all be literals of one type (integer, float, string, boolean, `NULL`), or properties of one column type of up to 64 bits (an integer, a float, `String`, `Bool`); the key is then an ordinary typed value (it orders, groups, sums and joins). A key whose values differ in type (`[{a: 1}, {a: 'x'}]`, or `1` and `1.5`), or are lists, maps, dates or other expressions, or a list that is not written out (a parameter, `+` of two lists), is refused: `Not supported: a property of a map`. The whole map (`RETURN m`, `keys(m)`) works for any list.
+
 ### Leading UNWIND (before MATCH)
 
 `UNWIND` may appear as the first clause, before `MATCH` — the Neo4j-legal form for
