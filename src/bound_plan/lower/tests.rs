@@ -7118,6 +7118,24 @@ fn a_map_unwound_reads_its_keys_as_the_type_the_list_gives_them() {
             "ORDER BY CAST(w1.v0['a'] AS Nullable(Int64)) ASC",
         ],
     );
+    // A key with a backslash or a quote is read by its value, not its
+    // Cypher text (`m['a\\b']` is the key `a\b`): the read names the key
+    // the map was built with, or it would be NULL.
+    has(
+        r#"UNWIND [{`a\b`: 1, `it's`: 2}] AS m
+           RETURN m.`a\b` AS x, m['a\\b'] AS y, m['it\'s'] AS z"#,
+        &[
+            r#"map('a\\b', CAST(1, 'Dynamic'), 'it\'s', CAST(2, 'Dynamic'))"#,
+            r#"CAST(w1.v0['a\\b'] AS Nullable(Int64)) AS "x""#,
+            r#"CAST(w1.v0['a\\b'] AS Nullable(Int64)) AS "y""#,
+            r#"CAST(w1.v0['it''s'] AS Nullable(Int64)) AS "z""#,
+        ],
+    );
+    // The same of a map a WITH holds (its key read was NULL before).
+    has(
+        r#"WITH {`a\b`: 1} AS m RETURN m['a\\b'] AS x"#,
+        &[r#"1 AS "x""#],
+    );
     // Through a WITH, the key stays typed (its own column).
     has(
         "UNWIND [{a: 1}] AS m WITH m RETURN m.a AS a",

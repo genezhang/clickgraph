@@ -1196,7 +1196,11 @@ impl<'s> Lowerer<'s> {
                         KeyValue::Typed(t) => RenderExpr::Cast {
                             expr: Box::new(RenderExpr::ArraySubscript {
                                 array: Box::new(base.clone()),
-                                index: Box::new(RenderExpr::Literal(Literal::String(k.clone()))),
+                                // (`Literal::String` is Cypher text: a key's
+                                // backslash and quote need their escapes.)
+                                index: Box::new(RenderExpr::Literal(Literal::String(
+                                    crate::utils::sql_literal::value_as_cypher_text(&k),
+                                ))),
                             }),
                             target: self.nullable_target(&t),
                         },
