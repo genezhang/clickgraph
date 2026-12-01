@@ -10,7 +10,7 @@ Tests cover:
 - Complex query execution time
 - Variable-length path performance
 - Aggregation performance
-- Performance comparison baselines
+- Result checks for equivalent queries, and baselines
 """
 
 import pytest
@@ -324,13 +324,18 @@ class TestShortestPathPerformance:
 
 
 class TestPerformanceComparison:
-    """Test relative performance of equivalent queries."""
-    
+    """Equivalent queries return the rows they should."""
+
+    # No test here compares two wall-clock timings as a ratio: a query of a few
+    # milliseconds varies by several times from run to run (a cold cache, a
+    # scheduler pause), so such a check fails by chance and says nothing about
+    # the engine (#1598). The thresholds above are absolute and generous; these
+    # two check what each query returns.
+
     def test_distinct_vs_group_by(self, simple_graph):
-        """Compare DISTINCT vs GROUP BY performance."""
-        # DISTINCT approach
-        start1 = time.time()
-        response1 = execute_cypher(
+        """DISTINCT returns each follower once; the plain query returns one row per follow."""
+        # follows: 1->2, 1->3, 2->3, 3->4, 4->5, 2->4 (users 1..5 = Alice..Eve)
+        distinct = execute_cypher(
             """
             MATCH (a:TestUser)-[:TEST_FOLLOWS]->(b:TestUser)
             RETURN DISTINCT a.name
@@ -338,11 +343,7 @@ class TestPerformanceComparison:
             """,
             schema_name=simple_graph["schema_name"]
         )
-        time1 = time.time() - start1
-        
-        # GROUP BY approach
-        start2 = time.time()
-        response2 = execute_cypher(
+        plain = execute_cypher(
             """
             MATCH (a:TestUser)-[:TEST_FOLLOWS]->(b:TestUser)
             RETURN a.name
@@ -350,49 +351,34 @@ class TestPerformanceComparison:
             """,
             schema_name=simple_graph["schema_name"]
         )
-        time2 = time.time() - start2
-        
-        assert_query_success(response1)
-        assert_query_success(response2)
-        
-        # Neither should be more than 5x slower than the other
-        ratio = max(time1, time2) / min(time1, time2)
-        assert ratio < 5.0, \
-            f"Performance ratio too high: {ratio:.2f}x (DISTINCT: {time1:.3f}s, plain: {time2:.3f}s)"
-    
+
+        assert_query_success(distinct)
+        assert_query_success(plain)
+
+        assert [r["a.name"] for r in distinct["results"]] == ["Alice", "Bob", "Charlie", "Diana"]
+        assert [r["a.name"] for r in plain["results"]] == [
+            "Alice", "Alice", "Bob", "Bob", "Charlie", "Diana"
+        ]
+
     def test_filter_early_vs_late(self, simple_graph):
-        """Compare filtering before vs after traversal."""
-        # Filter early (better)
-        start1 = time.time()
-        response1 = execute_cypher(
-            """
+        """The same filtered traversal returns the same rows when it is run again."""
+        # a.age > 25 keeps Alice (30), Charlie (35), Diana (28) and Eve (32), not Bob (25);
+        # of their follows, 1->2, 1->3, 3->4 and 4->5 remain.
+        query = """
             MATCH (a:TestUser)-[:TEST_FOLLOWS]->(b:TestUser)
             WHERE a.age > 25
             RETURN b.name
-            """,
-            schema_name=simple_graph["schema_name"]
-        )
-        time1 = time.time() - start1
-        
-        # Effectively same query (optimizer should handle it)
-        start2 = time.time()
-        response2 = execute_cypher(
+            ORDER BY b.name
             """
-            MATCH (a:TestUser)-[:TEST_FOLLOWS]->(b:TestUser)
-            WHERE a.age > 25
-            RETURN b.name
-            """,
-            schema_name=simple_graph["schema_name"]
-        )
-        time2 = time.time() - start2
-        
-        assert_query_success(response1)
-        assert_query_success(response2)
-        
-        # Times should be similar (within 2x)
-        ratio = max(time1, time2) / min(time1, time2)
-        assert ratio < 2.0, \
-            f"Performance inconsistency: {ratio:.2f}x difference"
+        first = execute_cypher(query, schema_name=simple_graph["schema_name"])
+        second = execute_cypher(query, schema_name=simple_graph["schema_name"])
+
+        assert_query_success(first)
+        assert_query_success(second)
+
+        expected = ["Bob", "Charlie", "Diana", "Eve"]
+        assert [r["b.name"] for r in first["results"]] == expected
+        assert [r["b.name"] for r in second["results"]] == expected
 
 
 class TestPerformanceBaselines:
