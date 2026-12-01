@@ -30,7 +30,6 @@ def test_labels_untyped_nodes_basic(simple_graph):
     assert len(labels) >= 2, f"Expected at least 2 distinct labels, got {len(labels)}: {labels}"
 
 
-@pytest.mark.xfail(reason="labels(n) literal not in GROUP BY for UNION untyped nodes")
 def test_labels_untyped_nodes_with_count(simple_graph):
     """Test labels(n) with COUNT aggregation on untyped nodes."""
     response = execute_cypher(
@@ -57,7 +56,6 @@ def test_label_untyped_nodes_scalar(simple_graph):
         assert isinstance(lbl, str), f"label(n) should return string, got {type(lbl)}: {lbl}"
 
 
-@pytest.mark.xfail(reason="labels(n) in WHERE not resolved for UNION untyped nodes")
 def test_labels_in_where_clause(simple_graph):
     """Test labels(n) used in WHERE clause for filtering."""
     response = execute_cypher(

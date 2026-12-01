@@ -157,7 +157,6 @@ class TestVLPWithStandardSchema:
         for row in result["data"]:
             assert row["start_name"] is not None
 
-    @pytest.mark.xfail(reason="GROUP BY with path functions not yet rewritten - separate issue")
     def test_with_aggregation_and_path_function(self):
         """Standard schema: Aggregation + path function in WITH clause."""
         query = """
@@ -176,7 +175,6 @@ class TestVLPWithStandardSchema:
 class TestVLPWithDenormalizedSchema:
     """VLP + WITH on denormalized edge tables (node properties in edge table)."""
 
-    @pytest.mark.xfail(reason="Denormalized VLP + WITH not yet supported - pre-existing issue")
     def test_denorm_length_path_in_with(self):
         """Denormalized schema: length(path) in WITH clause."""
         query = """
@@ -191,10 +189,13 @@ class TestVLPWithDenormalizedSchema:
         """
         result = query_api(query, schema_name="denormalized_flights_test")
         assert result["status"] == "success"
-        for row in result["data"]:
-            assert row["hops"] == 2
+        # The flights are ATL->LAX, JFK->LAX, LAX->ORD, LAX->SFO, ORD->ATL, SFO->JFK:
+        # LAX reaches Atlanta (via ORD) and New York (via SFO) in two hops.
+        assert result["data"] == [
+            {"a.city": "Los Angeles", "b.city": "Atlanta", "hops": 2},
+            {"a.city": "Los Angeles", "b.city": "New York", "hops": 2},
+        ]
 
-    @pytest.mark.xfail(reason="Denormalized VLP + WITH not yet supported - pre-existing issue")
     def test_denorm_nodes_path_in_with(self):
         """Denormalized schema: nodes(path) in WITH clause."""
         query = """
@@ -209,10 +210,12 @@ class TestVLPWithDenormalizedSchema:
         """
         result = query_api(query, schema_name="denormalized_flights_test")
         assert result["status"] == "success"
-        for row in result["data"]:
-            assert row["node_count"] == 3  # 2 hops = 3 nodes
+        # 2 hops = 3 nodes
+        assert result["data"] == [
+            {"a.city": "Los Angeles", "b.city": "Atlanta", "node_count": 3},
+            {"a.city": "Los Angeles", "b.city": "New York", "node_count": 3},
+        ]
 
-    @pytest.mark.xfail(reason="Denormalized VLP + WITH not yet supported - pre-existing issue")
     def test_denorm_with_properties_and_path(self):
         """Denormalized schema: Properties + path function in WITH."""
         query = """
@@ -227,9 +230,10 @@ class TestVLPWithDenormalizedSchema:
         """
         result = query_api(query, schema_name="denormalized_flights_test")
         assert result["status"] == "success"
-        for row in result["data"]:
-            assert row["hops"] == 2
-            assert row["origin"] == "Los Angeles"
+        assert result["data"] == [
+            {"origin": "Los Angeles", "dest": "Atlanta", "dest_state": "GA", "hops": 2},
+            {"origin": "Los Angeles", "dest": "New York", "dest_state": "NY", "hops": 2},
+        ]
 
 
 class TestVLPWithMultipleRelTypes:
@@ -339,7 +343,6 @@ class TestVLPWithComplexPatterns:
 class TestVLPWithEdgeCases:
     """Edge cases for VLP + WITH combinations."""
 
-    @pytest.mark.xfail(reason="Code bug: VLP path functions in WITH clause not resolved")
     def test_zero_length_path_with_with(self):
         """Zero-length path (reflexive) with WITH clause."""
         query = """

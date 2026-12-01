@@ -2,8 +2,9 @@
 """
 Test mixed property expressions with denormalized nodes
 
-Issue: Expressions like s.x + t.y where s and t are both denormalized
-need edge context to resolve properties correctly.
+Issue: Expressions like s.code + t.code where s and t are both denormalized
+need edge context to resolve properties correctly: s reads the edge row's
+origin columns, t its destination columns.
 """
 
 import pytest
@@ -14,47 +15,50 @@ import json
 
 BASE_URL = f"{CLICKGRAPH_URL}"
 
-@pytest.mark.xfail(reason="Mixed expressions with denormalized edges need investigation")
-def test_denormalized_where_mixed_expression():
-    """Test WHERE clause with mixed FROM/TO properties in expression"""
-    query = """
-    MATCH (s:Airport)-[f:FLIGHT]->(t:Airport)
-    WHERE s.x + t.y < 100
-    RETURN s.code, t.code
-    LIMIT 10
-    """
-    
+SCHEMA = "denormalized_flights"  # db_denormalized.flights_denorm: Airport is embedded in the edge row
+
+
+def run(query):
     response = requests.post(
         f"{BASE_URL}/query",
-        json={"query": query},
+        json={"query": query, "schema_name": SCHEMA},
         headers={"Content-Type": "application/json"}
     )
-    
-    print(f"Status: {response.status_code}")
-    print(f"Response: {json.dumps(response.json(), indent=2)}")
-    
-    # Should not error - even if columns don't exist in schema
-    # The resolver should at least attempt to map them
-    assert response.status_code in [200, 400], f"Unexpected status: {response.status_code}"
+    assert response.status_code == 200, f"Query failed: {response.text}"
+    return response.json()["results"]
 
-@pytest.mark.xfail(reason="Mixed expressions with denormalized edges need investigation")
+
+def test_denormalized_where_mixed_expression():
+    """WHERE clause with FROM and TO properties in one expression: each side reads its own column."""
+    # The flights are LAX->JFK, SFO->ORD, ATL->LAX, DEN->PHX, JFK->LAX, ORD->DEN, LAX->ATL, LAX->ORD.
+    rows = run("""
+    MATCH (s:Airport)-[f:FLIGHT]->(t:Airport)
+    WHERE s.code + '-' + t.code = 'LAX-JFK'
+    RETURN s.code, t.code
+    """)
+    assert rows == [{"s.code": "LAX", "t.code": "JFK"}]
+    # the reverse pair is a different flight, and a pair that does not fly is none
+    rows = run("""
+    MATCH (s:Airport)-[f:FLIGHT]->(t:Airport)
+    WHERE s.code + '-' + t.code IN ['JFK-LAX', 'JFK-ORD']
+    RETURN s.code, t.code
+    """)
+    assert rows == [{"s.code": "JFK", "t.code": "LAX"}]
+
+
 def test_denormalized_return_mixed_expression():
-    """Test RETURN with computed expression using FROM/TO properties"""
-    query = """
+    """RETURN with a computed expression over the FROM and TO properties."""
+    rows = run("""
     MATCH (s:Airport)-[f:FLIGHT]->(t:Airport)
     WHERE s.city = 'Los Angeles'
-    RETURN s.code, t.code, s.x + t.y AS computed
-    LIMIT 10
-    """
-    
-    response = requests.post(
-        f"{BASE_URL}/query",
-        json={"query": query},
-        headers={"Content-Type": "application/json"}
-    )
-    
-    print(f"Status: {response.status_code}")
-    print(f"Response: {json.dumps(response.json(), indent=2)}")
+    RETURN s.code, t.code, s.city + ' to ' + t.city AS route
+    ORDER BY t.code
+    """)
+    assert rows == [
+        {"s.code": "LAX", "t.code": "ATL", "route": "Los Angeles to Atlanta"},
+        {"s.code": "LAX", "t.code": "JFK", "route": "Los Angeles to New York"},
+        {"s.code": "LAX", "t.code": "ORD", "route": "Los Angeles to Chicago"},
+    ]
 
 def test_sql_generation_only():
     """Test SQL generation without execution"""
