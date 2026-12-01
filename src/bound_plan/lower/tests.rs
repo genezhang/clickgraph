@@ -7072,23 +7072,148 @@ fn a_map_keeps_its_values_types() {
     }
 }
 
-/// A map's keys through UNWIND: the element keeps them, so `m.k` and
-/// `m['k']` read the key's value rather than refusing the type.
+/// A map's keys through UNWIND: where the list says what each key's value is,
+/// `m.k` and `m['k']` read it as that type. A `Dynamic` read could not be
+/// ordered, grouped, summed or `IN`-tested, and as a join key it matched no
+/// row on ClickHouse 25.8 (and was Code 44 on 26.7).
 #[test]
-fn a_map_unwound_reads_its_keys() {
+fn a_map_unwound_reads_its_keys_as_the_type_the_list_gives_them() {
     has(
-        "UNWIND [{a: 1}] AS m RETURN m.a AS a, m['a'] AS b",
-        &[r#"['a'] AS "a""#, r#"['a'] AS "b""#],
+        "UNWIND [{a: 1, s: 'x', f: -1.5, b: true}] AS m \
+         RETURN m.a AS a, m['s'] AS s, m.f AS f, m.b AS b",
+        &[
+            r#"CAST(w1.v0['a'] AS Nullable(Int64)) AS "a""#,
+            r#"CAST(w1.v0['s'] AS Nullable(String)) AS "s""#,
+            r#"CAST(w1.v0['f'] AS Nullable(Float64)) AS "f""#,
+            r#"CAST(w1.v0['b'] AS Nullable(Bool)) AS "b""#,
+        ],
     );
-    // A key the row's map does not have: its own NULL.
+    // A key a row's map lacks is NULL there (typed by the maps that have
+    // it); one no map has, or one that is always NULL, is NULL.
     has(
-        "UNWIND [{a: 1}, {b: 2}] AS m RETURN m.a AS a",
-        &[r#"['a'] AS "a""#],
+        "UNWIND [{a: 1}, {b: 'x'}, {n: null}] AS m \
+         RETURN m.a AS a, m.b AS b, m.n AS n, m.c AS c",
+        &[
+            r#"CAST(w1.v0['a'] AS Nullable(Int64)) AS "a""#,
+            r#"CAST(w1.v0['b'] AS Nullable(String)) AS "b""#,
+            r#"NULL AS "n", NULL AS "c""#,
+        ],
+    );
+    // The key as a join key (the blocking case of #1587): typed, so the
+    // join is on an `Int64`, whichever way the key reaches the MATCH.
+    let join = "WHERE v1.user_id = CAST(w1.v0['id'] AS Nullable(Int64))";
+    has(
+        "UNWIND [{id: 1}, {id: 2}] AS m MATCH (u:User) WHERE u.user_id = m.id RETURN u.name AS n",
+        &[join],
     );
     has(
+        "UNWIND [{id: 1}, {id: 2}] AS m MATCH (u:User {user_id: m.id}) RETURN u.name AS n",
+        &[join],
+    );
+    // Ordered, grouped: ClickHouse refuses a `Dynamic` there.
+    has(
+        "UNWIND [{a: 1}, {a: 2}] AS m RETURN m.a AS a, count(*) AS c ORDER BY a",
+        &[
+            "GROUP BY CAST(w1.v0['a'] AS Nullable(Int64))",
+            "ORDER BY CAST(w1.v0['a'] AS Nullable(Int64)) ASC",
+        ],
+    );
+    // Through a WITH, the key stays typed (its own column).
+    has(
+        "UNWIND [{a: 1}] AS m WITH m RETURN m.a AS a",
+        &[
+            r#"CAST(w1.v0['a'] AS Nullable(Int64)) AS "v1__k0""#,
+            r#"w2.v1__k0 AS "a""#,
+        ],
+    );
+}
+
+/// A key whose type the list does not give is not read: `m.k` is refused as
+/// before, rather than read as a `Dynamic`. The values of a key that differ
+/// in type, a value that is not a literal or a plain column's property, and
+/// a list that is not written out (a concatenation, a function's result).
+#[test]
+fn a_map_unwound_refuses_a_key_whose_type_is_not_given() {
+    for q in [
+        // A number and a string, an integer and a float: no one type.
+        "UNWIND [{a: 1}, {a: 'x'}] AS m RETURN m.a AS a",
+        "UNWIND [{a: 1}, {a: 1.5}] AS m RETURN m.a AS a",
+        // The same, as the key of a join (the silent case on 25.8).
+        "UNWIND [{a: 1}, {a: 'x'}] AS m MATCH (u:User) WHERE u.user_id = m.a RETURN u.name AS n",
+        // Values of kinds not read back: a list, a map, a date.
+        "UNWIND [{a: [1]}] AS m RETURN m.a AS a",
+        "UNWIND [{a: {b: 1}}] AS m RETURN m.a.b AS a",
+        "UNWIND [{a: date('2020-01-01')}] AS m RETURN m.a AS a",
+        // A value of an unwound variable, a function.
+        "UNWIND range(1, 3) AS i UNWIND [{a: i}] AS m RETURN m.a AS a",
+        "UNWIND [{a: toInteger('1')}] AS m RETURN m.a AS a",
+        // A list not written out.
+        "UNWIND [{a: 1}] + [{a: 2}] AS m RETURN m.a AS a",
+        // A property whose column type is not known (the test schema
+        // declares none).
         "MATCH (u:User) WITH collect({a: u.name}) AS ms UNWIND ms AS m RETURN m.a AS a",
-        &[r#"['a'] AS "a""#],
+    ] {
+        not_lowered(q, "a property of a map");
+    }
+    // The map itself, as before.
+    has(
+        "UNWIND [{a: 1}, {a: 'x'}] AS m RETURN m, keys(m) AS k",
+        &["ARRAY JOIN"],
     );
+}
+
+/// A collected map's property values are read as their columns' types.
+#[test]
+fn a_collected_map_unwound_reads_its_keys_as_its_columns_types() {
+    let schema = |ty: &str| {
+        GraphSchemaConfig::from_yaml_str(&format!(
+            r#"
+name: t
+graph_schema:
+  nodes:
+    - label: User
+      database: db
+      table: users
+      node_id: user_id
+      property_mappings: {{ user_id: user_id, name: full_name, score: score }}
+      column_types: {{ user_id: UInt64, full_name: String, score: "{ty}" }}
+  edges: []
+"#
+        ))
+        .unwrap()
+        .to_graph_schema()
+        .unwrap()
+    };
+    let q = "MATCH (u:User) WITH collect({id: u.user_id, name: u.name, s: u.score}) AS rs \
+             UNWIND rs AS r RETURN r.id AS id, r.name AS name, r.s AS s ORDER BY r.s DESC";
+    let read = |ty: &str| {
+        translate_bound_plan(q, &schema(ty), &ReadOptions::default()).map(|t| squash(&t.sql))
+    };
+    let got = read("Nullable(Float64)").unwrap();
+    for part in [
+        "CAST(w2.v2['id'] AS Nullable(UInt64)) AS \"id\"",
+        "CAST(w2.v2['name'] AS Nullable(String)) AS \"name\"",
+        "CAST(w2.v2['s'] AS Nullable(Float64)) AS \"s\"",
+        "ORDER BY CAST(w2.v2['s'] AS Nullable(Float64)) DESC",
+    ] {
+        assert!(got.contains(part), "missing `{part}` in\n{got}");
+    }
+    // A column type a `Dynamic` does not hand back as it went in (a date, a
+    // wide integer, a list, a decimal): the key is refused, not read as
+    // another type.
+    for ty in [
+        "Date",
+        "DateTime",
+        "Int128",
+        "UInt256",
+        "Array(Int64)",
+        "Decimal(10, 2)",
+    ] {
+        match read(ty) {
+            Err(e) if e.contains("a property of a map") => {}
+            other => panic!("a `{ty}` key: expected refused, got {other:?}"),
+        }
+    }
 }
 
 /// S8d: the schema of the composite-id walks: accounts by `(bank, num)`.

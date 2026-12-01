@@ -21,7 +21,11 @@
 //! element's position.
 //!
 //! A node, relationship or path in the list is `Unsupported` (S7e lists);
-//! a map's keys are carried, so `m.k` reads its value.
+//! a map's keys are carried where the list says what each key's value is
+//! (literals, or properties of a plain column type), so `m.k` reads its
+//! value as that type; a list that does not (a parameter, a mix of types
+//! under one key) leaves `m.k` refused, as a `Dynamic` read joins on no rows
+//! on ClickHouse 25.8 and has no order, group or sum anywhere.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -38,7 +42,7 @@ use crate::sql_generator::function_mapper::{current_function_mapper, Unwind};
 
 use super::elements::Elem;
 use super::{
-    col_at, parse_var, select, table_ref, unsupported, Body, Exports, LowerError, Lowerer,
+    col_at, parse_var, select, table_ref, unsupported, Body, Exports, LowerError, Lowerer, MapKeys,
     RowOrder, Scan,
 };
 use crate::bound_plan::types::{BindingKind, VarId};
@@ -308,6 +312,32 @@ impl Lowerer<'_> {
                 _ => Shape::Mixed,
             },
             _ => Shape::Mixed,
+        }
+    }
+}
+
+/// What a map key's value is in every map of a list that has the key
+/// ([`Lowerer::map_key_values`]).
+#[derive(Debug, Clone, PartialEq)]
+enum KeyValue {
+    /// NULL.
+    Null,
+    /// A value of this type (the column's, or a literal's: `Int64`,
+    /// `Float64`, `String`, `Bool`).
+    Typed(KeyPartType),
+}
+
+impl KeyValue {
+    /// What a key is where two maps give it these: the one, when the other
+    /// is NULL; the type when they agree; else nothing (no type to read it
+    /// as).
+    fn meet(self, other: KeyValue) -> Option<KeyValue> {
+        match (self, other) {
+            (KeyValue::Null, v) | (v, KeyValue::Null) => Some(v),
+            (KeyValue::Typed(a), KeyValue::Typed(b)) if a.raw.eq_ignore_ascii_case(&b.raw) => {
+                Some(KeyValue::Typed(a))
+            }
+            _ => None,
         }
     }
 }
@@ -912,6 +942,124 @@ impl<'s> Lowerer<'s> {
         }
     }
 
+    /// The maps list `e` holds, where `e` is written out: a list of map
+    /// literals, one `collect()` of a map literal, a map literal, or a
+    /// variable a WITH projected one of those as. `None` for any other
+    /// (a parameter, a list built by a function, a concatenation).
+    fn listed_maps<'e>(
+        &'e self,
+        e: &'e LogicalExpr,
+        depth: usize,
+    ) -> Option<Vec<&'e [(String, LogicalExpr)]>> {
+        if depth == 0 {
+            return None;
+        }
+        match e {
+            LogicalExpr::MapLiteral(entries) => Some(vec![entries.as_slice()]),
+            LogicalExpr::List(xs) => xs
+                .iter()
+                .map(|x| match x {
+                    LogicalExpr::MapLiteral(entries) => Some(entries.as_slice()),
+                    _ => None,
+                })
+                .collect(),
+            LogicalExpr::AggregateFnCall(f) if f.name.eq_ignore_ascii_case("collect") => {
+                match f.args.as_slice() {
+                    [LogicalExpr::MapLiteral(entries)] => Some(vec![entries.as_slice()]),
+                    _ => None,
+                }
+            }
+            LogicalExpr::TableAlias(lx::TableAlias(n)) => {
+                let source: &'e LogicalExpr = self.projected.get(&parse_var(n)?)?;
+                self.listed_maps(source, depth - 1)
+            }
+            _ => None,
+        }
+    }
+
+    /// What each key's value is in the maps list `e` holds
+    /// ([`Self::listed_maps`]), in key order; a key some maps lack is NULL
+    /// there. `None` unless every value of every key is a literal or a
+    /// property of a plain column type, and the values of one key agree on
+    /// it (a mix of types stays refused: it has no type to read it as).
+    fn map_key_values(&self, e: &LogicalExpr) -> Option<Vec<(String, KeyValue)>> {
+        let mut keys: BTreeMap<String, KeyValue> = BTreeMap::new();
+        for entries in self.listed_maps(e, 8)? {
+            for (k, v) in entries {
+                let value = self.key_value(v)?;
+                let met = match keys.remove(k) {
+                    Some(earlier) => earlier.meet(value)?,
+                    None => value,
+                };
+                keys.insert(k.clone(), met);
+            }
+        }
+        Some(keys.into_iter().collect())
+    }
+
+    /// What map value `e` is, as far as reading it back from a `Dynamic` is
+    /// concerned: NULL, a number / string / boolean literal, or a property
+    /// whose column is one of the plain types a `Dynamic` hands back as they
+    /// went in (an integer of up to 64 bits, a float, a string, a `Bool`: no
+    /// wide integer, date, decimal, `Enum` or list).
+    fn key_value(&self, e: &LogicalExpr) -> Option<KeyValue> {
+        use lx::{Literal as L, Operator as O};
+        let typed = |t: &str| Some(KeyValue::Typed(KeyPartType::parse(t)));
+        match e {
+            LogicalExpr::Literal(L::Null) => Some(KeyValue::Null),
+            LogicalExpr::Literal(L::Integer(_)) => typed("Int64"),
+            LogicalExpr::Literal(L::Float(_)) => typed("Float64"),
+            LogicalExpr::Literal(L::String(_)) => typed("String"),
+            LogicalExpr::Literal(L::Boolean(_)) => typed("Bool"),
+            // `-1` is `0 - 1`: of number literals, an integer unless a float
+            // is among them.
+            LogicalExpr::Operator(op) | LogicalExpr::OperatorApplicationExp(op)
+                if op.operator == O::Subtraction
+                    && !op.operands.is_empty()
+                    && op.operands.iter().all(|o| {
+                        matches!(o, LogicalExpr::Literal(L::Integer(_) | L::Float(_)))
+                    }) =>
+            {
+                let float = op
+                    .operands
+                    .iter()
+                    .any(|o| matches!(o, LogicalExpr::Literal(L::Float(_))));
+                typed(if float { "Float64" } else { "Int64" })
+            }
+            LogicalExpr::PropertyAccessExp(pa) => {
+                let (PropertyValue::Column(p), Some(v)) =
+                    (&pa.column, parse_var(&pa.table_alias.0))
+                else {
+                    return None;
+                };
+                let columns = self.property_columns(v, p);
+                let first = columns.first().copied().flatten()?;
+                let raw = first.raw.to_ascii_lowercase();
+                // One type (nullable or not) in every label / type.
+                if !columns
+                    .iter()
+                    .all(|t| t.is_some_and(|t| t.raw.eq_ignore_ascii_case(&raw)))
+                {
+                    return None;
+                }
+                let plain = [
+                    "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64",
+                    "float32", "float64", "string", "bool",
+                ];
+                // A property declared a boolean over a number column is
+                // shown as a boolean, which the column's type would not.
+                let boolean = self
+                    .declared_types(v, p)
+                    .contains(&Some(&SchemaType::Boolean));
+                match plain.contains(&raw.as_str()) && (raw == "bool" || !boolean) {
+                    true => Some(KeyValue::Typed(first.clone())),
+                    false => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// `UNWIND expr AS var`.
     pub(super) fn unwind(&mut self, expr: &LogicalExpr, var: VarId) -> Result<(), LowerError> {
         let Some(spelling) = current_function_mapper().unwind() else {
@@ -957,8 +1105,12 @@ impl<'s> Lowerer<'s> {
             _ => e,
         };
         let element = kind.element();
+        // A map's keys are carried only where the list says what each key's
+        // value is (`map_key_values`): a key read is typed, never `Dynamic`.
         let map_keys = match &element {
-            Kind::Map(keys) => Some(keys.clone()),
+            Kind::Map(keys) => self.map_key_values(expr).filter(|values| {
+                values.len() == keys.len() && values.iter().zip(keys).all(|((a, _), (b, _))| a == b)
+            }),
             _ => None,
         };
         let list = match kind {
@@ -1028,25 +1180,31 @@ impl<'s> Lowerer<'s> {
             self.from = Some(table_ref(spelling.one_row.to_string(), ONE_ROW));
             self.emitted.push(ONE_ROW.to_string());
         }
-        // The element's keys, read off the column the next segment sees: a
-        // missing key is NULL (the maps are `Dynamic`).
+        // The element's keys, read off the column the next segment sees and
+        // cast to the type the list gives the key's value (the maps hold
+        // `Dynamic` values, which ClickHouse neither joins on, groups, orders
+        // nor aggregates, and on 25.8 joins on to no rows): a key the row's
+        // map lacks is NULL.
         let map_base = map_keys.as_ref().map(|_| col_at(&alias, &var.name()));
         self.close_segment(body, exports, alias)?;
         if let (Some(keys), Some(base)) = (map_keys, map_base) {
-            self.map_keys.insert(
-                var,
-                keys.iter()
-                    .map(|(k, _)| {
-                        (
-                            k.clone(),
-                            RenderExpr::ArraySubscript {
+            let read: MapKeys = keys
+                .into_iter()
+                .map(|(k, value)| {
+                    let e = match value {
+                        KeyValue::Null => RenderExpr::Literal(Literal::Null),
+                        KeyValue::Typed(t) => RenderExpr::Cast {
+                            expr: Box::new(RenderExpr::ArraySubscript {
                                 array: Box::new(base.clone()),
                                 index: Box::new(RenderExpr::Literal(Literal::String(k.clone()))),
-                            },
-                        )
-                    })
-                    .collect(),
-            );
+                            }),
+                            target: self.nullable_target(&t),
+                        },
+                    };
+                    (k, e)
+                })
+                .collect();
+            self.map_keys.insert(var, read);
         }
         self.one_row = false;
         Ok(())
