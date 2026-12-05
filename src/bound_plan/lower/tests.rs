@@ -1250,6 +1250,35 @@ fn a_group_key_that_matches_nothing_still_groups() {
 }
 
 #[test]
+fn a_collect_read_in_first_seen_order_over_renumbered_rows() {
+    // The rows are numbered by two lowering-made numbers (two UNWINDs), the
+    // projection collects and its own first-seen order is read: the rows are
+    // renumbered for the first-seen order, and the `collect` is ordered by
+    // the new number, not by the old columns of the CTE before it (which the
+    // projection's CTE cannot read: ClickHouse Code 47).
+    let s = squash(&sql(
+        "UNWIND [3, 1, 2, 3] AS x UNWIND [1, 2] AS y WITH x, collect(y) AS ys LIMIT 10 \
+         RETURN x, ys",
+    ));
+    assert!(
+        s.contains("groupArrayIf((w4.__cg_row, w4.v1), NOT isNull(w4.v1))"),
+        "{s}"
+    );
+    assert!(!s.contains("tuple(w3."), "{s}");
+    assert!(
+        s.contains("ORDER BY minOrNull(w4.__cg_row) ASC LIMIT 10"),
+        "{s}"
+    );
+    // An ORDER BY, then an UNWIND, then the same.
+    let s = squash(&sql(
+        "MATCH (a:User) WITH a ORDER BY a.name UNWIND [1, 2] AS y \
+         WITH a.country AS g, collect(y) AS ys LIMIT 3 RETURN g, ys",
+    ));
+    assert!(!s.contains("tuple(w3."), "{s}");
+    assert!(s.contains("minOrNull("), "{s}");
+}
+
+#[test]
 fn an_order_the_sql_cannot_keep_is_not_relied_on() {
     // `collect` reads its input in order, whatever the projection's own
     // ORDER BY does to the groups: by the rows' number, numbered before the

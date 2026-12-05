@@ -8569,6 +8569,9 @@ impl<'s> Lowerer<'s> {
             }
         }
         self.number_rows()?;
+        // A `collect()` ordered by the old numbers reads columns of the CTE
+        // before this one: order it by the new number.
+        self.order_collect(p)?;
         let RowOrder::Keys(keys) = &self.order else {
             return unsupported("internal: numbered rows in no order");
         };
