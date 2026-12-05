@@ -119,7 +119,7 @@ A read query outside what ClickGraph translates is refused with a `Not supported
 - ❌ Variable-length paths inside pattern comprehensions
 
 **Subqueries:**
-- ❌ `CALL { ... }` subqueries
+- ⚠️ `CALL { ... }` subqueries: only an uncorrelated body that ends in `RETURN`; not yet an importing `WITH` / `CALL (x) { }`, a `UNION` body, a unit subquery or writes
 
 **Additional Functions:**
 - ❌ Date/time functions (use ClickHouse functions directly)

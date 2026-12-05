@@ -102,7 +102,7 @@ use crate::sql_generator::emitters::clickhouse::to_sql_query::render_expr_to_sql
 use crate::sql_generator::function_mapper::current_function_mapper;
 use crate::utils::cte_column_naming::cte_column_name;
 
-use super::expr::{calls_aggregate, property_refs, referenced_names};
+use super::expr::{calls_aggregate, property_refs, referenced_names, visit};
 use super::types::*;
 pub use value::GraphType;
 use value::{Carried, GraphRef, NODE_TUPLES, NODE_VALUES, PATH_KEY, REL_TUPLES, REL_VALUES};
@@ -2050,12 +2050,22 @@ impl<'s> Lowerer<'s> {
                 plan,
                 outputs,
             } => {
+                // One evaluation of the body answers every input row, but
+                // Cypher draws a non-deterministic call once per row: exact
+                // only when the CALL opens the query (one row).
+                if !matches!(**input, BoundOp::Unit) && calls_non_deterministic(plan) {
+                    return unsupported(
+                        "a non-deterministic function (rand, randomUUID) in a CALL { } \
+                         subquery that does not open the query: the body is evaluated once, \
+                         not once per input row",
+                    );
+                }
                 self.relation(input)?;
                 // The body is a query of its own: lower it to its final
                 // SELECT, then read that as a CTE cross joined to the rows.
                 // shortcut: uncorrelated, so one evaluation answers every
-                // input row; a non-deterministic call in the body is drawn
-                // once. Upgrade with correlated bodies (the importing WITH).
+                // input row (a non-deterministic call is refused above).
+                // Upgrade with correlated bodies (the importing WITH).
                 let stmt = BoundStatement {
                     plan: (**plan).clone(),
                     bindings: self.bindings.to_vec(),
@@ -9588,6 +9598,24 @@ fn rel_constraint_exprs(
         }
     }
     out
+}
+
+/// Whether `op` calls a function that gives a new value at each evaluation
+/// (`rand()`, `randomUUID()`; `timestamp()` and `datetime()` are fixed for a
+/// statement).
+fn calls_non_deterministic(op: &BoundOp) -> bool {
+    let mut exprs = Vec::new();
+    op_exprs(op, &mut exprs);
+    let mut found = false;
+    for e in exprs {
+        visit(e, &mut |x| {
+            if let LogicalExpr::ScalarFnCall(f) = x {
+                found |= f.name.eq_ignore_ascii_case("rand")
+                    || f.name.eq_ignore_ascii_case("randomUUID");
+            }
+        });
+    }
+    found
 }
 
 /// Every expression of `op` (patterns' property maps, predicates,

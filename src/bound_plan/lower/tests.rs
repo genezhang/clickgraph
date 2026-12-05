@@ -1241,6 +1241,34 @@ fn an_uncorrelated_call_joins_its_body() {
 }
 
 #[test]
+fn a_non_deterministic_call_body_is_refused_unless_it_opens_the_query() {
+    // The body is evaluated once for every input row, where Cypher draws
+    // `rand()` once per row: `UNWIND [1,2,3] AS x CALL { RETURN rand() AS r }
+    // RETURN count(DISTINCT r)` is 3 in Neo4j and would be 1 here.
+    for q in [
+        "UNWIND [1, 2, 3] AS x CALL { RETURN rand() AS r } RETURN x, r",
+        "MATCH (u:User) CALL { RETURN randomUUID() AS r } RETURN u.name AS name, r",
+        "UNWIND [1, 2] AS x CALL { RETURN rand() + 1 AS r } RETURN x, r",
+        "UNWIND [1, 2] AS x CALL { CALL { RETURN rand() AS r } RETURN r } RETURN x, r",
+        "UNWIND [1, 2] AS x CALL { WITH 1 AS one RETURN CASE WHEN one = 1 THEN rand() END AS r } \
+         RETURN x, r",
+    ] {
+        let err = translate_bound_plan(q, &social(), &ReadOptions::default()).unwrap_err();
+        assert!(err.contains("non-deterministic function"), "{q}: {err}");
+    }
+    // A CALL that opens the query runs for one row: exact.
+    has(
+        "CALL { RETURN rand() AS r } RETURN r",
+        &["WITH with_call_1 AS ( SELECT randCanonical() AS \"r\" )"],
+    );
+    // A deterministic body is unaffected.
+    has(
+        "UNWIND [1, 2] AS x CALL { RETURN abs(-1) AS one } RETURN x, one",
+        &["abs(0 - 1) AS \"one\""],
+    );
+}
+
+#[test]
 fn a_call_body_returns_plain_values_only() {
     // `id()` is a value to the binder, but its column is a node id, which
     // Bolt encodes; carrying it through as a plain value would lose that.

@@ -432,6 +432,25 @@ variable, DISTINCT / ORDER BY / SKIP / LIMIT, `RETURN *` or an aggregate
 inside; a COLLECT of nodes, relationships or maps (as for pattern
 comprehensions, #1378). A COLLECT's list is in no particular order.
 
+### CALL { } subqueries
+
+```cypher
+-- The body is a complete read query that ends in RETURN; its items join the rows before it
+CALL { MATCH (u:User) RETURN count(u) AS total } RETURN total
+MATCH (u:User) CALL { MATCH (p:Post) RETURN count(p) AS posts } RETURN u.name, posts
+UNWIND [1, 2, 3] AS x CALL { UNWIND [10, 20] AS y RETURN y } RETURN x, y
+```
+
+The body is a query of its own: it reads no variable from outside, and a name
+it returns may not already exist outside (both are errors, as in Neo4j). Every
+returned item is a plain value in the outer scope (a node, relationship, path
+or `id()` is "Not supported"; a map comes back whole, but its keys cannot be
+read after the CALL). The body is evaluated once and joined to the incoming
+rows, so a non-deterministic call in it (`rand()`, `randomUUID()`) is refused
+unless the `CALL` opens the query. Not supported yet (a "Not supported" error
+or a syntax error): a body that imports outer names with `WITH` or `CALL (x) { }`,
+a `UNION` inside the body, a unit subquery (no `RETURN`) and writes.
+
 ---
 
 ## RETURN Clause
@@ -2784,7 +2803,7 @@ See [Known Limitations](Known-Limitations.md) for complete list.
 - ❌ `CREATE … RETURN`, relationship `CREATE`, `SET r.prop` on relationship aliases, `DELETE r` for an edge alias, `SET a += {…}` / `SET a = {…}` map-merge / full-map, `SET a:Label` and `REMOVE a:Label` (label-add/remove are out-of-scope, not just unimplemented — labels are baked into the table identity)
 - ❌ Writes in server / remote / sql_only modes — embedded mode only
 - ❌ Writes against nodes/edges backed by a `source:` URI in the schema YAML
-- ❌ Complex subqueries (`CALL { ... }`)
+- ⚠️ `CALL { }` subqueries: only an uncorrelated body that ends in `RETURN` (see [CALL { } subqueries](#call---subqueries)); not yet an importing `WITH` or `CALL (x) { }`, a `UNION` body, a unit subquery or writes
 - ❌ Named path expressions (partial support)
 - ❌ Advanced list comprehensions with filters
 
