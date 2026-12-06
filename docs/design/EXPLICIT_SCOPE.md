@@ -4685,6 +4685,21 @@ slice that will handle it.
         `LIMIT` without ORDER BY.
     - [ ] **S11o10: BI 17's time** (two variable-length paths; over 300 s
       on SF1, legacy refused it).
+    - [ ] **S11o11: `CALL { … }` subqueries** (BI 4 / BI 16, the two the
+      legacy pipeline cannot read either), in slices:
+      - [x] Uncorrelated (#1589): the body is one CTE (`with_call_N`) cross
+        joined to the incoming rows, evaluated once, so `rand()` /
+        `randomUUID()` in it is refused unless the CALL opens the query.
+      - [x] The first-seen order through DISTINCT and aggregation (#1596):
+        BI 4's top-100 `collect()` / `LIMIT` read it.
+      - [ ] An importing `WITH` (#1594: inlining the body is not one
+        evaluation per outer row, so repeated outer rows fold, an empty
+        aggregate group drops its outer row and `ORDER BY … LIMIT` is
+        global; review 2026-12-05: 15 of 39 shapes differ from Neo4j).
+      - [ ] A `UNION` body (#1595: needs #1594; its guard covers aggregation
+        only).
+      When #1594, #1595 and #1596 are all in, `bi_bi_16` and `bi_bi_4`
+      lower and `LOWERED` in `binder_corpus.rs` goes 1476 → 1478.
 - [ ] **S12: Databricks coverage.** The bound plan lowers on Databricks what
   it lowers on ClickHouse, so the legacy pipeline can go on every dialect.
   Each `FunctionMapper` spelling that is `None` on Databricks (`unwind`,
