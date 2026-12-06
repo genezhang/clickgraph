@@ -23,7 +23,7 @@ Eight SF1 queries fail:
 - Five call Neo4j's Graph Data Science or APOC procedures (`complex-14`, `bi-10`,
   `bi-15`, `bi-19`, `bi-20`; the query files say "Requires the Neo4j Graph Data
   Science library"). ClickGraph does not implement those procedures.
-- Two use `CALL {}` subqueries (`bi-4`, `bi-16`), which ClickGraph does not support yet.
+- Two use `CALL {}` subqueries that import outer names with `WITH` (`bi-4`, `bi-16`; `bi-4`'s body is also a `UNION`), which ClickGraph does not support yet (an uncorrelated `CALL { }` works).
 - `bi-17` runs into ClickGraph's 300 s query timeout (HTTP 408).
 
 So the November run has two numbers: **33 of 41** official queries return rows, and
