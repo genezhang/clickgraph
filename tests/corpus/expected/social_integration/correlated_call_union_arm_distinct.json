@@ -1,0 +1,14 @@
+{
+ "columns": [
+  "c"
+ ],
+ "cypher": "UNWIND [1, 1] AS x CALL { WITH x RETURN DISTINCT 5 AS c UNION ALL WITH x RETURN 6 AS c } RETURN c",
+ "order_keys": null,
+ "rows": [
+  "{\"c\": 5}",
+  "{\"c\": 5}",
+  "{\"c\": 6}",
+  "{\"c\": 6}"
+ ],
+ "schema": "social_integration"
+}

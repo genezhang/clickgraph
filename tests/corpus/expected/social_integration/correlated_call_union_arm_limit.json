@@ -1,0 +1,16 @@
+{
+ "columns": [
+  "y"
+ ],
+ "cypher": "UNWIND [1, 2, 3] AS x CALL { WITH x RETURN x AS y ORDER BY y DESC LIMIT 1 UNION ALL WITH x RETURN 0 AS y } RETURN y",
+ "order_keys": null,
+ "rows": [
+  "{\"y\": 0}",
+  "{\"y\": 0}",
+  "{\"y\": 0}",
+  "{\"y\": 1}",
+  "{\"y\": 2}",
+  "{\"y\": 3}"
+ ],
+ "schema": "social_integration"
+}

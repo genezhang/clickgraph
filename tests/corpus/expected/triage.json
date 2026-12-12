@@ -14,6 +14,26 @@
   "ref": "#1585",
   "verdict": "CG_ERROR"
  },
+ "social_integration/correlated_call_union_arm_distinct": {
+  "category": "KNOWN_LOUD",
+  "ref": "#1585",
+  "verdict": "CG_ERROR"
+ },
+ "social_integration/correlated_call_union_arm_limit": {
+  "category": "KNOWN_LOUD",
+  "ref": "#1585",
+  "verdict": "CG_ERROR"
+ },
+ "social_integration/correlated_call_union_bool_number": {
+  "category": "KNOWN_LOUD",
+  "ref": "#1585",
+  "verdict": "CG_ERROR"
+ },
+ "social_integration/correlated_call_union_random_prefix": {
+  "category": "KNOWN_LOUD",
+  "ref": "#1585",
+  "verdict": "CG_ERROR"
+ },
  "social_integration/test_622_named_chained_denorm_edge_aggregate_arg_resolves": {
   "category": "EXTENSION",
   "ref": "#1316",

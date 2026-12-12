@@ -42,6 +42,9 @@ RULES = [
     # A correlated CALL whose inlined body cannot be exact per outer row
     # (#1594): repeated rows, an empty group, a per-row DISTINCT/SKIP/LIMIT.
     ("KNOWN_LOUD", "#1585", "detail", r"a CALL \{ \} subquery (that aggregates|with SKIP or LIMIT|that is DISTINCT)"),
+    # A CALL whose UNION arms cannot be exact per outer row (#1595), and the
+    # value types or prefix calls the arms' common type cannot keep.
+    ("KNOWN_LOUD", "#1585", "detail", r"a CALL \{ \} subquery with UNION (whose arm|after a non-deterministic)|UNION column `\w+` mixes a boolean and a number"),
     # An undeclared property reads the same-named column, so ClickHouse
     # rejects it when the table has none (Neo4j answers null). The names are
     # undeclared in social_integration.yaml, which both corpus tags use.

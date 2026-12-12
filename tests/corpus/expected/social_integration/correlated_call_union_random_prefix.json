@@ -1,0 +1,11 @@
+{
+ "columns": [
+  "d"
+ ],
+ "cypher": "UNWIND range(1, 3) AS i WITH i, rand() AS r CALL { WITH r RETURN r AS v UNION ALL WITH r RETURN r AS v } RETURN count(DISTINCT v) AS d",
+ "order_keys": null,
+ "rows": [
+  "{\"d\": 3}"
+ ],
+ "schema": "social_integration"
+}
