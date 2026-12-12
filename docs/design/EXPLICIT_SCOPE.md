@@ -4685,21 +4685,29 @@ slice that will handle it.
         `LIMIT` without ORDER BY.
     - [ ] **S11o10: BI 17's time** (two variable-length paths; over 300 s
       on SF1, legacy refused it).
-    - [ ] **S11o11: `CALL { … }` subqueries** (BI 4 / BI 16, the two the
+    - [x] **S11o11: `CALL { … }` subqueries** (BI 4 / BI 16, the two the
       legacy pipeline cannot read either), in slices:
       - [x] Uncorrelated (#1589): the body is one CTE (`with_call_N`) cross
         joined to the incoming rows, evaluated once, so `rand()` /
         `randomUUID()` in it is refused unless the CALL opens the query.
       - [x] The first-seen order through DISTINCT and aggregation (#1596):
         BI 4's top-100 `collect()` / `LIMIT` read it.
-      - [ ] An importing `WITH` (#1594: inlining the body is not one
-        evaluation per outer row, so repeated outer rows fold, an empty
-        aggregate group drops its outer row and `ORDER BY … LIMIT` is
-        global; review 2026-12-05: 15 of 39 shapes differ from Neo4j).
-      - [ ] A `UNION` body (#1595: needs #1594; its guard covers aggregation
-        only).
-      When #1594, #1595 and #1596 are all in, `bi_bi_16` and `bi_bi_4`
-      lower and `LOWERED` in `binder_corpus.rs` goes 1476 → 1478.
+      - [x] An importing `WITH` (#1594, with #1609 under it): the body is
+        inlined into the enclosing plan, the outer names carried as
+        grouping keys. Inlining is one evaluation per outer row only when
+        the outer rows are one or proven distinct (as Cypher compares
+        values) and the body has no DISTINCT / SKIP / LIMIT / ORDER BY over
+        several of them; anything else is refused.
+      - [x] A `UNION` body (#1595): each arm bound on the outer rows; a plain
+        `UNION`, a non-deterministic outer prefix, and a `Bool` meeting a
+        number in any two arms are refused.
+      `bi_bi_16` and `bi_bi_4` lower: `LOWERED` in `binder_corpus.rs` is
+      1479 (with `social_integration/correlated_call_union_all`). Not
+      taken: unit subqueries (no `RETURN`) and writes in the body. Over-
+      refusals to recover (they are loud): an aggregate with no grouping
+      key in a body that cannot drop the outer row, the rows of a
+      single-node `MATCH` proven distinct, a body ORDER BY nothing reads,
+      `true` beside a string in one UNION column.
 - [ ] **S12: Databricks coverage.** The bound plan lowers on Databricks what
   it lowers on ClickHouse, so the legacy pipeline can go on every dialect.
   Each `FunctionMapper` spelling that is `None` on Databricks (`unwind`,
