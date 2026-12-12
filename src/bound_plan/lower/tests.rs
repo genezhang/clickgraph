@@ -12014,3 +12014,15 @@ fn a_map_keys_dynamic_value_keeps_databricks_native() {
         assert!(!got.contains("any_value("), "{q}: {got}");
     }
 }
+
+#[test]
+fn a_comprehension_reads_a_collected_maps_keys() {
+    has(
+        "WITH collect({letter: 'A', messageCount: 1}) AS results \
+         RETURN [r IN results WHERE r.letter = 'A' | r.messageCount][0] AS m",
+        &[
+            "arrayFilter(v2 -> v2['letter'] = 'A', w1.v0)",
+            "arrayMap(v1 -> v1['messageCount'],",
+        ],
+    );
+}
