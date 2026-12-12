@@ -453,10 +453,11 @@ A body may instead open `WITH <outer names>` (as bi-16 does). It is inlined on
 the outer rows: the leading WITH projects them, its RETURN carries the body's
 names out, and a returned node, relationship or map keeps its kind. The outer
 names are grouping keys, so the body is exact only when the outer rows are at
-most one or provably distinct on those names (a literal `UNWIND` of maps), the
-body has no `DISTINCT` / `SKIP` / `LIMIT` over several rows, and every
+most one or provably distinct on those names (a literal `UNWIND` of maps,
+compared as Cypher compares values: `1` and `1.0` are one value), the body has
+no `DISTINCT` / `SKIP` / `LIMIT` / `ORDER BY` over several rows, and every
 aggregate has a grouping key. The shapes inlining cannot reproduce (repeated
-outer rows, an empty group, a per-row top-n) are refused loudly. Not supported
+outer rows, an empty group, a per-row top-n or sort) are refused loudly. Not supported
 yet (a "Not supported" error or a syntax error): `CALL (x) { }`, a `UNION`
 inside the body, a unit subquery (no `RETURN`) and writes.
 
