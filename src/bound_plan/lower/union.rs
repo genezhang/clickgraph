@@ -135,7 +135,9 @@ fn lower_arms(
     let mut ctes = Vec::new();
     let mut lowered: Vec<Arm> = Vec::new();
     let mut first: Option<Vec<ResultColumn>> = None;
-    let mut first_kinds: Option<Vec<Kind>> = None;
+    // Every earlier arm's value kinds: a `Bool` must meet a number in no
+    // two arms (a NULL first arm hides nothing).
+    let mut arm_kinds: Vec<Vec<Kind>> = Vec::new();
     for (arm, columns) in arms.iter().zip(arm_columns) {
         let BoundOp::Project { projection, .. } = arm else {
             return unsupported("internal: a UNION arm that does not end in RETURN");
@@ -188,7 +190,9 @@ fn lower_arms(
             }
             same_kinds(first, &shape)?;
             if !dynamic_values {
-                refuse_boolean_number(first_kinds.as_deref().unwrap_or_default(), &kinds, &shape)?;
+                for earlier in &arm_kinds {
+                    refuse_boolean_number(earlier, &kinds, &shape)?;
+                }
             }
         }
         let alias = format!("w{}", first_cte + ctes.len() + 1);
@@ -270,7 +274,7 @@ fn lower_arms(
             scalar: arm_scalar,
         });
         first.get_or_insert(shape);
-        first_kinds.get_or_insert(kinds);
+        arm_kinds.push(kinds);
     }
     let shape = first.ok_or_else(|| LowerError::Unsupported("internal: no UNION arm".into()))?;
     // #1536: a column that is the exact text of a wide integer in one arm is
@@ -480,25 +484,38 @@ fn in_union_order_by_var<T>(values: Vec<T>, items: &[ProjItem], columns: &[VarId
 }
 
 /// ClickHouse's common type of `Bool` and a number is `Bool`, which turns
-/// the number into `true`: a `CALL { }` body's UNION keeps the arms' common
-/// type (it cannot be `Dynamic`, the enclosing plan may aggregate it), so a
-/// `Bool` must not meet a scalar in one column.
+/// the number into `true` (and of their lists a list of `Bool`): a
+/// `CALL { }` body's UNION keeps the arms' common type (it cannot be
+/// `Dynamic`, the enclosing plan may aggregate it), so a `Bool` must not
+/// meet a scalar in one column of two arms, at any list depth. (`Scalar` is
+/// any non-list value: a string beside a `Bool` is refused too.) A map's
+/// values are `Dynamic`, so a map holds both.
 fn refuse_boolean_number(
-    first: &[Kind],
+    earlier: &[Kind],
     other: &[Kind],
     shape: &[ResultColumn],
 ) -> Result<(), LowerError> {
-    let scalar = |k: &Kind| matches!(k, Kind::Scalar | Kind::Unknown);
-    for ((a, b), c) in first.iter().zip(other).zip(shape) {
-        if (matches!(a, Kind::Boolean) && scalar(b)) || (matches!(b, Kind::Boolean) && scalar(a)) {
+    for ((a, b), c) in earlier.iter().zip(other).zip(shape) {
+        if boolean_meets_scalar(a, b) {
             return unsupported(format!(
-                "UNION column `{}` mixes a boolean and a number in its arms: ClickHouse's \
-                 common type reads the number as true",
+                "UNION column `{}` mixes a boolean and a number (or another scalar) in its \
+                 arms: ClickHouse's common type reads the number as true",
                 c.name
             ));
         }
     }
     Ok(())
+}
+
+/// Whether one of `a`, `b` is a `Bool` where the other is a scalar, or both
+/// are lists whose elements are so.
+fn boolean_meets_scalar(a: &Kind, b: &Kind) -> bool {
+    let scalar = |k: &Kind| matches!(k, Kind::Scalar | Kind::Unknown);
+    match (a, b) {
+        (Kind::Boolean, k) | (k, Kind::Boolean) => scalar(k),
+        (Kind::List(x), Kind::List(y)) => boolean_meets_scalar(x, y),
+        _ => false,
+    }
 }
 
 /// The arms' columns at each position must be read alike: values, or nodes

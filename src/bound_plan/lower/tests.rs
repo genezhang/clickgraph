@@ -12098,6 +12098,29 @@ fn a_call_subquery_with_union_refuses_what_it_cannot_lower() {
     ] {
         not_lowered(q, "mixes a boolean and a number");
     }
+    // Every pair of arms is checked, not only against the first (a NULL
+    // first arm let `5` and `true` meet: `true` came back as 1), and inside
+    // lists (`[5]` came back as `[true]`).
+    for q in [
+        "UNWIND [1, 2] AS x CALL { WITH x RETURN null AS v UNION ALL WITH x RETURN 5 AS v \
+         UNION ALL WITH x RETURN true AS v } RETURN v",
+        "UNWIND [1, 2] AS x CALL { WITH x RETURN 5 AS v UNION ALL WITH x RETURN null AS v \
+         UNION ALL WITH x RETURN true AS v } RETURN v",
+        "UNWIND [1, 2] AS x CALL { WITH x RETURN [true] AS v UNION ALL WITH x RETURN [5] AS v } \
+         RETURN v",
+        "UNWIND [1, 2] AS x CALL { WITH x RETURN [[5]] AS v UNION ALL WITH x RETURN [[true]] AS v } \
+         RETURN v",
+    ] {
+        not_lowered(q, "mixes a boolean and a number");
+    }
+    // A map's values are `Dynamic`: it holds a boolean and a number apart.
+    sql("UNWIND [1, 2] AS x CALL { WITH x RETURN {k: [true]} AS v \
+         UNION ALL WITH x RETURN {k: [5]} AS v } RETURN v");
+    // A boolean beside NULL lowers.
+    sql(
+        "UNWIND [1, 2] AS x CALL { WITH x RETURN true AS v UNION ALL WITH x RETURN null AS v } \
+         RETURN v",
+    );
 }
 
 #[test]

@@ -467,7 +467,8 @@ columns replace the outer scope, so an outer name a later clause needs must be
 returned by every arm (Neo4j keeps it). `UNION ALL` over several outer rows is
 lowered; a plain `UNION`, an arm with `DISTINCT`, `SKIP` or `LIMIT`, and an
 aggregate arm over several outer rows need one outer row. A `Bool` and a number
-in one column are refused (ClickHouse's common type reads the number as `true`),
+in one column of any two arms, inside lists too, are refused (ClickHouse's
+common type reads the number as `true`),
 as is a `UNION` body after a `rand()` / `randomUUID()` call (each arm would
 draw its own). Not supported yet (a "Not supported" error or a syntax error):
 `CALL (x) { }`, a unit subquery (no `RETURN`) and writes.
