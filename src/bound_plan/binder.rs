@@ -833,8 +833,9 @@ impl Binder {
     /// `body_ops` is the number of clauses the body adds on top of the outer
     /// plan (the clauses before the CALL are evaluated once, as Neo4j does).
     /// The body is lowered once over all outer rows. That equals one
-    /// evaluation per row only when its row-shaping clauses see one outer
-    /// row, and an aggregate the query gives no grouping key is never exact:
+    /// evaluation per row only when its row-shaping clauses (DISTINCT, SKIP,
+    /// LIMIT, ORDER BY) see one outer row, and an aggregate the query gives no
+    /// grouping key is never exact:
     /// over an empty group Neo4j gives it one row (`count` 0), while the
     /// inlined inner join drops the outer row first.
     fn inexact_correlated_body(
@@ -859,6 +860,9 @@ impl Binder {
                         "a CALL { } subquery with SKIP or LIMIT over several outer rows"
                             .to_string(),
                     );
+                }
+                if !single && !projection.order_by.is_empty() {
+                    return Some(ORDER_BY_OVER_SEVERAL_ROWS.to_string());
                 }
                 if projection.aggregates() {
                     if !projection.items.iter().any(|i| !i.aggregate && !i.carried) {
@@ -887,9 +891,14 @@ impl Binder {
                 }
                 Self::inexact_correlated_body(input, rest, single, outer_distinct)
             }
+            BoundOp::Sort { input, .. } => {
+                if !single {
+                    return Some(ORDER_BY_OVER_SEVERAL_ROWS.to_string());
+                }
+                Self::inexact_correlated_body(input, rest, single, outer_distinct)
+            }
             BoundOp::Match { input, .. }
             | BoundOp::Unwind { input, .. }
-            | BoundOp::Sort { input, .. }
             | BoundOp::Filter { input, .. } => {
                 Self::inexact_correlated_body(input, rest, single, outer_distinct)
             }
@@ -917,21 +926,28 @@ impl Binder {
         else {
             return false;
         };
-        let mut seen: Vec<Vec<&LitValue>> = Vec::new();
+        // Rows are compared as Cypher compares them (`CanonValue`), which is
+        // how the inlined body's GROUP BY folds them too.
+        let mut seen: Vec<Vec<CanonValue>> = Vec::new();
+        // ClickHouse holds a boolean and a number in one column as the same
+        // value (`true` and `1`, and any number read as a `Bool`, #1573):
+        // rows that differ only so are not proven distinct.
+        let mut kinds: HashMap<(usize, Vec<String>), (bool, bool)> = HashMap::new();
         for row in &rows {
             let mut key = Vec::with_capacity(vars.len());
-            for v in &vars {
+            for (col, v) in vars.iter().enumerate() {
                 let Some((_, value)) = row.iter().find(|(w, _)| w == v) else {
                     return false;
                 };
-                key.push(value);
+                value.leaf_kinds(col, &mut Vec::new(), &mut kinds);
+                key.push(value.canonical());
             }
             if seen.contains(&key) {
                 return false;
             }
             seen.push(key);
         }
-        true
+        !kinds.values().any(|(boolean, number)| *boolean && *number)
     }
 
     /// The literal rows `op` produces: each row is its bindings' values.
@@ -1755,12 +1771,89 @@ fn not_star(e: &LogicalExpr) -> Result<(), BindError> {
     Ok(())
 }
 
+/// Why a correlated CALL body's ORDER BY is not inlined over several outer
+/// rows: Neo4j sorts each row's evaluation and keeps the outer order; the
+/// inlined body is one sort of all of them, which a later LIMIT or
+/// `collect()` reads.
+const ORDER_BY_OVER_SEVERAL_ROWS: &str = "a CALL { } subquery with ORDER BY over several outer \
+     rows: the inlined body is sorted across all of them, not within each";
+
 /// A literal value, for proving a correlated CALL's outer rows distinct.
-#[derive(Clone, PartialEq)]
+/// Compare two with [`LitValue::canonical`], not as written.
+#[derive(Clone)]
 enum LitValue {
     Lit(Literal),
     List(Vec<LitValue>),
     Map(Vec<(String, LitValue)>),
+}
+
+/// A literal value as Cypher's equality compares it, and so the GROUP BY of
+/// an inlined body: an integer and a float of one value are one number, a
+/// map's keys in any order are one map. (A large integer that an `f64`
+/// rounds compares equal to its neighbour: not proven distinct, refused.)
+#[derive(PartialEq)]
+enum CanonValue {
+    Null,
+    Boolean(bool),
+    Number(f64),
+    String(String),
+    List(Vec<CanonValue>),
+    Map(Vec<(String, CanonValue)>),
+}
+
+impl LitValue {
+    fn canonical(&self) -> CanonValue {
+        match self {
+            LitValue::Lit(Literal::Integer(i)) => CanonValue::Number(*i as f64),
+            LitValue::Lit(Literal::Float(f)) => CanonValue::Number(*f),
+            LitValue::Lit(Literal::Boolean(b)) => CanonValue::Boolean(*b),
+            LitValue::Lit(Literal::String(s)) => CanonValue::String(s.clone()),
+            LitValue::Lit(Literal::Null) => CanonValue::Null,
+            LitValue::List(items) => CanonValue::List(items.iter().map(Self::canonical).collect()),
+            LitValue::Map(entries) => {
+                let mut entries: Vec<(String, CanonValue)> = entries
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.canonical()))
+                    .collect();
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                CanonValue::Map(entries)
+            }
+        }
+    }
+
+    /// Mark whether a boolean or a number is at each position of column
+    /// `col` (its map keys, `[]` for a list's elements, which ClickHouse
+    /// gives one type).
+    fn leaf_kinds(
+        &self,
+        col: usize,
+        path: &mut Vec<String>,
+        kinds: &mut HashMap<(usize, Vec<String>), (bool, bool)>,
+    ) {
+        match self {
+            LitValue::Lit(Literal::Boolean(_)) => {
+                kinds.entry((col, path.clone())).or_default().0 = true;
+            }
+            LitValue::Lit(Literal::Integer(_) | Literal::Float(_)) => {
+                kinds.entry((col, path.clone())).or_default().1 = true;
+            }
+            LitValue::Lit(Literal::String(_) | Literal::Null) => {}
+            LitValue::List(items) => {
+                path.push("[]".to_string());
+                for item in items {
+                    item.leaf_kinds(col, path, kinds);
+                }
+                path.pop();
+            }
+            LitValue::Map(entries) => {
+                for (k, v) in entries {
+                    path.push(k.clone());
+                    v.leaf_kinds(col, path, kinds);
+                    path.pop();
+                }
+            }
+        }
+    }
 }
 
 fn parse_var(generated: &str) -> Option<VarId> {

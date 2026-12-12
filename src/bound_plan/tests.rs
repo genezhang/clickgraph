@@ -977,3 +977,68 @@ fn subquery_scoping_rules() {
     assert!(bind("MATCH (a:User {age: size((:User)-->())}) RETURN a")
         .is_err_and(|e| e.is_unsupported()));
 }
+
+#[test]
+fn a_correlated_call_proves_outer_rows_distinct_as_cypher_compares_them() {
+    // Each pair is one value to Cypher and to the inlined GROUP BY, which
+    // folds the two outer rows (Neo4j: four rows of count 1; folded: two of
+    // count 2), so the aggregate must be refused.
+    for outer in [
+        "[1, 1.0]",
+        "[{a: 1, b: 2}, {b: 2, a: 1}]",
+        "[[1, 2], [1, 2.0]]",
+        "[{a: 1}, {a: 1.0}]",
+    ] {
+        unsupported(&format!(
+            "UNWIND {outer} AS x CALL {{ WITH x UNWIND [1, 2] AS y \
+             RETURN y, count(*) AS c }} RETURN y, c"
+        ));
+    }
+    // ClickHouse holds a boolean and a number in one column as one value
+    // (#1573): not proven distinct either, at any depth.
+    for outer in [
+        "[true, 1]",
+        "[true, 2]",
+        "[[true], [2]]",
+        "[{a: true}, {a: 2}]",
+    ] {
+        unsupported(&format!(
+            "UNWIND {outer} AS x CALL {{ WITH x UNWIND [1, 2] AS y \
+             RETURN y, count(*) AS c }} RETURN y, c"
+        ));
+    }
+    // Distinct values stay proven, a boolean and a number under different
+    // keys included.
+    for outer in [
+        "[1, 2.5]",
+        "['1', '2']",
+        "[{a: true, b: 1}, {a: false, b: 2}]",
+        "[{a: 1, b: 2}, {a: 2, b: 1}]",
+    ] {
+        ok(&format!(
+            "UNWIND {outer} AS x CALL {{ WITH x UNWIND [1, 2] AS y \
+             RETURN y, count(*) AS c }} RETURN y, c"
+        ));
+    }
+}
+
+#[test]
+fn a_correlated_call_refuses_an_order_by_over_several_rows() {
+    // Neo4j sorts within each outer row and keeps the outer order (2, 20,
+    // 1, 10); the inlined body sorts all of them (1, 2, 10, 20), and a later
+    // LIMIT reads that order.
+    unsupported(
+        "UNWIND [2, 1] AS x CALL { WITH x UNWIND [x * 10, x] AS y \
+         RETURN y ORDER BY y } RETURN y LIMIT 2",
+    );
+    unsupported(
+        "UNWIND [2, 1] AS x CALL { WITH x UNWIND [x * 10, x] AS y \
+         WITH y ORDER BY y RETURN y } RETURN collect(y) AS ys",
+    );
+    // One outer row: the body's sort is that row's.
+    ok("WITH 1 AS one CALL { WITH one MATCH (u:User) \
+        RETURN u.name AS n ORDER BY n } RETURN n LIMIT 2");
+    // An ORDER BY before the CALL is the outer query's.
+    ok("MATCH (u:User) WITH u ORDER BY u.name \
+        CALL { WITH u RETURN u.user_id AS id } RETURN id");
+}
