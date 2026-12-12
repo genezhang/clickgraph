@@ -1,4 +1,19 @@
 {
+ "social_integration/correlated_call_duplicate_outer_rows": {
+  "category": "KNOWN_LOUD",
+  "ref": "#1585",
+  "verdict": "CG_ERROR"
+ },
+ "social_integration/correlated_call_empty_group": {
+  "category": "KNOWN_LOUD",
+  "ref": "#1585",
+  "verdict": "CG_ERROR"
+ },
+ "social_integration/correlated_call_per_row_limit": {
+  "category": "KNOWN_LOUD",
+  "ref": "#1585",
+  "verdict": "CG_ERROR"
+ },
  "social_integration/test_622_named_chained_denorm_edge_aggregate_arg_resolves": {
   "category": "EXTENSION",
   "ref": "#1316",

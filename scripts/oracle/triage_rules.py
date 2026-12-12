@@ -39,6 +39,9 @@ RULES = [
     ("KNOWN_LOUD", "#1308", "detail", r"\(#1308\)|outside that path is not supported"),
     ("KNOWN_LOUD", "#1233", "detail", r"undirected hop \(`t\d+`\) next to a variable-length path"),
     ("KNOWN_LOUD", "#1182", "detail", r"would be joined on a predicate that does not mention it|cannot be tied to the pa|independent pattern in one MATCH"),
+    # A correlated CALL whose inlined body cannot be exact per outer row
+    # (#1594): repeated rows, an empty group, a per-row DISTINCT/SKIP/LIMIT.
+    ("KNOWN_LOUD", "#1585", "detail", r"a CALL \{ \} subquery (that aggregates|with SKIP or LIMIT|that is DISTINCT)"),
     # An undeclared property reads the same-named column, so ClickHouse
     # rejects it when the table has none (Neo4j answers null). The names are
     # undeclared in social_integration.yaml, which both corpus tags use.

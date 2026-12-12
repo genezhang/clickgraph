@@ -34,8 +34,8 @@
 //!   not allowed to introduce new variables"). A WITH's WHERE that reads a
 //!   subquery and only projected names is a `Filter` after the projection.
 //!
-//! CALL and updating clauses are `BindError::NotARead`. Not bound yet
-//! (`BindError::Unsupported`): property-map parameters, re-matching a bound
+//! A standalone CALL and updating clauses are `BindError::NotARead`. Not bound
+//! yet (`BindError::Unsupported`): property-map parameters, re-matching a bound
 //! variable-length relationship list, the same relationship variable twice in
 //! one MATCH, a value-typed variable (list element, `coalesce(a, b)`) used as
 //! a node or relationship, and a subquery expression inside a comprehension,
@@ -50,8 +50,13 @@ use crate::open_cypher_parser::ast::{
     RelationshipPattern, UnionType,
 };
 use crate::open_cypher_parser::clause_list::{Clause, ClauseQuery, ClauseStatement};
+
+/// A bound clause list: its plan, final scope, and a RETURN's columns.
+type BoundClauses = (BoundOp, Scope, Vec<(String, VarId)>);
+use crate::graph_catalog::expression_parser::PropertyValue;
 use crate::query_planner::logical_expr::{
-    LogicalExpr, Operator as LogicalOperator, OperatorApplication, ScalarFnCall, TableAlias,
+    Literal, LogicalExpr, Operator as LogicalOperator, OperatorApplication, ScalarFnCall,
+    TableAlias,
 };
 
 use super::expr::{
@@ -272,8 +277,32 @@ impl Binder {
         &mut self,
         q: &ClauseQuery<'_>,
     ) -> Result<(BoundOp, Vec<(String, VarId)>), BindError> {
-        let mut scope = Scope::default();
-        let mut op = BoundOp::Unit;
+        let (op, _, columns) = self.bind_clauses(q, None)?;
+        Ok((op, columns))
+    }
+
+    /// Walk `q`'s clauses from `inline` (a correlated `CALL { }` body: the
+    /// outer scope and plan it reads) or from an empty plan. Returns the plan,
+    /// the final scope, and a final RETURN's columns.
+    fn bind_clauses(
+        &mut self,
+        q: &ClauseQuery<'_>,
+        inline: Option<(Scope, BoundOp)>,
+    ) -> Result<BoundClauses, BindError> {
+        // A correlated body reads the outer rows and keeps the outer names in
+        // scope through every projection: they are grouping keys when the body
+        // aggregates, so each outer row is one body evaluation.
+        let carry: Option<Vec<String>> = inline.as_ref().map(|(scope, _)| {
+            scope
+                .entries()
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect()
+        });
+        let (mut scope, mut op) = match inline {
+            Some((scope, op)) => (scope, op),
+            None => (Scope::default(), BoundOp::Unit),
+        };
         // A write statement's updating clauses end it (S13).
         let mut wrote = false;
         for (idx, clause) in q.clauses.iter().enumerate() {
@@ -366,6 +395,7 @@ impl Binder {
                         skip: w.skip.as_ref().map(|s| s.skip_item),
                         limit: w.limit.as_ref().map(|l| l.limit_item),
                         filter: w.where_clause.as_ref().map(|wc| &wc.conditions),
+                        carry: carry.clone().unwrap_or_default(),
                     };
                     let (projection, out_scope, after) = self.bind_projection(&raw, &scope, idx)?;
                     op = BoundOp::Project {
@@ -412,8 +442,22 @@ impl Binder {
                         skip: r.skip.as_ref().map(|s| s.skip_item),
                         limit: r.limit.as_ref().map(|l| l.limit_item),
                         filter: None,
+                        carry: carry.clone().unwrap_or_default(),
                     };
-                    let (projection, out_scope, _) = self.bind_projection(&raw, &scope, idx)?;
+                    let (mut projection, out_scope, _) = self.bind_projection(&raw, &scope, idx)?;
+                    if carry.is_some() {
+                        // The body's RETURN ends inside the enclosing plan:
+                        // a carrying WITH the outer clauses continue from.
+                        projection.kind = ProjectionKind::With;
+                        return Ok((
+                            BoundOp::Project {
+                                input: Box::new(op),
+                                projection,
+                            },
+                            out_scope,
+                            Vec::new(),
+                        ));
+                    }
                     let columns = projection
                         .items
                         .iter()
@@ -425,6 +469,7 @@ impl Binder {
                             input: Box::new(op),
                             projection,
                         },
+                        out_scope,
                         columns,
                     ));
                 }
@@ -480,35 +525,56 @@ impl Binder {
                         _ => false,
                     });
                     if imports {
-                        return Err(BindError::Unsupported(
-                            "an importing WITH in a CALL { } subquery".to_string(),
-                        ));
-                    }
-                    // A fresh scope: the body reads no outer variable.
-                    let (plan, outputs) = self.bind_query(&c.query)?;
-                    if outputs.is_empty() {
-                        return Err(BindError::Invalid(
-                            "A CALL { } subquery must conclude with RETURN".to_string(),
-                        ));
-                    }
-                    for (name, v) in &outputs {
-                        if !matches!(self.binding(*v).kind, BindingKind::Value) {
-                            return Err(BindError::Unsupported(format!(
-                                "a CALL {{ }} subquery returning `{name}` (only values)"
-                            )));
+                        // Inline the body on the outer rows: its leading WITH
+                        // is a projection over them and its RETURN becomes a
+                        // carrying WITH. No CTE export, so a whole node or map
+                        // keeps its kind. shortcut: every outer name stays
+                        // readable inside the body, not only the imported ones;
+                        // Neo4j refuses the others.
+                        let carry_names: Vec<String> =
+                            scope.entries().iter().map(|(n, _)| n.clone()).collect();
+                        let single = Self::at_most_one_row(&op);
+                        let distinct = Self::literal_rows_distinct(&op, &scope, &carry_names);
+                        // The outer clauses before the CALL are not the body:
+                        // their LIMIT is applied once, as Neo4j does.
+                        let prefix_ops = Self::op_depth(&op);
+                        let (body, body_scope, _) =
+                            self.bind_clauses(&c.query, Some((scope, op)))?;
+                        let body_ops = Self::op_depth(&body) - prefix_ops;
+                        if let Some(why) =
+                            Self::inexact_correlated_body(&body, body_ops, single, distinct)
+                        {
+                            return Err(BindError::Unsupported(why));
                         }
-                        if scope.lookup(name).is_some() {
-                            return Err(BindError::AlreadyDeclared(name.clone()));
+                        op = body;
+                        scope = body_scope;
+                    } else {
+                        // A fresh scope: the body reads no outer variable.
+                        let (plan, outputs) = self.bind_query(&c.query)?;
+                        if outputs.is_empty() {
+                            return Err(BindError::Invalid(
+                                "A CALL { } subquery must conclude with RETURN".to_string(),
+                            ));
                         }
+                        for (name, v) in &outputs {
+                            if !matches!(self.binding(*v).kind, BindingKind::Value) {
+                                return Err(BindError::Unsupported(format!(
+                                    "a CALL {{ }} subquery returning `{name}` (only values)"
+                                )));
+                            }
+                            if scope.lookup(name).is_some() {
+                                return Err(BindError::AlreadyDeclared(name.clone()));
+                            }
+                        }
+                        for (name, v) in &outputs {
+                            scope.insert(name, *v);
+                        }
+                        op = BoundOp::Call {
+                            input: Box::new(op),
+                            plan: Box::new(plan),
+                            outputs,
+                        };
                     }
-                    for (name, v) in &outputs {
-                        scope.insert(name, *v);
-                    }
-                    op = BoundOp::Call {
-                        input: Box::new(op),
-                        plan: Box::new(plan),
-                        outputs,
-                    };
                 }
                 Clause::Create(_) | Clause::Set(_) | Clause::Remove(_) | Clause::Delete(_) => {
                     return Err(BindError::NotARead("updating clause"))
@@ -516,10 +582,260 @@ impl Binder {
             }
         }
         if wrote {
-            return Ok((op, Vec::new()));
+            return Ok((op, scope, Vec::new()));
+        }
+        if carry.is_some() {
+            return Err(BindError::Invalid(
+                "A CALL { } subquery must conclude with RETURN".to_string(),
+            ));
         }
         // The clause-list parser guarantees a final RETURN / CALL / update.
         Err(BindError::Unsupported("query without RETURN".to_string()))
+    }
+
+    /// Whether `op` has at most one row, whatever rows its input has.
+    fn at_most_one_row(op: &BoundOp) -> bool {
+        match op {
+            BoundOp::Unit => true,
+            // An aggregation with no grouping key is one row; a projection
+            // with LIMIT 1 (or over at most one row) is at most one.
+            BoundOp::Project { input, projection } => {
+                projection.limit.is_some_and(|l| l <= 1)
+                    || (projection.aggregates() && !projection.items.iter().any(|i| !i.aggregate))
+                    || Self::at_most_one_row(input)
+            }
+            BoundOp::Filter { input, .. }
+            | BoundOp::Sort { input, .. }
+            | BoundOp::Skip { input, .. } => Self::at_most_one_row(input),
+            BoundOp::Limit { input, count } => *count <= 1 || Self::at_most_one_row(input),
+            // A cross join: one row iff each side has one.
+            BoundOp::Call { input, plan, .. } => {
+                Self::at_most_one_row(input) && Self::at_most_one_row(plan)
+            }
+            BoundOp::Match { .. } | BoundOp::Unwind { .. } | BoundOp::Union { .. } => false,
+        }
+    }
+
+    /// The number of clauses in `op`: a linear plan, a UNION's longest arm.
+    fn op_depth(op: &BoundOp) -> usize {
+        match op {
+            BoundOp::Unit => 1,
+            BoundOp::Match { input, .. }
+            | BoundOp::Unwind { input, .. }
+            | BoundOp::Project { input, .. }
+            | BoundOp::Sort { input, .. }
+            | BoundOp::Skip { input, .. }
+            | BoundOp::Limit { input, .. }
+            | BoundOp::Filter { input, .. }
+            | BoundOp::Call { input, .. } => 1 + Self::op_depth(input),
+            BoundOp::Union { arms, .. } => 1 + arms.iter().map(Self::op_depth).max().unwrap_or(0),
+        }
+    }
+
+    /// Why inlining a correlated CALL body is not exact, if it is not.
+    ///
+    /// `body_ops` is the number of clauses the body adds on top of the outer
+    /// plan (the clauses before the CALL are evaluated once, as Neo4j does).
+    /// The body is lowered once over all outer rows. That equals one
+    /// evaluation per row only when its row-shaping clauses (DISTINCT, SKIP,
+    /// LIMIT, ORDER BY) see one outer row, and an aggregate the query gives no
+    /// grouping key is never exact:
+    /// over an empty group Neo4j gives it one row (`count` 0), while the
+    /// inlined inner join drops the outer row first.
+    fn inexact_correlated_body(
+        op: &BoundOp,
+        body_ops: usize,
+        single: bool,
+        outer_distinct: bool,
+    ) -> Option<String> {
+        if body_ops == 0 {
+            return None;
+        }
+        let rest = body_ops - 1;
+        match op {
+            BoundOp::Project { input, projection } => {
+                if !single && projection.distinct {
+                    return Some(
+                        "a CALL { } subquery that is DISTINCT over several outer rows".to_string(),
+                    );
+                }
+                if !single && (projection.skip.is_some() || projection.limit.is_some()) {
+                    return Some(
+                        "a CALL { } subquery with SKIP or LIMIT over several outer rows"
+                            .to_string(),
+                    );
+                }
+                if !single && !projection.order_by.is_empty() {
+                    return Some(ORDER_BY_OVER_SEVERAL_ROWS.to_string());
+                }
+                if projection.aggregates() {
+                    if !projection.items.iter().any(|i| !i.aggregate && !i.carried) {
+                        return Some(
+                            "a CALL { } subquery that aggregates with no grouping key: over an \
+                             empty group it returns one row (count 0), an inlined body none"
+                                .to_string(),
+                        );
+                    }
+                    if !single && !outer_distinct {
+                        return Some(
+                            "a CALL { } subquery that aggregates over several outer rows that \
+                             may repeat"
+                                .to_string(),
+                        );
+                    }
+                }
+                Self::inexact_correlated_body(input, rest, single, outer_distinct)
+            }
+            BoundOp::Skip { input, .. } | BoundOp::Limit { input, .. } => {
+                if !single {
+                    return Some(
+                        "a CALL { } subquery with SKIP or LIMIT over several outer rows"
+                            .to_string(),
+                    );
+                }
+                Self::inexact_correlated_body(input, rest, single, outer_distinct)
+            }
+            BoundOp::Sort { input, .. } => {
+                if !single {
+                    return Some(ORDER_BY_OVER_SEVERAL_ROWS.to_string());
+                }
+                Self::inexact_correlated_body(input, rest, single, outer_distinct)
+            }
+            BoundOp::Match { input, .. }
+            | BoundOp::Unwind { input, .. }
+            | BoundOp::Filter { input, .. } => {
+                Self::inexact_correlated_body(input, rest, single, outer_distinct)
+            }
+            BoundOp::Union { arms, .. } => arms
+                .iter()
+                .find_map(|a| Self::inexact_correlated_body(a, rest, single, outer_distinct)),
+            BoundOp::Call { input, .. } => {
+                Self::inexact_correlated_body(input, rest, single, outer_distinct)
+            }
+            BoundOp::Unit => None,
+        }
+    }
+
+    /// Whether `op`'s rows, projected on `names`, are pairwise distinct
+    /// because every row is written out as a literal: a literal `UNWIND` and
+    /// the projections over it. `false` when any row is not literal.
+    fn literal_rows_distinct(op: &BoundOp, scope: &Scope, names: &[String]) -> bool {
+        let Some(rows) = Self::literal_rows(op) else {
+            return false;
+        };
+        let Some(vars) = names
+            .iter()
+            .map(|n| scope.lookup(n))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        // Rows are compared as Cypher compares them (`CanonValue`), which is
+        // how the inlined body's GROUP BY folds them too.
+        let mut seen: Vec<Vec<CanonValue>> = Vec::new();
+        // ClickHouse holds a boolean and a number in one column as the same
+        // value (`true` and `1`, and any number read as a `Bool`, #1573):
+        // rows that differ only so are not proven distinct.
+        let mut kinds: HashMap<(usize, Vec<String>), (bool, bool)> = HashMap::new();
+        for row in &rows {
+            let mut key = Vec::with_capacity(vars.len());
+            for (col, v) in vars.iter().enumerate() {
+                let Some((_, value)) = row.iter().find(|(w, _)| w == v) else {
+                    return false;
+                };
+                value.leaf_kinds(col, &mut Vec::new(), &mut kinds);
+                key.push(value.canonical());
+            }
+            if seen.contains(&key) {
+                return false;
+            }
+            seen.push(key);
+        }
+        !kinds.values().any(|(boolean, number)| *boolean && *number)
+    }
+
+    /// The literal rows `op` produces: each row is its bindings' values.
+    fn literal_rows(op: &BoundOp) -> Option<Vec<Vec<(VarId, LitValue)>>> {
+        match op {
+            BoundOp::Unit => Some(vec![Vec::new()]),
+            BoundOp::Unwind { input, expr, var } => {
+                let base = Self::literal_rows(input)?;
+                let LogicalExpr::List(items) = expr else {
+                    return None;
+                };
+                let mut out = Vec::new();
+                for row in &base {
+                    for item in items {
+                        let value = Self::literal_value(item, row)?;
+                        let mut r = row.clone();
+                        r.push((*var, value));
+                        out.push(r);
+                    }
+                }
+                Some(out)
+            }
+            BoundOp::Project { input, projection }
+                if !projection.aggregates()
+                    && !projection.distinct
+                    && projection.skip.is_none()
+                    && projection.limit.is_none() =>
+            {
+                let base = Self::literal_rows(input)?;
+                let mut out = Vec::new();
+                for row in &base {
+                    let mut r = Vec::with_capacity(projection.items.len());
+                    for item in &projection.items {
+                        r.push((item.var, Self::literal_value(&item.expr, row)?));
+                    }
+                    out.push(r);
+                }
+                Some(out)
+            }
+            // A filter, sort, skip or limit only removes / orders rows: a
+            // distinct set stays distinct.
+            BoundOp::Filter { input, .. }
+            | BoundOp::Sort { input, .. }
+            | BoundOp::Skip { input, .. }
+            | BoundOp::Limit { input, .. } => Self::literal_rows(input),
+            _ => None,
+        }
+    }
+
+    /// The value of `e` on `row`, when it is a literal (a map or list of
+    /// literals included).
+    fn literal_value(e: &LogicalExpr, row: &[(VarId, LitValue)]) -> Option<LitValue> {
+        match e {
+            LogicalExpr::Literal(l) => Some(LitValue::Lit(l.clone())),
+            LogicalExpr::TableAlias(TableAlias(name)) => {
+                let var = parse_var(name)?;
+                row.iter().find(|(w, _)| *w == var).map(|(_, v)| v.clone())
+            }
+            LogicalExpr::PropertyAccessExp(pa) => {
+                let PropertyValue::Column(key) = &pa.column else {
+                    return None;
+                };
+                let LitValue::Map(entries) =
+                    Self::literal_value(&LogicalExpr::TableAlias(pa.table_alias.clone()), row)?
+                else {
+                    return None;
+                };
+                entries
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v.clone())
+            }
+            LogicalExpr::List(items) => items
+                .iter()
+                .map(|i| Self::literal_value(i, row))
+                .collect::<Option<Vec<_>>>()
+                .map(LitValue::List),
+            LogicalExpr::MapLiteral(entries) => entries
+                .iter()
+                .map(|(k, v)| Some((k.clone(), Self::literal_value(v, row)?)))
+                .collect::<Option<Vec<_>>>()
+                .map(LitValue::Map),
+            _ => None,
+        }
     }
 
     /// An updating clause of a write statement (`bind_write_statement`): its
@@ -852,6 +1168,7 @@ impl Binder {
                 name,
                 expr,
                 aggregate,
+                carried: false,
             });
         }
         // `*` (Neo4j 5.26): the variables in scope in name order, except the
@@ -874,10 +1191,28 @@ impl Binder {
                     name: name.clone(),
                     expr: LogicalExpr::TableAlias(TableAlias(var.name())),
                     aggregate: false,
+                    carried: false,
                 });
             }
         }
         items.extend(explicit);
+        // A correlated CALL body keeps the outer names visible (and, when
+        // aggregating, groups by them): one body evaluation per outer row.
+        for name in &raw.carry {
+            if items.iter().any(|i| &i.name == name) {
+                continue;
+            }
+            let Some(var) = input.lookup(name) else {
+                continue;
+            };
+            items.push(ProjItem {
+                var,
+                name: name.clone(),
+                expr: LogicalExpr::TableAlias(TableAlias(var.name())),
+                aggregate: false,
+                carried: true,
+            });
+        }
         let aggregating = items.iter().any(|i| i.aggregate);
         // Bare variables projected without aggregation (grouping keys when
         // aggregating), by generated name -> the item.
@@ -1240,6 +1575,91 @@ fn not_star(e: &LogicalExpr) -> Result<(), BindError> {
     Ok(())
 }
 
+/// Why a correlated CALL body's ORDER BY is not inlined over several outer
+/// rows: Neo4j sorts each row's evaluation and keeps the outer order; the
+/// inlined body is one sort of all of them, which a later LIMIT or
+/// `collect()` reads.
+const ORDER_BY_OVER_SEVERAL_ROWS: &str = "a CALL { } subquery with ORDER BY over several outer \
+     rows: the inlined body is sorted across all of them, not within each";
+
+/// A literal value, for proving a correlated CALL's outer rows distinct.
+/// Compare two with [`LitValue::canonical`], not as written.
+#[derive(Clone)]
+enum LitValue {
+    Lit(Literal),
+    List(Vec<LitValue>),
+    Map(Vec<(String, LitValue)>),
+}
+
+/// A literal value as Cypher's equality compares it, and so the GROUP BY of
+/// an inlined body: an integer and a float of one value are one number, a
+/// map's keys in any order are one map. (A large integer that an `f64`
+/// rounds compares equal to its neighbour: not proven distinct, refused.)
+#[derive(PartialEq)]
+enum CanonValue {
+    Null,
+    Boolean(bool),
+    Number(f64),
+    String(String),
+    List(Vec<CanonValue>),
+    Map(Vec<(String, CanonValue)>),
+}
+
+impl LitValue {
+    fn canonical(&self) -> CanonValue {
+        match self {
+            LitValue::Lit(Literal::Integer(i)) => CanonValue::Number(*i as f64),
+            LitValue::Lit(Literal::Float(f)) => CanonValue::Number(*f),
+            LitValue::Lit(Literal::Boolean(b)) => CanonValue::Boolean(*b),
+            LitValue::Lit(Literal::String(s)) => CanonValue::String(s.clone()),
+            LitValue::Lit(Literal::Null) => CanonValue::Null,
+            LitValue::List(items) => CanonValue::List(items.iter().map(Self::canonical).collect()),
+            LitValue::Map(entries) => {
+                let mut entries: Vec<(String, CanonValue)> = entries
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.canonical()))
+                    .collect();
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                CanonValue::Map(entries)
+            }
+        }
+    }
+
+    /// Mark whether a boolean or a number is at each position of column
+    /// `col` (its map keys, `[]` for a list's elements, which ClickHouse
+    /// gives one type).
+    fn leaf_kinds(
+        &self,
+        col: usize,
+        path: &mut Vec<String>,
+        kinds: &mut HashMap<(usize, Vec<String>), (bool, bool)>,
+    ) {
+        match self {
+            LitValue::Lit(Literal::Boolean(_)) => {
+                kinds.entry((col, path.clone())).or_default().0 = true;
+            }
+            LitValue::Lit(Literal::Integer(_) | Literal::Float(_)) => {
+                kinds.entry((col, path.clone())).or_default().1 = true;
+            }
+            LitValue::Lit(Literal::String(_) | Literal::Null) => {}
+            LitValue::List(items) => {
+                path.push("[]".to_string());
+                for item in items {
+                    item.leaf_kinds(col, path, kinds);
+                }
+                path.pop();
+            }
+            LitValue::Map(entries) => {
+                for (k, v) in entries {
+                    path.push(k.clone());
+                    v.leaf_kinds(col, path, kinds);
+                    path.pop();
+                }
+            }
+        }
+    }
+}
+
 fn parse_var(generated: &str) -> Option<VarId> {
     generated.strip_prefix('v')?.parse().ok().map(VarId)
 }
@@ -1260,6 +1680,8 @@ struct RawProjection<'q, 'a> {
     skip: Option<i64>,
     limit: Option<i64>,
     filter: Option<&'q Expression<'a>>,
+    /// Outer names a correlated CALL body keeps through its projections.
+    carry: Vec<String>,
 }
 
 // ------------------------------------------------------------------ patterns

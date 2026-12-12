@@ -447,9 +447,19 @@ returned item is a plain value in the outer scope (a node, relationship, path
 or `id()` is "Not supported"; a map comes back whole, but its keys cannot be
 read after the CALL). The body is evaluated once and joined to the incoming
 rows, so a non-deterministic call in it (`rand()`, `randomUUID()`) is refused
-unless the `CALL` opens the query. Not supported yet (a "Not supported" error
-or a syntax error): a body that imports outer names with `WITH` or `CALL (x) { }`,
-a `UNION` inside the body, a unit subquery (no `RETURN`) and writes.
+unless the `CALL` opens the query.
+
+A body may instead open `WITH <outer names>` (as bi-16 does). It is inlined on
+the outer rows: the leading WITH projects them, its RETURN carries the body's
+names out, and a returned node, relationship or map keeps its kind. The outer
+names are grouping keys, so the body is exact only when the outer rows are at
+most one or provably distinct on those names (a literal `UNWIND` of maps,
+compared as Cypher compares values: `1` and `1.0` are one value), the body has
+no `DISTINCT` / `SKIP` / `LIMIT` / `ORDER BY` over several rows, and every
+aggregate has a grouping key. The shapes inlining cannot reproduce (repeated
+outer rows, an empty group, a per-row top-n or sort) are refused loudly. Not supported
+yet (a "Not supported" error or a syntax error): `CALL (x) { }`, a `UNION`
+inside the body, a unit subquery (no `RETURN`) and writes.
 
 ---
 

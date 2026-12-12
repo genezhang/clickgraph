@@ -1,0 +1,16 @@
+{
+ "columns": [
+  "x",
+  "y",
+  "c"
+ ],
+ "cypher": "UNWIND [1, 1] AS x CALL { WITH x UNWIND [1, 2] AS y RETURN y, count(*) AS c } RETURN x, y, c",
+ "order_keys": null,
+ "rows": [
+  "{\"c\": 1, \"x\": 1, \"y\": 1}",
+  "{\"c\": 1, \"x\": 1, \"y\": 1}",
+  "{\"c\": 1, \"x\": 1, \"y\": 2}",
+  "{\"c\": 1, \"x\": 1, \"y\": 2}"
+ ],
+ "schema": "social_integration"
+}

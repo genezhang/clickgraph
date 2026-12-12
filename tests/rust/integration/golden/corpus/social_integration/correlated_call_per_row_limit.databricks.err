@@ -1,0 +1,1 @@
+parse error: Parsing Failure: OpenCypherParsingError { errors: [("CALL { WITH x RETURN x AS y ORDER BY y DESC LIMIT 1 } RETURN x, y", "Unexpected tokens after query"), ("CALL { WITH x RETURN x AS y ORDER BY y DESC LIMIT 1 } RETURN x, y", "Unparsed input")] }

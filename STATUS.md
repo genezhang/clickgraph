@@ -14,7 +14,7 @@ Supports server mode, embedded (in-process chdb), remote ClickHouse, and SQL-onl
 **Embedded Tests**: 152 passing (unit + integration + e2e)
 **Go Binding Tests**: 14 passing (100%)
 **openCypher TCK**: **402/402 read scenarios passing (100%)** — 0 failures. Write feature files (~205 scenarios across `Create*`/`Set*`/`Delete*`/`Remove*`) imported and partially lifted: 9 scenarios run end-to-end with counter assertions; remaining are `@wip` with per-scenario triage notes. See `clickgraph-tck/`.
-**LDBC SNB**: 33/41 official read queries return rows at SF1 (2026-11-26), 33/36 without the five that need Neo4j GDS/APOC procedures (`complex-14`, `bi-10`, `bi-15`, `bi-19`, `bi-20`). The other three: `bi-4` and `bi-16` need `CALL {}` subqueries that import outer names with `WITH` (and, for `bi-4`, a `UNION` body; an uncorrelated `CALL { }` works), `bi-17` times out at 300 s. Row counts are not checked against reference answers. See `benchmarks/ldbc_snb/README.md`
+**LDBC SNB**: 33/41 official read queries return rows at SF1 (2026-11-26), 33/36 without the five that need Neo4j GDS/APOC procedures (`complex-14`, `bi-10`, `bi-15`, `bi-19`, `bi-20`). The other three: `bi-16`'s importing `CALL {}` now lowers (its body is inlined) but its `date()` predicates match nothing (the schema's `Int64` epoch-millis columns), `bi-4` still needs a `UNION` body, and `bi-17` times out at 300 s. Row counts are not checked against reference answers. See `benchmarks/ldbc_snb/README.md`
 **Benchmark**: 14/14 queries (100%)
 **E2E Tests**: Bolt 4/4, Cache 5/5 (100%)
 **Endurance**: 24h / 518M requests / 0 server errors / P50=1ms / 27 MB RSS (jemalloc) — [details](tests/stress/RESULTS.md)
@@ -110,7 +110,7 @@ See [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for details.
 - ✅ Write operations (CREATE, SET, DELETE, REMOVE) — embedded mode only (v0.6.7+); server / remote / sql_only modes remain read-only
 - ❌ `MERGE` clause — planned for v0.7.x
 - ❌ Relationship `CREATE`, `CREATE … RETURN`, edge-alias `DELETE r`, `SET a += {…}` map-merge, `REMOVE a:Label` — planned
-- ⚠️ CALL subquery: only an uncorrelated body (no importing `WITH`, `UNION` body, unit subquery or writes) — blocks LDBC bi-4 / bi-16
+- ⚠️ CALL subquery: an uncorrelated body, and an importing `WITH` body over at most one or distinct outer rows (bi-16); a `UNION` body (bi-4), `CALL (x)`, unit subqueries and writes are not supported, and a shape the inline cannot evaluate per row (repeated rows, an empty group, a per-row LIMIT) is refused loudly
 - ⚠️ Shortest path may OOM on dense graphs — use bounded ranges `*1..5`
 - ⚠️ Multiple standalone UNWIND without MATCH partially supported (single UNWIND works)
 - ⚠️ Neo4j Desktop/NeoDash: works with `--neo4j-compat-mode`; `startNode`/`endNode` and `WITH *` now implemented for node expansion

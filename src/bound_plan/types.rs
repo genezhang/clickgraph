@@ -180,6 +180,9 @@ pub struct ProjItem {
     pub expr: LogicalExpr,
     /// Contains an aggregate function.
     pub aggregate: bool,
+    /// Added by a correlated CALL body to keep an outer name visible, not
+    /// written by the query (it is not a grouping key the query asked for).
+    pub carried: bool,
 }
 
 /// WITH / RETURN: project (and aggregate), then sort, skip, limit, filter.
