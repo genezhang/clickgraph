@@ -11989,16 +11989,28 @@ fn a_map_keys_dynamic_value_is_grouped_by_its_key() {
 }
 
 /// ClickHouse refuses a `Dynamic` in an order or group key, Databricks reads
-/// the map value natively: the key must not reach Databricks SQL.
+/// the map value natively: the key must not reach Databricks SQL. (Databricks
+/// spells neither `multiIf` nor `arrayElementOrNull`, so their absence proves
+/// nothing: without the ClickHouse-only gate the group key is a
+/// `schema_of_variant` CASE and the value an `any_value(…)`.)
 #[test]
 fn a_map_keys_dynamic_value_keeps_databricks_native() {
-    for q in [
-        "MATCH (u:User) WITH collect({a: u.user_id}) AS ms RETURN ms[0].a AS a ORDER BY a",
-        "MATCH (u:User) WITH collect({a: u.user_id}) AS ms \
-         WITH ms[0].a AS a, count(*) AS c RETURN a, c",
-    ] {
+    let order = "MATCH (u:User) WITH collect({a: u.user_id}) AS ms RETURN ms[0].a AS a ORDER BY a";
+    let group = "MATCH (u:User) WITH collect({a: u.user_id}) AS ms \
+                 WITH ms[0].a AS a, count(*) AS c RETURN a, c";
+    let got = squash(&databricks_sql(order, &social()).unwrap());
+    assert!(
+        got.contains("ORDER BY try_element_at(w1.v1, 1)['a'] ASC"),
+        "{got}"
+    );
+    let got = squash(&databricks_sql(group, &social()).unwrap());
+    assert!(
+        got.contains("GROUP BY try_element_at(w1.v1, 1)['a']"),
+        "{got}"
+    );
+    for q in [order, group] {
         let got = squash(&databricks_sql(q, &social()).unwrap());
-        assert!(!got.contains("multiIf("), "{q}: {got}");
-        assert!(!got.contains("arrayElementOrNull("), "{q}: {got}");
+        assert!(!got.contains("schema_of_variant("), "{q}: {got}");
+        assert!(!got.contains("any_value("), "{q}: {got}");
     }
 }
