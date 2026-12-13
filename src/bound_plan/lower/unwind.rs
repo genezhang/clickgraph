@@ -985,27 +985,38 @@ impl<'s> Lowerer<'s> {
         }
     }
 
-    /// What each key's value is in the maps list `e` holds
+    /// Each key's value in the maps list `e` holds
     /// ([`Self::listed_maps`]), in key order; a key some maps lack is NULL
-    /// there. `None` unless every value of every key is a literal, a WITH
-    /// item's source, an unwound map's key, a `count()`, or a property of a
-    /// plain column type, and the values of one key agree on it (a mix of
-    /// types stays refused: it has no type to read it as).
-    pub(super) fn map_key_values(&self, e: &LogicalExpr) -> Option<Vec<(String, KeyValue)>> {
+    /// there. The outer `None` unless the list is written out. A key's value
+    /// is `Some` where it is a literal, a WITH item's source, an unwound
+    /// map's key, a `count()`, or a property of a plain column type, and
+    /// every map agrees on it; `None` where it is not, or where their types
+    /// differ (a mix has no one type to read it as).
+    pub(super) fn map_key_values(
+        &self,
+        e: &LogicalExpr,
+    ) -> Option<Vec<(String, Option<KeyValue>)>> {
         self.map_key_values_at(e, 8)
     }
 
-    fn map_key_values_at(&self, e: &LogicalExpr, depth: usize) -> Option<Vec<(String, KeyValue)>> {
+    fn map_key_values_at(
+        &self,
+        e: &LogicalExpr,
+        depth: usize,
+    ) -> Option<Vec<(String, Option<KeyValue>)>> {
         if depth == 0 {
             return None;
         }
-        let mut keys: BTreeMap<String, KeyValue> = BTreeMap::new();
+        let mut keys: BTreeMap<String, Option<KeyValue>> = BTreeMap::new();
         for entries in self.listed_maps(e, 8)? {
             for (k, v) in entries {
-                let value = self.key_value_at(v, depth - 1)?;
+                let value = self.key_value_at(v, depth - 1);
+                // One untyped or differently typed value leaves the key
+                // untyped; the other keys stay typed.
                 let met = match keys.remove(k) {
-                    Some(earlier) => earlier.meet(value)?,
                     None => value,
+                    Some(None) => None,
+                    Some(Some(earlier)) => value.and_then(|v| earlier.meet(v)),
                 };
                 keys.insert(k.clone(), met);
             }
@@ -1067,7 +1078,13 @@ impl<'s> Lowerer<'s> {
             }
             // A WITH item: what it was projected from.
             LogicalExpr::TableAlias(lx::TableAlias(n)) => {
-                let source = self.projected.get(&parse_var(n)?)?;
+                let v = parse_var(n)?;
+                // A UNION column's type is no one arm's (`union_outputs`):
+                // a CALL body's name is its first arm's binding.
+                if self.union_outputs.contains(&v) {
+                    return None;
+                }
+                let source = self.projected.get(&v)?;
                 // A projection of the variable itself (`RETURN x`) says
                 // nothing more of it.
                 if matches!(source, LogicalExpr::TableAlias(lx::TableAlias(m)) if m == n) {
@@ -1103,23 +1120,39 @@ impl<'s> Lowerer<'s> {
                     .get(&v)
                     .and_then(|keys| keys.iter().find(|(k, _)| k == p))
                 {
-                    return match e {
-                        RenderExpr::Literal(Literal::Null) => Some(KeyValue::Null),
+                    match e {
+                        RenderExpr::Literal(Literal::Null) => return Some(KeyValue::Null),
                         RenderExpr::Cast { target, .. } => {
-                            Some(KeyValue::Typed(KeyPartType::parse(target)))
+                            return Some(KeyValue::Typed(KeyPartType::parse(target)))
+                        }
+                        // A key a WITH carried as its own column: the list
+                        // below knows its type.
+                        _ => {}
+                    }
+                }
+                // A key of a map an UNWIND unwound: the list says its type
+                // even after the segment's typed read was exported. A WITH
+                // carries the variable: follow it to the UNWIND's.
+                let mut source = Some(v);
+                for _ in 0..8 {
+                    let Some(var) = source else { break };
+                    if let Some(list) = self.unwound_lists.get(&var) {
+                        return match self
+                            .map_key_values_at(list, depth - 1)?
+                            .into_iter()
+                            .find(|(k, _)| k == p)
+                        {
+                            Some((_, Some(value))) => Some(value),
+                            Some((_, None)) => None,
+                            None => Some(KeyValue::Null),
+                        };
+                    }
+                    source = match self.projected.get(&var) {
+                        Some(LogicalExpr::TableAlias(lx::TableAlias(n))) => {
+                            parse_var(n).filter(|next| *next != var)
                         }
                         _ => None,
                     };
-                }
-                // A key of a map an UNWIND unwound: the list says its type
-                // even after the segment's typed read was exported.
-                if let Some(list) = self.unwound_lists.get(&v) {
-                    return Some(
-                        self.map_key_values_at(list, depth - 1)?
-                            .into_iter()
-                            .find(|(k, _)| k == p)
-                            .map_or(KeyValue::Null, |(_, value)| value),
-                    );
                 }
                 let columns = self.property_columns(v, p);
                 let first = columns.first().copied().flatten()?;
@@ -1194,11 +1227,19 @@ impl<'s> Lowerer<'s> {
             _ => e,
         };
         let element = kind.element();
-        // A map's keys are carried only where the list says what each key's
+        // A map's keys are carried only where the list says what every key's
         // value is (`map_key_values`): a key read is typed, never `Dynamic`.
         let map_keys = match &element {
-            Kind::Map(keys) => self.map_key_values(expr).filter(|values| {
-                values.len() == keys.len() && values.iter().zip(keys).all(|((a, _), (b, _))| a == b)
+            Kind::Map(keys) => self.map_key_values(expr).and_then(|values| {
+                let same_keys = values.len() == keys.len()
+                    && values.iter().zip(keys).all(|((a, _), (b, _))| a == b);
+                match same_keys {
+                    true => values
+                        .into_iter()
+                        .map(|(k, v)| v.map(|v| (k, v)))
+                        .collect::<Option<Vec<_>>>(),
+                    false => None,
+                }
             }),
             _ => None,
         };

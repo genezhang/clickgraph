@@ -935,7 +935,7 @@ RETURN r.id, r.weight ORDER BY r.weight DESC
 
 The list is a list of map literals, a `collect()` of a map literal (also through a `WITH`), or a map literal. A key's values must all be literals of one type (integer, float, string, boolean, `NULL`), or properties of one column type of up to 64 bits (an integer, a float, `String`, `Bool`); the key is then an ordinary typed value (it orders, groups, sums and joins). A key whose values differ in type (`[{a: 1}, {a: 'x'}]`, or `1` and `1.5`), or are lists, maps, dates or other expressions, or a list that is not written out (a parameter, `+` of two lists), is refused: `Not supported: a property of a map`. The whole map (`RETURN m`, `keys(m)`) works for any list.
 
-A list comprehension's parameter reads its keys the same way: `[r IN rows WHERE r.tag = 'a' | r.id]` types `r.tag` and `r.id` from `rows`, so an unwound key is no `Dynamic` for `ORDER BY` / grouping, and a key whose type the list does not prove is refused.
+A list comprehension's parameter reads its keys the same way: `[r IN rows WHERE r.tag = 'a' | r.id]` types `r.tag` and `r.id` from `rows` where the list proves them, so an unwound key is no `Dynamic` for `ORDER BY` / grouping. A key it does not prove reads untyped as before, and only an untyped order, group or `DISTINCT` key is keyed by its value. A `CALL { … UNION ALL … }` column is no one arm's type.
 
 ### Leading UNWIND (before MATCH)
 

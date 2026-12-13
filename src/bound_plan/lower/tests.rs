@@ -12153,10 +12153,62 @@ fn a_comprehension_types_a_maps_key() {
         "WITH count(*) AS c WITH collect({c: c}) AS ms RETURN [m IN ms | m.c][0] AS x",
         &["arrayMap(v2 -> CAST(v2['c'] AS Nullable(Int64)),"],
     );
-    // Values that share no type: refused as UNWIND's key read is, not
-    // lowered to a `Dynamic` order / group key (Code 44).
+    // A map a WITH carried keeps its typed keys: the variable is followed
+    // to the UNWIND that typed them (#1612 review finding 3).
+    has(
+        "UNWIND [{letter: 'A'}, {letter: 'B'}] AS p WITH p WHERE p.letter = 'A' \
+         WITH collect({letter: p.letter}) AS ms RETURN [m IN ms | m.letter] AS ks",
+        &["arrayMap(v3 -> CAST(v3['letter'] AS Nullable(String)),"],
+    );
+}
+
+/// A key the list does not type reads as main read it (`v['k']`), not
+/// refused: only an ORDER BY / GROUP BY / DISTINCT key needs the type
+/// (#1612 review finding 2).
+#[test]
+fn a_comprehension_falls_back_to_an_untyped_maps_key() {
+    has(
+        "UNWIND [1,2] AS x WITH collect({k: x}) AS ms \
+         RETURN [r IN ms | r.k] AS ks",
+        &["arrayMap(v2 -> v2['k'],"],
+    );
+    has(
+        "MATCH (u:User) WITH collect({n: toUpper(u.name)}) AS ms \
+         RETURN [r IN ms | r.n][0] AS k",
+        &["arrayElementOrNull(arrayMap(v2 -> v2['n'],"],
+    );
+    // One key of no type leaves the other keys typed.
+    has(
+        "WITH [{a: 1, d: date('2024-01-01')}] AS ms RETURN [r IN ms | r.a] AS ks",
+        &["arrayMap(v1 -> CAST(v1['a'] AS Nullable(Int64)),"],
+    );
+    // An untyped read reaching an order / group / distinct key is keyed by
+    // value (#1588), not left a `Dynamic` (Code 44).
+    has(
+        "WITH [{k: 2}, {k: 'a'}, {k: 2}] AS ms UNWIND [r IN ms | r.k] AS v \
+         RETURN v ORDER BY v",
+        &["arrayMap(v1 -> v1['k'],", "ORDER BY tuple(multiIf("],
+    );
+    has(
+        "WITH [{k: 2}, {k: 'a'}, {k: 2}] AS ms UNWIND [r IN ms | r.k] AS v \
+         RETURN DISTINCT v",
+        &["arrayMap(v1 -> v1['k'],", "GROUP BY multiIf("],
+    );
+}
+
+/// A `CALL { }` body's UNION column is any arm's value, so its key is not
+/// typed as the first arm's (#1612 review finding 1: `[1, 2]` for
+/// `[1, 2.5]`). Arms of no one type refuse the UNWIND read, as main does.
+#[test]
+fn a_comprehension_does_not_type_a_call_unions_key() {
+    has(
+        "WITH 1 AS z CALL { WITH z RETURN 1 AS x UNION ALL WITH z RETURN 2.5 AS x } \
+         WITH collect({k: x}) AS ms RETURN [r IN ms | r.k] AS ks",
+        &["arrayMap(v6 -> v6['k'],"],
+    );
     not_lowered(
-        "UNWIND [{k: 2}, {k: 'a'}] AS p RETURN [v IN p | v.k][0] AS x",
+        "WITH 1 AS z CALL { WITH z RETURN 1 AS x UNION ALL WITH z RETURN 'a' AS x } \
+         WITH collect({k: x}) AS ms UNWIND ms AS m RETURN m.k AS k",
         "a property of a map",
     );
 }

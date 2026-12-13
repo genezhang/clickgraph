@@ -197,21 +197,27 @@ impl Lowerer<'_> {
         // keys typed where the list says what each value is
         // (`comprehension`), as UNWIND's unwound column's are (bi-16).
         if let Some(keys) = self.local_map_keys.borrow().get(&v) {
-            return Some(
-                keys.iter()
-                    .find(|(key, _)| key == k)
-                    .map_or(RenderExpr::Literal(Literal::Null), |(_, e)| e.clone()),
-            );
+            if let Some((_, e)) = keys.iter().find(|(key, _)| key == k) {
+                return Some(e.clone());
+            }
         }
         let Some(keys) = self.map_keys.get(&v) else {
             let local = self.local_kinds.borrow();
             let Some(Kind::Map(keys)) = local.get(&v) else {
                 return None;
             };
-            // A key no map of the list has is NULL; a key one has is read in
-            // no type here: refuse, as UNWIND's key read does.
-            return (!keys.iter().any(|(key, _)| key == k))
-                .then_some(RenderExpr::Literal(Literal::Null));
+            // A key no map of the list has is NULL; a key one has but the
+            // list does not type reads as before (an ORDER BY / GROUP BY
+            // key is keyed where ClickHouse needs one).
+            if !keys.iter().any(|(key, _)| key == k) {
+                return Some(RenderExpr::Literal(Literal::Null));
+            }
+            return Some(RenderExpr::ArraySubscript {
+                array: Box::new(RenderExpr::Raw(v.name())),
+                index: Box::new(RenderExpr::Literal(Literal::String(
+                    crate::utils::sql_literal::value_as_cypher_text(k),
+                ))),
+            });
         };
         Some(
             keys.iter()
@@ -605,16 +611,21 @@ impl Lowerer<'_> {
         let kind = self.kind(list);
         let element = kind.element();
         self.local_kinds.borrow_mut().insert(x, element.clone());
-        // A map's keys are carried only where the list says what each key's
-        // value is (`map_key_values`): a key read is typed, never a
-        // `Dynamic` that ClickHouse refuses in an order or group key.
+        // A map's keys are typed where the list says what a key's value is
+        // (`map_key_values`); a key it does not type reads as before.
         if let Kind::Map(keys) = &element {
             let values = self.map_key_values(list).filter(|values| {
                 values.len() == keys.len() && values.iter().zip(keys).all(|((a, _), (b, _))| a == b)
             });
             if let Some(values) = values {
-                let keys = self.typed_map_keys(RenderExpr::Raw(x.name()), values);
-                self.local_map_keys.borrow_mut().insert(x, keys);
+                let typed = values
+                    .into_iter()
+                    .filter_map(|(k, v)| v.map(|v| (k, v)))
+                    .collect::<Vec<_>>();
+                if !typed.is_empty() {
+                    let keys = self.typed_map_keys(RenderExpr::Raw(x.name()), typed);
+                    self.local_map_keys.borrow_mut().insert(x, keys);
+                }
             }
         }
         let list = match held {
