@@ -461,6 +461,7 @@ impl Query<'_> {
             kinds_before: HashMap::new(),
             never_boolean: HashSet::new(),
             local_kinds: RefCell::new(HashMap::new()),
+            local_map_keys: RefCell::new(HashMap::new()),
             local_lists: RefCell::new(HashMap::new()),
             collect_order: None,
             one_row: true,
@@ -469,6 +470,7 @@ impl Query<'_> {
             scalar_columns: BTreeSet::new(),
             subqueries: &self.stmt.subqueries,
             projected: projected_items(&self.stmt.plan),
+            union_outputs: union_outputs(&self.stmt.plan),
             unwound_lists: unwound_lists(&self.stmt.plan),
             as_values: self.as_values.clone(),
             ordered_unwinds: demands.unwinds,
@@ -1605,6 +1607,10 @@ struct Lowerer<'s> {
     /// in as [`Lowerer::kind`] reads the comprehension (variables are unique
     /// per query, so one map serves every scope).
     local_kinds: RefCell<HashMap<VarId, unwind::Kind>>,
+    /// A comprehension parameter's map keys, each read in the type the list
+    /// gives its value, as UNWIND's unwound column's are (`unwind.rs`):
+    /// only where the list says what each key's value is.
+    local_map_keys: RefCell<HashMap<VarId, MapKeys>>,
     /// Each comprehension parameter's list, as SQL, while the comprehension
     /// is lowered (`Lowerer::in_members`).
     local_lists: RefCell<HashMap<VarId, String>>,
@@ -1626,6 +1632,10 @@ struct Lowerer<'s> {
     subqueries: &'s [Subquery],
     /// The expression each WITH / RETURN item was projected from.
     projected: HashMap<VarId, &'s LogicalExpr>,
+    /// The variables a UNION produces: its column is any arm's value, and a
+    /// `CALL { }` body's first arm's binding is its name, so following that
+    /// one arm's source would read every row as that arm's type.
+    union_outputs: HashSet<VarId>,
     /// Each UNWIND's variable and the list it unwinds (`scalar_list_one_class`).
     unwound_lists: HashMap<VarId, &'s LogicalExpr>,
     /// RETURN items returned as values ([`Query::as_values`]).
@@ -7509,6 +7519,14 @@ impl<'s> Lowerer<'s> {
                     let Some(v) = parse_var(n).filter(|v| seen.insert(*v)) else {
                         return false;
                     };
+                    // An UNWIND over a comprehension: its rows are the
+                    // comprehension's body (`[r IN ms | r.k]`), which may be
+                    // an untyped map value.
+                    if let Some(LogicalExpr::ScalarFnCall(f)) = lower.unwound_lists.get(&v) {
+                        if let Some((_, _, body, _)) = unwind::comprehension(f) {
+                            return visit(body, lower, seen);
+                        }
+                    }
                     lower
                         .projected
                         .get(&v)
@@ -10302,6 +10320,35 @@ fn projected_items(op: &BoundOp) -> HashMap<VarId, &LogicalExpr> {
                 walk(plan, out);
             }
             BoundOp::Union { arms, .. } => arms.iter().for_each(|a| walk(a, out)),
+        }
+    }
+    walk(op, &mut out);
+    out
+}
+
+/// The variables a UNION produces (`BoundOp::Union::arm_columns`).
+fn union_outputs(op: &BoundOp) -> HashSet<VarId> {
+    let mut out = HashSet::new();
+    fn walk(op: &BoundOp, out: &mut HashSet<VarId>) {
+        match op {
+            BoundOp::Unit => {}
+            BoundOp::Project { input, .. }
+            | BoundOp::Match { input, .. }
+            | BoundOp::Unwind { input, .. }
+            | BoundOp::Sort { input, .. }
+            | BoundOp::Filter { input, .. }
+            | BoundOp::Skip { input, .. }
+            | BoundOp::Limit { input, .. } => walk(input, out),
+            BoundOp::Call { input, plan, .. } => {
+                walk(input, out);
+                walk(plan, out);
+            }
+            BoundOp::Union {
+                arms, arm_columns, ..
+            } => {
+                out.extend(arm_columns.iter().flatten().copied());
+                arms.iter().for_each(|a| walk(a, out));
+            }
         }
     }
     walk(op, &mut out);

@@ -319,7 +319,7 @@ impl Lowerer<'_> {
 /// What a map key's value is in every map of a list that has the key
 /// ([`Lowerer::map_key_values`]).
 #[derive(Debug, Clone, PartialEq)]
-enum KeyValue {
+pub(super) enum KeyValue {
     /// NULL.
     Null,
     /// A value of this type (the column's, or a literal's: `Int64`,
@@ -973,23 +973,50 @@ impl<'s> Lowerer<'s> {
                 let source: &'e LogicalExpr = self.projected.get(&parse_var(n)?)?;
                 self.listed_maps(source, depth - 1)
             }
+            // A filtered list holds the same elements as its source.
+            LogicalExpr::ScalarFnCall(f) if comprehension(f).is_some() => {
+                let (how, _, _, list) = comprehension(f)?;
+                match how {
+                    Comprehension::Filter => self.listed_maps(list, depth - 1),
+                    Comprehension::Map => None,
+                }
+            }
             _ => None,
         }
     }
 
-    /// What each key's value is in the maps list `e` holds
+    /// Each key's value in the maps list `e` holds
     /// ([`Self::listed_maps`]), in key order; a key some maps lack is NULL
-    /// there. `None` unless every value of every key is a literal or a
-    /// property of a plain column type, and the values of one key agree on
-    /// it (a mix of types stays refused: it has no type to read it as).
-    fn map_key_values(&self, e: &LogicalExpr) -> Option<Vec<(String, KeyValue)>> {
-        let mut keys: BTreeMap<String, KeyValue> = BTreeMap::new();
+    /// there. The outer `None` unless the list is written out. A key's value
+    /// is `Some` where it is a literal, a WITH item's source, an unwound
+    /// map's key, a `count()`, or a property of a plain column type, and
+    /// every map agrees on it; `None` where it is not, or where their types
+    /// differ (a mix has no one type to read it as).
+    pub(super) fn map_key_values(
+        &self,
+        e: &LogicalExpr,
+    ) -> Option<Vec<(String, Option<KeyValue>)>> {
+        self.map_key_values_at(e, 8)
+    }
+
+    fn map_key_values_at(
+        &self,
+        e: &LogicalExpr,
+        depth: usize,
+    ) -> Option<Vec<(String, Option<KeyValue>)>> {
+        if depth == 0 {
+            return None;
+        }
+        let mut keys: BTreeMap<String, Option<KeyValue>> = BTreeMap::new();
         for entries in self.listed_maps(e, 8)? {
             for (k, v) in entries {
-                let value = self.key_value(v)?;
+                let value = self.key_value_at(v, depth - 1);
+                // One untyped or differently typed value leaves the key
+                // untyped; the other keys stay typed.
                 let met = match keys.remove(k) {
-                    Some(earlier) => earlier.meet(value)?,
                     None => value,
+                    Some(None) => None,
+                    Some(Some(earlier)) => value.and_then(|v| earlier.meet(v)),
                 };
                 keys.insert(k.clone(), met);
             }
@@ -997,13 +1024,47 @@ impl<'s> Lowerer<'s> {
         Some(keys.into_iter().collect())
     }
 
+    /// Each key of `keys` read out of map `base` (a column, or a
+    /// comprehension's parameter), cast to the type the list gives the
+    /// key's value; a key that is always NULL reads NULL. ClickHouse neither
+    /// orders, groups nor joins on a `Dynamic` (#1587).
+    pub(super) fn typed_map_keys(
+        &self,
+        base: RenderExpr,
+        keys: Vec<(String, KeyValue)>,
+    ) -> MapKeys {
+        keys.into_iter()
+            .map(|(k, value)| {
+                let e = match value {
+                    KeyValue::Null => RenderExpr::Literal(Literal::Null),
+                    KeyValue::Typed(t) => RenderExpr::Cast {
+                        expr: Box::new(RenderExpr::ArraySubscript {
+                            array: Box::new(base.clone()),
+                            // (`Literal::String` is Cypher text: a key's
+                            // backslash and quote need their escapes.)
+                            index: Box::new(RenderExpr::Literal(Literal::String(
+                                crate::utils::sql_literal::value_as_cypher_text(&k),
+                            ))),
+                        }),
+                        target: self.nullable_target(&t),
+                    },
+                };
+                (k, e)
+            })
+            .collect()
+    }
+
     /// What map value `e` is, as far as reading it back from a `Dynamic` is
     /// concerned: NULL, a number / string / boolean literal, or a property
     /// whose column is one of the plain types a `Dynamic` hands back as they
     /// went in (an integer of up to 64 bits, a float, a string, a `Bool`: no
-    /// wide integer, date, decimal, `Enum` or list).
-    fn key_value(&self, e: &LogicalExpr) -> Option<KeyValue> {
+    /// wide integer, date, decimal, `Enum` or list). A WITH item is followed
+    /// to what it was projected from.
+    fn key_value_at(&self, e: &LogicalExpr, depth: usize) -> Option<KeyValue> {
         use lx::{Literal as L, Operator as O};
+        if depth == 0 {
+            return None;
+        }
         let typed = |t: &str| Some(KeyValue::Typed(KeyPartType::parse(t)));
         match e {
             LogicalExpr::Literal(L::Null) => Some(KeyValue::Null),
@@ -1011,6 +1072,26 @@ impl<'s> Lowerer<'s> {
             LogicalExpr::Literal(L::Float(_)) => typed("Float64"),
             LogicalExpr::Literal(L::String(_)) => typed("String"),
             LogicalExpr::Literal(L::Boolean(_)) => typed("Bool"),
+            // `count()` is an integer in every dialect.
+            LogicalExpr::AggregateFnCall(f) if f.name.eq_ignore_ascii_case("count") => {
+                typed("Int64")
+            }
+            // A WITH item: what it was projected from.
+            LogicalExpr::TableAlias(lx::TableAlias(n)) => {
+                let v = parse_var(n)?;
+                // A UNION column's type is no one arm's (`union_outputs`):
+                // a CALL body's name is its first arm's binding.
+                if self.union_outputs.contains(&v) {
+                    return None;
+                }
+                let source = self.projected.get(&v)?;
+                // A projection of the variable itself (`RETURN x`) says
+                // nothing more of it.
+                if matches!(source, LogicalExpr::TableAlias(lx::TableAlias(m)) if m == n) {
+                    return None;
+                }
+                self.key_value_at(source, depth - 1)
+            }
             // `-1` is `0 - 1`: of number literals, an integer unless a float
             // is among them.
             LogicalExpr::Operator(op) | LogicalExpr::OperatorApplicationExp(op)
@@ -1032,6 +1113,47 @@ impl<'s> Lowerer<'s> {
                 else {
                     return None;
                 };
+                // A key an UNWIND typed (`typed_map_keys`): the cast says
+                // the type the list gives it.
+                if let Some((_, e)) = self
+                    .map_keys
+                    .get(&v)
+                    .and_then(|keys| keys.iter().find(|(k, _)| k == p))
+                {
+                    match e {
+                        RenderExpr::Literal(Literal::Null) => return Some(KeyValue::Null),
+                        RenderExpr::Cast { target, .. } => {
+                            return Some(KeyValue::Typed(KeyPartType::parse(target)))
+                        }
+                        // A key a WITH carried as its own column: the list
+                        // below knows its type.
+                        _ => {}
+                    }
+                }
+                // A key of a map an UNWIND unwound: the list says its type
+                // even after the segment's typed read was exported. A WITH
+                // carries the variable: follow it to the UNWIND's.
+                let mut source = Some(v);
+                for _ in 0..8 {
+                    let Some(var) = source else { break };
+                    if let Some(list) = self.unwound_lists.get(&var) {
+                        return match self
+                            .map_key_values_at(list, depth - 1)?
+                            .into_iter()
+                            .find(|(k, _)| k == p)
+                        {
+                            Some((_, Some(value))) => Some(value),
+                            Some((_, None)) => None,
+                            None => Some(KeyValue::Null),
+                        };
+                    }
+                    source = match self.projected.get(&var) {
+                        Some(LogicalExpr::TableAlias(lx::TableAlias(n))) => {
+                            parse_var(n).filter(|next| *next != var)
+                        }
+                        _ => None,
+                    };
+                }
                 let columns = self.property_columns(v, p);
                 let first = columns.first().copied().flatten()?;
                 let raw = first.raw.to_ascii_lowercase();
@@ -1105,11 +1227,19 @@ impl<'s> Lowerer<'s> {
             _ => e,
         };
         let element = kind.element();
-        // A map's keys are carried only where the list says what each key's
+        // A map's keys are carried only where the list says what every key's
         // value is (`map_key_values`): a key read is typed, never `Dynamic`.
         let map_keys = match &element {
-            Kind::Map(keys) => self.map_key_values(expr).filter(|values| {
-                values.len() == keys.len() && values.iter().zip(keys).all(|((a, _), (b, _))| a == b)
+            Kind::Map(keys) => self.map_key_values(expr).and_then(|values| {
+                let same_keys = values.len() == keys.len()
+                    && values.iter().zip(keys).all(|((a, _), (b, _))| a == b);
+                match same_keys {
+                    true => values
+                        .into_iter()
+                        .map(|(k, v)| v.map(|v| (k, v)))
+                        .collect::<Option<Vec<_>>>(),
+                    false => None,
+                }
             }),
             _ => None,
         };
@@ -1188,26 +1318,7 @@ impl<'s> Lowerer<'s> {
         let map_base = map_keys.as_ref().map(|_| col_at(&alias, &var.name()));
         self.close_segment(body, exports, alias)?;
         if let (Some(keys), Some(base)) = (map_keys, map_base) {
-            let read: MapKeys = keys
-                .into_iter()
-                .map(|(k, value)| {
-                    let e = match value {
-                        KeyValue::Null => RenderExpr::Literal(Literal::Null),
-                        KeyValue::Typed(t) => RenderExpr::Cast {
-                            expr: Box::new(RenderExpr::ArraySubscript {
-                                array: Box::new(base.clone()),
-                                // (`Literal::String` is Cypher text: a key's
-                                // backslash and quote need their escapes.)
-                                index: Box::new(RenderExpr::Literal(Literal::String(
-                                    crate::utils::sql_literal::value_as_cypher_text(&k),
-                                ))),
-                            }),
-                            target: self.nullable_target(&t),
-                        },
-                    };
-                    (k, e)
-                })
-                .collect();
+            let read = self.typed_map_keys(base, keys);
             self.map_keys.insert(var, read);
         }
         self.one_row = false;
