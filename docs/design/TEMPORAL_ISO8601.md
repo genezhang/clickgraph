@@ -284,3 +284,48 @@ is explicitly deferred to that follow-up spec.
   Bare `duration({days:2, hours:3})` → `P2DT3H` on HTTP and Bolt;
   `datetime + duration` values unchanged. Databricks: ISO-builder
   golden; Spark oracle run if credentials available.
+
+#### Amendment: Spark fraction-trim spelling (2026-12-24)
+
+The #1068 Resolution above extends `to_string_datetime` with
+ClickHouse's `replaceRegexpOne(...)` and cites the Spark impl
+(`src/sql_generator/function_mapper/databricks.rs:177-180`, today
+`replace(string(x), ' ', 'T')`). Spark SQL has no `replaceRegexpOne`;
+that sentence is superseded for the Databricks branch by this
+spelling, same two-step trim (keep through the last non-zero digit,
+then drop a bare `.0…`), through Spark's `regexp_replace` (precedent
+in the same mapper: `day_or_time_text`, `databricks.rs:153`):
+
+```
+regexp_replace(
+  regexp_replace(replace(string(<expr>), ' ', 'T'),
+                 '(\.[0-9]*[1-9])0+$', '$1'),
+  '\.0+$', '')
+```
+
+(`$1` is Spark's/Java's backreference; Rust-source escaping follows
+the `databricks.rs:153` precedent.) Trimming is therefore in scope
+for both dialects — no Spark residual. Acceptance row, added to the
+matrix above: unit `spark_tostring_datetime_trims_fraction_1068`
+(Databricks mapper test: output contains `regexp_replace` and `$1`,
+and contains no `replaceRegexpOne`), plus the Spark oracle row
+(`toString(datetime('…T10:30:00.500'))` → `…T10:30:00.5`) where
+credentials are available; golden-only evidence otherwise, as
+recorded for the other Databricks rows.
+
+#### Reconciliation ledger for the landed text above (2026-12-24)
+
+Each landed line, mapped to its current status. The landed text is
+not edited; this ledger is the supersession record.
+
+| Landed text | Current status |
+|---|---|
+| Status (`:3`): "PARTIAL — datetime facet implemented (T separator on wire + toString); duration facet deferred" | **Superseded in part.** At `5f8aef77` the datetime facet is implemented *flag-on only* (default off — see the #1068 reconciliation above). "Duration deferred" is superseded by the appendix: specced (bare ISO string model), implementation pending. |
+| Resolution, wire bullet (`:16-21`): `date_time_output_format = 'iso'` in `SEMANTIC_SESSION_SETTINGS`, always-on | **Incorrect at `5f8aef77`.** The setting is the separate opt-in `DATETIME_ISO8601_SETTING` (`src/sql_generator/mod.rs:170`), added only when the flag is on (`:184-186`). Decision above: opt-in stays. |
+| Resolution, `toString()` bullet (`:22-28`): classifier-proved wrap via `FunctionMapper::to_string_datetime` | **Mechanism stands, gate omitted in landed text.** The wrap fires only with the flag on (`to_sql_query.rs:2280-2288`). Flag-on, the appendix now also trims the fraction (Spark spelling per the amendment above). |
+| "Design decision needed (still open)" — Duration (`:30-32`) | **Decided** in the appendix (string-value model; arithmetic stays interval; carried-variable component access loud). Heading superseded. |
+| "Design decision needed (still open)" — Fraction trimming (`:33-37`) | **Decided** in the appendix: trim in `toString()` on both dialects; bare wire keeps the `.000` scale as the documented divergence. Heading superseded. |
+| Success criterion 1 (`:45`): `toString(datetime(...))` → `…T10:30:00.000` ✓ | **Superseded flag-on:** trimmed form `…T10:30:00` (no fraction; `.500` → `.5`). Flag-off the value has a space separator and `.000`, as before this spec. |
+| Success criterion 2 (`:46`): bare wire → `…T10:30:00.000Z` ✓ | **Stands, flag-on only** (landed text implied unconditional). |
+| Success criterion 3 (`:47`): `duration({days:2, hours:3})` → `P2DT3H` — deferred | **Decided, implementation pending.** Owned by the appendix Acceptance (`duration_literal_renders_iso8601_1068` et al.). |
+| Success criterion 4 (`:48-49`): no golden churn for toString-of-datetime | **Stood for the landed change.** The appendix changes (flag-on trimming, bare duration spelling) do churn goldens and are justified line-by-line in their implementation PRs. |

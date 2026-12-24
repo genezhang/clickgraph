@@ -326,14 +326,47 @@ fallthrough; constants still produce byte-identical text to
   is an OR of per-element equalities lowered through this same arm;
   `in_values` (`expr.rs:1559-1600`) takes the disjoint arm when the
   value class and the list's element class are proved disjoint.
-- One side proved, the other `None` ⇒ loud. ClickHouse coercion is
-  exactly the bug when one partner's type is known.
-- Both sides `None` ⇒ unchanged plain `=`/`IN` (named residual).
-  Rejected alternative (loud whenever either side is unknown): it
-  refuses every column=column comparison on schemas without declared
-  types — correct today, project-wide corpus collapse — to fix cases
-  the issue does not repro. `/` gets no such exception because its
-  both-unknown default is wrong, not merely unproved.
+- One side proved, the other `None` (and neither side a parameter —
+  next bullet) ⇒ loud. ClickHouse coercion is exactly the bug when
+  one partner's type is known. A literal `NULL` operand is exempt:
+  `x = NULL` keeps today's always-NULL lowering.
+- Either side a `Parameter` ⇒ plain comparison (parameter residual).
+  The lowering cannot class a parameter: `ReadOptions` carries no
+  query parameters (`src/translate.rs:31-49`), so a parameter's type
+  exists only as the caller's value at substitution time. Refusing
+  `u.user_id = $id` on a declared column would break the primary
+  Bolt/HTTP shape to police a mismatch the caller chose; the
+  substitution formatting already preserves the value's literal
+  family. Division by a parameter stays loud (previous bullet's
+  sibling rule): `/` has no safe default to fall back to.
+- Both sides `None` (non-parameter) ⇒ plain `=`/`<>`/ordering/`IN`
+  under an explicit **programme waiver**. This is a recorded
+  residual, not an oversight: disjoint *undeclared* columns can
+  still be silently coerced by the dialect, and every issue-table
+  repro is nevertheless fixed because each has at least one proved
+  side (literal, unwound shape, or declared column). Quantified
+  census impact (estimate, offline-sweep heuristic — method in the
+  implementation plan's census): of 1,556 corpus rows, ~173 rows
+  (~11%, 199 comparisons) contain at least one both-unproved
+  comparison and stay plain under this waiver; ~490 rows contain a
+  one-side-proved comparison that goes loud offline, because no
+  corpus fixture declares any `property_types` (verified: 0 of 38
+  schema fixtures) and the sweep never discovers column types — the
+  implementation PR must publish the actual flipped-row census and
+  either declare fixture `property_types` or record each refusal
+  line-by-line. Live server paths class most columns through
+  read-at-load discovery (`property_column_type`,
+  `graph_schema.rs:129-142`), so the live waiver surface is smaller
+  than the offline estimate. The waiver expires only by a follow-up
+  spec amendment with a fresh census; an implementation PR may not
+  silently tighten or widen it.
+  Rejected alternative (loud whenever either side is unknown,
+  parameters included): it refuses every parameter comparison and
+  every column=column comparison on undeclared schemas — including
+  queries correct today — and offline it collapses the census for
+  the ~490-row class above before any fixture recovery exists. `/`
+  gets no waiver because its both-unknown default is always wrong,
+  not merely unproved.
 
 Rejected: fixing only at render time by extending `infer_render_type`
 with discovered column types. The unwound element arrives at render
@@ -359,18 +392,28 @@ the same wrongness in a new spelling.
   plain `= '1'` on the unwound column),
   `declared_int_property_eq_string_1605` (custom schema with
   `property_types: {user_id: int}` ⇒ no rows arm, SQL has no plain
-  `user_id = '1'`). Existing `3 / 2`, `-7 / 2` goldens byte-identical.
+  `user_id = '1'`),
+  `both_unknown_equality_waiver_1605` (two undeclared properties
+  compared ⇒ plain `=` SQL, no CASE and no refusal — locks the
+  waiver), `parameter_equality_stays_plain_1605`
+  (`u.user_id = $id` on the declared-int custom schema ⇒ plain
+  `= $id`, no refusal), `null_literal_comparison_stays_null_1605`
+  (`x = NULL` keeps the existing NULL arm). Existing `3 / 2`,
+  `-7 / 2` goldens byte-identical.
 - Corpus rows (schema `social_integration`): the non-property rows of
   both issue tables (unwound/range/size/subscript division; unwound
   equality/IN). The property forms are unit + live only: no corpus
-  fixture declares an integer property (`social_integration.yaml` has
-  no `property_types`; `social_benchmark.yaml` declares only
-  `registration_date: date` / `Post.date: datetime`), and the offline
-  sweep cannot discover column types, so a corpus property row would
-  golden the refusal arm instead of the typed arm. One property row
-  *is* corpus-able on `standard`:
-  `MATCH (u:User) WHERE u.registration_date = '2024-01-01' RETURN u.name`
-  (declared `date` vs string ⇒ disjoint ⇒ no rows).
+  fixture declares any `property_types` at all (verified across all
+  38 `tests/corpus/schema_map.json` fixtures at `5f8aef77` — including
+  `standard`, which maps to `schemas/test/social_integration.yaml`;
+  the declared `registration_date: date` in
+  `benchmarks/social_network/schemas/social_benchmark.yaml` is a dev
+  schema, not a corpus fixture), and the offline sweep cannot
+  discover column types, so a corpus property row would golden the
+  refusal arm instead of the typed arm. The implementation PR
+  publishes the actual census diff (rows flipped to refused by the
+  one-side-proved rule, rows staying plain under the waiver) against
+  the ~490 / ~173-row estimates in Resolution, line-by-line.
 - Live (both ClickHouse versions): every issue-table row matches its
   oracle column, including `u.user_id / 2` → 0, 1, 1 and
   `u.user_id = '1'` → no rows. Databricks goldens show `div(` for the
