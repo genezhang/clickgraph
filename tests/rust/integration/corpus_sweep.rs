@@ -442,6 +442,24 @@ pub(crate) fn normalize_golden_text(text: &str) -> String {
 }
 
 #[test]
+fn slash_normalizes_windows_separators() {
+    // A Windows `PathBuf` join (and `CARGO_MANIFEST_DIR` there) spells
+    // separators `\`; `golden_path` spells them `/`. Simulate the Windows
+    // form on any platform: both must normalize to the same string, or the
+    // stale-golden scan matches nothing and `UPDATE_GOLDEN=1` deletes the
+    // whole golden tree (#1546).
+    let windows = r"C:\repo\tests\rust\integration\golden\corpus\schema\q.clickhouse.sql";
+    assert_eq!(
+        slash(windows),
+        "C:/repo/tests/rust/integration/golden/corpus/schema/q.clickhouse.sql"
+    );
+    let golden = golden_path("schema", "q", "clickhouse", "sql");
+    assert_eq!(slash(&golden.replace('/', r"\")), golden);
+    // Already-forward-slash paths (Linux/macOS) are unchanged.
+    assert_eq!(slash(&golden), golden);
+}
+
+#[test]
 fn normalizes_golden_line_endings_without_changing_content() {
     assert_eq!(
         normalize_golden_text("SELECT 1\nSELECT 2\n"),
