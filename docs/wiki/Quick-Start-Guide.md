@@ -257,15 +257,15 @@ curl http://localhost:7475/health
 ### Check Schema Loading
 
 ```bash
-curl http://localhost:7475/schema
+curl http://localhost:7475/schemas/social_network
 ```
 
 **Expected response** (partial):
 ```json
 {
-  "name": "social_network",
-  "version": "1.0",
-  "views": [...],
+  "schema_name": "social_network",
+  "node_types": 1,
+  "relationship_types": 1,
   "nodes": ["User"],
   "relationships": ["FOLLOWS"]
 }
