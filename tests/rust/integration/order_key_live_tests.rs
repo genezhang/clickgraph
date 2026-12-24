@@ -249,29 +249,39 @@ async fn a_list_of_scalars_of_no_one_type_orders_by_type_rank_on_live_clickhouse
     );
 }
 
-fn user_schema(table: &str) -> GraphSchema {
+fn user_schema(table: &str, typed: bool) -> GraphSchema {
+    let types = match typed {
+        true => "      column_types: {user_id: UInt64}\n",
+        false => "",
+    };
     GraphSchemaConfig::from_yaml_str(&format!(
         "graph_schema:\n  nodes:\n    - label: U\n      database: live_order\n      \
          table: {table}\n      node_id: user_id\n      property_mappings:\n        \
-         user_id: user_id\n  edges: []\n"
+         user_id: user_id\n{types}  edges: []\n"
     ))
     .unwrap()
     .to_graph_schema()
     .unwrap()
 }
 
-async fn user_rows(cypher: &str, table: &str) -> Vec<Value> {
-    let sql =
-        clickgraph::clickhouse_query_generator::cypher_to_sql(cypher, &user_schema(table)).unwrap();
+async fn user_rows(cypher: &str, typed: bool) -> Vec<Value> {
+    let sql = clickgraph::clickhouse_query_generator::cypher_to_sql(
+        cypher,
+        &user_schema("m_users", typed),
+    )
+    .unwrap();
     let json: Value = serde_json::from_str(&post(&sql).await).unwrap();
     json["data"].as_array().unwrap().clone()
 }
 
-/// #1588: a map key read through a list index orders and groups by its
-/// value. Only a live ClickHouse shows it: main fails with Code 44 (a
-/// `Dynamic` in the key), and no SQL text says whether the key is right.
+/// #1607 (#1588 superseded for subscript reads): a map key read through a
+/// list index is typed where the list proves its type, so it orders and
+/// groups natively; where it does not, the read is refused rather than
+/// lowered as a `Dynamic` (#1588 keyed such a read for order/group keys;
+/// as a join key it was silently empty on 25.8). Only a live ClickHouse
+/// shows the typed read answers right.
 #[tokio::test]
-async fn a_map_keys_dynamic_value_orders_and_groups_on_live_clickhouse() {
+async fn a_typed_subscript_map_key_orders_on_live_clickhouse() {
     if std::env::var("CLICKHOUSE_URL").is_err() {
         println!("skipping: CLICKHOUSE_URL not set (offline suite)");
         return;
@@ -284,36 +294,38 @@ async fn a_map_keys_dynamic_value_orders_and_groups_on_live_clickhouse() {
     ] {
         post(sql).await;
     }
-    // A string sorts before a number (type rank), then numbers ascending.
-    let got = user_rows(
+    // Unproved (of an untyped schema, or of mixed values): refused.
+    for q in [
+        "MATCH (u:U) WITH collect({a: u.user_id}) AS ms RETURN ms[0].a AS a ORDER BY a",
         "MATCH (u:U) WITH u, collect({a: CASE WHEN u.user_id % 2 = 0 THEN 'x' \
          ELSE u.user_id END}) AS ms RETURN ms[0].a AS a ORDER BY a",
-        "m_users",
+    ] {
+        let err = clickgraph::clickhouse_query_generator::cypher_to_sql(
+            q,
+            &user_schema("m_users", false),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("a key of a map in a list (its value's type is not known)"),
+            "{q}: {err}"
+        );
+    }
+    // Typed: the cast read is a plain UInt64 key.
+    let got = user_rows(
+        "MATCH (u:U) WITH u, collect({a: u.user_id}) AS ms RETURN ms[0].a AS a ORDER BY a",
+        true,
     )
     .await;
     let values: Vec<Value> = got.iter().map(|r| r["a"].clone()).collect();
     assert_eq!(
         values,
         [
-            serde_json::json!("x"),
-            serde_json::json!("x"),
             serde_json::json!(1),
+            serde_json::json!(2),
             serde_json::json!(3),
+            serde_json::json!(4),
             serde_json::json!(5)
         ],
         "{got:?}"
     );
-    // 1 and 1.0 are one group; '1' is another.
-    let got = user_rows(
-        "MATCH (u:U) WHERE u.user_id <= 3 \
-         WITH u, collect({a: CASE u.user_id WHEN 1 THEN 1 WHEN 2 THEN 1.0 ELSE '1' END}) AS ms \
-         WITH ms[0].a AS a, count(*) AS c RETURN a, c ORDER BY c DESC",
-        "m_users",
-    )
-    .await;
-    assert_eq!(got.len(), 2, "{got:?}");
-    assert_eq!(got[0]["c"], 2, "{got:?}");
-    assert!(got[0]["a"].is_number(), "{got:?}");
-    assert_eq!(got[1]["c"], 1, "{got:?}");
-    assert_eq!(got[1]["a"], "1", "{got:?}");
 }

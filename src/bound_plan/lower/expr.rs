@@ -39,7 +39,7 @@ use crate::sql_generator::function_mapper::{current_function_mapper, MapEntry};
 
 use super::elements::Elem;
 use super::null_list;
-use super::unwind::{comprehension, Comprehension, Kind};
+use super::unwind::{comprehension, Comprehension, KeyValue, Kind};
 use super::{parse_var, unsupported, At, LowerError, Lowerer, Scan};
 use crate::bound_plan::expr::subquery_var;
 use crate::bound_plan::types::{BindingKind, BindingSource, SubqueryKind, VarId};
@@ -224,6 +224,59 @@ impl Lowerer<'_> {
                 .find(|(key, _)| key == k)
                 .map_or(RenderExpr::Literal(Literal::Null), |(_, e)| e.clone()),
         )
+    }
+
+    /// A key read off a list element (`ms[0].id`, `ms[0]['id']`): `array` is
+    /// the element read, `index` the key. Where the list is written out
+    /// ([`Self::map_key_values`]) the key is read typed, as UNWIND reads it
+    /// (`typed_map_keys`, #1587): a `Dynamic` there is a join key ClickHouse
+    /// refuses (26.7) or joins to no rows (25.8) (#1607). A key no map has,
+    /// or one always NULL, is NULL. Where the list does not prove the key's
+    /// type the read is refused, as a plain map's untyped key is above.
+    /// `None`: not this shape (a nested subscript, a comprehension's
+    /// parameter, a list known not of maps), read as before.
+    fn subscript_map_key(
+        &self,
+        array: &LogicalExpr,
+        index: &LogicalExpr,
+        items: &Items,
+    ) -> Result<Option<RenderExpr>, LowerError> {
+        let LogicalExpr::ArraySubscript { array: list, .. } = array else {
+            return Ok(None);
+        };
+        let LogicalExpr::Literal(lx::Literal::String(k)) = index else {
+            return Ok(None);
+        };
+        // The literal is Cypher text; a key is its value (`ms[0]['a\\b']`).
+        let key = crate::utils::sql_literal::cypher_string_value(k);
+        let carried = matches!(list.as_ref(), LogicalExpr::TableAlias(lx::TableAlias(n))
+            if parse_var(n).is_some_and(|v| self.projected.contains_key(&v)));
+        let values = self.map_key_values(list);
+        if !carried && values.is_none() {
+            return Ok(None);
+        }
+        if matches!(self.kind(list), Kind::List(inner) if !matches!(*inner, Kind::Map(_))) {
+            return Ok(None);
+        }
+        // Refused where the dialect reads the key as a `Dynamic` (ClickHouse,
+        // #1607); a dialect reading it natively keeps today's read.
+        let unknown = || match self.options.dialect.is_clickhouse() {
+            true => unsupported("a key of a map in a list (its value's type is not known)"),
+            false => Ok(None),
+        };
+        let Some(values) = values else {
+            return unknown();
+        };
+        match values.iter().find(|(name, _)| *name == key) {
+            None => Ok(Some(RenderExpr::Literal(Literal::Null))),
+            Some((_, None)) => unknown(),
+            Some((_, Some(KeyValue::Null))) => Ok(Some(RenderExpr::Literal(Literal::Null))),
+            Some((name, Some(value @ KeyValue::Typed(_)))) => {
+                let element = self.held_list(array, items)?;
+                let read = self.typed_map_keys(element, vec![(name.clone(), value.clone())]);
+                Ok(Some(read.into_iter().next().expect("one key read").1))
+            }
+        }
     }
 
     /// `m.k.p` of a collected map `m` (S11o8): the property `p` of the
@@ -524,10 +577,15 @@ impl Lowerer<'_> {
                 }
             }
             // (Of a NULL list held as `[]`: NULL, as `[][i]`.)
-            LogicalExpr::ArraySubscript { array, index } => RenderExpr::ArraySubscript {
-                array: Box::new(self.held_list(array, items)?),
-                index: Box::new(self.expr(index, items)?),
-            },
+            LogicalExpr::ArraySubscript { array, index } => {
+                match self.subscript_map_key(array, index, items)? {
+                    Some(read) => read,
+                    None => RenderExpr::ArraySubscript {
+                        array: Box::new(self.held_list(array, items)?),
+                        index: Box::new(self.expr(index, items)?),
+                    },
+                }
+            }
             LogicalExpr::ArraySlicing { array, from, to } => RenderExpr::ArraySlicing {
                 array: Box::new(self.expr(array, items)?),
                 from: from
