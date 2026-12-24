@@ -438,6 +438,16 @@ impl Lowerer<'_> {
             LogicalExpr::List(xs) => {
                 // T4a (#1396): elements of no common type meet in one.
                 let target = self.list_meeting_type(xs);
+                // #1573: a bool beside a number (a predicate, a typed
+                // property) meets in the wrong common type: spell every
+                // element the any-type value instead. A meeting type
+                // above never holds a boolean, so the two never contend.
+                // A list of literals only is the printer's (`list_sql`).
+                let bool_number = target.is_none()
+                    && xs
+                        .iter()
+                        .any(|x| !matches!(x, LogicalExpr::Literal(_) | LogicalExpr::List(_)))
+                    && self.list_is_bool_and_number(xs);
                 let elements: Vec<RenderExpr> = xs
                     .iter()
                     .map(|x| {
@@ -445,6 +455,10 @@ impl Lowerer<'_> {
                             Some(t) => RenderExpr::Cast {
                                 expr: Box::new(e),
                                 target: t.clone(),
+                            },
+                            None if bool_number => RenderExpr::Cast {
+                                expr: Box::new(e),
+                                target: current_function_mapper().dynamic_type().to_string(),
                             },
                             None => e,
                         })

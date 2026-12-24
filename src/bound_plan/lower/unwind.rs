@@ -219,6 +219,51 @@ impl Lowerer<'_> {
         )
     }
 
+    /// Whether list `xs` provably holds a boolean beside a number, and
+    /// nothing else (#1573): every element is a boolean (`Kind::Boolean`,
+    /// `Shape::Bool`, a `Bool`-typed property column) or a number
+    /// (`Shape::Num`, a numeric `Shape::Typed` column), with at least one
+    /// of each. The printer cannot see column types, so a property list
+    /// of this shape is spelled by the lowering as a list of the any-type
+    /// value; any unproved element leaves the list as it was.
+    pub(super) fn list_is_bool_and_number(&self, xs: &[LogicalExpr]) -> bool {
+        let mut boolean = false;
+        let mut number = false;
+        for x in xs {
+            let is_bool = if self.kind(x) == Kind::Boolean {
+                Some(true)
+            } else {
+                match self.shape(x, 8) {
+                    Shape::Bool => Some(true),
+                    Shape::Num => Some(false),
+                    Shape::Typed(t) => {
+                        let t = t
+                            .strip_prefix("nullable(")
+                            .and_then(|t| t.strip_suffix(')'))
+                            .unwrap_or(&t);
+                        if t == "bool" {
+                            Some(true)
+                        } else if ["int", "uint", "float", "decimal", "bfloat"]
+                            .iter()
+                            .any(|p| t.starts_with(p))
+                        {
+                            Some(false)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            };
+            match is_bool {
+                Some(true) => boolean = true,
+                Some(false) => number = true,
+                None => return false,
+            }
+        }
+        boolean && number
+    }
+
     fn shape(&self, e: &LogicalExpr, depth: usize) -> Shape {
         use lx::Operator as O;
         if depth == 0 {

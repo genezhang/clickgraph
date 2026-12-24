@@ -19,8 +19,14 @@ use crate::render_plan::render_expr::{Literal, RenderExpr};
 pub(crate) enum LiteralType {
     /// A `NULL`, and the elements of `[]`: meets any type.
     Any,
-    /// A number or a boolean (`UInt8`, `Int8`, `Float64`, ...: they meet).
+    /// A number (`UInt8`, `Int8`, `Float64`, ...: they meet).
     Number,
+    /// A boolean.
+    Boolean,
+    /// A boolean and a number: they share a ClickHouse common type
+    /// (`Bool`/`UInt8`/`Float64` meet), just the wrong one (#1573), so
+    /// the list spells every element a `Dynamic`/`VARIANT` instead.
+    BoolNumber,
     String,
     /// A list of literals, of its elements' meeting type.
     List(Box<LiteralType>),
@@ -35,6 +41,14 @@ impl LiteralType {
         match (self, other) {
             (Any, t) | (t, Any) => Some(t.clone()),
             (Number, Number) => Some(Number),
+            (Boolean, Boolean) => Some(Boolean),
+            (Boolean, Number)
+            | (Number, Boolean)
+            | (Boolean, BoolNumber)
+            | (BoolNumber, Boolean)
+            | (Number, BoolNumber)
+            | (BoolNumber, Number)
+            | (BoolNumber, BoolNumber) => Some(BoolNumber),
             (String, String) => Some(String),
             (List(a), List(b)) => a.meet(b).map(|t| List(Box::new(t))),
             _ => None,
@@ -77,9 +91,8 @@ pub(crate) fn of_no_common_type<T>(
 /// the time its outer list is printed).
 fn render_literal_type(e: &RenderExpr) -> Option<Option<LiteralType>> {
     Some(Some(match e {
-        RenderExpr::Literal(Literal::Integer(_) | Literal::Float(_) | Literal::Boolean(_)) => {
-            LiteralType::Number
-        }
+        RenderExpr::Literal(Literal::Integer(_) | Literal::Float(_)) => LiteralType::Number,
+        RenderExpr::Literal(Literal::Boolean(_)) => LiteralType::Boolean,
         RenderExpr::Literal(Literal::String(_)) => LiteralType::String,
         RenderExpr::List(inner) => match meeting_type(inner, &render_literal_type)? {
             Some(t) => LiteralType::List(Box::new(t)),
@@ -94,4 +107,47 @@ fn render_literal_type(e: &RenderExpr) -> Option<Option<LiteralType>> {
 /// type.
 pub(crate) fn render_elements_of_no_common_type(elements: &[RenderExpr]) -> bool {
     of_no_common_type(elements, &render_literal_type)
+}
+
+/// Whether the printed list's elements are literals meeting as a
+/// bool-and-number list (#1573): the list the plain spelling coerces.
+pub(crate) fn render_elements_meet_bool_number(elements: &[RenderExpr]) -> bool {
+    matches!(
+        meeting_type(elements, &render_literal_type),
+        Some(Some(LiteralType::BoolNumber))
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn b(v: bool) -> RenderExpr {
+        RenderExpr::Literal(Literal::Boolean(v))
+    }
+    fn n() -> RenderExpr {
+        RenderExpr::Literal(Literal::Integer(1))
+    }
+    fn f() -> RenderExpr {
+        RenderExpr::Literal(Literal::Float(2.5))
+    }
+    fn s() -> RenderExpr {
+        RenderExpr::Literal(Literal::String("a".to_string()))
+    }
+
+    /// #1573: boolean and number meet in `BoolNumber` (they share a
+    /// ClickHouse type, the wrong one), not in `None`.
+    #[test]
+    fn literal_list_bool_number_meeting_1573() {
+        let meet = |elems: Vec<RenderExpr>| meeting_type(&elems, &render_literal_type);
+        assert_eq!(
+            meet(vec![b(true), n()]),
+            Some(Some(LiteralType::BoolNumber))
+        );
+        assert_eq!(
+            meet(vec![b(true), b(false)]),
+            Some(Some(LiteralType::Boolean))
+        );
+        assert_eq!(meet(vec![n(), f()]), Some(Some(LiteralType::Number)));
+        assert_eq!(meet(vec![b(true), s()]), Some(None));
+    }
 }

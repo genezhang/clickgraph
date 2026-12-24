@@ -430,6 +430,16 @@ impl FunctionMapper for ClickhouseFunctionMapper {
         Some(format!("array({elems})"))
     }
 
+    fn cast_dynamic(&self, expr: &str) -> String {
+        // #1573: a `Dynamic` holds a bool or a number as itself, where
+        // their common type coerces one to the other.
+        format!("CAST({expr} AS Dynamic)")
+    }
+
+    fn dynamic_type(&self) -> &'static str {
+        "Dynamic"
+    }
+
     fn tuple_constructor(&self) -> &'static str {
         "tuple"
     }

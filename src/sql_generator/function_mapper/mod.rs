@@ -236,6 +236,20 @@ pub(crate) trait FunctionMapper: Send + Sync {
         None
     }
 
+    /// `expr` held in the dialect's any-type value, keeping its own type
+    /// (#1573): CH `CAST(e AS Dynamic)`. Spark: `CAST(e AS VARIANT)`.
+    /// `expr` is a pre-rendered SQL fragment.
+    fn cast_dynamic(&self, expr: &str) -> String {
+        format!("CAST({expr} AS Dynamic)")
+    }
+
+    /// The any-type [`Self::cast_dynamic`] casts to, as a type name: for a
+    /// structured cast the lowering builds (a bool-and-number property
+    /// list, #1573). CH: `Dynamic`. Spark: `VARIANT`.
+    fn dynamic_type(&self) -> &'static str {
+        "Dynamic"
+    }
+
     /// Tuple / struct constructor for composite-key comparisons (e.g.,
     /// `tuple(a, b) = tuple(c, d)`). CH: `tuple`. Spark: `struct`.
     /// Both spellings preserve element-wise ordering and equality.

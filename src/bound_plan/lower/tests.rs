@@ -11895,6 +11895,88 @@ fn a_list_of_literals_of_no_common_type_is_an_array_call_1491() {
     }
 }
 
+/// #1573: `Bool` and a number share a ClickHouse common type, so
+/// `[true, 1]` reads back `[true, true]`. A bool-and-number list spells
+/// every element `CAST(... AS Dynamic)` (`array(...)`, `Array(Dynamic)`);
+/// a list of bools only, or of numbers only, is byte-identical to before.
+#[test]
+fn bool_number_list_spells_dynamic_1573() {
+    let got = squash(&sql("RETURN [true, 1] AS l"));
+    assert!(got.contains("CAST(true AS Dynamic)"), "{got}");
+    assert!(got.contains("CAST(1 AS Dynamic)"), "{got}");
+    for (q, list) in [
+        ("RETURN [true, false] AS l", "[true, false]"),
+        ("RETURN [1, 2.5] AS l", "[1, 2.5]"),
+    ] {
+        let got = squash(&sql(q));
+        assert!(got.contains(list) && !got.contains("Dynamic"), "{q}: {got}");
+    }
+}
+
+/// #1573 property form: `[n.flag, n.cnt]` of a declared boolean beside a
+/// declared number spells every element a `Dynamic`; unproved, it is as
+/// before.
+#[test]
+fn bool_number_property_list_spells_dynamic_1573() {
+    let schema = |typed: bool| {
+        let types = match typed {
+            true => {
+                "      property_types: { flag: boolean, cnt: integer }\n      \
+                      column_types: { flag: Bool, cnt: UInt64 }\n"
+            }
+            false => "",
+        };
+        GraphSchemaConfig::from_yaml_str(&format!(
+            "name: boolnum\n\
+             graph_schema:\n  \
+             nodes:\n    - label: P\n      database: db\n      table: p\n      \
+             node_id: id\n      property_mappings: {{ id: id, flag: flag, cnt: cnt }}\n\
+             {types}  edges: []\n"
+        ))
+        .unwrap()
+        .to_graph_schema()
+        .unwrap()
+    };
+    let lowered = |typed: bool, q: &str| {
+        squash(
+            &translate_bound_plan(q, &schema(typed), &ReadOptions::default())
+                .unwrap_or_else(|e| panic!("{q}: {e}"))
+                .sql,
+        )
+    };
+    let got = lowered(true, "MATCH (n:P) RETURN [n.flag, n.cnt] AS l");
+    assert!(
+        got.contains("v0.flag AS Nullable(Bool)) AS Dynamic"),
+        "{got}"
+    );
+    assert!(got.contains("CAST(v0.cnt AS Dynamic)"), "{got}");
+    let got = lowered(false, "MATCH (n:P) RETURN [n.flag, n.cnt] AS l");
+    assert!(!got.contains("Dynamic"), "{got}");
+    // The other dialect spells the same cast `VARIANT` (mapper hook, no
+    // call-site branch).
+    use crate::server::query_context::{set_current_schema, with_query_context_sync, QueryContext};
+    let got = with_query_context_sync(
+        QueryContext {
+            dialect: crate::sql_generator::SqlDialect::Databricks,
+            ..QueryContext::default()
+        },
+        || {
+            set_current_schema(std::sync::Arc::new(schema(true)));
+            squash(
+                &translate_bound_plan(
+                    "MATCH (n:P) RETURN [n.flag, n.cnt] AS l",
+                    &schema(true),
+                    &ReadOptions::default(),
+                )
+                .unwrap()
+                .sql,
+            )
+        },
+    );
+    assert!(got.contains("AS VARIANT"), "{got}");
+    assert!(!got.contains("AS Dynamic"), "{got}");
+}
+
 /// #1491: a list of scalars is ordered natively only where its elements are
 /// shown to be of one type; otherwise they may be a `Variant`, which
 /// ClickHouse refuses in an order key (Code 44), and the element key orders

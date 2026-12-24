@@ -1558,3 +1558,7 @@
 {"cypher": "RETURN -1.8e19", "name": "negated_float_band_1_8e19", "schema": "social_integration"}
 {"cypher": "UNWIND [-9.3e18] AS x RETURN x", "name": "unwind_negated_float_band", "schema": "social_integration"}
 {"cypher": "RETURN -1e19 < 0", "name": "negated_float_band_comparison", "schema": "social_integration"}
+{"cypher": "RETURN [true, 1] AS l", "name": "return_bool_number_list", "schema": "social_integration"}
+{"cypher": "RETURN [1, true] AS l", "name": "return_number_bool_list", "schema": "social_integration"}
+{"cypher": "UNWIND [true, 1] AS x RETURN x", "name": "unwind_bool_number_list", "schema": "social_integration"}
+{"cypher": "RETURN [true, 1][1] AS second", "name": "bool_number_list_subscript", "schema": "social_integration"}

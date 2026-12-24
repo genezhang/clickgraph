@@ -327,6 +327,10 @@ fn is_known_scalar(expr: &RenderExpr) -> bool {
 /// A list as SQL. A list of literals of no common type (`[1, 'a']`) is a call
 /// where the dialect has one (`FunctionMapper::mixed_array_literal`, #1491),
 /// unless `plain`: the list of an `IN` is a set, which the call would not be.
+/// A bool-and-number list of literals (`[true, 1]`, #1573) spells every
+/// element `CAST(... AS Dynamic)` through the same call, where the dialect
+/// has one, else `array_literal`: their common type would coerce one kind
+/// to the other (`[true, 1]` as `[true, true]`).
 /// The tree keeps the list, so what folds a list of literals at print time
 /// (`[1, 'a', null] = [1, 'a', null]`) still sees one.
 fn list_sql(items: &[RenderExpr], plain: bool) -> String {
@@ -336,6 +340,17 @@ fn list_sql(items: &[RenderExpr], plain: bool) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     let mapper = crate::sql_generator::function_mapper::current_function_mapper();
+    if !plain && crate::sql_generator::literal_list::render_elements_meet_bool_number(items) {
+        let inner = items
+            .iter()
+            .map(|e| mapper.cast_dynamic(&e.to_sql()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return match mapper.mixed_array_literal(&inner) {
+            Some(call) => call,
+            None => mapper.array_literal(&inner),
+        };
+    }
     if !plain && crate::sql_generator::literal_list::render_elements_of_no_common_type(items) {
         if let Some(call) = mapper.mixed_array_literal(&inner) {
             return call;
