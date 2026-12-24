@@ -1558,3 +1558,6 @@
 {"cypher": "RETURN -1.8e19", "name": "negated_float_band_1_8e19", "schema": "social_integration"}
 {"cypher": "UNWIND [-9.3e18] AS x RETURN x", "name": "unwind_negated_float_band", "schema": "social_integration"}
 {"cypher": "RETURN -1e19 < 0", "name": "negated_float_band_comparison", "schema": "social_integration"}
+{"cypher": "UNWIND [1] AS u WITH [y IN [1,null] | y] AS a, [y IN [1,2] | y] AS b RETURN a = [y IN [1,null] | y] AS e1, a = b AS e2, a IN [b] AS e3, [1,3] IN [y IN [[1,2],[1,null]] | y] AS e6", "name": "list_equality_null_elements_issue", "schema": "social_integration"}
+{"cypher": "UNWIND [[1, null]] AS a RETURN a = [1, null] AS e", "name": "list_equality_null_elements_literal", "schema": "social_integration"}
+{"cypher": "WITH [1, null] AS a RETURN a = a AS e", "name": "list_equality_null_elements_self", "schema": "social_integration"}

@@ -99,6 +99,46 @@ fn order_key(v: &str) -> String {
     )
 }
 
+/// #1478: whether the zipped pair (`x`, `y`) differs, at `depth` list
+/// levels remaining: at the last level both not NULL and not null-safe
+/// equal; deeper, the recursed equality is false.
+fn list_differs(x: &str, y: &str, depth: usize) -> String {
+    match depth {
+        0 | 1 => format!("{x} IS NOT NULL AND {y} IS NOT NULL AND NOT ({x} <=> {y})"),
+        d => format!("({} <=> false)", list_equal_case(x, y, d - 1, false)),
+    }
+}
+
+/// #1478: whether the zipped pair (`x`, `y`) makes the lists' equality
+/// NULL: either NULL at the last level; deeper, the recursed equality
+/// is NULL.
+fn list_null_pair(x: &str, y: &str, depth: usize) -> String {
+    match depth {
+        0 | 1 => format!("{x} IS NULL OR {y} IS NULL"),
+        d => format!("({} IS NULL)", list_equal_case(x, y, d - 1, false)),
+    }
+}
+
+/// #1478: the three-valued list equality CASE over `arrays_zip` pairs:
+/// a NULL list ⇒ NULL (Spark lists can be NULL); lengths differ ⇒
+/// false/true; a differing pair ⇒ false/true; a NULL pair (none
+/// differing) ⇒ NULL; else true/false (`negated`: `<>`).
+fn list_equal_case(a: &str, b: &str, depth: usize, negated: bool) -> String {
+    let (lengths, differs, equal) = match negated {
+        true => ("true", "true", "false"),
+        false => ("false", "false", "true"),
+    };
+    format!(
+        "CASE WHEN {a} IS NULL OR {b} IS NULL THEN NULL \
+         WHEN array_size({a}) <> array_size({b}) THEN {lengths} \
+         WHEN exists(arrays_zip({a}, {b}), p -> {predicate}) THEN {differs} \
+         WHEN exists(arrays_zip({a}, {b}), p -> {null_pair}) THEN NULL \
+         ELSE {equal} END",
+        predicate = list_differs("p.col1", "p.col2", depth),
+        null_pair = list_null_pair("p.col1", "p.col2", depth),
+    )
+}
+
 pub(crate) struct DatabricksFunctionMapper;
 
 impl FunctionMapper for DatabricksFunctionMapper {
@@ -207,6 +247,14 @@ impl FunctionMapper for DatabricksFunctionMapper {
 
     fn array_contains(&self) -> &'static str {
         "array_contains"
+    }
+
+    fn list_equal(&self, a: &str, b: &str, depth: usize) -> String {
+        list_equal_case(a, b, depth.clamp(1, 8), false)
+    }
+
+    fn list_not_equal(&self, a: &str, b: &str, depth: usize) -> String {
+        list_equal_case(a, b, depth.clamp(1, 8), true)
     }
 
     fn integer_division(&self) -> &'static str {

@@ -13,6 +13,6 @@ FROM test_integration.users AS e
 SELECT 
       count(v0.__cg_label) AS "user_count"
 FROM v0_labels AS v0
-WHERE [v0.__cg_label] = ['TestUser']
+WHERE CAST(CASE WHEN length([v0.__cg_label]) <> length(['TestUser']) THEN false WHEN length(arrayFilter(p -> p.1 IS NOT NULL AND p.2 IS NOT NULL AND p.1 <> p.2, arrayZip([v0.__cg_label], ['TestUser']))) > 0 THEN false WHEN length(arrayFilter(p -> p.1 IS NULL OR p.2 IS NULL, arrayZip([v0.__cg_label], ['TestUser']))) > 0 THEN NULL ELSE true END AS Nullable(Bool))
 
 -- column user_count: Value [("user_count", "user_count")]

@@ -193,6 +193,21 @@ pub(crate) trait FunctionMapper: Send + Sync {
     /// Used for cycle detection in VLP recursive CTEs.
     fn array_contains(&self) -> &'static str;
 
+    /// Three-valued equality of the lists `a` and `b` (#1478): false
+    /// where their lengths differ or a pair differs (both not NULL),
+    /// NULL where a pair is NULL and none differs, true else. `depth` is
+    /// the operands' list nesting (1: scalar elements, compared with the
+    /// dialect's `<>`; deeper: recursed), capped by the caller at 8.
+    /// `a` and `b` are pre-rendered SQL.
+    fn list_equal(&self, a: &str, b: &str, depth: usize) -> String;
+
+    /// Three-valued inequality of the lists `a` and `b` (#1478): the
+    /// same parts as [`list_equal`](Self::list_equal), differs-first
+    /// (true where lengths differ or a pair differs, NULL where a pair
+    /// is NULL and none differs, false else) — never the negation of
+    /// the `=` text.
+    fn list_not_equal(&self, a: &str, b: &str, depth: usize) -> String;
+
     /// Cypher `value IN list` (`negated`: `NOT IN`) for a list that is an
     /// expression, not a list of items; `None` when the dialect's `IN`
     /// takes it as it is (ClickHouse's `x IN arr`). Spark's `IN` takes a
