@@ -24,7 +24,7 @@
  },
  "social_integration/correlated_call_union_bool_number": {
   "verdict": "CG_ERROR",
-  "signature": "468307bbcdc3e1ce"
+  "signature": "6eef639b59c89988"
  },
  "social_integration/correlated_call_union_random_prefix": {
   "verdict": "CG_ERROR",
