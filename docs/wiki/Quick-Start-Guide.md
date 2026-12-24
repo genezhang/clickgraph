@@ -260,7 +260,7 @@ curl http://localhost:7475/health
 curl http://localhost:7475/schemas/social_benchmark
 ```
 
-**Expected response** (the names may come in another order):
+**Expected response**:
 ```json
 {
   "schema_name": "social_benchmark",
