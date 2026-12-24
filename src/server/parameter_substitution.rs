@@ -310,6 +310,15 @@ mod tests {
         assert_eq!(format_parameter(&value).unwrap(), "2.72");
     }
 
+    /// #1606 non-goal: a JSON parameter prints as one signed token
+    /// (never the literal path's `0 - …` form), so the band spelling
+    /// rule must not merge into this path.
+    #[test]
+    fn test_format_parameter_band_float_1606() {
+        let value = json!(-1e19);
+        assert_eq!(format_parameter(&value).unwrap(), "-10000000000000000000");
+    }
+
     #[test]
     fn test_format_parameter_boolean() {
         let value = json!(true);

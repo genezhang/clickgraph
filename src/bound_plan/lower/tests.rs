@@ -12248,3 +12248,28 @@ graph_schema:
         assert!(got.contains(part), "missing `{part}` in\n{got}");
     }
 }
+
+/// #1606: a whole-number float in the [2^63, 2^64) band prints as an
+/// integer token ClickHouse types UInt64, so unary-minus lowering
+/// (`0 - <literal>`) wraps modulo 2^64. The band spells in scientific
+/// form (a Float64 token); outside the band the spelling is unchanged.
+#[test]
+fn negated_float_literal_in_wrapped_band_1606() {
+    let got = squash(&sql("RETURN -1e19"));
+    assert!(got.contains("0 - 1e19"), "missing `0 - 1e19` in\n{got}");
+    assert!(
+        !got.contains("10000000000000000000"),
+        "wrapped integer token in\n{got}"
+    );
+    // Below the band (Int64 token, value right) and above it (wider
+    // than UInt64, read as a float already): spellings unchanged.
+    assert!(squash(&sql("RETURN -1e18")).contains("0 - 1000000000000000000"));
+    assert!(squash(&sql("RETURN -1e25")).contains("0 - 10000000000000000000000000"));
+    assert!(squash(&sql("RETURN -2.0")).contains("0 - 2"));
+    // A float literal never takes the integer-division arm.
+    let div = squash(&sql("RETURN -7.0 / 2"));
+    assert!(
+        !div.contains("intDiv"),
+        "float division became intDiv in\n{div}"
+    );
+}
