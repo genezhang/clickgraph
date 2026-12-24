@@ -10006,10 +10006,20 @@ fn a_property_of_any_value_1381() {
         sql("WITH [{name: 'x'}, {name: 'y'}] AS ms RETURN ms[0].name AS n, ms[-1].name AS m"),
         sql("WITH [{name: 'x'}, {name: 'y'}] AS ms RETURN ms[0]['name'] AS n, ms[-1]['name'] AS m"),
     );
-    assert_eq!(
-        sql("WITH [[{name: 'a'}]] AS nss RETURN [x IN nss | x[-1].name] AS l, nss[0][0].name AS m"),
-        sql("WITH [[{name: 'a'}]] AS nss RETURN [x IN nss | x[-1]['name']] AS l, nss[0][0]['name'] AS m"),
-    );
+    // Nested subscripts and a comprehension parameter's elements: the list
+    // is not written out, so no key type is proved and both spellings are
+    // refused (#1607).
+    for q in [
+        "WITH [[{name: 'a'}]] AS nss RETURN nss[0][0].name AS m",
+        "WITH [[{name: 'a'}]] AS nss RETURN nss[0][0]['name'] AS m",
+        "WITH [[{name: 'a'}]] AS nss RETURN [x IN nss | x[-1].name] AS l",
+        "WITH [[{name: 'a'}]] AS nss RETURN [x IN nss | x[-1]['name']] AS l",
+    ] {
+        not_lowered(
+            q,
+            "a key of a map in a list (its value's type is not known)",
+        );
+    }
     assert_eq!(
         sql("MATCH (a:User) RETURN (a).name AS n"),
         sql("MATCH (a:User) RETURN a.name AS n"),
@@ -11992,31 +12002,34 @@ fn a_map_keys_dynamic_value_is_grouped_by_its_key() {
     );
 }
 
-/// ClickHouse refuses a `Dynamic` in an order or group key, Databricks reads
-/// the map value natively: the key must not reach Databricks SQL. (Databricks
-/// spells neither `multiIf` nor `arrayElementOrNull`, so their absence proves
-/// nothing: without the ClickHouse-only gate the group key is a
-/// `schema_of_variant` CASE and the value an `any_value(…)`.)
+/// #1607: an unproved subscript map-key read is refused on Databricks too
+/// (no dialect exemption: the bare read is a variant/Dynamic value there as
+/// surely as ClickHouse's); a proved one keeps Databricks' native cast.
 #[test]
-fn a_map_keys_dynamic_value_keeps_databricks_native() {
-    let order = "MATCH (u:User) WITH collect({a: u.user_id}) AS ms RETURN ms[0].a AS a ORDER BY a";
-    let group = "MATCH (u:User) WITH collect({a: u.user_id}) AS ms \
-                 WITH ms[0].a AS a, count(*) AS c RETURN a, c";
-    let got = squash(&databricks_sql(order, &social()).unwrap());
-    assert!(
-        got.contains("ORDER BY try_element_at(w1.v1, 1)['a'] ASC"),
-        "{got}"
-    );
-    let got = squash(&databricks_sql(group, &social()).unwrap());
-    assert!(
-        got.contains("GROUP BY try_element_at(w1.v1, 1)['a']"),
-        "{got}"
-    );
-    for q in [order, group] {
-        let got = squash(&databricks_sql(q, &social()).unwrap());
-        assert!(!got.contains("schema_of_variant("), "{q}: {got}");
-        assert!(!got.contains("any_value("), "{q}: {got}");
+fn an_unproved_subscript_map_key_is_refused_on_databricks_1607() {
+    for q in [
+        "MATCH (u:User) WITH collect({a: u.user_id}) AS ms RETURN ms[0].a AS a ORDER BY a",
+        "MATCH (u:User) WITH collect({a: u.user_id}) AS ms \
+         WITH ms[0].a AS a, count(*) AS c RETURN a, c",
+    ] {
+        let err = databricks_sql(q, &social()).unwrap_err();
+        assert!(
+            err.contains("a key of a map in a list (its value's type is not known)"),
+            "{q}: {err}"
+        );
     }
+    // Proved: the native cast spelling, no keying wrapper.
+    let got = squash(
+        &databricks_sql(
+            "WITH [{id: 2}] AS ms MATCH (u:User) WHERE u.user_id = ms[0].id RETURN u.name",
+            &social(),
+        )
+        .unwrap(),
+    );
+    assert!(
+        got.contains("CAST(try_element_at(w1.v0, 1)['id'] AS BIGINT)"),
+        "{got}"
+    );
 }
 
 #[test]
@@ -12275,6 +12288,9 @@ fn negated_float_literal_in_wrapped_band_1606() {
     assert!(
         !div.contains("intDiv"),
         "float division became intDiv in\n{div}"
+    );
+}
+
 /// #1607: a key read off a list element of maps is typed where the list
 /// says the key's type, so it is no `Dynamic` join key (which ClickHouse
 /// refuses on 26.7 and joins to no rows on 25.8).

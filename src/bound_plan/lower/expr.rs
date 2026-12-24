@@ -232,9 +232,9 @@ impl Lowerer<'_> {
     /// (`typed_map_keys`, #1587): a `Dynamic` there is a join key ClickHouse
     /// refuses (26.7) or joins to no rows (25.8) (#1607). A key no map has,
     /// or one always NULL, is NULL. Where the list does not prove the key's
-    /// type the read is refused, as a plain map's untyped key is above.
-    /// `None`: not this shape (a nested subscript, a comprehension's
-    /// parameter, a list known not of maps), read as before.
+    /// type the read is refused, as a plain map's untyped key is above, on
+    /// every dialect (#1607 review).
+    /// `None`: not this shape (a list known not of maps), read as before.
     fn subscript_map_key(
         &self,
         array: &LogicalExpr,
@@ -249,21 +249,13 @@ impl Lowerer<'_> {
         };
         // The literal is Cypher text; a key is its value (`ms[0]['a\\b']`).
         let key = crate::utils::sql_literal::cypher_string_value(k);
-        let carried = matches!(list.as_ref(), LogicalExpr::TableAlias(lx::TableAlias(n))
-            if parse_var(n).is_some_and(|v| self.projected.contains_key(&v)));
         let values = self.map_key_values(list);
-        if !carried && values.is_none() {
-            return Ok(None);
-        }
         if matches!(self.kind(list), Kind::List(inner) if !matches!(*inner, Kind::Map(_))) {
             return Ok(None);
         }
-        // Refused where the dialect reads the key as a `Dynamic` (ClickHouse,
-        // #1607); a dialect reading it natively keeps today's read.
-        let unknown = || match self.options.dialect.is_clickhouse() {
-            true => unsupported("a key of a map in a list (its value's type is not known)"),
-            false => Ok(None),
-        };
+        // Unproved on every dialect: a bare key read is a `Dynamic` join key
+        // where the dialect has one, and no dialect branch types it (#1607).
+        let unknown = || unsupported("a key of a map in a list (its value's type is not known)");
         let Some(values) = values else {
             return unknown();
         };
