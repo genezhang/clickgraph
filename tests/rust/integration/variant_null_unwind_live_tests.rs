@@ -1,0 +1,220 @@
+//! #1574: a NULL in a mixed-type list is a `Variant` NULL, which `count`
+//! counts and `toString` prints as `''`. The UNWIND export casts the
+//! element to `Dynamic`, whose NULL every consumer reads as NULL
+//! (`count`, `count(DISTINCT)`, `collect`, `toString`, `coalesce`, the
+//! DISTINCT key) — this tier is that per-check proof, on the NV fixture
+//! of the issue, against a live ClickHouse (25.8 and 26.7).
+//!
+//! The literal facet (`UNWIND [1, 'a', null]`) must be correct on 25.8;
+//! on 26.7 a loud Code 386 stays acceptable (no silent wrong answer on
+//! either version is the bar).
+//!
+//! Skipped without `CLICKHOUSE_URL`, like the distinct-key live tier.
+
+use serde_json::Value;
+
+use clickgraph::graph_catalog::config::GraphSchemaConfig;
+use clickgraph::graph_catalog::graph_schema::GraphSchema;
+
+fn schema() -> GraphSchema {
+    GraphSchemaConfig::from_yaml_str(
+        "graph_schema:\n  nodes:\n    - label: NV\n      database: live1574\n      \
+         table: nv\n      node_id: id\n      property_mappings: {id: id, s: s, n: n}\n    \
+         - label: NV2\n      database: live1574\n      table: nv2\n      node_id: id\n      \
+         property_mappings: {id: id, v: v}\n      \
+         column_types: {id: UInt32, v: 'Array(Variant(Int64, String))'}\n  edges: []\n",
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap()
+}
+
+/// Runs `sql` on the live ClickHouse. `Err(text)`: it refused the query.
+async fn run(sql: &str) -> Result<String, String> {
+    let url = std::env::var("CLICKHOUSE_URL").unwrap();
+    let response = reqwest::Client::new()
+        .post(format!("{url}/?default_format=JSON"))
+        .query(&[
+            ("user", std::env::var("CLICKHOUSE_USER").unwrap_or_default()),
+            (
+                "password",
+                std::env::var("CLICKHOUSE_PASSWORD").unwrap_or_default(),
+            ),
+        ])
+        // The session every executor runs the SQL in (`join_use_nulls`,
+        // `use_variant_as_common_type`).
+        .query(&clickgraph::sql_generator::session_settings())
+        .body(sql.to_string())
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    match status.is_success() {
+        true => Ok(text),
+        false => Err(text),
+    }
+}
+
+async fn run_ok(sql: &str) -> String {
+    run(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"))
+}
+
+/// The rows of `cypher`'s generated SQL, as ClickHouse's JSON.
+async fn rows(cypher: &str) -> Vec<Value> {
+    let sql = clickgraph::clickhouse_query_generator::cypher_to_sql(cypher, &schema()).unwrap();
+    let text = run_ok(&sql).await;
+    let json: Value = serde_json::from_str(&text).unwrap();
+    json["data"].as_array().unwrap().clone()
+}
+
+async fn setup() {
+    for ddl in [
+        "CREATE DATABASE IF NOT EXISTS live1574",
+        "DROP TABLE IF EXISTS live1574.nv",
+        "CREATE TABLE live1574.nv (id UInt32, s Nullable(String), n Nullable(Int64)) \
+         ENGINE = MergeTree ORDER BY id",
+        "INSERT INTO live1574.nv VALUES (1, 'a', 10), (2, NULL, NULL), (3, 'c', NULL)",
+        "DROP TABLE IF EXISTS live1574.nv2",
+        "CREATE TABLE live1574.nv2 (id UInt32, v Array(Variant(Int64, String))) \
+         ENGINE = MergeTree ORDER BY id",
+        "INSERT INTO live1574.nv2 VALUES \
+         (1, [CAST(toInt64(1) AS Variant(Int64, String)), CAST('a' AS Variant(Int64, String)), \
+             CAST(NULL AS Variant(Int64, String))]), \
+         (2, [CAST('b' AS Variant(Int64, String)), CAST(NULL AS Variant(Int64, String))])",
+    ] {
+        run_ok(ddl).await;
+    }
+}
+
+/// One value of a JSON row as text (`10` and `'10'` are one item here).
+fn text(v: &Value) -> String {
+    match v {
+        Value::Null => "\0NULL".to_string(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn sorted_texts(rows: &[Value], col: &str) -> Vec<String> {
+    let mut got: Vec<String> = rows.iter().map(|r| text(&r[col])).collect();
+    got.sort();
+    got
+}
+
+#[tokio::test]
+async fn unwound_variant_null_reads_as_null_on_live_clickhouse() {
+    if std::env::var("CLICKHOUSE_URL").is_err() {
+        println!("skipping: CLICKHOUSE_URL not set (offline suite)");
+        return;
+    }
+    setup().await;
+
+    // The rows themselves: a, 10, NULL, NULL, c, NULL.
+    let got = sorted_texts(
+        &rows("MATCH (x:NV) UNWIND [x.s, x.n] AS e RETURN e").await,
+        "e",
+    );
+    assert_eq!(
+        got,
+        ["\0NULL", "\0NULL", "\0NULL", "10", "a", "c"],
+        "RETURN e"
+    );
+
+    // count(e) ignores the NULLs; count(*) counts the rows.
+    let got = rows("MATCH (x:NV) UNWIND [x.s, x.n] AS e RETURN count(e) AS c, count(*) AS t").await;
+    assert_eq!(got.len(), 1, "count row: {got:?}");
+    assert_eq!(got[0]["c"], 3, "count(e): {got:?}");
+    assert_eq!(got[0]["t"], 6, "count(*): {got:?}");
+
+    // count(DISTINCT e) ignores NULL too.
+    let got = rows("MATCH (x:NV) UNWIND [x.s, x.n] AS e RETURN count(DISTINCT e) AS c").await;
+    assert_eq!(got[0]["c"], 3, "count(DISTINCT e): {got:?}");
+
+    // collect(e) excludes NULLs.
+    let got = rows("MATCH (x:NV) UNWIND [x.s, x.n] AS e RETURN collect(e) AS c").await;
+    let mut collected: Vec<String> = got[0]["c"]
+        .as_array()
+        .unwrap_or_else(|| panic!("collect(e) not a list: {got:?}"))
+        .iter()
+        .map(text)
+        .collect();
+    collected.sort();
+    assert_eq!(collected, ["10", "a", "c"], "collect(e): {got:?}");
+
+    // toString(e) is NULL on the NULL rows.
+    let got = sorted_texts(
+        &rows("MATCH (x:NV) UNWIND [x.s, x.n] AS e RETURN toString(e) AS t").await,
+        "t",
+    );
+    assert_eq!(
+        got,
+        ["\0NULL", "\0NULL", "\0NULL", "10", "a", "c"],
+        "toString(e)"
+    );
+
+    // coalesce(e, 'x') sees the NULL.
+    let got = rows("MATCH (x:NV) UNWIND [x.s, x.n] AS e RETURN coalesce(e, 'x') AS c").await;
+    let got = sorted_texts(&got, "c");
+    assert_eq!(got, ["10", "a", "c", "x", "x", "x"], "coalesce(e, 'x')");
+
+    // DISTINCT keys the NULL once.
+    let got = rows("MATCH (x:NV) UNWIND [x.s, x.n] AS e RETURN DISTINCT e").await;
+    let got = sorted_texts(&got, "e");
+    assert_eq!(got, ["\0NULL", "10", "a", "c"], "RETURN DISTINCT e");
+
+    // Through a WITH rename the consumers still spell it apart.
+    let got = rows("MATCH (x:NV) UNWIND [x.s, x.n] AS e WITH e AS f RETURN count(f) AS c").await;
+    assert_eq!(got[0]["c"], 3, "count(f) after WITH rename: {got:?}");
+    let got = sorted_texts(
+        &rows("MATCH (x:NV) UNWIND [x.s, x.n] AS e WITH e AS f RETURN toString(f) AS t").await,
+        "t",
+    );
+    assert_eq!(
+        got,
+        ["\0NULL", "\0NULL", "\0NULL", "10", "a", "c"],
+        "toString(f) after WITH rename"
+    );
+
+    // Directly unwound `Array(Variant(...))` column.
+    let got = rows("MATCH (x:NV2) UNWIND x.v AS e RETURN count(e) AS c, count(*) AS t").await;
+    assert_eq!(got[0]["c"], 3, "count of Array(Variant) column: {got:?}");
+    assert_eq!(got[0]["t"], 5, "count(*) of Array(Variant) column: {got:?}");
+    let got = rows("MATCH (x:NV2) UNWIND x.v AS e RETURN toString(e) AS t").await;
+    let got = sorted_texts(&got, "t");
+    assert_eq!(
+        got,
+        ["\0NULL", "\0NULL", "1", "a", "b"],
+        "toString of Array(Variant) column"
+    );
+
+    // The literal facet: correct where ClickHouse builds the list at all
+    // (25.8), loud Code 386 at worst (26.7) — never a silent wrong answer.
+    for cypher in [
+        "UNWIND [1, 'a', null] AS x RETURN x",
+        "UNWIND [1, 'a', null] AS x RETURN count(x) AS c, count(*) AS t",
+    ] {
+        let sql = clickgraph::clickhouse_query_generator::cypher_to_sql(cypher, &schema()).unwrap();
+        match run(&sql).await {
+            Ok(text) => {
+                println!("literal facet correct: {cypher}");
+                let json: Value = serde_json::from_str(&text).unwrap();
+                let data = json["data"].as_array().unwrap().clone();
+                if cypher.contains("count(") {
+                    assert_eq!(data[0]["c"], 2, "{cypher}: {data:?}");
+                    assert_eq!(data[0]["t"], 3, "{cypher}: {data:?}");
+                } else {
+                    let got = sorted_texts(&data, "x");
+                    assert_eq!(got, ["\0NULL", "1", "a"], "{cypher}");
+                }
+            }
+            Err(e) => {
+                println!("literal facet loud: {cypher}: Code 386 branch");
+                assert!(
+                    e.contains("386") || e.contains("No supertype"),
+                    "{cypher}: loud refusal must be Code 386, got: {e}"
+                );
+            }
+        }
+    }
+}

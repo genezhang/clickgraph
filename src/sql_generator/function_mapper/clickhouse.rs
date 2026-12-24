@@ -403,6 +403,26 @@ impl FunctionMapper for ClickhouseFunctionMapper {
         format!("CAST({expr} AS Nullable(Bool))")
     }
 
+    fn unwrap_variant_element(&self, expr: &str) -> String {
+        // A Dynamic NULL is NULL to IS NULL/coalesce/DISTINCT grouping; a
+        // Variant NULL is a value to them (#1574).
+        format!("CAST({expr} AS Dynamic)")
+    }
+
+    fn count_non_null(&self, expr: &str) -> String {
+        // `count` counts a Dynamic NULL (proved live, 25.8 and 26.7).
+        format!("countIf(NOT isNull({expr}))")
+    }
+
+    fn count_distinct_non_null(&self, expr: &str) -> String {
+        format!("uniqExactIf({expr}, NOT isNull({expr}))")
+    }
+
+    fn to_string_or_null(&self, expr: &str) -> String {
+        // `toString` of a Dynamic NULL is '' (proved live, both versions).
+        format!("if(isNull({expr}), NULL, toString({expr}))")
+    }
+
     fn array_concat(&self) -> &'static str {
         "arrayConcat"
     }

@@ -314,6 +314,117 @@ impl Lowerer<'_> {
             _ => Shape::Mixed,
         }
     }
+
+    /// Whether unwinding `e` may give an element held as a `Variant`
+    /// (#1574): `shape(e)` is `List(Mixed)` (a literal mixed list, an
+    /// `[x.s, x.n]` element list, a mixed list with a NULL element), or
+    /// `Mixed` from a directly-unwound `Array(Variant(...))` column (the
+    /// same `Variant` test [`Self::shape`] applies). A WITH variable
+    /// projected from such a column is followed to its source.
+    fn unwind_may_hold_variant(&self, e: &LogicalExpr) -> bool {
+        match self.shape(e, 8) {
+            // A list whose elements already meet in one common type
+            // (`list_meeting_type`, #1396: `Nullable(Int128)`) holds no
+            // `Variant` element, NULL included.
+            Shape::List(inner) => {
+                matches!(*inner, Shape::Mixed) && !self.list_meets_in_common_type(e)
+            }
+            Shape::Mixed => self.variant_array_column(e),
+            _ => false,
+        }
+    }
+
+    /// Whether `e` (or the list a WITH variable was projected from) is a
+    /// list literal whose elements meet in one common type: a
+    /// [`Self::list_meeting_type`] target, or elements of numeric types
+    /// only (which meet in a numeric type in either dialect, #1396: a
+    /// `UInt64` and an `Int64` column), so no element is a `Variant`.
+    fn list_meets_in_common_type(&self, e: &LogicalExpr) -> bool {
+        let mut e = e;
+        loop {
+            match e {
+                LogicalExpr::TableAlias(lx::TableAlias(n)) => {
+                    let Some(v) = parse_var(n) else { return false };
+                    let Some(source) = self.projected.get(&v) else {
+                        return false;
+                    };
+                    e = source;
+                }
+                LogicalExpr::List(xs) => {
+                    if self.list_meeting_type(xs).is_some() {
+                        return true;
+                    }
+                    return xs.iter().all(|x| match self.shape(x, 8) {
+                        Shape::Num | Shape::Any => true,
+                        Shape::Typed(raw) => {
+                            let raw = raw.trim_start_matches("nullable(");
+                            ["int", "uint", "float", "decimal", "bfloat"]
+                                .iter()
+                                .any(|p| raw.starts_with(p))
+                        }
+                        _ => false,
+                    });
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    /// Whether `e` is a variable UNWIND exported unwrapped from a
+    /// `Variant` (#1574), following a WITH projection of it (`WITH e AS f`
+    /// `count(f)` is `count(e)`).
+    pub(super) fn is_variant_unwound(&self, e: &LogicalExpr) -> bool {
+        let mut e = e;
+        loop {
+            match e {
+                LogicalExpr::TableAlias(lx::TableAlias(n)) => {
+                    let Some(v) = parse_var(n) else { return false };
+                    if self.variant_unwound.contains(&v) {
+                        return true;
+                    }
+                    let Some(source) = self.projected.get(&v) else {
+                        return false;
+                    };
+                    e = source;
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    /// Whether `e` is a property whose column is an `Array` of `Variant`
+    /// in every label / type of its node or relationship.
+    fn variant_array_column(&self, e: &LogicalExpr) -> bool {
+        let mut e = e;
+        loop {
+            match e {
+                LogicalExpr::TableAlias(lx::TableAlias(n)) => {
+                    let Some(v) = parse_var(n) else { return false };
+                    let Some(source) = self.projected.get(&v) else {
+                        return false;
+                    };
+                    e = source;
+                }
+                LogicalExpr::PropertyAccessExp(pa) => {
+                    let (PropertyValue::Column(p), Some(v)) =
+                        (&pa.column, parse_var(&pa.table_alias.0))
+                    else {
+                        return false;
+                    };
+                    let columns = self.property_columns(v, p);
+                    return !columns.is_empty()
+                        && columns.iter().all(|t| {
+                            t.is_some_and(|t| {
+                                let raw = t.raw.to_ascii_lowercase();
+                                raw.contains("variant")
+                                    && (t.array_element().is_some() || raw.contains("array"))
+                            })
+                        });
+                }
+                _ => return false,
+            }
+        }
+    }
 }
 
 /// What a map key's value is in every map of a list that has the key
@@ -1265,8 +1376,19 @@ impl<'s> Lowerer<'s> {
                 .values
                 .push((var, RenderExpr::Literal(Literal::Null))),
             _ => {
+                // An element that may be a `Variant` (#1574): unwrapped to
+                // the type whose NULL reads as NULL to every consumer. A
+                // map, a list or a graph element is never unwrapped.
+                let unwrap = self.unwind_may_hold_variant(expr)
+                    && matches!(element, Kind::Scalar | Kind::Unknown);
+                if unwrap {
+                    self.variant_unwound.insert(var);
+                }
                 let value = match element {
                     Kind::Boolean => RenderExpr::Raw(current_function_mapper().cast_bool(ELEMENT)),
+                    _ if unwrap => {
+                        RenderExpr::Raw(current_function_mapper().unwrap_variant_element(ELEMENT))
+                    }
                     _ => RenderExpr::TableAlias(TableAlias(ELEMENT.to_string())),
                 };
                 body.select.push(select(value, &var.name()));

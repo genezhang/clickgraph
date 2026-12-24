@@ -5921,6 +5921,56 @@ graph_schema:
     );
 }
 
+/// #1574: an element of a mixed-type list is a `Variant` on ClickHouse
+/// (`use_variant_as_common_type`), whose NULL `count`/`toString` treat as a
+/// value. The UNWIND export unwraps it to `Dynamic`, whose NULL every
+/// consumer reads as NULL. A one-shape list is byte-identical (no cast).
+#[test]
+fn unwound_variant_element_unwraps_to_dynamic_1574() {
+    has(
+        "MATCH (x:User) UNWIND [x.name, x.age] AS e RETURN e",
+        &["CAST(__cg_element AS Dynamic)"],
+    );
+    // Option 2 (#1574, live-proved): count/count(DISTINCT)/collect/toString
+    // of a Dynamic NULL spell apart from every other consumer.
+    has(
+        "MATCH (x:User) UNWIND [x.name, x.age] AS e RETURN count(e) AS c",
+        &["countIf(NOT isNull(w1.v1))"],
+    );
+    has(
+        "MATCH (x:User) UNWIND [x.name, x.age] AS e RETURN count(DISTINCT e) AS c",
+        &["uniqExactIf(w1.v1, NOT isNull(w1.v1))"],
+    );
+    // Over unwound rows `collect` is the ordered form, already
+    // conditioned on `NOT isNull` (spec check); the unordered scalar form
+    // spells `groupArrayIf(v, NOT isNull(v))` in `aggregate_value`.
+    has(
+        "MATCH (x:User) UNWIND [x.name, x.age] AS e RETURN collect(e) AS c",
+        &["groupArrayIf((tuple(w2.__o0, w2.__o1), w2.v1), NOT isNull(w2.v1))"],
+    );
+    has(
+        "MATCH (x:User) UNWIND [x.name, x.age] AS e RETURN toString(e) AS t",
+        &["if(isNull(w1.v1), NULL, toString(w1.v1))"],
+    );
+    let one_shape = sql("UNWIND [1, 2] AS x RETURN x");
+    assert!(
+        !one_shape.contains("CAST(__cg_element AS Dynamic)"),
+        "one-shape list must not be cast: {one_shape}"
+    );
+    assert!(one_shape.contains("__cg_element AS"), "{one_shape}");
+    let got = squash(
+        &databricks_sql(
+            "MATCH (x:User) UNWIND [x.name, x.age] AS e RETURN e",
+            &social(),
+        )
+        .unwrap(),
+    );
+    assert!(
+        got.contains("CAST(__cg_element AS VARIANT)"),
+        "Databricks export must cast AS VARIANT: {got}"
+    );
+}
+
 /// S7c: a list of nodes, relationships or paths, and a property of an
 /// element, are lists S7e lowers.
 #[test]
