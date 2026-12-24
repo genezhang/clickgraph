@@ -36,14 +36,17 @@ fn escape_string(s: &str) -> String {
 }
 
 /// The type of a parameter value as the literal [`format_parameter`] writes
-/// it (`literal_list`): a boolean is a number there; a `NULL` or an object is
-/// no literal that makes a list a call (a list with a `NULL` is left as it
-/// was: a `Variant`'s NULL is counted, see `literal_list`).
+/// it (`literal_list`): a boolean is its own type there (#1573: a
+/// bool-and-number list meets as `BoolNumber`, not as a number); a `NULL`
+/// or an object is no literal that makes a list a call (a list with a
+/// `NULL` is left as it was: a `Variant`'s NULL is counted, see
+/// `literal_list`).
 fn json_literal_type(value: &Value) -> Option<Option<literal_list::LiteralType>> {
     use literal_list::LiteralType;
     Some(Some(match value {
         Value::Null => return None,
-        Value::Bool(_) | Value::Number(_) => LiteralType::Number,
+        Value::Bool(_) => LiteralType::Boolean,
+        Value::Number(_) => LiteralType::Number,
         Value::String(_) => LiteralType::String,
         Value::Array(items) => match literal_list::meeting_type(items, &json_literal_type)? {
             Some(t) => LiteralType::List(Box::new(t)),
@@ -103,15 +106,28 @@ fn format_parameter(value: &Value) -> Result<String, ParameterSubstitutionError>
             // is a `Bool`: `true`, where among numbers (`1`, as ever) it
             // would read as one.
             let mixed = literal_list::of_no_common_type(arr, &json_literal_type);
+            // #1573: a bool and a number meet in `BoolNumber`; every
+            // element spells as a `Dynamic`, the boolean as `true`/`false`
+            // inside its cast (not the bare-Bool `1`/`0`).
+            let bool_number = matches!(
+                literal_list::meeting_type(arr, &json_literal_type),
+                Some(Some(literal_list::LiteralType::BoolNumber))
+            );
             let items: Result<Vec<String>, _> = arr
                 .iter()
-                .map(|item| match item {
-                    Value::Bool(b) if mixed => Ok(b.to_string()),
-                    _ => format_parameter(item),
+                .map(|item| {
+                    let rendered = match item {
+                        Value::Bool(b) if mixed || bool_number => Ok(b.to_string()),
+                        _ => format_parameter(item),
+                    }?;
+                    Ok(match bool_number {
+                        true => format!("CAST({rendered} AS Dynamic)"),
+                        false => rendered,
+                    })
                 })
                 .collect();
             let items = items?.join(", ");
-            Ok(match mixed {
+            Ok(match mixed || bool_number {
                 true => format!("array({items})"),
                 false => format!("[{items}]"),
             })
@@ -369,6 +385,19 @@ mod tests {
         ] {
             assert_eq!(format_parameter(&value).unwrap(), sql, "{value}");
         }
+    }
+
+    /// #1573: a bool-and-number parameter list spells every element
+    /// `CAST(... AS Dynamic)`; the boolean inside the cast is
+    /// `true`/`false`, not the bare-Bool `1`/`0`.
+    #[test]
+    fn bool_number_parameter_1573() {
+        assert_eq!(
+            format_parameter(&json!([true, 1])).unwrap(),
+            "array(CAST(true AS Dynamic), CAST(1 AS Dynamic))"
+        );
+        assert_eq!(format_parameter(&json!([true, false])).unwrap(), "[1, 0]");
+        assert_eq!(format_parameter(&json!([1, 2.5])).unwrap(), "[1, 2.5]");
     }
 
     #[test]

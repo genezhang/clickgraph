@@ -1620,3 +1620,7 @@
 {"cypher": "WITH collect({k: 2}) AS ks MATCH (u:User) WHERE u.user_id = ks[0].k RETURN u.name", "name": "subscript_map_key_1607_collect", "schema": "social_integration"}
 {"cypher": "UNWIND [1, 'a', null] AS x RETURN x", "name": "unwind_variant_null_literal_1574", "schema": "social_integration"}
 {"cypher": "UNWIND [1, 'a', null] AS x RETURN count(x) AS c, count(*) AS t", "name": "unwind_variant_null_literal_count_1574", "schema": "social_integration"}
+{"cypher": "RETURN [true, 1] AS l", "name": "return_bool_number_list", "schema": "social_integration"}
+{"cypher": "RETURN [1, true] AS l", "name": "return_number_bool_list", "schema": "social_integration"}
+{"cypher": "UNWIND [true, 1] AS x RETURN x", "name": "unwind_bool_number_list", "schema": "social_integration"}
+{"cypher": "RETURN [true, 1][1] AS second", "name": "bool_number_list_subscript", "schema": "social_integration"}
