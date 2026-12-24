@@ -1976,7 +1976,7 @@ impl RenderExpr {
         match self {
             RenderExpr::Literal(lit) => match lit {
                 Literal::Integer(i) => i.to_string(),
-                Literal::Float(f) => f.to_string(),
+                Literal::Float(f) => crate::render_plan::render_expr::float_literal_sql(*f),
                 Literal::Boolean(b) => {
                     if *b {
                         "true".into()

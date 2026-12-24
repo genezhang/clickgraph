@@ -321,6 +321,22 @@ pub enum Literal {
     Null,
 }
 
+/// SQL spelling of a float literal (#1606). A whole-number `f64` prints
+/// (Rust `Display`) as an integer token; in the [2^63, 2^64) band
+/// ClickHouse types that token `UInt64`, so the unary-minus lowering
+/// (`0 - <literal>`) wraps modulo 2^64. Spell the band in scientific
+/// form, which ClickHouse parses as `Float64`. Outside the band the
+/// spelling is byte-identical to `Display`: below 2^63 the token is an
+/// `Int64` with the right value, at/above 2^64 it is wider than
+/// `UInt64` and already reads as a float.
+pub(crate) fn float_literal_sql(f: f64) -> String {
+    if f.is_finite() && f.fract() == 0.0 && (2f64.powi(63) <= f.abs() && f.abs() < 2f64.powi(64)) {
+        format!("{:e}", f)
+    } else {
+        f.to_string()
+    }
+}
+
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
 pub struct TableAlias(pub String);
 
@@ -762,5 +778,23 @@ mod tests {
         assert_eq!(hits, 1); // only the List node visited, no child descent
                              // Unchanged — the closure stopped without mutating.
         assert_eq!(expr, RenderExpr::List(vec![rprop("c1")]));
+    }
+
+    /// #1606: only the [2^63, 2^64) band changes spelling (to the
+    /// scientific form ClickHouse reads as Float64); the edges and
+    /// everything outside stay byte-identical to `Display`.
+    #[test]
+    fn float_literal_sql_wrapped_band_1606() {
+        let below_2_63 = f64::from_bits(2f64.powi(63).to_bits() - 1);
+        let below_2_64 = f64::from_bits(2f64.powi(64).to_bits() - 1);
+        for f in [below_2_63, 1e18, 2.0, 2f64.powi(64), 1e25, f64::INFINITY] {
+            assert_eq!(float_literal_sql(f), f.to_string(), "{f}");
+        }
+        for f in [2f64.powi(63), below_2_64, 1e19, 1.8e19] {
+            assert_eq!(float_literal_sql(f), format!("{f:e}"), "{f}");
+            assert_ne!(float_literal_sql(f), f.to_string(), "{f}");
+        }
+        assert_eq!(float_literal_sql(-1e19), "-1e19");
+        assert_eq!(float_literal_sql(9.3e18), "9.3e18");
     }
 }

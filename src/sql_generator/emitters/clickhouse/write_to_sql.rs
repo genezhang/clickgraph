@@ -181,7 +181,9 @@ fn render_expr_inline(expr: &crate::render_plan::render_expr::RenderExpr) -> Str
             crate::utils::sql_literal::cypher_string_to_sql_literal(s)
         }
         RenderExpr::Literal(Literal::Integer(i)) => i.to_string(),
-        RenderExpr::Literal(Literal::Float(f)) => f.to_string(),
+        RenderExpr::Literal(Literal::Float(f)) => {
+            crate::render_plan::render_expr::float_literal_sql(*f)
+        }
         RenderExpr::Literal(Literal::Boolean(b)) => b.to_string(),
         RenderExpr::Literal(Literal::Null) => "NULL".to_string(),
         RenderExpr::Parameter(name) => format!("${}", name),
@@ -265,6 +267,23 @@ mod tests {
         assert_eq!(
             delete_sql(&op),
             "DELETE FROM `test`.`person` WHERE `id` IN ('u1', 'u2')"
+        );
+    }
+
+    /// #1606: a band float in a SET assignment spells in scientific
+    /// form, like the read path, not as a UInt64 integer token.
+    #[test]
+    fn update_with_band_float_1606() {
+        let op = UpdateOp {
+            database: "test".into(),
+            table: "person".into(),
+            id_column: "id".into(),
+            assignments: vec![("score".into(), RenderExpr::Literal(Literal::Float(-1e19)))],
+            source: RowSource::Ids(vec![lit_int(1)]),
+        };
+        assert_eq!(
+            update_sql(&op),
+            "UPDATE `test`.`person` SET `score` = -1e19 WHERE `id` IN (1)"
         );
     }
 
