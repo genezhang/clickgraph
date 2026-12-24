@@ -762,7 +762,7 @@ healthcheck:
 ```bash
 # Health check
 curl http://localhost:7475/health
-# {"status":"ok","clickhouse":"connected","version":"0.4.0"}
+# {"service":"clickgraph","status":"healthy","version":"<server-version>"}
 
 # Loaded schemas
 curl http://localhost:7475/schemas
