@@ -5971,6 +5971,56 @@ fn unwound_variant_element_unwraps_to_dynamic_1574() {
     );
 }
 
+/// #1574 review: `UNWIND x.v` over several labels unwraps when *some*
+/// label's column is an `Array(Variant)` — `shape` classes differing
+/// column types (or an undeclared one) `Mixed`, and that label's Variant
+/// NULLs would otherwise be counted and printed.
+#[test]
+fn unwound_variant_any_label_column_unwraps_1574() {
+    let schema = GraphSchemaConfig::from_yaml_str(
+        r#"
+name: variant_any_label
+graph_schema:
+  nodes:
+    - label: A
+      database: db
+      table: a
+      node_id: id
+      property_mappings: {id: id, v: v}
+      column_types: {id: UInt64, v: 'Array(Variant(Int64, String))'}
+    - label: B
+      database: db
+      table: b
+      node_id: id
+      property_mappings: {id: id, v: v}
+      column_types: {id: UInt64, v: 'Array(String)'}
+    - label: C
+      database: db
+      table: c
+      node_id: id
+      property_mappings: {id: id, v: v}
+  edges: []
+"#,
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap();
+    for q in [
+        "MATCH (x:A|B) UNWIND x.v AS e RETURN count(e) AS c",
+        "MATCH (x:A|C) UNWIND x.v AS e RETURN count(e) AS c",
+    ] {
+        let got = lowered(q, &schema, &LowerOptions::default());
+        assert!(
+            got.contains("CAST(__cg_element AS Dynamic)"),
+            "{q}: no Dynamic unwrap in\n{got}"
+        );
+        assert!(
+            got.contains("countIf(NOT isNull("),
+            "{q}: no present-only count in\n{got}"
+        );
+    }
+}
+
 /// S7c: a list of nodes, relationships or paths, and a property of an
 /// element, are lists S7e lowers.
 #[test]

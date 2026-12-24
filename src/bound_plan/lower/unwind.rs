@@ -393,7 +393,10 @@ impl Lowerer<'_> {
     }
 
     /// Whether `e` is a property whose column is an `Array` of `Variant`
-    /// in every label / type of its node or relationship.
+    /// in *some* label / type of its node or relationship (#1574 review):
+    /// the element *may* hold a Variant, as `shape` classes differing
+    /// column types `Mixed`. Casting a non-Variant scalar element to
+    /// `Dynamic` / `VARIANT` is harmless.
     fn variant_array_column(&self, e: &LogicalExpr) -> bool {
         let mut e = e;
         loop {
@@ -412,14 +415,13 @@ impl Lowerer<'_> {
                         return false;
                     };
                     let columns = self.property_columns(v, p);
-                    return !columns.is_empty()
-                        && columns.iter().all(|t| {
-                            t.is_some_and(|t| {
-                                let raw = t.raw.to_ascii_lowercase();
-                                raw.contains("variant")
-                                    && (t.array_element().is_some() || raw.contains("array"))
-                            })
-                        });
+                    return columns.iter().any(|t| {
+                        t.is_some_and(|t| {
+                            let raw = t.raw.to_ascii_lowercase();
+                            raw.contains("variant")
+                                && (t.array_element().is_some() || raw.contains("array"))
+                        })
+                    });
                 }
                 _ => return false,
             }
