@@ -762,11 +762,11 @@ healthcheck:
 ```bash
 # Health check
 curl http://localhost:7475/health
-# {"status":"ok","clickhouse":"connected","version":"0.4.0"}
+# {"service":"clickgraph","status":"healthy","version":"<server-version>"}
 
-# Schema info
-curl http://localhost:7475/schema
-# Returns loaded schema details
+# Loaded schemas
+curl http://localhost:7475/schemas
+# Returns {"schemas":[{"name":...,"node_count":...,"relationship_count":...}]}
 
 # Metrics (if enabled)
 curl http://localhost:7475/metrics

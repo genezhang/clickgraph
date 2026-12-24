@@ -1017,14 +1017,12 @@ docker exec clickhouse-clickhouse clickhouse-client -q "EXPLAIN SELECT * FROM us
 ### Check Server Health
 
 ```bash
-# Health check endpoint
+# Health check endpoint (also reports the server version)
 curl http://localhost:7475/health
+# {"service":"clickgraph","status":"healthy","version":"<server-version>"}
 
-# Schema info
-curl http://localhost:7475/schema
-
-# Version info
-curl http://localhost:7475/version
+# Loaded schemas
+curl http://localhost:7475/schemas
 ```
 
 ---

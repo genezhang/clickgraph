@@ -248,26 +248,26 @@ curl http://localhost:7475/health
 **Expected response**:
 ```json
 {
-  "status": "ok",
-  "clickhouse": "connected",
-  "version": "0.5.4"
+  "service": "clickgraph",
+  "status": "healthy",
+  "version": "<server-version>"
 }
 ```
 
 ### Check Schema Loading
 
 ```bash
-curl http://localhost:7475/schema
+curl http://localhost:7475/schemas/social_benchmark
 ```
 
-**Expected response** (partial):
+**Expected response**:
 ```json
 {
-  "name": "social_network",
-  "version": "1.0",
-  "views": [...],
-  "nodes": ["User"],
-  "relationships": ["FOLLOWS"]
+  "schema_name": "social_benchmark",
+  "node_types": 2,
+  "relationship_types": 3,
+  "nodes": ["Post", "User"],
+  "relationships": ["AUTHORED::User::Post", "FOLLOWS::User::User", "LIKED::User::Post"]
 }
 ```
 

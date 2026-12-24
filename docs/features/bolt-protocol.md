@@ -52,7 +52,7 @@ The Bolt protocol implementation is **fully functional** at the protocol level. 
    Schema lookup failed for node label 'User'
    ```
    - The "default" schema doesn't exist in the database
-   - Need to load a graph schema via `/load_schema` endpoint first
+   - Need to load a graph schema via `POST /schemas/load` first
 
 2. **Literal-Only Queries Not Supported**
    ```
@@ -179,8 +179,9 @@ driver = GraphDatabase.driver(
 
 # First, load a schema via HTTP API
 import requests
-requests.post("http://localhost:7475/load_schema", 
-              data=open("social_graph.yaml"))
+requests.post("http://localhost:7475/schemas/load",
+              json={"schema_name": "social_graph",
+                    "config_content": open("social_graph.yaml").read()})
 
 # Now run graph queries via Bolt
 with driver.session() as session:
