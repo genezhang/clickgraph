@@ -8,6 +8,7 @@ pub mod errors;
 pub mod expression_parser;
 pub mod filter_parser;
 pub mod graph_schema;
+pub mod graph_value_floats;
 pub mod llm_prompt;
 pub mod node_property_check;
 pub mod pattern_schema;
