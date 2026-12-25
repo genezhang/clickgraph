@@ -1,9 +1,10 @@
 //! #1574: a NULL in a mixed-type list is a `Variant` NULL, which `count`
-//! counts and `toString` prints as `''`. The UNWIND export casts the
-//! element to `Dynamic`, whose NULL every consumer reads as NULL
-//! (`count`, `count(DISTINCT)`, `collect`, `toString`, `coalesce`, the
-//! DISTINCT key) — this tier is that per-check proof, on the NV fixture
-//! of the issue, against a live ClickHouse (25.8 and 26.7).
+//! counts and `toString` prints as `''`. The element is exported plain;
+//! `count`/`count(DISTINCT)`/`collect`/`toString` of it spell
+//! present-only, and every other consumer (`coalesce`, `IN`, DISTINCT,
+//! ORDER BY, `min`) reads the plain `Variant` as before — this tier is
+//! that per-check proof, on the NV fixture of the issue, against a live
+//! ClickHouse (25.8 and 26.7).
 //!
 //! The literal facet (`UNWIND [1, 'a', null]`) must be correct on 25.8;
 //! on 26.7 a loud Code 386 stays acceptable (no silent wrong answer on
@@ -153,10 +154,28 @@ async fn unwound_variant_null_reads_as_null_on_live_clickhouse() {
         "toString(e)"
     );
 
-    // coalesce(e, 'x') sees the NULL.
-    let got = rows("MATCH (x:NV) UNWIND [x.s, x.n] AS e RETURN coalesce(e, 'x') AS c").await;
-    let got = sorted_texts(&got, "c");
-    assert_eq!(got, ["10", "a", "c", "x", "x", "x"], "coalesce(e, 'x')");
+    // coalesce(e, 'x') sees the NULL where ClickHouse builds it (26.7);
+    // on 25.8 a Variant and a String have no supertype there — loud
+    // Code 386, the accepted trade-off of dropping the Dynamic cast
+    // (review), never a silent wrong answer.
+    let cypher = "MATCH (x:NV) UNWIND [x.s, x.n] AS e RETURN coalesce(e, 'x') AS c";
+    let sql = clickgraph::clickhouse_query_generator::cypher_to_sql(cypher, &schema()).unwrap();
+    match run(&sql).await {
+        Ok(text) => {
+            println!("coalesce correct: {cypher}");
+            let json: Value = serde_json::from_str(&text).unwrap();
+            let data = json["data"].as_array().unwrap().clone();
+            let got = sorted_texts(&data, "c");
+            assert_eq!(got, ["10", "a", "c", "x", "x", "x"], "coalesce(e, 'x')");
+        }
+        Err(e) => {
+            println!("coalesce loud: {cypher}: Code 386 branch");
+            assert!(
+                e.contains("386") || e.contains("no supertype"),
+                "coalesce refusal must be Code 386, got: {e}"
+            );
+        }
+    }
 
     // DISTINCT keys the NULL once.
     let got = rows("MATCH (x:NV) UNWIND [x.s, x.n] AS e RETURN DISTINCT e").await;
@@ -187,6 +206,25 @@ async fn unwound_variant_null_reads_as_null_on_live_clickhouse() {
         ["\0NULL", "\0NULL", "1", "a", "b"],
         "toString of Array(Variant) column"
     );
+
+    // Review regression shapes (the Dynamic cast broke these on the plain
+    // Variant they must keep working): `IN` over the unwound element,
+    // and a one-type list unwound (`RETURN v, count(*)`, `min(v)`).
+    let got = sorted_texts(
+        &rows("MATCH (x:NV) UNWIND [x.s, x.n] AS e WITH e WHERE e IN ['a', 'c'] RETURN e").await,
+        "e",
+    );
+    assert_eq!(got, ["a", "c"], "e IN ['a','c'] after NV unwind");
+    let got = rows("MATCH (x:NV) UNWIND [x.s] AS v RETURN count(v) AS c, count(*) AS t").await;
+    assert_eq!(got[0]["c"], 2, "count(v) of one-type list: {got:?}");
+    assert_eq!(got[0]["t"], 3, "count(*) of one-type list: {got:?}");
+    let got = rows("MATCH (x:NV) UNWIND [x.s] AS v RETURN min(v) AS m").await;
+    assert_eq!(got[0]["m"], "a", "min(v) of one-type list: {got:?}");
+    let got = sorted_texts(
+        &rows("MATCH (x:NV) UNWIND [x.s] AS v RETURN v ORDER BY v").await,
+        "v",
+    );
+    assert_eq!(got, ["\0NULL", "a", "c"], "RETURN v ORDER BY v");
 
     // The literal facet: correct where ClickHouse builds the list at all
     // (25.8), loud Code 386 at worst (26.7) — never a silent wrong answer.

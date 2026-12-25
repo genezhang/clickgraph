@@ -5923,16 +5923,43 @@ graph_schema:
 
 /// #1574: an element of a mixed-type list is a `Variant` on ClickHouse
 /// (`use_variant_as_common_type`), whose NULL `count`/`toString` treat as a
-/// value. The UNWIND export unwraps it to `Dynamic`, whose NULL every
-/// consumer reads as NULL. A one-shape list is byte-identical (no cast).
+/// value. The element is exported plain (a cast to `Dynamic` breaks
+/// `IN`, joins and ordering — review); only count/count(DISTINCT)/
+/// collect/toString spell present-only. A one-shape list is
+/// byte-identical (untracked, no present-only spelling).
 #[test]
-fn unwound_variant_element_unwraps_to_dynamic_1574() {
-    has(
-        "MATCH (x:User) UNWIND [x.name, x.age] AS e RETURN e",
-        &["CAST(__cg_element AS Dynamic)"],
+fn unwound_variant_element_spells_present_only_1574() {
+    let plain = sql("MATCH (x:User) UNWIND [x.name, x.age] AS e RETURN e");
+    assert!(
+        plain.contains(r#"__cg_element AS "v1""#),
+        "element must export plain: {plain}"
     );
+    assert!(
+        !plain.contains("CAST(__cg_element AS"),
+        "element must not be cast: {plain}"
+    );
+    // `IN` over the plain element (the reviewer's regression shape).
+    let in_list =
+        sql("MATCH (x:User) UNWIND [x.name, x.age] AS e WITH e WHERE e IN ['a', 'c'] RETURN e");
+    assert!(
+        !in_list.contains("CAST(__cg_element AS"),
+        "IN shape must not cast the element: {in_list}"
+    );
+    // A one-type list unwound (SQL-only shape: no column types known, so
+    // tracked): RETURN / ORDER BY / min spell as before, no cast.
+    for q in [
+        "MATCH (u:User) UNWIND [u.name, u.city] AS v RETURN v, count(*) AS c",
+        "MATCH (u:User) UNWIND [u.name, u.city] AS v RETURN v ORDER BY v",
+        "MATCH (u:User) UNWIND [u.name, u.city] AS v RETURN min(v) AS m",
+    ] {
+        let got = sql(q);
+        assert!(
+            !got.contains("CAST(__cg_element AS"),
+            "{q}: element must not be cast: {got}"
+        );
+    }
     // Option 2 (#1574, live-proved): count/count(DISTINCT)/collect/toString
-    // of a Dynamic NULL spell apart from every other consumer.
+    // of a Variant NULL spell apart from every other consumer.
     has(
         "MATCH (x:User) UNWIND [x.name, x.age] AS e RETURN count(e) AS c",
         &["countIf(NOT isNull(w1.v1))"],
@@ -5952,31 +5979,40 @@ fn unwound_variant_element_unwraps_to_dynamic_1574() {
         "MATCH (x:User) UNWIND [x.name, x.age] AS e RETURN toString(e) AS t",
         &["if(isNull(w1.v1), NULL, toString(w1.v1))"],
     );
-    let one_shape = sql("UNWIND [1, 2] AS x RETURN x");
+    let one_shape = sql("UNWIND [1, 2] AS x RETURN count(x) AS c");
     assert!(
-        !one_shape.contains("CAST(__cg_element AS Dynamic)"),
+        !one_shape.contains("CAST(__cg_element AS"),
         "one-shape list must not be cast: {one_shape}"
+    );
+    assert!(
+        !one_shape.contains("countIf(NOT isNull"),
+        "one-shape count must stay plain: {one_shape}"
     );
     assert!(one_shape.contains("__cg_element AS"), "{one_shape}");
     let got = squash(
         &databricks_sql(
-            "MATCH (x:User) UNWIND [x.name, x.age] AS e RETURN e",
+            "MATCH (x:User) UNWIND [x.name, x.age] AS e RETURN count(e) AS c",
             &social(),
         )
         .unwrap(),
     );
     assert!(
-        got.contains("CAST(__cg_element AS VARIANT)"),
-        "Databricks export must cast AS VARIANT: {got}"
+        !got.contains("CAST(__cg_element AS"),
+        "Databricks export must not cast the element: {got}"
+    );
+    assert!(
+        got.contains("count_if(NOT isnull("),
+        "Databricks count must spell present-only: {got}"
     );
 }
 
-/// #1574 review: `UNWIND x.v` over several labels unwraps when *some*
+/// #1574 review: `UNWIND x.v` over several labels is tracked when *some*
 /// label's column is an `Array(Variant)` — `shape` classes differing
 /// column types (or an undeclared one) `Mixed`, and that label's Variant
-/// NULLs would otherwise be counted and printed.
+/// NULLs would otherwise be counted and printed. The element exports
+/// plain; only the count spells present-only.
 #[test]
-fn unwound_variant_any_label_column_unwraps_1574() {
+fn unwound_variant_any_label_column_tracks_1574() {
     let schema = GraphSchemaConfig::from_yaml_str(
         r#"
 name: variant_any_label
@@ -6011,8 +6047,8 @@ graph_schema:
     ] {
         let got = lowered(q, &schema, &LowerOptions::default());
         assert!(
-            got.contains("CAST(__cg_element AS Dynamic)"),
-            "{q}: no Dynamic unwrap in\n{got}"
+            !got.contains("CAST(__cg_element AS"),
+            "{q}: element must not be cast in\n{got}"
         );
         assert!(
             got.contains("countIf(NOT isNull("),

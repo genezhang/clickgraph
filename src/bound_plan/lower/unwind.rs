@@ -370,9 +370,9 @@ impl Lowerer<'_> {
         }
     }
 
-    /// Whether `e` is a variable UNWIND exported unwrapped from a
-    /// `Variant` (#1574), following a WITH projection of it (`WITH e AS f`
-    /// `count(f)` is `count(e)`).
+    /// Whether `e` is a variable UNWIND exported from a list that may
+    /// hold a `Variant` element (#1574), following a WITH projection of
+    /// it (`WITH e AS f` `count(f)` is `count(e)`).
     pub(super) fn is_variant_unwound(&self, e: &LogicalExpr) -> bool {
         let mut e = e;
         loop {
@@ -395,8 +395,9 @@ impl Lowerer<'_> {
     /// Whether `e` is a property whose column is an `Array` of `Variant`
     /// in *some* label / type of its node or relationship (#1574 review):
     /// the element *may* hold a Variant, as `shape` classes differing
-    /// column types `Mixed`. Casting a non-Variant scalar element to
-    /// `Dynamic` / `VARIANT` is harmless.
+    /// column types `Mixed`. Tracking a non-Variant element instead only
+    /// spells its `count`/`collect`/`toString` present-only, which is
+    /// correct for it too.
     fn variant_array_column(&self, e: &LogicalExpr) -> bool {
         let mut e = e;
         loop {
@@ -1378,19 +1379,19 @@ impl<'s> Lowerer<'s> {
                 .values
                 .push((var, RenderExpr::Literal(Literal::Null))),
             _ => {
-                // An element that may be a `Variant` (#1574): unwrapped to
-                // the type whose NULL reads as NULL to every consumer. A
-                // map, a list or a graph element is never unwrapped.
-                let unwrap = self.unwind_may_hold_variant(expr)
+                // An element that may be a `Variant` (#1574): the element
+                // itself is exported as it is (casting it to `Dynamic`
+                // breaks `IN`, joins and ordering — review); only the
+                // consumers that miscount its NULL spell present-only
+                // (`expr.rs`, option 2). A map, a list or a graph element
+                // is never tracked.
+                let variant = self.unwind_may_hold_variant(expr)
                     && matches!(element, Kind::Scalar | Kind::Unknown);
-                if unwrap {
+                if variant {
                     self.variant_unwound.insert(var);
                 }
                 let value = match element {
                     Kind::Boolean => RenderExpr::Raw(current_function_mapper().cast_bool(ELEMENT)),
-                    _ if unwrap => {
-                        RenderExpr::Raw(current_function_mapper().unwrap_variant_element(ELEMENT))
-                    }
                     _ => RenderExpr::TableAlias(TableAlias(ELEMENT.to_string())),
                 };
                 body.select.push(select(value, &var.name()));

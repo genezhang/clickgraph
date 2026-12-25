@@ -192,10 +192,6 @@ impl FunctionMapper for DatabricksFunctionMapper {
         format!("CAST({expr} AS BOOLEAN)")
     }
 
-    fn unwrap_variant_element(&self, expr: &str) -> String {
-        format!("CAST({expr} AS VARIANT)")
-    }
-
     fn count_non_null(&self, expr: &str) -> String {
         format!("count_if(NOT isnull({expr}))")
     }

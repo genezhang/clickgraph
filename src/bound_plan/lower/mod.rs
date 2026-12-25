@@ -1639,10 +1639,11 @@ struct Lowerer<'s> {
     union_outputs: HashSet<VarId>,
     /// Each UNWIND's variable and the list it unwinds (`scalar_list_one_class`).
     unwound_lists: HashMap<VarId, &'s LogicalExpr>,
-    /// Variables UNWIND exported unwrapped from a `Variant` to `Dynamic`
-    /// (#1574): a `Dynamic` NULL is read as NULL by `IS NULL`/`coalesce`/
-    /// DISTINCT, but `count`/`collect`/`toString` spell it apart (option 2
-    /// in `expr.rs`, where the live matrix proved them).
+    /// Variables UNWIND exported from a list that may hold a `Variant`
+    /// element (#1574): `IS NULL`/`coalesce`/DISTINCT read a `Variant`
+    /// NULL as NULL, but `count`/`collect`/`toString` spell it apart on
+    /// the plain element (option 2 in `expr.rs`, where the live matrix
+    /// proved them).
     variant_unwound: HashSet<VarId>,
     /// RETURN items returned as values ([`Query::as_values`]).
     as_values: BTreeSet<String>,

@@ -2573,7 +2573,7 @@ impl Lowerer<'_> {
         // it as `UInt8` (`'1'`), so it is cast first, as a returned one is
         // (#1470).
         if let (true, [arg]) = (f.name.eq_ignore_ascii_case("tostring"), f.args.as_slice()) {
-            // #1574 option 2: `toString` of a `Dynamic` NULL is `''`, not
+            // #1574 option 2: `toString` of a `Variant` NULL is `''`, not
             // NULL (live-proved on 25.8 and 26.7).
             if self.is_variant_unwound(arg) {
                 let value = render_expr_to_sql_plain(&self.expr(arg, items)?);
@@ -2774,7 +2774,7 @@ impl Lowerer<'_> {
                 }
             }
         }
-        // #1574 option 2 (live-proved on 25.8 and 26.7): a `Dynamic` NULL
+        // #1574 option 2 (live-proved on 25.8 and 26.7): a `Variant` NULL
         // is counted by `count`/`count(DISTINCT …)` and kept by
         // `groupArray`, so a variant-unwound value is counted present-only
         // and collected present-only. `coalesce`, grouping and DISTINCT
