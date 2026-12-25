@@ -98,14 +98,14 @@ fn the_corpus_binds() {
 /// `LOWER_TRACE=<text>`, prints why each query containing `<text>` is not.
 #[test]
 fn the_corpus_lowers() {
-    locked(census(SqlDialect::ClickHouse));
+    locked(SqlDialect::ClickHouse, census(SqlDialect::ClickHouse));
 }
 
 /// P-4c S12: as `the_corpus_lowers`, on Databricks. Prints the count and
 /// the reasons (`LOWER_TRACE` / `LOWERED_LIST` as there).
 #[test]
 fn the_corpus_lowers_on_databricks() {
-    locked(census(SqlDialect::Databricks));
+    locked(SqlDialect::Databricks, census(SqlDialect::Databricks));
 }
 
 /// How many corpus queries lower, on each dialect (P-4c S14c0): the legacy
@@ -151,11 +151,16 @@ fn the_corpus_lowers_on_databricks() {
 /// returned; `size()` of an unwound string) (+3 → 1540).
 const LOWERED: usize = 1549;
 
-/// The census of the corpus (not of `CENSUS_CORPUS`) lowers [`LOWERED`].
-fn locked(lowered: usize) {
+/// The census of the corpus (not of `CENSUS_CORPUS`) lowers its dialect's
+/// count above.
+fn locked(dialect: SqlDialect, lowered: usize) {
     if std::env::var("CENSUS_CORPUS").is_err() {
+        let expected = match dialect {
+            SqlDialect::Databricks => LOWERED_DATABRICKS,
+            _ => LOWERED_CLICKHOUSE,
+        };
         assert_eq!(
-            lowered, LOWERED,
+            lowered, expected,
             "corpus queries lowered (raise LOWERED with a new slice)"
         );
     }
