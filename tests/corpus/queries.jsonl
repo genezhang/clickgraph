@@ -1558,3 +1558,7 @@
 {"cypher": "RETURN -1.8e19", "name": "negated_float_band_1_8e19", "schema": "social_integration"}
 {"cypher": "UNWIND [-9.3e18] AS x RETURN x", "name": "unwind_negated_float_band", "schema": "social_integration"}
 {"cypher": "RETURN -1e19 < 0", "name": "negated_float_band_comparison", "schema": "social_integration"}
+{"cypher": "WITH [{id: 2}] AS ms MATCH (u:User) WHERE u.user_id = ms[0].id RETURN u.name", "name": "subscript_map_key_1607_where", "schema": "social_integration"}
+{"cypher": "WITH [{id: 2}] AS ms MATCH (u:User {user_id: ms[0].id}) RETURN u.name", "name": "subscript_map_key_1607_pattern", "schema": "social_integration"}
+{"cypher": "WITH [{id: 2}] AS ms MATCH (u:User) WHERE u.user_id IN [ms[0].id] RETURN u.name", "name": "subscript_map_key_1607_in_list", "schema": "social_integration"}
+{"cypher": "WITH collect({k: 2}) AS ks MATCH (u:User) WHERE u.user_id = ks[0].k RETURN u.name", "name": "subscript_map_key_1607_collect", "schema": "social_integration"}

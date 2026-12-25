@@ -570,6 +570,10 @@ pub(crate) struct Lists {
     pub aggregate_if: fn(&str, &str, &str) -> String,
     /// A 64-bit hash of the value `{0}` (a list of tuples).
     pub fingerprint: fn(&str) -> String,
+    /// The boolean `{0}` false where it is NULL: keeps an equality over a
+    /// `Dynamic` value from becoming a join key (which ClickHouse refuses
+    /// on 26.7 and joins to no rows on 25.8) (#1607; #1621 shares it).
+    pub null_safe_bool: fn(&str) -> String,
 }
 
 /// An entry of a map ([`Lists::map_of`]).

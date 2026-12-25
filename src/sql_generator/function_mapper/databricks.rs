@@ -367,6 +367,7 @@ impl FunctionMapper for DatabricksFunctionMapper {
             // casts to; no key is needed.
             mixed_order: None,
             value_order: None,
+            null_safe_bool: |b| format!("coalesce({b}, false)"),
             or_empty: Some(|l| format!("coalesce({l}, array())")),
             // `struct(a.x, …)` names its fields after their columns: the
             // fields are named by position to be read by it.

@@ -115,8 +115,9 @@ fn the_corpus_lowers_on_databricks() {
 /// #1594: `ldbc_official/bi_bi_16` (a correlated CALL); #1595:
 /// `ldbc_official/bi_bi_4` (a `UNION` body) and
 /// `social_integration/correlated_call_union_all`.
-/// #1606: four negated band-float corpus rows.
-const LOWERED: usize = 1483;
+/// #1606: four negated band-float corpus rows (+4 → 1483).
+/// #1607: `social_integration/subscript_map_key_1607_*` (typed casts; +4 → 1487).
+const LOWERED: usize = 1487;
 
 /// The census of the corpus (not of `CENSUS_CORPUS`) lowers [`LOWERED`].
 fn locked(lowered: usize) {

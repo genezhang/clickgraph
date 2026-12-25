@@ -12273,3 +12273,112 @@ fn negated_float_literal_in_wrapped_band_1606() {
         "float division became intDiv in\n{div}"
     );
 }
+
+/// #1607: a key read off a list element of maps is typed where the list
+/// says the key's type, so it is no `Dynamic` join key (which ClickHouse
+/// refuses on 26.7 and joins to no rows on 25.8).
+#[test]
+fn subscript_map_key_reads_cast_typed_1607() {
+    for (q, cast) in [
+        (
+            "WITH [{id: 2}] AS ms MATCH (u:User) WHERE u.user_id = ms[0].id RETURN u.name",
+            "['id'] AS Nullable(Int64)",
+        ),
+        (
+            "WITH [{id: 2}] AS ms MATCH (u:User {user_id: ms[0].id}) RETURN u.name",
+            "['id'] AS Nullable(Int64)",
+        ),
+        (
+            "WITH [{id: 2}] AS ms MATCH (u:User) WHERE u.user_id IN [ms[0].id] RETURN u.name",
+            "['id'] AS Nullable(Int64)",
+        ),
+        (
+            "WITH collect({k: 2}) AS ks MATCH (u:User) WHERE u.user_id = ks[0].k RETURN u.name",
+            "['k'] AS Nullable(Int64)",
+        ),
+    ] {
+        let got = squash(&sql(q));
+        assert!(got.contains("CAST(arrayElementOrNull("), "{q}\n{got}");
+        assert!(got.contains(cast), "{q}\nmissing `{cast}` in\n{got}");
+        assert!(
+            !got.contains("= arrayElementOrNull(w1.v0, 1)['id']")
+                && !got.contains("= arrayElementOrNull(w1.v0, 1)['k']"),
+            "{q}\nbare Dynamic read in filter position\n{got}"
+        );
+    }
+}
+
+/// #1607 (review settlement): where the list does not prove the key's type
+/// the read keeps today's plain read, in projection, order, group and filter
+/// positions alike; only a filter equality/`IN` that would become a join on
+/// the `Dynamic` key is guarded null-safe, so it answers instead of joining
+/// to no rows on ClickHouse 25.8.
+#[test]
+fn unproved_subscript_map_key_reads_fall_back_1607() {
+    // Unproved shapes lower with the plain read (no CAST): mixed key types,
+    // a parameter list, an unwound value, a computed collected value, and a
+    // list-valued key.
+    for (q, read) in [
+        (
+            "WITH [{id: 1}, {id: 'a'}] AS ms RETURN ms[0].id AS a, ms[1].id AS b",
+            "['id']",
+        ),
+        ("WITH $ms AS ms RETURN ms[0].id AS a", "['id']"),
+        (
+            "UNWIND [1, 2] AS x WITH collect({k: x}) AS ms RETURN ms[0].k AS k",
+            "['k']",
+        ),
+        (
+            "MATCH (u:User) WITH collect({n: toUpper(u.name)}) AS ms RETURN ms[0].n AS n",
+            "['n']",
+        ),
+        ("WITH [{d: [1, 2]}] AS ms RETURN ms[0].d AS d", "['d']"),
+    ] {
+        let got = squash(&sql(q));
+        assert!(got.contains("arrayElementOrNull("), "{q}\n{got}");
+        assert!(got.contains(read), "{q}\nmissing `{read}` in\n{got}");
+        assert!(
+            !got.contains(" AS Nullable("),
+            "{q}\ntyped cast on unproved read\n{got}"
+        );
+    }
+    // Proved through a comprehension filter: still the typed cast.
+    let got = squash(&sql(
+        "WITH [{a: 1}, {a: 2}] AS ms RETURN [m IN ms WHERE m.a > 1 | m][0].a AS a",
+    ));
+    assert!(
+        got.contains("['a'] AS Nullable(Int64)"),
+        "filtered-list key read not cast\n{got}"
+    );
+    // The join-key position: guarded null-safe, so the equality stays a
+    // filter (right rows on 25.8 and 26.7 alike).
+    let got = squash(&sql("UNWIND [1, 2] AS x WITH collect({k: x}) AS ms \
+         MATCH (u:User) WHERE u.user_id = ms[1].k RETURN u.name"));
+    assert!(
+        got.contains("ifNull("),
+        "unproved join key not guarded\n{got}"
+    );
+    assert!(got.contains("false)"), "guard not false-on-NULL\n{got}");
+    // The same read as a pattern property: the same guard.
+    let got = squash(&sql(
+        "WITH [{id: 1}, {id: 'a'}] AS ms MATCH (u:User {user_id: ms[0].id}) RETURN u.name",
+    ));
+    assert!(
+        got.contains("ifNull("),
+        "pattern-map join key not guarded\n{got}"
+    );
+    // A projection equality over the same read keeps today's NULL semantics:
+    // no guard.
+    let got = squash(&sql(
+        "WITH [{id: 1}, {id: 'a'}] AS ms RETURN ms[0].id = 1 AS e",
+    ));
+    assert!(
+        !got.contains("ifNull("),
+        "projection equality guarded\n{got}"
+    );
+    // A proved read in filter position needs no guard.
+    let got = squash(&sql(
+        "WITH [{id: 2}] AS ms MATCH (u:User) WHERE u.user_id = ms[0].id RETURN u.name",
+    ));
+    assert!(!got.contains("ifNull("), "proved read guarded\n{got}");
+}
