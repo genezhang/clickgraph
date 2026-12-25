@@ -804,13 +804,17 @@ impl Lowerer<'_> {
         }
         if !entries.is_empty() {
             let mut found: Option<Class> = None;
-            // An entry with no declared or discovered type (a mapped
-            // denormalized property, say) proves nothing yet: the
-            // denorm arm below may still class it. Known beside
-            // unknown stays None, as the declared arm below rules.
+            // An entry whose property is mapped but of no known type
+            // proves nothing yet: the denorm arm below may still class
+            // it, and must then agree with any found class. An entry
+            // that does not have the property at all is absent (NULL
+            // there), not unknown.
             let mut saw_unknown = false;
-            for (declared, column, _mapped) in entries {
+            for (declared, column, mapped) in entries {
                 if declared.is_none() && column.is_none() {
+                    if mapped {
+                        saw_unknown = true;
+                    }
                     continue;
                 }
                 let Some(c) = declared
@@ -826,8 +830,8 @@ impl Lowerer<'_> {
                     _ => return None,
                 }
             }
-            if found.is_some() {
-                return if saw_unknown { None } else { found };
+            if found.is_some() && !saw_unknown {
+                return found;
             }
             // A denormalized (virtual) node's property lives in an edge
             // table's column (its from/to end denorm properties): its class
@@ -856,9 +860,16 @@ impl Lowerer<'_> {
                 }
             }
             if denorm_any {
-                return denorm;
+                // The denorm arm classed the unknown entries: it must
+                // agree with any class already found.
+                let agree = match (&found, &denorm) {
+                    (None, Some(_)) => true,
+                    (Some(f), Some(d)) => f == d,
+                    _ => false,
+                };
+                return if agree { denorm } else { None };
             }
-            return found;
+            return if saw_unknown { None } else { found };
         }
         let declared: Vec<Option<Class>> = self
             .declared_types(v, p)
@@ -890,9 +901,10 @@ impl Lowerer<'_> {
         }
     }
 
-    /// Whether `e` is a parameter (#1605), followed through a projection
-    /// and the negation form: what a comparison leaves plain, its type
-    /// being the caller's value at substitution time.
+    /// Whether `e` is a parameter (#1605), followed through a projection,
+    /// an UNWIND of it, a subscript of it and the negation form: what a
+    /// comparison leaves plain, its type being the caller's value at
+    /// substitution time.
     pub(super) fn is_parameter(&self, e: &LogicalExpr) -> bool {
         self.is_parameter_at(e, 8)
     }
@@ -903,9 +915,19 @@ impl Lowerer<'_> {
         }
         match e {
             LogicalExpr::Parameter(_) => true,
-            LogicalExpr::TableAlias(lx::TableAlias(n)) => parse_var(n)
-                .and_then(|v| self.projected.get(&v))
-                .is_some_and(|s| self.is_parameter_at(s, depth - 1)),
+            LogicalExpr::TableAlias(lx::TableAlias(n)) => {
+                let Some(v) = parse_var(n) else {
+                    return false;
+                };
+                match self.unwound_lists.get(&v) {
+                    Some(list) => self.is_parameter_at(list, depth - 1),
+                    None => self
+                        .projected
+                        .get(&v)
+                        .is_some_and(|s| self.is_parameter_at(s, depth - 1)),
+                }
+            }
+            LogicalExpr::ArraySubscript { array, .. } => self.is_parameter_at(array, depth - 1),
             LogicalExpr::Operator(op) | LogicalExpr::OperatorApplicationExp(op) => {
                 match op.operator {
                     lx::Operator::Subtraction => match op.operands.as_slice() {

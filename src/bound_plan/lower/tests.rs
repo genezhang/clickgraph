@@ -12490,6 +12490,109 @@ fn parameter_equality_stays_plain_1605() {
     assert!(!got.contains("ELSE false"), "parameter CASE in\n{got}");
 }
 
+/// Fix round 1 (F1): a label that maps a property without declaring or
+/// discovering its type leaves an unlabeled property unknown, however
+/// another label declares it: no intDiv, no false CASE on its rows.
+#[test]
+fn mapped_untyped_label_leaves_property_unknown_1605() {
+    let schema = GraphSchemaConfig::from_yaml_str(
+        r#"
+name: mapped_untyped_1605
+graph_schema:
+  nodes:
+    - label: User
+      database: db
+      table: users
+      node_id: id
+      property_mappings: { id: id, code: code }
+      property_types: { code: integer }
+    - label: Post
+      database: db
+      table: posts
+      node_id: id
+      property_mappings: { id: id, code: code }
+  edges: []
+"#,
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap();
+    for (q, why) in [
+        (
+            "MATCH (n) RETURN n.code / 2 AS d",
+            "division of operands of unknown type",
+        ),
+        (
+            "MATCH (n) WHERE n.code = 'x' RETURN n.id AS i",
+            "a comparison involving an operand of unknown type",
+        ),
+    ] {
+        match translate_bound_plan(q, &schema, &ReadOptions::default()) {
+            Err(e) if e.contains(why) => {}
+            other => panic!(
+                "{q}: expected refusal ({why}), got {:?}",
+                other.map(|t| t.sql)
+            ),
+        }
+    }
+    // The declared label alone still classes the property.
+    let got = squash(
+        &translate_bound_plan(
+            "MATCH (u:User) RETURN u.code / 2 AS d",
+            &schema,
+            &ReadOptions::default(),
+        )
+        .unwrap()
+        .sql,
+    );
+    assert!(
+        got.contains("intDiv("),
+        "declared label: no intDiv in\n{got}"
+    );
+}
+
+/// Fix round 1 (F2): an unproved value against a list of proved element
+/// class is one-side-proved, as the mirror case is.
+#[test]
+fn undeclared_in_proved_list_refused_1605() {
+    let schema = user_schema_1605(false);
+    for q in [
+        "MATCH (u:User) RETURN u.user_id IN range(1, 3) AS e",
+        "MATCH (u:User) WHERE u.user_id IN range(1, 3) RETURN u.name AS n",
+    ] {
+        match translate_bound_plan(q, &schema, &ReadOptions::default()) {
+            Err(e) if e.contains("a comparison involving an operand of unknown type") => {}
+            other => panic!(
+                "{q}: expected refusal (a comparison involving an operand of unknown type), \
+                 got {:?}",
+                other.map(|t| t.sql)
+            ),
+        }
+    }
+}
+
+/// Fix round 1 (F3): a variable unwound from a parameter (or a subscript
+/// of one) stays plain against a proved partner, as a parameter does.
+#[test]
+fn unwound_parameter_equality_stays_plain_1605() {
+    let schema = user_schema_1605(true);
+    for q in [
+        "UNWIND $p AS x RETURN x = 1 AS e",
+        "WITH $p AS l RETURN l[0] = 1 AS e",
+    ] {
+        let got = squash(
+            &translate_bound_plan(q, &schema, &ReadOptions::default())
+                .unwrap_or_else(|e| panic!("{q}: {e}"))
+                .sql,
+        );
+        assert!(
+            got.contains("= 1"),
+            "{q}: no plain parameter comparison in\n{got}"
+        );
+        assert!(!got.contains("ELSE false"), "{q}: parameter CASE in\n{got}");
+    }
+}
+
 /// #1605: a literal NULL operand is exempt from the typed arms and keeps
 /// the plain always-NULL comparison.
 #[test]

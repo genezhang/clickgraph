@@ -1251,6 +1251,18 @@ impl Lowerer<'_> {
                                 "a comparison involving an operand of unknown type",
                             );
                         }
+                        // The mirror: the value unproved, the list's
+                        // element class proved (fix round 1).
+                        (None, Some(Class::List(_)))
+                            if !self.is_parameter(a) && !self.is_parameter(b) =>
+                        {
+                            // Lower first, as the one-side equality arm does.
+                            self.expr(a, items)?;
+                            self.expr(b, items)?;
+                            return unsupported(
+                                "a comparison involving an operand of unknown type",
+                            );
+                        }
                         _ => {}
                     }
                 }
