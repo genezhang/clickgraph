@@ -159,7 +159,7 @@ pub fn function_return_kind(fn_lower: &str) -> FnReturnKind {
 
         // ---- Temporal constructors ----
         "date" => Date,
-        "datetime" | "localdatetime" | "localtime" => DateTime,
+        "datetime" | "localdatetime" | "localtime" | "time" => DateTime,
 
         // ---- List-returning ----
         "split" | "tail" | "range" | "collect" | "keys" | "labels" => List,
@@ -226,11 +226,20 @@ lazy_static::lazy_static! {
         m.insert("datetime", FunctionMapping {
             neo4j_name: "datetime",
             clickhouse_name: "parseDateTime64BestEffort",
-            databricks_name: None,
+            // #1487: Spark's `to_timestamp(string)` (the CH-name fallback
+            // emitted `parseDateTime64BestEffort` there).
+            databricks_name: Some("to_timestamp"),
             arg_transform: Some(|args| {
                 if args.is_empty() {
                     // datetime() with no args returns current timestamp
                     vec!["now64(3)".to_string()]
+                } else if matches!(
+                    crate::server::query_context::get_current_dialect(),
+                    crate::sql_generator::SqlDialect::Databricks
+                ) {
+                    // Spark's pattern argument is a date-format pattern,
+                    // not a precision: `to_timestamp(string)` alone.
+                    vec![args[0].clone()]
                 } else {
                     // datetime(string) parses ISO8601/various formats to DateTime64
                     vec![args[0].clone(), "3".to_string()] // 3 = millisecond precision
@@ -1029,28 +1038,79 @@ lazy_static::lazy_static! {
         m.insert("localdatetime", FunctionMapping {
             neo4j_name: "localdatetime",
             clickhouse_name: "parseDateTime64BestEffort",
-            databricks_name: None,
+            // #1487: as `datetime` above.
+            databricks_name: Some("to_timestamp"),
             // The no-argument form does not come here (`to_sql_query.rs` returns
             // `now64(3)` for it: a mapping cannot swap the function itself).
             arg_transform: Some(|args| {
-                args.iter()
-                    .take(1)
-                    .cloned()
-                    .chain(["3".to_string()])
-                    .collect()
+                if matches!(
+                    crate::server::query_context::get_current_dialect(),
+                    crate::sql_generator::SqlDialect::Databricks
+                ) {
+                    args.iter().take(1).cloned().collect()
+                } else {
+                    args.iter()
+                        .take(1)
+                        .cloned()
+                        .chain(["3".to_string()])
+                        .collect()
+                }
             }),
         });
 
-        // localtime() -> toTime(now()) - time without timezone
+        // localtime()/time() spell as the Neo4j time-of-day string
+        // `formatDateTime(CAST(toTime(parse(arg)) AS DateTime), '%H:%i:%S')`
+        // (#1487, live-verified 25.8.12 + 26.7.38): plain `toTime(x)`
+        // rejects a String argument on 25.8 (Code 43), and through the
+        // parse it returns that version's fixed-date DateTime
+        // (`1970-01-02 10:30:00`) — a wrong product-visible value, since
+        // the server forwards ClickHouse JSON verbatim. 26.7's `toTime`
+        // returns its new Time type (`10:30:00`), but 25.8 has no Time
+        // type outside `enable_time_time64_type`, so the exact value on
+        // both versions is the formatted String. `toString` in the parse
+        // accepts a DateTime/Date argument unchanged and keeps NULL NULL.
+        // Databricks is refused at lowering, never spelled here.
         m.insert("localtime", FunctionMapping {
             neo4j_name: "localtime",
-            clickhouse_name: "toTime",
+            clickhouse_name: "formatDateTime",
             databricks_name: None,
             arg_transform: Some(|args| {
                 if args.is_empty() {
-                    vec!["now()".to_string()]
+                    vec![
+                        "CAST(toTime(now()) AS DateTime)".to_string(),
+                        "'%H:%i:%S'".to_string(),
+                    ]
                 } else {
-                    args.to_vec()
+                    vec![
+                        format!(
+                            "CAST(toTime(parseDateTime64BestEffort(toString({}), 3)) AS DateTime)",
+                            args[0]
+                        ),
+                        "'%H:%i:%S'".to_string(),
+                    ]
+                }
+            }),
+        });
+
+        // time() — same spelling family as localtime above (#1487).
+        m.insert("time", FunctionMapping {
+            neo4j_name: "time",
+            clickhouse_name: "formatDateTime",
+            databricks_name: None,
+            arg_transform: Some(|args| {
+                if args.is_empty() {
+                    vec![
+                        "CAST(toTime(now()) AS DateTime)".to_string(),
+                        "'%H:%i:%S'".to_string(),
+                    ]
+                } else {
+                    vec![
+                        format!(
+                            "CAST(toTime(parseDateTime64BestEffort(toString({}), 3)) AS DateTime)",
+                            args[0]
+                        ),
+                        "'%H:%i:%S'".to_string(),
+                    ]
                 }
             }),
         });
@@ -1657,9 +1717,10 @@ mod tests {
             "none",
             "single",
             "isempty",
-            // Temporal extraction (12)
+            // Temporal extraction (13)
             "localdatetime",
             "localtime",
+            "time",
             "year",
             "month",
             "day",

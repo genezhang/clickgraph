@@ -1558,3 +1558,10 @@
 {"cypher": "RETURN -1.8e19", "name": "negated_float_band_1_8e19", "schema": "social_integration"}
 {"cypher": "UNWIND [-9.3e18] AS x RETURN x", "name": "unwind_negated_float_band", "schema": "social_integration"}
 {"cypher": "RETURN -1e19 < 0", "name": "negated_float_band_comparison", "schema": "social_integration"}
+{"cypher": "RETURN localdatetime({year: 2024, month: 3, day: 15}) AS v", "name": "temporal_constructor_localdatetime_map", "schema": "social_integration"}
+{"cypher": "RETURN datetime({year: 2024, month: 3, day: 15}) AS v", "name": "temporal_constructor_datetime_map", "schema": "social_integration"}
+{"cypher": "RETURN date({year: 2024, month: 3, day: 15}) AS v", "name": "temporal_constructor_date_map", "schema": "social_integration"}
+{"cypher": "RETURN time('10:30:00') AS v", "name": "temporal_constructor_time_string", "schema": "social_integration"}
+{"cypher": "RETURN date({year: 2024}) AS v", "name": "temporal_constructor_date_year_only", "schema": "social_integration"}
+{"cypher": "RETURN datetime({year: 2024, month: 3, day: 15, hour: 10, minute: 30}) AS v", "name": "temporal_constructor_datetime_map_full", "schema": "social_integration"}
+{"cypher": "RETURN datetime('2024-03-15T10:30:00') AS v", "name": "temporal_constructor_datetime_string", "schema": "social_integration"}
