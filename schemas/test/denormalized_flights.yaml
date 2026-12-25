@@ -45,3 +45,16 @@ graph_schema:
         departure_time: dep_time
         arrival_time: arr_time
         distance: distance_miles
+      column_types:
+        flight_id: UInt32
+        flight_number: String
+        Origin: String
+        Dest: String
+        OriginCityName: String
+        OriginState: String
+        DestCityName: String
+        DestState: String
+        airline: String
+        dep_time: String
+        arr_time: String
+        distance_miles: UInt32

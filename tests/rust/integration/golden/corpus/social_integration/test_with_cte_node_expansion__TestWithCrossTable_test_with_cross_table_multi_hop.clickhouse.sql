@@ -5,7 +5,7 @@ SELECT
       v0.city AS "p2_v3_city", 
       v0.country AS "p2_v3_country", 
       v0.email_address AS "p2_v3_email", 
-      v0.is_active AS "p2_v3_is_active", 
+      CAST(v0.is_active AS Nullable(Bool)) AS "p2_v3_is_active", 
       v0.full_name AS "p2_v3_name", 
       v0.registration_date AS "p2_v3_registration_date", 
       v0.user_id AS "p2_v3_user_id", 
@@ -14,7 +14,7 @@ SELECT
       v2.city AS "p2_v4_city", 
       v2.country AS "p2_v4_country", 
       v2.email_address AS "p2_v4_email", 
-      v2.is_active AS "p2_v4_is_active", 
+      CAST(v2.is_active AS Nullable(Bool)) AS "p2_v4_is_active", 
       v2.full_name AS "p2_v4_name", 
       v2.registration_date AS "p2_v4_registration_date", 
       v2.user_id AS "p2_v4_user_id"

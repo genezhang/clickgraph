@@ -39,7 +39,7 @@ use crate::sql_generator::function_mapper::{current_function_mapper, MapEntry};
 
 use super::elements::Elem;
 use super::null_list;
-use super::unwind::{comprehension, Comprehension, Kind};
+use super::unwind::{comprehension, Class, Comprehension, Kind};
 use super::{parse_var, unsupported, At, LowerError, Lowerer, Scan};
 use crate::bound_plan::expr::subquery_var;
 use crate::bound_plan::types::{BindingKind, BindingSource, SubqueryKind, VarId};
@@ -608,6 +608,7 @@ impl Lowerer<'_> {
             return unsupported("a list comprehension in this SQL dialect");
         };
         // Also gives the parameter its kind (an element of the list's).
+        self.seed_binder_class(x, list);
         let kind = self.kind(list);
         let element = kind.element();
         self.local_kinds.borrow_mut().insert(x, element.clone());
@@ -1006,6 +1007,26 @@ impl Lowerer<'_> {
                 operands: vec![self.expr(x, items)?, self.held_list(list, items)?],
             }));
         }
+        // #1605: Cypher `int / int` truncates; the dialect's `/` never
+        // does. Both proved integers go through the mapper's integer
+        // division (byte-identical to the render classifier's constants
+        // form); a proved float keeps `/`; anything else -- either class
+        // unproved, or proved non-numeric, a parameter included -- is
+        // refused rather than answered with float division.
+        if let (O::Division, [a, b]) = (op.operator, op.operands.as_slice()) {
+            match (self.operand_class(a), self.operand_class(b)) {
+                (Some(Class::Int), Some(Class::Int)) => {
+                    let a_sql = render_expr_to_sql_plain(&self.expr(a, items)?);
+                    let b_sql = render_expr_to_sql_plain(&self.expr(b, items)?);
+                    return Ok(RenderExpr::Raw(format!(
+                        "{}({a_sql}, {b_sql})",
+                        current_function_mapper().integer_division()
+                    )));
+                }
+                (Some(Class::Float), _) | (_, Some(Class::Float)) => {}
+                _ => return unsupported("division of operands of unknown type"),
+            }
+        }
         Ok(RenderExpr::OperatorApplicationExp(OperatorApplication {
             operator: op.operator,
             operands: self.all(&op.operands, items)?,
@@ -1053,6 +1074,12 @@ impl Lowerer<'_> {
     /// Cypher: they are not equal (`=` false, `<>` true), have no order
     /// (`<` … NULL), and are NULL when either is; `x IN [ … ]` is an `=` per
     /// element; `+` is a type error. `None`: not such an operator.
+    ///
+    /// #1605 generalises the `apart` arms to proved operand classes
+    /// (`disjoint`): proved-disjoint classes are never equal and have no
+    /// order; one side proved and the other not (non-parameter) is
+    /// refused; a parameter side, and both sides unproved (the waiver),
+    /// stay plain.
     pub(super) fn boolean_operator(
         &self,
         op: &LOp,
@@ -1063,6 +1090,31 @@ impl Lowerer<'_> {
         let apart = |a: &LogicalExpr, b: &LogicalExpr| self.apart(a, b);
         let [a, b] = op.operands.as_slice() else {
             return Ok(None);
+        };
+        // #1605: the proved classes of `a` and `b` (`operand_class`).
+        let class = |e: &LogicalExpr| self.operand_class(e);
+        let disjoint = |x: &LogicalExpr, y: &LogicalExpr| matches!((class(x), class(y)), (Some(cx), Some(cy)) if cx.disjoint(&cy));
+        // Always NULL (a literal `NULL`, or known to be one): exempt from
+        // the typed arms, as `x = NULL` keeps its always-NULL lowering.
+        let nullish = |e: &LogicalExpr| {
+            matches!(e, LogicalExpr::Literal(lx::Literal::Null)) || self.kind(e) == Kind::Null
+        };
+        // #1605 one-side-proved: one operand's class proved, the other's
+        // (non-parameter, non-NULL) not. The dialect would coerce exactly
+        // where one partner's type is known, so refuse. A parameter's
+        // type is the caller's (plain); both unknown stays plain (the
+        // waiver, VALUE_TYPING_SPELLING.md #1605).
+        let one_side = |x: &LogicalExpr, y: &LogicalExpr| {
+            // A list on either side is not this arm's business: list
+            // equality is the dialect's array equality (and the list arms
+            // above), whatever the other side's class proof.
+            !nullish(x)
+                && !nullish(y)
+                && !self.is_parameter(x)
+                && !self.is_parameter(y)
+                && class(x).is_some() != class(y).is_some()
+                && !matches!(class(x), Some(Class::List(_)))
+                && !matches!(class(y), Some(Class::List(_)))
         };
         // Lists of which one may hold a boolean where the other holds a
         // number or a string: ClickHouse compares them as numbers. Lists of
@@ -1085,7 +1137,7 @@ impl Lowerer<'_> {
             return unsupported("a list of booleans compared with a list of other values");
         }
         match op.operator {
-            O::Equal | O::NotEqual if apart(a, b) => {
+            O::Equal | O::NotEqual if apart(a, b) || disjoint(a, b) => {
                 let operands = [self.expr(a, items)?, self.expr(b, items)?];
                 let nulls: Vec<RenderExpr> = operands
                     .into_iter()
@@ -1108,7 +1160,7 @@ impl Lowerer<'_> {
                 })))
             }
             O::LessThan | O::GreaterThan | O::LessThanEqual | O::GreaterThanEqual
-                if apart(a, b) =>
+                if apart(a, b) || disjoint(a, b) =>
             {
                 // Still lowered: what is refused in them stays refused.
                 self.expr(a, items)?;
@@ -1116,8 +1168,13 @@ impl Lowerer<'_> {
                 Ok(Some(RenderExpr::Literal(Literal::Null)))
             }
             O::In | O::NotIn => {
+                // #1605: an element proved disjoint from `a`, or one whose
+                // comparison with `a` is one-side-proved, routes through
+                // the per-element equalities as an `apart` element does.
                 let mixed = match b {
-                    LogicalExpr::List(xs) => xs.iter().any(|x| apart(a, x)),
+                    LogicalExpr::List(xs) => xs
+                        .iter()
+                        .any(|x| apart(a, x) || disjoint(a, x) || one_side(a, x)),
                     _ => false,
                 };
                 if mixed {
@@ -1159,7 +1216,60 @@ impl Lowerer<'_> {
                 {
                     return unsupported("a boolean looked up in a list of other values (IN)");
                 }
+                // #1605: a proved class against a list of a proved-disjoint
+                // element class is never found; against an unclassed list
+                // (non-parameter), one side proved is refused, as above.
+                // A literal list took the per-element route or is empty.
+                if !matches!(b, LogicalExpr::List(_)) && !nullish(a) {
+                    match (class(a), class(b)) {
+                        (Some(cx), Some(Class::List(elem))) if cx.disjoint(&elem) => {
+                            let negated = op.operator == O::NotIn;
+                            let m = current_function_mapper();
+                            let x_sql = render_expr_to_sql_plain(&self.expr(a, items)?);
+                            let held_sql = render_expr_to_sql_plain(&self.held_list(b, items)?);
+                            let list_null = match self.list_null(b, items)?.condition() {
+                                Some(RenderExpr::Literal(Literal::Boolean(false))) => String::new(),
+                                Some(c) => {
+                                    format!("WHEN {} THEN NULL ", render_expr_to_sql_plain(&c))
+                                }
+                                None => format!("WHEN ({held_sql}) IS NULL THEN NULL "),
+                            };
+                            let not_found = if negated { "true" } else { "false" };
+                            return Ok(Some(RenderExpr::Raw(m.cast_bool(&format!(
+                                "CASE {list_null}WHEN {} = 0 THEN {not_found} \
+                                 WHEN ({x_sql}) IS NULL THEN NULL ELSE {not_found} END",
+                                m.list_size(&held_sql),
+                            )))));
+                        }
+                        (Some(_), None)
+                            if !self.is_parameter(a)
+                                && !self.is_parameter(b)
+                                && !matches!(b, LogicalExpr::Literal(lx::Literal::Null))
+                                && !matches!(class(a), Some(Class::List(_))) =>
+                        {
+                            return unsupported(
+                                "a comparison involving an operand of unknown type",
+                            );
+                        }
+                        _ => {}
+                    }
+                }
                 Ok(None)
+            }
+            // #1605: one side proved, the other not (see `one_side`).
+            O::Equal
+            | O::NotEqual
+            | O::LessThan
+            | O::GreaterThan
+            | O::LessThanEqual
+            | O::GreaterThanEqual
+                if one_side(a, b) =>
+            {
+                // Lower first, as the apart arm does: a refusal inside
+                // an operand (e.g. an untyped map key) is the clearer one.
+                self.expr(a, items)?;
+                self.expr(b, items)?;
+                unsupported("a comparison involving an operand of unknown type")
             }
             // A list's `+` was lowered before (`list_addition`); with NULL
             // it is NULL.
@@ -2380,6 +2490,22 @@ impl Lowerer<'_> {
                 items,
                 false,
             );
+        }
+        // `ch.arrayMap` / `ch.arrayFilter` (S11n): seed the lambda
+        // parameters' classes from their lists (#1605), as a
+        // comprehension's parameter is seeded where `kind` reads it.
+        {
+            let lname = f.name.to_ascii_lowercase();
+            let lname = lname.strip_prefix("ch.").unwrap_or(&lname);
+            if matches!(lname, "arraymap" | "arrayfilter") {
+                if let [LogicalExpr::Lambda(l), lists @ ..] = f.args.as_slice() {
+                    for (param, list) in l.params.iter().zip(lists.iter()) {
+                        if let Some(x) = parse_var(param) {
+                            self.seed_binder_class(x, list);
+                        }
+                    }
+                }
+            }
         }
         if let Some((how, x, body, list)) = comprehension(f) {
             return self.comprehension(how, x, body, list, items, false);

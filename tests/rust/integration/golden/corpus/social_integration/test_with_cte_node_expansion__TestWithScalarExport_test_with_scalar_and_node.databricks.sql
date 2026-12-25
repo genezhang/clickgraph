@@ -5,7 +5,7 @@ SELECT
       v0.city AS `p2_v3_city`, 
       v0.country AS `p2_v3_country`, 
       v0.email_address AS `p2_v3_email`, 
-      v0.is_active AS `p2_v3_is_active`, 
+      CAST(v0.is_active AS BOOLEAN) AS `p2_v3_is_active`, 
       v0.full_name AS `p2_v3_name`, 
       v0.registration_date AS `p2_v3_registration_date`, 
       v0.user_id AS `p2_v3_user_id`, 

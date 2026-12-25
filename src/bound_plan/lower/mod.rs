@@ -461,6 +461,7 @@ impl Query<'_> {
             kinds_before: HashMap::new(),
             never_boolean: HashSet::new(),
             local_kinds: RefCell::new(HashMap::new()),
+            local_classes: RefCell::new(HashMap::new()),
             local_map_keys: RefCell::new(HashMap::new()),
             local_lists: RefCell::new(HashMap::new()),
             collect_order: None,
@@ -1607,6 +1608,9 @@ struct Lowerer<'s> {
     /// in as [`Lowerer::kind`] reads the comprehension (variables are unique
     /// per query, so one map serves every scope).
     local_kinds: RefCell<HashMap<VarId, unwind::Kind>>,
+    /// What each comprehension parameter or `reduce` variable is, as a
+    /// class (#1605, `unwind.rs`): seeded where `kind` seeds `local_kinds`.
+    local_classes: RefCell<HashMap<VarId, unwind::LocalClass>>,
     /// A comprehension parameter's map keys, each read in the type the list
     /// gives its value, as UNWIND's unwound column's are (`unwind.rs`):
     /// only where the list says what each key's value is.

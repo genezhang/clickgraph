@@ -35,6 +35,9 @@ use crate::query_planner::logical_expr::{self as lx, LogicalExpr};
 use crate::render_plan::render_expr::{Literal, RenderCase, RenderExpr, TableAlias};
 use crate::render_plan::RenderPlan;
 use crate::render_plan::{ArrayJoin, OrderByItem, OrderByOrder};
+use crate::sql_generator::emitters::clickhouse::function_registry::{
+    function_return_kind, FnReturnKind,
+};
 use crate::sql_generator::emitters::clickhouse::to_sql_query::{
     order_keys_to_sql_plain, render_expr_to_sql_plain, render_plan_parts_plain, PlainCte,
 };
@@ -316,6 +319,609 @@ impl Lowerer<'_> {
     }
 }
 
+/// The Cypher type family of an operand, where the lowering can prove it
+/// (#1605): what division and a comparison decide on when the dialect
+/// would otherwise coerce. `None` (no class) is not a family: the type is
+/// simply not known here.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Class {
+    Bool,
+    Int,
+    Float,
+    Str,
+    Date,
+    DateTime,
+    List(Box<Class>),
+}
+
+impl Class {
+    /// The family: numbers are one family (`1 = 1.0`), lists compare by
+    /// their elements, everything else is its own.
+    fn family(&self) -> u8 {
+        match self {
+            Class::Bool => 0,
+            Class::Int | Class::Float => 1,
+            Class::Str => 2,
+            Class::Date => 3,
+            Class::DateTime => 4,
+            Class::List(_) => 5,
+        }
+    }
+
+    /// Whether no value of this class equals a value of `other`'s.
+    pub(super) fn disjoint(&self, other: &Class) -> bool {
+        match (self, other) {
+            (Class::List(a), Class::List(b)) => a.disjoint(b),
+            _ => self.family() != other.family(),
+        }
+    }
+
+    /// The class two values of one list (or two `CASE` branches) meet in:
+    /// the one, when they agree; `Float` for an int and a float (their
+    /// common type); a list of the meet of the elements; else nothing.
+    fn meet(a: Class, b: Class) -> Option<Class> {
+        match (a, b) {
+            (x, y) if x == y => Some(x),
+            (Class::Int, Class::Float) | (Class::Float, Class::Int) => Some(Class::Float),
+            (Class::List(x), Class::List(y)) => {
+                Class::meet(*x, *y).map(|e| Class::List(Box::new(e)))
+            }
+            _ => None,
+        }
+    }
+
+    /// The element class of a list class.
+    fn element(&self) -> Option<Class> {
+        match self {
+            Class::List(e) => Some((**e).clone()),
+            _ => None,
+        }
+    }
+}
+
+/// What a comprehension parameter or a `reduce` variable is, as a class
+/// (#1605): seeded by `Lowerer::seed_binder_class` where `kind` seeds
+/// `local_kinds`.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum LocalClass {
+    Class(Class),
+    /// A parameter over maps: each key's class where the list types it.
+    Maps(Vec<(String, Option<Class>)>),
+}
+
+/// The class of a discovered column type `t` (#1605): its schema's, a
+/// list of its element's for an `Array`, nothing for a `Dynamic` /
+/// `Variant` / `JSON` / map / tuple column or an undiscovered spelling.
+fn column_class(t: &KeyPartType, depth: usize) -> Option<Class> {
+    if depth == 0 || t.raw.is_empty() {
+        return None;
+    }
+    if let Some(elem) = t.array_element() {
+        return column_class(&elem, depth - 1).map(|c| Class::List(Box::new(c)));
+    }
+    let raw = t.raw.to_ascii_lowercase();
+    if ["dynamic", "variant", "json", "map(", "tuple("]
+        .iter()
+        .any(|x| raw.starts_with(x))
+    {
+        return None;
+    }
+    match t.schema {
+        SchemaType::Integer => Some(Class::Int),
+        SchemaType::Float => Some(Class::Float),
+        SchemaType::String => Some(Class::Str),
+        SchemaType::Boolean => Some(Class::Bool),
+        SchemaType::Date => Some(Class::Date),
+        SchemaType::DateTime => Some(Class::DateTime),
+        SchemaType::Uuid => None,
+    }
+}
+
+impl Lowerer<'_> {
+    /// The class of `e` (#1605), where the lowering can prove it: a
+    /// literal (the negation form `0 - x` is `x`'s), a variable followed
+    /// to what projected or unwound it, a list literal's meet, a
+    /// subscript's or `head`/`last`'s element, arithmetic by the render
+    /// classifier's rules, a call by the registry's return kind (a `Num`
+    /// call its argument's, `count` always an integer), a property of the
+    /// one class its schema declares or discovers in every label / type.
+    /// `None`: not proved here (a parameter, an undeclared property, …).
+    pub(super) fn operand_class(&self, e: &LogicalExpr) -> Option<Class> {
+        self.operand_class_at(e, 8)
+    }
+
+    fn operand_class_at(&self, e: &LogicalExpr, depth: usize) -> Option<Class> {
+        use lx::Operator as O;
+        if depth == 0 {
+            return None;
+        }
+        let class = |x: &LogicalExpr| self.operand_class_at(x, depth - 1);
+        match e {
+            LogicalExpr::Literal(lx::Literal::Integer(_)) => Some(Class::Int),
+            LogicalExpr::Literal(lx::Literal::Float(_)) => Some(Class::Float),
+            LogicalExpr::Literal(lx::Literal::Boolean(_)) => Some(Class::Bool),
+            LogicalExpr::Literal(lx::Literal::String(_)) => Some(Class::Str),
+            LogicalExpr::Literal(lx::Literal::Null) => None,
+            LogicalExpr::List(xs) => {
+                let mut meet: Option<Class> = None;
+                for x in xs
+                    .iter()
+                    .filter(|x| !matches!(x, LogicalExpr::Literal(lx::Literal::Null)))
+                {
+                    let c = class(x)?;
+                    meet = match meet {
+                        None => Some(c),
+                        Some(m) => Some(Class::meet(m, c)?),
+                    };
+                }
+                meet.map(|c| Class::List(Box::new(c)))
+            }
+            LogicalExpr::TableAlias(lx::TableAlias(n)) => {
+                let v = parse_var(n)?;
+                let local = self.local_classes.borrow().get(&v).cloned();
+                if let Some(LocalClass::Class(c)) = local {
+                    return Some(c);
+                }
+                match self.binding(v).kind {
+                    BindingKind::Node { .. } | BindingKind::Rel { length: None, .. } => None,
+                    _ => match self.unwound_lists.get(&v) {
+                        // An unwound element is an element of its list.
+                        Some(list) => class(list).and_then(|c| c.element()),
+                        None => match self.projected.get(&v) {
+                            Some(source) => class(source),
+                            None => None,
+                        },
+                    },
+                }
+            }
+            LogicalExpr::PropertyAccessExp(pa) => match &pa.column {
+                PropertyValue::Column(p) => {
+                    let v = parse_var(&pa.table_alias.0)?;
+                    // A comprehension parameter of maps (`r.k`): the seeded
+                    // keys' classes.
+                    let local = self.local_classes.borrow().get(&v).cloned();
+                    if let Some(LocalClass::Maps(keys)) = local {
+                        return keys.into_iter().find(|(k, _)| k == p).and_then(|(_, c)| c);
+                    }
+                    // A map key read (`m.k`): the class the list gives it.
+                    let base = LogicalExpr::TableAlias(pa.table_alias.clone());
+                    self.listed_map_key_class(&base, p, depth)
+                        .or_else(|| self.map_key_class(v, p, depth))
+                        .or_else(|| self.property_class(v, p, depth))
+                }
+                _ => None,
+            },
+            LogicalExpr::ArraySubscript { array, .. } => class(array).and_then(|c| c.element()),
+            LogicalExpr::ArraySlicing { array, .. } => class(array),
+            LogicalExpr::Operator(op) | LogicalExpr::OperatorApplicationExp(op) => {
+                // The negation form `0 - x` is `x`'s class.
+                if op.operator == O::Subtraction {
+                    if let [a, x] = op.operands.as_slice() {
+                        if matches!(a, LogicalExpr::Literal(lx::Literal::Integer(0))) {
+                            return class(x);
+                        }
+                    }
+                }
+                match op.operator {
+                    O::Equal
+                    | O::NotEqual
+                    | O::LessThan
+                    | O::GreaterThan
+                    | O::LessThanEqual
+                    | O::GreaterThanEqual
+                    | O::RegexMatch
+                    | O::And
+                    | O::Or
+                    | O::Xor
+                    | O::Not
+                    | O::In
+                    | O::NotIn
+                    | O::StartsWith
+                    | O::EndsWith
+                    | O::Contains
+                    | O::IsNull
+                    | O::IsNotNull => Some(Class::Bool),
+                    O::Distinct => match op.operands.as_slice() {
+                        [x] => class(x),
+                        _ => None,
+                    },
+                    O::Addition
+                    | O::Subtraction
+                    | O::Multiplication
+                    | O::Division
+                    | O::ModuloDivision
+                    | O::Exponentiation => {
+                        let [a, b] = op.operands.as_slice() else {
+                            return None;
+                        };
+                        match (class(a)?, class(b)?) {
+                            (Class::Str, Class::Str) if op.operator == O::Addition => {
+                                Some(Class::Str)
+                            }
+                            (Class::Int, Class::Int) if op.operator != O::Exponentiation => {
+                                Some(Class::Int)
+                            }
+                            (Class::Int | Class::Float, Class::Int | Class::Float) => {
+                                Some(Class::Float)
+                            }
+                            _ => None,
+                        }
+                    }
+                }
+            }
+            LogicalExpr::ScalarFnCall(f) if comprehension(f).is_some() => {
+                let (how, x, body, list) = comprehension(f)?;
+                self.seed_binder_class(x, list);
+                match how {
+                    Comprehension::Filter => class(list),
+                    Comprehension::Map => class(body).map(|c| Class::List(Box::new(c))),
+                }
+            }
+            LogicalExpr::ReduceExpr(r) => {
+                let init = class(&r.initial_value)?;
+                if let Some(acc) = parse_var(&r.accumulator) {
+                    self.local_classes
+                        .borrow_mut()
+                        .insert(acc, LocalClass::Class(init.clone()));
+                }
+                if let Some(elem) = class(&r.list).and_then(|c| c.element()) {
+                    if let Some(x) = parse_var(&r.variable) {
+                        self.local_classes
+                            .borrow_mut()
+                            .insert(x, LocalClass::Class(elem));
+                    }
+                }
+                Class::meet(init, class(&r.expression)?)
+            }
+            // A CASE is its branches' meet (a NULL branch, and a missing
+            // `ELSE`, prove nothing).
+            LogicalExpr::Case(c) => {
+                let mut meet: Option<Class> = None;
+                let mut branches: Vec<&LogicalExpr> = c.when_then.iter().map(|(_, t)| t).collect();
+                if let Some(e) = &c.else_expr {
+                    branches.push(e);
+                }
+                for b in branches {
+                    if matches!(b, LogicalExpr::Literal(lx::Literal::Null)) {
+                        continue;
+                    }
+                    let bc = class(b)?;
+                    meet = Some(match meet {
+                        None => bc,
+                        Some(m) => Class::meet(m, bc)?,
+                    });
+                }
+                meet
+            }
+            // A pattern comprehension is a list of its projection's class.
+            LogicalExpr::PatternComprehension(pc) => {
+                class(&pc.projection).map(|c| Class::List(Box::new(c)))
+            }
+            // A pattern count is a count: an integer, as `count` is.
+            LogicalExpr::PatternCount(_) => Some(Class::Int),
+            LogicalExpr::ScalarFnCall(f) => {
+                // A subquery expression (`subquery.rs`): a pattern count
+                // is an integer, an EXISTS a boolean.
+                if let Some(v) = crate::bound_plan::expr::subquery_var(e) {
+                    let sq = self.subqueries.iter().find(|s| s.var == v);
+                    return sq.and_then(|s| match &s.kind {
+                        crate::bound_plan::types::SubqueryKind::Count => Some(Class::Int),
+                        crate::bound_plan::types::SubqueryKind::Exists => Some(Class::Bool),
+                        crate::bound_plan::types::SubqueryKind::Collect(e) => self
+                            .operand_class_at(e, depth - 1)
+                            .map(|c| Class::List(Box::new(c))),
+                        _ => None,
+                    });
+                }
+                self.call_class(&f.name, &f.args, depth)
+            }
+            LogicalExpr::AggregateFnCall(f) => {
+                let name = f.name.to_ascii_lowercase();
+                match name.as_str() {
+                    // An aggregate count is an integer in every dialect.
+                    "count" => Some(Class::Int),
+                    "collect" => f
+                        .args
+                        .first()
+                        .and_then(|x| self.operand_class_at(x, depth - 1))
+                        .map(|c| Class::List(Box::new(c))),
+                    _ => self.call_class(&f.name, &f.args, depth),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// A comprehension parameter's class (#1605), seeded where `kind`
+    /// seeds its kind: its map keys' classes where the list is of maps
+    /// whose keys are typed, else its element class.
+    pub(super) fn seed_binder_class(&self, x: VarId, list: &LogicalExpr) {
+        if let Some(maps) = self.listed_maps(list, 8) {
+            let mut names: Vec<String> = maps
+                .iter()
+                .flat_map(|es| es.iter().map(|(k, _)| k.clone()))
+                .collect();
+            names.sort();
+            names.dedup();
+            let keys: Vec<(String, Option<Class>)> = names
+                .into_iter()
+                .map(|k| {
+                    let c = self.listed_map_key_class(list, &k, 8);
+                    (k, c)
+                })
+                .collect();
+            if keys.iter().any(|(_, c)| c.is_some()) {
+                self.local_classes
+                    .borrow_mut()
+                    .insert(x, LocalClass::Maps(keys));
+                return;
+            }
+        }
+        if let Some(elem) = self.operand_class_at(list, 8).and_then(|c| c.element()) {
+            self.local_classes
+                .borrow_mut()
+                .insert(x, LocalClass::Class(elem));
+        }
+    }
+
+    /// The class of map key `p` in every map of `e` (#1605): what the
+    /// written-out values prove, met across the maps (a map without the
+    /// key reads NULL there); `None` where they disagree or prove nothing.
+    fn listed_map_key_class(&self, e: &LogicalExpr, p: &str, depth: usize) -> Option<Class> {
+        let mut meet: Option<Class> = None;
+        for entries in self.listed_maps(e, 8)? {
+            let Some((_, value)) = entries.iter().find(|(k, _)| k == p) else {
+                continue;
+            };
+            if matches!(value, LogicalExpr::Literal(lx::Literal::Null)) {
+                continue;
+            }
+            let c = self.operand_class_at(value, depth)?;
+            meet = Some(match meet {
+                None => c,
+                Some(m) => Class::meet(m, c)?,
+            });
+        }
+        meet
+    }
+
+    /// A map key's class (#1605) where the list `v` was unwound from (or
+    /// a WITH carried it from): the class the list gives the key.
+    fn map_key_class(&self, v: VarId, p: &str, depth: usize) -> Option<Class> {
+        let mut source = Some(v);
+        for _ in 0..8 {
+            let var = source?;
+            if let Some(list) = self.unwound_lists.get(&var) {
+                return self.listed_map_key_class(list, p, depth);
+            }
+            source = match self.projected.get(&var) {
+                Some(LogicalExpr::TableAlias(lx::TableAlias(n))) => {
+                    parse_var(n).filter(|next| *next != var)
+                }
+                _ => None,
+            };
+        }
+        None
+    }
+
+    /// A call's class by the registry's return kind (#1605); a `Num` call
+    /// takes its argument's numeric class, a list call its known element
+    /// class (`range`'s bounds' class, `split`/`keys` strings, …).
+    fn call_class(&self, name: &str, args: &[LogicalExpr], depth: usize) -> Option<Class> {
+        let lower = name.to_ascii_lowercase();
+        let arg = |i: usize| {
+            args.get(i)
+                .and_then(|x| self.operand_class_at(x, depth - 1))
+        };
+        // `type(r)` is a string in Cypher (the registry classes only
+        // `valueType`): lowering-side, so the render classifier is untouched.
+        if lower == "type" || lower == "randomuuid" {
+            return Some(Class::Str);
+        }
+        if lower == "current_timestamp" {
+            return Some(Class::DateTime);
+        }
+        match function_return_kind(&lower) {
+            FnReturnKind::Str => Some(Class::Str),
+            FnReturnKind::Int => Some(Class::Int),
+            FnReturnKind::Float => Some(Class::Float),
+            FnReturnKind::Bool => Some(Class::Bool),
+            FnReturnKind::Date => Some(Class::Date),
+            FnReturnKind::DateTime => Some(Class::DateTime),
+            FnReturnKind::Num => match arg(0) {
+                Some(c @ (Class::Int | Class::Float)) => Some(c),
+                // A nullary numeric (`rand()`, `pi()`, `e()`) is a float in Cypher.
+                None if args.is_empty() => Some(Class::Float),
+                _ => None,
+            },
+            FnReturnKind::SameAsArg0 => arg(0),
+            FnReturnKind::ElementOfArg0 => arg(0).and_then(|c| c.element()),
+            FnReturnKind::List => match lower.as_str() {
+                "range" => match (arg(0), arg(1)) {
+                    (Some(Class::Int), Some(Class::Int)) => Some(Class::List(Box::new(Class::Int))),
+                    (Some(Class::Float), _) | (_, Some(Class::Float)) => {
+                        Some(Class::List(Box::new(Class::Float)))
+                    }
+                    _ => None,
+                },
+                "split" | "keys" | "labels" => Some(Class::List(Box::new(Class::Str))),
+                "tail" => arg(0),
+                _ => None,
+            },
+            FnReturnKind::Unknown => None,
+        }
+    }
+
+    /// A property's class (#1605): the one class its declared type or its
+    /// discovered column type gives it in every label / type of `v` that
+    /// has the property (elsewhere it reads NULL); mixed, or a label
+    /// whose type for it is not known, `None`.
+    fn property_class(&self, v: VarId, p: &str, depth: usize) -> Option<Class> {
+        let from_schema = |t: &SchemaType| match t {
+            SchemaType::Integer => Some(Class::Int),
+            SchemaType::Float => Some(Class::Float),
+            SchemaType::String => Some(Class::Str),
+            SchemaType::Boolean => Some(Class::Bool),
+            SchemaType::Date => Some(Class::Date),
+            SchemaType::DateTime => Some(Class::DateTime),
+            SchemaType::Uuid => None,
+        };
+        // Per label / type entries: (declared, discovered column, mapped).
+        let mut entries: Vec<(Option<&SchemaType>, Option<&KeyPartType>, bool)> = Vec::new();
+        match &self.binding(v).kind {
+            BindingKind::Node { labels } => {
+                let schemas: Vec<_> = if labels.is_empty() {
+                    self.schema.all_node_schemas().values().collect()
+                } else {
+                    labels
+                        .iter()
+                        .map(|l| self.schema.node_schema_opt(l))
+                        .collect::<Option<Vec<_>>>()?
+                };
+                for s in schemas {
+                    entries.push((
+                        s.property_types.get(p),
+                        s.property_column_type(p),
+                        s.property_mappings.contains_key(p),
+                    ));
+                }
+            }
+            BindingKind::Rel {
+                types,
+                length: None,
+            } => {
+                for t in types {
+                    for s in self.schema.rel_schemas_for_type(t) {
+                        entries.push((
+                            s.property_types.get(p),
+                            s.property_column_type(p),
+                            s.property_mappings.contains_key(p),
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+        if !entries.is_empty() {
+            let mut found: Option<Class> = None;
+            // An entry with no declared or discovered type (a mapped
+            // denormalized property, say) proves nothing yet: the
+            // denorm arm below may still class it. Known beside
+            // unknown stays None, as the declared arm below rules.
+            let mut saw_unknown = false;
+            for (declared, column, _mapped) in entries {
+                if declared.is_none() && column.is_none() {
+                    continue;
+                }
+                let Some(c) = declared
+                    .and_then(from_schema)
+                    .or_else(|| column.and_then(|t| column_class(t, depth)))
+                else {
+                    saw_unknown = true;
+                    continue;
+                };
+                match &found {
+                    None => found = Some(c),
+                    Some(prev) if *prev == c => {}
+                    _ => return None,
+                }
+            }
+            if found.is_some() {
+                return if saw_unknown { None } else { found };
+            }
+            // A denormalized (virtual) node's property lives in an edge
+            // table's column (its from/to end denorm properties): its class
+            // where that column's type is known in every such edge.
+            let labels: Vec<String> = match &self.binding(v).kind {
+                BindingKind::Node { labels } => labels.iter().cloned().collect(),
+                _ => Vec::new(),
+            };
+            let mut denorm: Option<Class> = None;
+            let mut denorm_any = false;
+            for rel in self.schema.get_relationships_schemas().values() {
+                for (label, col) in rel.denormalized_property_columns(p) {
+                    if !labels.is_empty() && !labels.contains(&label) {
+                        continue;
+                    }
+                    denorm_any = true;
+                    let c = rel
+                        .column_types
+                        .get(&col)
+                        .and_then(|t| column_class(t, depth))?;
+                    match &denorm {
+                        None => denorm = Some(c),
+                        Some(prev) if *prev == c => {}
+                        _ => return None,
+                    }
+                }
+            }
+            if denorm_any {
+                return denorm;
+            }
+            return found;
+        }
+        let declared: Vec<Option<Class>> = self
+            .declared_types(v, p)
+            .into_iter()
+            .map(|t| t.and_then(from_schema))
+            .collect();
+        if !declared.is_empty() && declared.iter().all(|c| c.is_some()) {
+            let first = declared[0].clone();
+            if declared.iter().all(|c| *c == first) {
+                return first;
+            }
+            return None;
+        }
+        if self.no_column_kinds.get() {
+            return None;
+        }
+        let columns: Vec<Option<Class>> = self
+            .property_columns(v, p)
+            .into_iter()
+            .map(|t| t.and_then(|t| column_class(t, depth)))
+            .collect();
+        if columns.is_empty() || columns.iter().any(|c| c.is_none()) {
+            return None;
+        }
+        let first = columns[0].clone();
+        match columns.iter().all(|c| *c == first) {
+            true => first,
+            false => None,
+        }
+    }
+
+    /// Whether `e` is a parameter (#1605), followed through a projection
+    /// and the negation form: what a comparison leaves plain, its type
+    /// being the caller's value at substitution time.
+    pub(super) fn is_parameter(&self, e: &LogicalExpr) -> bool {
+        self.is_parameter_at(e, 8)
+    }
+
+    fn is_parameter_at(&self, e: &LogicalExpr, depth: usize) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        match e {
+            LogicalExpr::Parameter(_) => true,
+            LogicalExpr::TableAlias(lx::TableAlias(n)) => parse_var(n)
+                .and_then(|v| self.projected.get(&v))
+                .is_some_and(|s| self.is_parameter_at(s, depth - 1)),
+            LogicalExpr::Operator(op) | LogicalExpr::OperatorApplicationExp(op) => {
+                match op.operator {
+                    lx::Operator::Subtraction => match op.operands.as_slice() {
+                        [LogicalExpr::Literal(lx::Literal::Integer(0)), x] => {
+                            self.is_parameter_at(x, depth - 1)
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+}
+
 /// What a map key's value is in every map of a list that has the key
 /// ([`Lowerer::map_key_values`]).
 #[derive(Debug, Clone, PartialEq)]
@@ -559,6 +1165,7 @@ impl<'s> Lowerer<'s> {
                 let Some((how, x, body, list)) = comprehension(f) else {
                     return Kind::Unknown;
                 };
+                self.seed_binder_class(x, list);
                 let list = self.kind(list);
                 self.local_kinds.borrow_mut().insert(x, list.element());
                 // A list (or an error, when the list is not one).

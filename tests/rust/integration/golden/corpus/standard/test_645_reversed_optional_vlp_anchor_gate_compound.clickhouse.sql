@@ -2,7 +2,7 @@ WITH RECURSIVE with_w1 AS (
 SELECT 
       v0.user_id AS "v0__user_id", 
       v0.country AS "p2_v0_country", 
-      v0.is_active AS "p2_v0_is_active", 
+      CAST(v0.is_active AS Nullable(Bool)) AS "p2_v0_is_active", 
       v0.full_name AS "p2_v0_name"
 FROM test_integration.users_test AS v0
 ), 
