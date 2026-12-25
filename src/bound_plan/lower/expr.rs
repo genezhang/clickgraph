@@ -35,7 +35,9 @@ use crate::render_plan::render_expr::{
     RenderExpr, ScalarFnCall, TableAlias,
 };
 use crate::sql_generator::emitters::clickhouse::to_sql_query::render_expr_to_sql_plain;
-use crate::sql_generator::function_mapper::{current_function_mapper, MapEntry};
+use crate::sql_generator::function_mapper::{
+    current_function_mapper, MapEntry, LIST_EQUAL_MAX_DEPTH,
+};
 
 use super::elements::Elem;
 use super::null_list;
@@ -1065,8 +1067,8 @@ impl Lowerer<'_> {
     }
 
     /// The depth at which `a` and `b` compare as lists (#1478), capped at
-    /// 8 (the `KEY_LEVELS` precedent): either a list, the other a list,
-    /// NULL or not known — a proved scalar beside a list keeps the plain
+    /// `LIST_EQUAL_MAX_DEPTH`: either a list, the other a list, NULL or
+    /// not known — a proved scalar beside a list keeps the plain
     /// spelling. `None`: not a list comparison.
     pub(super) fn list_comparison(&self, a: &LogicalExpr, b: &LogicalExpr) -> Option<usize> {
         if literal_only(a) && literal_only(b) {
@@ -1075,7 +1077,11 @@ impl Lowerer<'_> {
         let (ka, kb) = (self.kind(a), self.kind(b));
         let listish = |k: &Kind| matches!(k, Kind::List(_) | Kind::Null | Kind::Unknown);
         (matches!(ka, Kind::List(_)) || matches!(kb, Kind::List(_)))
-            .then(|| list_depth(&ka).max(list_depth(&kb)).clamp(1, 8))
+            .then(|| {
+                list_depth(&ka)
+                    .max(list_depth(&kb))
+                    .clamp(1, LIST_EQUAL_MAX_DEPTH)
+            })
             .filter(|_| listish(&ka) && listish(&kb))
     }
 
@@ -1707,7 +1713,9 @@ impl Lowerer<'_> {
                 Kind::List(inner) => list_depth(&inner),
                 _ => 0,
             };
-            let depth = list_depth(&self.kind(x)).max(elem_depth).clamp(1, 8);
+            let depth = list_depth(&self.kind(x))
+                .max(elem_depth)
+                .clamp(1, LIST_EQUAL_MAX_DEPTH);
             // A NULL `x` list (held as `[]`): NULL by its source, as
             // `list_sql` above; unknown here, read as it is.
             let x_null = match self.list_null(x, items)?.condition() {

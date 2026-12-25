@@ -110,12 +110,15 @@ fn list_differs(x: &str, y: &str, depth: usize) -> String {
 }
 
 /// #1478: whether the zipped pair (`x`, `y`) makes the lists' equality
-/// NULL: either NULL at the last level; deeper, the recursed equality
-/// is NULL.
+/// NULL: either NULL at the last level; deeper, the pair itself NULL or
+/// the recursed equality NULL.
 fn list_null_pair(x: &str, y: &str, depth: usize) -> String {
     match depth {
         0 | 1 => format!("{x} IS NULL OR {y} IS NULL"),
-        d => format!("({} IS NULL)", list_equal_case(x, y, d - 1, false)),
+        d => format!(
+            "{x} IS NULL OR {y} IS NULL OR ({} IS NULL)",
+            list_equal_case(x, y, d - 1, false)
+        ),
     }
 }
 
@@ -123,6 +126,9 @@ fn list_null_pair(x: &str, y: &str, depth: usize) -> String {
 /// a NULL list ⇒ NULL (Spark lists can be NULL); lengths differ ⇒
 /// false/true; a differing pair ⇒ false/true; a NULL pair (none
 /// differing) ⇒ NULL; else true/false (`negated`: `<>`).
+/// `arrays_zip` pads the shorter list with NULLs to the longer's length
+/// and of two empty lists is empty, so neither arm throws where lengths
+/// differ or a side is `[]` — the length arm decides a mismatch.
 fn list_equal_case(a: &str, b: &str, depth: usize, negated: bool) -> String {
     let (lengths, differs, equal) = match negated {
         true => ("true", "true", "false"),
@@ -250,11 +256,11 @@ impl FunctionMapper for DatabricksFunctionMapper {
     }
 
     fn list_equal(&self, a: &str, b: &str, depth: usize) -> String {
-        list_equal_case(a, b, depth.clamp(1, 8), false)
+        list_equal_case(a, b, depth.clamp(1, super::LIST_EQUAL_MAX_DEPTH), false)
     }
 
     fn list_not_equal(&self, a: &str, b: &str, depth: usize) -> String {
-        list_equal_case(a, b, depth.clamp(1, 8), true)
+        list_equal_case(a, b, depth.clamp(1, super::LIST_EQUAL_MAX_DEPTH), true)
     }
 
     fn integer_division(&self) -> &'static str {
