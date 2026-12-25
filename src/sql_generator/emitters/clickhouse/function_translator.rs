@@ -446,18 +446,20 @@ pub(crate) fn temporal_component_expr(
             // No TIME type: a timestamp spelling would change the type.
             SqlDialect::Databricks => None,
             _ => match entries {
-                [] => Some("toTime(now())".to_string()),
+                [] => {
+                    Some("formatDateTime(CAST(toTime(now()) AS DateTime), '%H:%i:%S')".to_string())
+                }
                 [entry] if entry.0.eq_ignore_ascii_case("value") => {
                     if quoted_literal_has_zone_offset(&entry.1) {
                         None
                     } else {
-                        // `toTime` rejects a String argument outright
-                        // (Code 43 on 25.8.12, live-verified #1487), so
-                        // spell through the parse the registry entry uses;
-                        // `toString` leaves a temporal argument parseable
-                        // and NULL NULL.
+                        // The registry entry's spelling (#1487): `toTime`
+                        // rejects a String argument on 25.8 (Code 43) and
+                        // otherwise renders that version's fixed-date
+                        // DateTime, not the Neo4j time; the formatted
+                        // String is exact on 25.8 and 26.7 alike.
                         Some(format!(
-                            "toTime(parseDateTime64BestEffort(toString({}), 3))",
+                            "formatDateTime(CAST(toTime(parseDateTime64BestEffort(toString({}), 3)) AS DateTime), '%H:%i:%S')",
                             entry.1
                         ))
                     }
@@ -630,7 +632,10 @@ mod tests {
         );
         assert_eq!(
             temporal_component_expr("time", &pairs(&[("value", "'10:30:00'")]), ClickHouse),
-            Some("toTime(parseDateTime64BestEffort(toString('10:30:00'), 3))".to_string())
+            Some(
+                "formatDateTime(CAST(toTime(parseDateTime64BestEffort(toString('10:30:00'), 3)) AS DateTime), '%H:%i:%S')"
+                    .to_string(),
+            )
         );
         assert!(temporal_component_expr(
             "time",

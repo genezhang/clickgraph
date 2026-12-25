@@ -2275,7 +2275,31 @@ impl RenderExpr {
                         ) {
                             if let Some(mapping) = get_function_mapping(&fn_name_lower) {
                                 let dialect = crate::server::query_context::get_current_dialect();
-                                let arg_sql = fn_call.args[0].to_sql();
+                                // #1487: a component of `time()`/`localtime()`
+                                // reads its typed form cast to DateTime — the
+                                // value spelling is a formatted String, which
+                                // `toHour` &c. reject, and 26.7's Time type
+                                // they reject too.
+                                let arg_sql = match &fn_call.args[0] {
+                                    RenderExpr::ScalarFnCall(inner)
+                                        if matches!(
+                                            inner.name.to_lowercase().as_str(),
+                                            "time" | "localtime"
+                                        ) =>
+                                    {
+                                        match inner.args.as_slice() {
+                                            [] => {
+                                                "CAST(toTime(now()) AS DateTime)".to_string()
+                                            }
+                                            [a] => format!(
+                                                "CAST(toTime(parseDateTime64BestEffort(toString({}), 3)) AS DateTime)",
+                                                a.to_sql()
+                                            ),
+                                            _ => fn_call.args[0].to_sql(),
+                                        }
+                                    }
+                                    other => other.to_sql(),
+                                };
                                 return format!("{}({})", mapping.name_for(dialect), arg_sql);
                             }
                         }

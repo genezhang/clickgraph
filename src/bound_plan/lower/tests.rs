@@ -5747,24 +5747,33 @@ fn temporal_map_constructors_1487() {
     assert!(got.contains("to_timestamp('2024-03-15T10:30:00')"), "{got}");
 }
 
-/// #1487: `time('…')` maps to `toTime(` on ClickHouse; a zone-offset literal
-/// and the map form are refused, as is `time()`/`localtime()` where the
-/// dialect has no TIME value.
+/// #1487: `time('…')`/`localtime('…')` spell to the exact Neo4j
+/// time-of-day string on ClickHouse 25.8 and 26.7 alike; a zone-offset
+/// literal and the map form are refused, as is either where the dialect
+/// has no TIME value.
 #[test]
 fn time_constructor_maps_to_time_1487() {
-    // `toTime(` present, spelling through the parse a String argument
-    // needs (plain `toTime('…')` is Code 43 on ClickHouse, #1487 live).
+    // Formatted through `toTime`: plain `toTime('…')` is Code 43 on
+    // 25.8 and the parse-through form renders its fixed-date DateTime
+    // there, so the formatted String is the exact value on both (#1487
+    // fix round 2, live-verified).
     has(
         "RETURN time('10:30:00') AS t",
-        &["toTime(parseDateTime64BestEffort(toString('10:30:00'), 3))"],
+        &["formatDateTime(CAST(toTime(parseDateTime64BestEffort(toString('10:30:00'), 3)) AS DateTime), '%H:%i:%S')"],
     );
-    // `localtime` shares the spelling family (#1487 fix round 1): the
-    // parse wrap for a string argument, plain `toTime(now())` for none.
     has(
         "RETURN localtime('10:30:00') AS t",
-        &["toTime(parseDateTime64BestEffort(toString('10:30:00'), 3))"],
+        &["formatDateTime(CAST(toTime(parseDateTime64BestEffort(toString('10:30:00'), 3)) AS DateTime), '%H:%i:%S')"],
     );
-    has("RETURN localtime() AS t", &["toTime(now())"]);
+    has(
+        "RETURN localtime() AS t",
+        &["formatDateTime(CAST(toTime(now()) AS DateTime), '%H:%i:%S')"],
+    );
+    // A component of a `time()` reads the typed form, not the String.
+    has(
+        "RETURN time('10:30:00').hour AS h",
+        &["toHour(CAST(toTime(parseDateTime64BestEffort(toString('10:30:00'), 3)) AS DateTime))"],
+    );
     not_lowered("RETURN time('10:30:00+01:00') AS t", "time()");
     not_lowered("RETURN time('10:30:00Z') AS t", "time()");
     not_lowered("RETURN time({hour: 10, minute: 30}) AS t", "temporal map");
