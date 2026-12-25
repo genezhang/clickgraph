@@ -2151,6 +2151,39 @@ impl RenderExpr {
                     return millis.to_sql();
                 }
 
+                // #1487: component-map temporal constructors
+                // (`date({year: …})`, `datetime({…})`, `localdatetime({…})`)
+                // spell from their components via the dialect helper beside
+                // the `duration({map})` arm above — never a map fed to a
+                // parse function. The epochmillis identity path above takes
+                // precedence. The lowering refuses a `None` spelling as
+                // unsupported before this renderer runs; reaching it here
+                // means a caller bypassed the lowering.
+                if matches!(
+                    fn_name_lower.as_str(),
+                    "date" | "datetime" | "localdatetime"
+                ) && fn_call.args.len() == 1
+                {
+                    if let RenderExpr::MapLiteral(entries) = &fn_call.args[0] {
+                        let pairs: Vec<(String, String)> = entries
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.to_sql()))
+                            .collect();
+                        let dialect = crate::server::query_context::get_current_dialect();
+                        return match super::function_translator::temporal_component_expr(
+                            &fn_name_lower,
+                            &pairs,
+                            dialect,
+                        ) {
+                            Some(sql) => sql,
+                            None => panic!(
+                                "unsupported: {}() of a temporal map in this SQL dialect (#1487)",
+                                fn_call.name
+                            ),
+                        };
+                    }
+                }
+
                 // Native-function pass-through, keyed by the active dialect
                 // (`ch.` for ClickHouse, `dbx.` for Databricks). This arm returns
                 // `String`, not `Result`, so a foreign-backend prefix can't be

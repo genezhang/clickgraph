@@ -5669,6 +5669,104 @@ fn datetime_constructors_lower_to_now_or_a_parse_1487() {
     assert!(!got.contains("now64(parseDateTime64BestEffort"), "{got}");
 }
 
+/// #1487: component-map temporal constructors spell from their components
+/// (`makeDate` / `makeDateTime64` on ClickHouse, `make_date` /
+/// `make_timestamp` on Databricks) instead of feeding a map to a parse
+/// function (Code 43); unspellable forms are refused at lowering.
+#[test]
+fn temporal_map_constructors_1487() {
+    has(
+        "RETURN date({year: 2024, month: 3, day: 15}) AS d",
+        &["makeDate(2024, 3, 15)"],
+    );
+    has("RETURN date({year: 2024}) AS d", &["makeDate(2024, 1, 1)"]);
+    has(
+        "RETURN datetime({year: 2024}) AS d",
+        &["makeDateTime64(2024, 1, 1, 0, 0, 0, 0, 3)"],
+    );
+    has(
+        "RETURN localdatetime({year: 2024, month: 3, day: 15}) AS d",
+        &["makeDateTime64(2024, 3, 15, 0, 0, 0, 0, 3)"],
+    );
+    // `nanosecond` folds into the fraction argument (milliseconds).
+    has(
+        "RETURN datetime({year: 2024, month: 3, day: 15, hour: 10, minute: 30, \
+         second: 5, nanosecond: 500000000}) AS d",
+        &["makeDateTime64(2024, 3, 15, 10, 30, 5, 500000000 / 1e6, 3)"],
+    );
+    has(
+        "RETURN datetime({year: 2024, timezone: 'UTC'}) AS d",
+        &["makeDateTime64(2024, 1, 1, 0, 0, 0, 0, 3, 'UTC')"],
+    );
+    // No map reaches a parse function.
+    let got = sql("RETURN date({year: 2024, month: 3, day: 15}) AS d");
+    assert!(!got.contains("toDate(map("), "{got}");
+    let got = sql("RETURN datetime({year: 2024, month: 3, day: 15}) AS d");
+    assert!(!got.contains("parseDateTime64BestEffort(map("), "{got}");
+    // Refused at lowering: a non-UTC timezone, a missing `year`, and the
+    // `epochseconds` map form.
+    not_lowered(
+        "RETURN datetime({year: 2024, timezone: '+01:00'}) AS d",
+        "temporal map",
+    );
+    not_lowered("RETURN datetime({month: 3}) AS d", "temporal map");
+    not_lowered("RETURN date({month: 3}) AS d", "temporal map");
+    not_lowered(
+        "RETURN datetime({epochseconds: 1700000000}) AS d",
+        "temporal map",
+    );
+    // `datetime({epochmillis: x})` keeps today's identity path.
+    let got = sql("RETURN datetime({epochMillis: 1710000000000}) AS d");
+    assert!(got.contains("1710000000000"), "{got}");
+    assert!(
+        !got.contains("makeDateTime64") && !got.contains("parseDateTime64BestEffort"),
+        "{got}"
+    );
+    // Databricks spellings (`make_date` / `make_timestamp` / `to_timestamp`).
+    let got = squash(
+        &databricks_sql(
+            "RETURN date({year: 2024, month: 3, day: 15}) AS d",
+            &social(),
+        )
+        .unwrap(),
+    );
+    assert!(got.contains("make_date(2024, 3, 15)"), "{got}");
+    let got = squash(&databricks_sql("RETURN datetime({year: 2024}) AS d", &social()).unwrap());
+    assert!(got.contains("make_timestamp(2024, 1, 1, 0, 0, 0)"), "{got}");
+    let got =
+        squash(&databricks_sql("RETURN datetime('2024-03-15T10:30:00') AS d", &social()).unwrap());
+    assert!(got.contains("to_timestamp('2024-03-15T10:30:00')"), "{got}");
+    assert!(!got.contains("parseDateTime64BestEffort"), "{got}");
+    let got = squash(
+        &databricks_sql(
+            "RETURN localdatetime('2024-03-15T10:30:00') AS d",
+            &social(),
+        )
+        .unwrap(),
+    );
+    assert!(got.contains("to_timestamp('2024-03-15T10:30:00')"), "{got}");
+}
+
+/// #1487: `time('…')` maps to `toTime(` on ClickHouse; a zone-offset literal
+/// and the map form are refused, as is `time()`/`localtime()` where the
+/// dialect has no TIME value.
+#[test]
+fn time_constructor_maps_to_time_1487() {
+    // `toTime(` present, spelling through the parse a String argument
+    // needs (plain `toTime('…')` is Code 43 on ClickHouse, #1487 live).
+    has(
+        "RETURN time('10:30:00') AS t",
+        &["toTime(parseDateTime64BestEffort(toString('10:30:00'), 3))"],
+    );
+    not_lowered("RETURN time('10:30:00+01:00') AS t", "time()");
+    not_lowered("RETURN time('10:30:00Z') AS t", "time()");
+    not_lowered("RETURN time({hour: 10, minute: 30}) AS t", "temporal map");
+    let err = databricks_sql("RETURN time('10:30:00') AS t", &social()).unwrap_err();
+    assert!(err.contains("time()"), "{err}");
+    let err = databricks_sql("RETURN localtime('10:30:00') AS t", &social()).unwrap_err();
+    assert!(err.contains("localtime()"), "{err}");
+}
+
 #[test]
 fn an_undeclared_scalar_property_unwinds_as_a_one_element_list_1419() {
     // #1419: an undeclared property (no `property_types`) whose column is a

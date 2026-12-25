@@ -34,6 +34,7 @@ use crate::render_plan::render_expr::{
     AggregateFnCall, Literal, OperatorApplication, PropertyAccess, ReduceExpr, RenderCase,
     RenderExpr, ScalarFnCall, TableAlias,
 };
+use crate::sql_generator::emitters::clickhouse::function_translator::temporal_component_expr;
 use crate::sql_generator::emitters::clickhouse::to_sql_query::render_expr_to_sql_plain;
 use crate::sql_generator::function_mapper::{current_function_mapper, MapEntry};
 
@@ -2558,6 +2559,60 @@ impl Lowerer<'_> {
             "point",
         ];
         let constructor = CONSTRUCTORS.iter().any(|c| f.name.eq_ignore_ascii_case(c));
+        // #1487: a temporal constructor the dialect helper cannot spell is
+        // refused here, where the refusal is the pipeline's own
+        // `Unsupported` — never a map fed to a parse function, a zone
+        // offset silently dropped by `toTime`, or a time value spelled
+        // where the dialect has none. The helper's spelling is discarded:
+        // an accepted call lowers as the scalar call it was, and the
+        // emitter spells its map argument through the same helper.
+        {
+            let fn_lower = f.name.to_ascii_lowercase();
+            let temporal = matches!(
+                fn_lower.as_str(),
+                "date" | "datetime" | "localdatetime" | "time" | "localtime"
+            );
+            // `datetime({epochmillis: x})` keeps its identity path.
+            let epoch_millis = fn_lower == "datetime"
+                && matches!(
+                    f.args.as_slice(),
+                    [LogicalExpr::MapLiteral(es)]
+                        if es.len() == 1 && es[0].0.eq_ignore_ascii_case("epochmillis")
+                );
+            if temporal && !epoch_millis {
+                let time_like = matches!(fn_lower.as_str(), "time" | "localtime");
+                let spelling = match f.args.as_slice() {
+                    [LogicalExpr::MapLiteral(entries)] => {
+                        let pairs = entries
+                            .iter()
+                            .map(|(k, v)| {
+                                Ok((k.clone(), render_expr_to_sql_plain(&self.expr(v, items)?)))
+                            })
+                            .collect::<Result<Vec<_>, LowerError>>()?;
+                        temporal_component_expr(&fn_lower, &pairs, self.options.dialect)
+                    }
+                    [] if time_like => {
+                        temporal_component_expr(&fn_lower, &[], self.options.dialect)
+                    }
+                    [arg] if time_like => {
+                        let pair = vec![(
+                            "value".to_string(),
+                            render_expr_to_sql_plain(&self.expr(arg, items)?),
+                        )];
+                        temporal_component_expr(&fn_lower, &pair, self.options.dialect)
+                    }
+                    _ => Some(String::new()),
+                };
+                if spelling.is_none() {
+                    let what = if matches!(f.args.first(), Some(LogicalExpr::MapLiteral(_))) {
+                        format!("{}() of a temporal map in this SQL dialect", f.name)
+                    } else {
+                        format!("{}() in this SQL dialect", f.name)
+                    };
+                    return unsupported(what);
+                }
+            }
+        }
         // `keys()` of a map: its keys, in key order (as `main`'s lowering of
         // a map literal gave them).
         if let (true, [arg]) = (f.name.eq_ignore_ascii_case("keys"), f.args.as_slice()) {
