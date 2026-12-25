@@ -10006,20 +10006,10 @@ fn a_property_of_any_value_1381() {
         sql("WITH [{name: 'x'}, {name: 'y'}] AS ms RETURN ms[0].name AS n, ms[-1].name AS m"),
         sql("WITH [{name: 'x'}, {name: 'y'}] AS ms RETURN ms[0]['name'] AS n, ms[-1]['name'] AS m"),
     );
-    // Nested subscripts and a comprehension parameter's elements: the list
-    // is not written out, so no key type is proved and both spellings are
-    // refused (#1607).
-    for q in [
-        "WITH [[{name: 'a'}]] AS nss RETURN nss[0][0].name AS m",
-        "WITH [[{name: 'a'}]] AS nss RETURN nss[0][0]['name'] AS m",
-        "WITH [[{name: 'a'}]] AS nss RETURN [x IN nss | x[-1].name] AS l",
-        "WITH [[{name: 'a'}]] AS nss RETURN [x IN nss | x[-1]['name']] AS l",
-    ] {
-        not_lowered(
-            q,
-            "a key of a map in a list (its value's type is not known)",
-        );
-    }
+    assert_eq!(
+        sql("WITH [[{name: 'a'}]] AS nss RETURN [x IN nss | x[-1].name] AS l, nss[0][0].name AS m"),
+        sql("WITH [[{name: 'a'}]] AS nss RETURN [x IN nss | x[-1]['name']] AS l, nss[0][0]['name'] AS m"),
+    );
     assert_eq!(
         sql("MATCH (a:User) RETURN (a).name AS n"),
         sql("MATCH (a:User) RETURN a.name AS n"),
@@ -11940,10 +11930,7 @@ fn a_list_of_scalars_of_unproven_type_is_ordered_by_the_element_key_1491() {
 
 /// #1491's element key orders a map key's value too: a map holds every value
 /// as a `Dynamic`, which ClickHouse refuses in an ORDER BY key (Code 44). A
-/// map key a WITH projected as its own typed column orders natively. A key
-/// read off a list element whose type the list does not prove is refused
-/// instead (#1607: as a `Dynamic` it is a join key, which no order key
-/// makes sound; `collect({a: u.user_id})` of an untyped schema proves none).
+/// map key a WITH projected as its own typed column orders natively.
 #[test]
 fn a_map_keys_dynamic_value_is_ordered_by_the_element_key() {
     let lowered = |q: &str| squash(&sql(q));
@@ -11961,10 +11948,7 @@ fn a_map_keys_dynamic_value_is_ordered_by_the_element_key() {
         "MATCH (u:User) WITH collect({a: u.user_id}) AS ms \
          RETURN ms[-1].a AS a ORDER BY ms[-1].a",
     ] {
-        not_lowered(
-            q,
-            "a key of a map in a list (its value's type is not known)",
-        );
+        assert!(keyed(q), "{q}: {}", lowered(q));
     }
     // A map key a WITH projected as its own typed column (a collected map
     // read directly, a map literal) orders natively.
@@ -11978,22 +11962,24 @@ fn a_map_keys_dynamic_value_is_ordered_by_the_element_key() {
 
 #[test]
 fn a_map_keys_dynamic_value_is_grouped_by_its_key() {
-    // A key read off a list element whose type is unproved is refused
-    // (#1607), in group position as in any other.
-    for q in [
+    // ClickHouse groups no `Dynamic` (Code 44); the value is grouped by the
+    // same key DISTINCT and UNION use.
+    has(
         "MATCH (u:User) WITH collect({a: u.user_id}) AS ms \
          WITH ms[0].a AS a, count(*) AS c RETURN a, c",
+        &["GROUP BY multiIf(", "any(arrayElementOrNull("],
+    );
+    has(
         "MATCH (u:User) WITH collect({a: u.user_id}) AS ms \
          RETURN DISTINCT ms[0].a AS a",
-        // Through later WITHs too: the segment that read the key has closed.
+        &["GROUP BY multiIf("],
+    );
+    // Through later WITHs too: the segment that read the key has closed.
+    has(
         "MATCH (u:User) WITH collect({a: u.user_id}) AS ms \
          WITH ms[0].a AS a WITH a AS b, count(*) AS c RETURN b, c",
-    ] {
-        not_lowered(
-            q,
-            "a key of a map in a list (its value's type is not known)",
-        );
-    }
+        &["GROUP BY multiIf("],
+    );
     // A map key a WITH projected as its own typed column groups natively.
     has(
         "MATCH (u:User) WITH collect({a: u.user_id})[0] AS m \
@@ -12002,34 +11988,31 @@ fn a_map_keys_dynamic_value_is_grouped_by_its_key() {
     );
 }
 
-/// #1607: an unproved subscript map-key read is refused on Databricks too
-/// (no dialect exemption: the bare read is a variant/Dynamic value there as
-/// surely as ClickHouse's); a proved one keeps Databricks' native cast.
+/// ClickHouse refuses a `Dynamic` in an order or group key, Databricks reads
+/// the map value natively: the key must not reach Databricks SQL. (Databricks
+/// spells neither `multiIf` nor `arrayElementOrNull`, so their absence proves
+/// nothing: without the ClickHouse-only gate the group key is a
+/// `schema_of_variant` CASE and the value an `any_value(…)`.)
 #[test]
-fn an_unproved_subscript_map_key_is_refused_on_databricks_1607() {
-    for q in [
-        "MATCH (u:User) WITH collect({a: u.user_id}) AS ms RETURN ms[0].a AS a ORDER BY a",
-        "MATCH (u:User) WITH collect({a: u.user_id}) AS ms \
-         WITH ms[0].a AS a, count(*) AS c RETURN a, c",
-    ] {
-        let err = databricks_sql(q, &social()).unwrap_err();
-        assert!(
-            err.contains("a key of a map in a list (its value's type is not known)"),
-            "{q}: {err}"
-        );
-    }
-    // Proved: the native cast spelling, no keying wrapper.
-    let got = squash(
-        &databricks_sql(
-            "WITH [{id: 2}] AS ms MATCH (u:User) WHERE u.user_id = ms[0].id RETURN u.name",
-            &social(),
-        )
-        .unwrap(),
-    );
+fn a_map_keys_dynamic_value_keeps_databricks_native() {
+    let order = "MATCH (u:User) WITH collect({a: u.user_id}) AS ms RETURN ms[0].a AS a ORDER BY a";
+    let group = "MATCH (u:User) WITH collect({a: u.user_id}) AS ms \
+                 WITH ms[0].a AS a, count(*) AS c RETURN a, c";
+    let got = squash(&databricks_sql(order, &social()).unwrap());
     assert!(
-        got.contains("CAST(try_element_at(w1.v0, 1)['id'] AS BIGINT)"),
+        got.contains("ORDER BY try_element_at(w1.v1, 1)['a'] ASC"),
         "{got}"
     );
+    let got = squash(&databricks_sql(group, &social()).unwrap());
+    assert!(
+        got.contains("GROUP BY try_element_at(w1.v1, 1)['a']"),
+        "{got}"
+    );
+    for q in [order, group] {
+        let got = squash(&databricks_sql(q, &social()).unwrap());
+        assert!(!got.contains("schema_of_variant("), "{q}: {got}");
+        assert!(!got.contains("any_value("), "{q}: {got}");
+    }
 }
 
 #[test]
@@ -12325,16 +12308,77 @@ fn subscript_map_key_reads_cast_typed_1607() {
     }
 }
 
-/// #1607: where the list does not prove the key's type, the read is
-/// refused rather than lowered as a `Dynamic`.
+/// #1607 (review settlement): where the list does not prove the key's type
+/// the read keeps today's plain read, in projection, order, group and filter
+/// positions alike; only a filter equality/`IN` that would become a join on
+/// the `Dynamic` key is guarded null-safe, so it answers instead of joining
+/// to no rows on ClickHouse 25.8.
 #[test]
-fn untyped_subscript_map_key_reads_refused_1607() {
-    not_lowered(
-        "WITH [{id: 1}, {id: 'a'}] AS ms MATCH (u:User) WHERE u.user_id = ms[0].id RETURN u.name",
-        "a key of a map in a list (its value's type is not known)",
+fn unproved_subscript_map_key_reads_fall_back_1607() {
+    // Unproved shapes lower with the plain read (no CAST): mixed key types,
+    // a parameter list, an unwound value, a computed collected value, and a
+    // list-valued key.
+    for (q, read) in [
+        (
+            "WITH [{id: 1}, {id: 'a'}] AS ms RETURN ms[0].id AS a, ms[1].id AS b",
+            "['id']",
+        ),
+        ("WITH $ms AS ms RETURN ms[0].id AS a", "['id']"),
+        (
+            "UNWIND [1, 2] AS x WITH collect({k: x}) AS ms RETURN ms[0].k AS k",
+            "['k']",
+        ),
+        (
+            "MATCH (u:User) WITH collect({n: toUpper(u.name)}) AS ms RETURN ms[0].n AS n",
+            "['n']",
+        ),
+        ("WITH [{d: [1, 2]}] AS ms RETURN ms[0].d AS d", "['d']"),
+    ] {
+        let got = squash(&sql(q));
+        assert!(got.contains("arrayElementOrNull("), "{q}\n{got}");
+        assert!(got.contains(read), "{q}\nmissing `{read}` in\n{got}");
+        assert!(
+            !got.contains(" AS Nullable("),
+            "{q}\ntyped cast on unproved read\n{got}"
+        );
+    }
+    // Proved through a comprehension filter: still the typed cast.
+    let got = squash(&sql(
+        "WITH [{a: 1}, {a: 2}] AS ms RETURN [m IN ms WHERE m.a > 1 | m][0].a AS a",
+    ));
+    assert!(
+        got.contains("['a'] AS Nullable(Int64)"),
+        "filtered-list key read not cast\n{got}"
     );
-    not_lowered(
-        "WITH $ms AS ms MATCH (u:User) WHERE u.user_id = ms[0].id RETURN u.name",
-        "a key of a map in a list (its value's type is not known)",
+    // The join-key position: guarded null-safe, so the equality stays a
+    // filter (right rows on 25.8 and 26.7 alike).
+    let got = squash(&sql("UNWIND [1, 2] AS x WITH collect({k: x}) AS ms \
+         MATCH (u:User) WHERE u.user_id = ms[1].k RETURN u.name"));
+    assert!(
+        got.contains("ifNull("),
+        "unproved join key not guarded\n{got}"
     );
+    assert!(got.contains("false)"), "guard not false-on-NULL\n{got}");
+    // The same read as a pattern property: the same guard.
+    let got = squash(&sql(
+        "WITH [{id: 1}, {id: 'a'}] AS ms MATCH (u:User {user_id: ms[0].id}) RETURN u.name",
+    ));
+    assert!(
+        got.contains("ifNull("),
+        "pattern-map join key not guarded\n{got}"
+    );
+    // A projection equality over the same read keeps today's NULL semantics:
+    // no guard.
+    let got = squash(&sql(
+        "WITH [{id: 1}, {id: 'a'}] AS ms RETURN ms[0].id = 1 AS e",
+    ));
+    assert!(
+        !got.contains("ifNull("),
+        "projection equality guarded\n{got}"
+    );
+    // A proved read in filter position needs no guard.
+    let got = squash(&sql(
+        "WITH [{id: 2}] AS ms MATCH (u:User) WHERE u.user_id = ms[0].id RETURN u.name",
+    ));
+    assert!(!got.contains("ifNull("), "proved read guarded\n{got}");
 }

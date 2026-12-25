@@ -1,7 +1,8 @@
 //! #1607: a key read off a list element of maps (`ms[0].id`) answers on a
-//! live ClickHouse where the list proves the key's type (a `Dynamic` join
-//! key is refused there — Code 44 — or joins to no rows on 25.8), and is
-//! refused at translation where it does not.
+//! live ClickHouse: typed where the list proves the key's type, as today's
+//! plain read where it does not, and null-safely guarded where an unproved
+//! read would otherwise become a `Dynamic` join key (refused there — Code
+//! 44 — or joining to no rows on 25.8).
 //!
 //! Skipped without `CLICKHOUSE_URL`, like the schema-registry live tier.
 
@@ -78,15 +79,27 @@ async fn subscript_map_key_reads_find_bob_johnson_on_live_clickhouse() {
             "{q}: {got:?}"
         );
     }
-    // Unproved: refused at translation, so no rows are answered.
-    for q in [
-        "WITH [{id: 1}, {id: 'a'}] AS ms MATCH (u:User) WHERE u.user_id = ms[0].id RETURN u.name",
-        "WITH $ms AS ms MATCH (u:User) WHERE u.user_id = ms[0].id RETURN u.name",
-    ] {
-        let err = clickgraph::clickhouse_query_generator::cypher_to_sql(q, &schema()).unwrap_err();
-        assert!(
-            err.contains("a key of a map in a list (its value's type is not known)"),
-            "{q}: {err}"
-        );
-    }
+    // Unproved as a join key: the null-safe guard keeps the equality a
+    // filter, so it answers (user 2) instead of joining to no rows on 25.8
+    // or failing Code 44 on 26.7 (#1607 review).
+    let got = rows(
+        "UNWIND [1, 2] AS x WITH collect({k: x}) AS ms \
+         MATCH (u:User) WHERE u.user_id = ms[1].k RETURN u.name",
+    )
+    .await;
+    assert_eq!(
+        got,
+        [serde_json::json!({"u.name": "Bob Johnson"})],
+        "guarded join key: {got:?}"
+    );
+    // Unproved in projection: today's plain read answers each map's value.
+    let got = rows("WITH [{id: 1}, {id: 'a'}] AS ms RETURN ms[0].id AS a, ms[1].id AS b").await;
+    assert_eq!(got, [serde_json::json!({"a": 1, "b": "a"})], "{got:?}");
+    // A parameter list lowers with the plain read (not executed here: its
+    // value is a parameter).
+    assert!(clickgraph::clickhouse_query_generator::cypher_to_sql(
+        "WITH $ms AS ms RETURN ms[0].id AS a",
+        &schema()
+    )
+    .is_ok());
 }

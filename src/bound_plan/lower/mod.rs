@@ -6528,12 +6528,18 @@ impl<'s> Lowerer<'s> {
                     operator: Operator::Equal,
                     operands: vec![read, value.clone()],
                 };
+                // #1607: an unproved subscript map-key read here is a join
+                // key in waiting; guarded null-safe, as a WHERE equality is.
+                let guarded = |e: RenderExpr| match self.reads_unproved_subscript_key(value) {
+                    true => self.join_key_guard(e),
+                    false => e,
+                };
                 if let Some(e) = self.boolean_operator(&equal, &HashMap::new())? {
-                    return Ok(e);
+                    return Ok(guarded(e));
                 }
                 let lhs = self.property(v, prop)?;
                 let rhs = self.expr(value, &HashMap::new())?;
-                Ok(RenderExpr::OperatorApplicationExp(eq(lhs, rhs)))
+                Ok(guarded(RenderExpr::OperatorApplicationExp(eq(lhs, rhs))))
             })
             .collect()
     }

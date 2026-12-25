@@ -610,6 +610,7 @@ impl FunctionMapper for ClickhouseFunctionMapper {
             null_as_empty: true,
             aggregate_if: |f, v, c| format!("{f}If({v}, {c})"),
             fingerprint: |v| format!("cityHash64({v})"),
+            null_safe_bool: |b| format!("ifNull({b}, false)"),
             map_keys: |m| format!("mapKeys({m})"),
             // A `Map(String, Dynamic)`, as a graph value's (S6c): each value
             // keeps its type, maps of any keys are of one type, and the
