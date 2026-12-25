@@ -277,6 +277,57 @@ fn order_element_key(v: &str) -> String {
     )
 }
 
+/// #1478: whether the pair (`x`, `y`) differs, at `depth` list levels
+/// remaining: at the last level both not NULL and `x <> y`; deeper, the
+/// recursed equality of the pair is false.
+fn list_differs(x: &str, y: &str, depth: usize) -> String {
+    match depth {
+        0 | 1 => format!("{x} IS NOT NULL AND {y} IS NOT NULL AND {x} <> {y}"),
+        d => format!("({} = false)", list_equal_case(x, y, d - 1, false)),
+    }
+}
+
+/// #1478: whether the pair (`x`, `y`) makes the lists' equality NULL:
+/// either NULL at the last level; deeper, the pair itself NULL or the
+/// recursed equality NULL (a NULL element of a list of lists is no
+/// sublist to recurse on, and must not read as equal).
+fn list_null_pair(x: &str, y: &str, depth: usize) -> String {
+    match depth {
+        0 | 1 => format!("{x} IS NULL OR {y} IS NULL"),
+        d => format!(
+            "{x} IS NULL OR {y} IS NULL OR ({} IS NULL)",
+            list_equal_case(x, y, d - 1, false)
+        ),
+    }
+}
+
+/// #1478: the three-valued list equality CASE over the pairs of `a` and
+/// `b`: lengths differ ⇒ false/true; a differing pair ⇒ false/true; a NULL
+/// pair (none differing) ⇒ NULL; else true/false (`negated`: `<>`). The
+/// zip must not throw where lengths differ or a side is empty (Code 190 /
+/// 48 on 25.8, which the length arm alone does not stop): at the last
+/// level `arrayZipUnaligned` pads the shorter side, above it `b` is
+/// resized to `a`'s length so the aligned `arrayZip` holds — the length
+/// arm still decides a mismatch.
+fn list_equal_case(a: &str, b: &str, depth: usize, negated: bool) -> String {
+    let (lengths, differs, equal) = match negated {
+        true => ("true", "true", "false"),
+        false => ("false", "false", "true"),
+    };
+    let zip = match depth {
+        0 | 1 => format!("arrayZipUnaligned({a}, {b})"),
+        _ => format!("arrayZip({a}, arrayResize({b}, length({a})))"),
+    };
+    format!(
+        "CASE WHEN length({a}) <> length({b}) THEN {lengths} \
+         WHEN length(arrayFilter(p -> {predicate}, {zip})) > 0 THEN {differs} \
+         WHEN length(arrayFilter(p -> {null_pair}, {zip})) > 0 THEN NULL \
+         ELSE {equal} END",
+        predicate = list_differs("p.1", "p.2", depth),
+        null_pair = list_null_pair("p.1", "p.2", depth),
+    )
+}
+
 pub(crate) struct ClickhouseFunctionMapper;
 
 impl FunctionMapper for ClickhouseFunctionMapper {
@@ -409,6 +460,16 @@ impl FunctionMapper for ClickhouseFunctionMapper {
 
     fn array_contains(&self) -> &'static str {
         "has"
+    }
+
+    fn list_equal(&self, a: &str, b: &str, depth: usize) -> String {
+        // ClickHouse lists cannot be NULL (a NULL one is held as `[]` and
+        // told by its source condition, `null_list.rs`), so no NULL arm.
+        list_equal_case(a, b, depth.clamp(1, super::LIST_EQUAL_MAX_DEPTH), false)
+    }
+
+    fn list_not_equal(&self, a: &str, b: &str, depth: usize) -> String {
+        list_equal_case(a, b, depth.clamp(1, super::LIST_EQUAL_MAX_DEPTH), true)
     }
 
     fn integer_division(&self) -> &'static str {

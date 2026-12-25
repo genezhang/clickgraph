@@ -18,6 +18,12 @@
 pub(crate) mod clickhouse;
 pub(crate) mod databricks;
 
+/// The deepest list nesting whose equality recurses (#1478): the CASE
+/// doubles per level (each level embeds the sub-equality twice), so past
+/// four levels the SQL costs more than it can answer — deeper elements
+/// compare with the dialect's plain `<>` (the named residual).
+pub(crate) const LIST_EQUAL_MAX_DEPTH: usize = 4;
+
 /// Returns the dialect-specific name for built-in SQL functions used by
 /// `render_plan` and downstream emission helpers.
 ///
@@ -192,6 +198,21 @@ pub(crate) trait FunctionMapper: Send + Sync {
     /// Test array membership. CH: `has`. Spark: `array_contains`.
     /// Used for cycle detection in VLP recursive CTEs.
     fn array_contains(&self) -> &'static str;
+
+    /// Three-valued equality of the lists `a` and `b` (#1478): false
+    /// where their lengths differ or a pair differs (both not NULL),
+    /// NULL where a pair is NULL and none differs, true else. `depth` is
+    /// the operands' list nesting (1: scalar elements, compared with the
+    /// dialect's `<>`; deeper: recursed), capped at
+    /// [`LIST_EQUAL_MAX_DEPTH`]. `a` and `b` are pre-rendered SQL.
+    fn list_equal(&self, a: &str, b: &str, depth: usize) -> String;
+
+    /// Three-valued inequality of the lists `a` and `b` (#1478): the
+    /// same parts as [`list_equal`](Self::list_equal), differs-first
+    /// (true where lengths differ or a pair differs, NULL where a pair
+    /// is NULL and none differs, false else) — never the negation of
+    /// the `=` text.
+    fn list_not_equal(&self, a: &str, b: &str, depth: usize) -> String;
 
     /// Cypher `value IN list` (`negated`: `NOT IN`) for a list that is an
     /// expression, not a list of items; `None` when the dialect's `IN`

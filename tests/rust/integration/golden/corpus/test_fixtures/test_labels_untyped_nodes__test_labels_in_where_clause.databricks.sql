@@ -13,6 +13,6 @@ FROM test_integration.users AS e
 SELECT 
       count(v0.__cg_label) AS `user_count`
 FROM v0_labels AS v0
-WHERE array(v0.__cg_label) = array('TestUser')
+WHERE CAST(CASE WHEN ((array('TestUser')) IS NULL) THEN NULL ELSE CASE WHEN array(v0.__cg_label) IS NULL OR array('TestUser') IS NULL THEN NULL WHEN array_size(array(v0.__cg_label)) <> array_size(array('TestUser')) THEN false WHEN exists(arrays_zip(array(v0.__cg_label), array('TestUser')), p -> p.col1 IS NOT NULL AND p.col2 IS NOT NULL AND NOT (p.col1 <=> p.col2)) THEN false WHEN exists(arrays_zip(array(v0.__cg_label), array('TestUser')), p -> p.col1 IS NULL OR p.col2 IS NULL) THEN NULL ELSE true END END AS BOOLEAN)
 
 -- column user_count: Value [("user_count", "user_count")]
