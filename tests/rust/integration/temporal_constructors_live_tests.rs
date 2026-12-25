@@ -82,9 +82,26 @@ async fn temporal_constructors_answer_on_live_clickhouse_1487() {
     let (_, rows) = live("RETURN localdatetime({year: 2024, month: 3, day: 15}) AS v").await;
     let v = rows[0]["v"].as_str().unwrap();
     assert!(v.starts_with("2024-03-15"), "{rows:?}");
-    let (_, rows) = live("RETURN time('10:30:00') AS v").await;
-    let v = rows[0]["v"].as_str().unwrap();
-    assert!(v.contains("10:30:00"), "{rows:?}");
+    // `time()`/`localtime()`: the Neo4j value is the LocalTime 10:30:00.
+    // ClickHouse 26.7 has a Time type and renders exactly that; 25.8 has
+    // none, so `toTime` encodes the same time-of-day as a DateTime at
+    // ClickHouse's fixed date (1970-01-02 on a UTC server). The server
+    // forwards ClickHouse JSON values verbatim (no temporal re-shaping),
+    // so pin the exact value and meta type per generation — a `contains`
+    // check cannot tell the Neo4j value from the fixed-date encoding.
+    for cypher in [
+        "RETURN time('10:30:00') AS v",
+        "RETURN localtime('10:30:00') AS v",
+    ] {
+        let (meta, rows) = live(cypher).await;
+        let ty = meta[0]["type"].as_str().unwrap();
+        let v = rows[0]["v"].as_str().unwrap();
+        match ty {
+            "Time" => assert_eq!(v, "10:30:00", "{cypher}: {meta:?} {rows:?}"),
+            "DateTime" => assert_eq!(v, "1970-01-02 10:30:00", "{cypher}: {meta:?} {rows:?}"),
+            other => panic!("{cypher}: unexpected meta type {other}: {meta:?} {rows:?}"),
+        }
+    }
     // Defaults and the full component form.
     let (_, rows) = live("RETURN date({year: 2024}) AS v").await;
     assert_eq!(rows[0]["v"].as_str(), Some("2024-01-01"), "{rows:?}");

@@ -5758,6 +5758,13 @@ fn time_constructor_maps_to_time_1487() {
         "RETURN time('10:30:00') AS t",
         &["toTime(parseDateTime64BestEffort(toString('10:30:00'), 3))"],
     );
+    // `localtime` shares the spelling family (#1487 fix round 1): the
+    // parse wrap for a string argument, plain `toTime(now())` for none.
+    has(
+        "RETURN localtime('10:30:00') AS t",
+        &["toTime(parseDateTime64BestEffort(toString('10:30:00'), 3))"],
+    );
+    has("RETURN localtime() AS t", &["toTime(now())"]);
     not_lowered("RETURN time('10:30:00+01:00') AS t", "time()");
     not_lowered("RETURN time('10:30:00Z') AS t", "time()");
     not_lowered("RETURN time({hour: 10, minute: 30}) AS t", "temporal map");
