@@ -1058,40 +1058,59 @@ lazy_static::lazy_static! {
             }),
         });
 
-        // localtime() -> toTime(now()) - time without timezone. A string
-        // argument must parse first: `toTime` rejects String outright
-        // (Code 43, live-verified on 25.8.12 #1487), while `toString`
+        // localtime()/time() spell as the Neo4j time-of-day string
+        // `formatDateTime(CAST(toTime(parse(arg)) AS DateTime), '%H:%i:%S')`
+        // (#1487, live-verified 25.8.12 + 26.7.38): plain `toTime(x)`
+        // rejects a String argument on 25.8 (Code 43), and through the
+        // parse it returns that version's fixed-date DateTime
+        // (`1970-01-02 10:30:00`) — a wrong product-visible value, since
+        // the server forwards ClickHouse JSON verbatim. 26.7's `toTime`
+        // returns its new Time type (`10:30:00`), but 25.8 has no Time
+        // type outside `enable_time_time64_type`, so the exact value on
+        // both versions is the formatted String. `toString` in the parse
         // accepts a DateTime/Date argument unchanged and keeps NULL NULL.
+        // Databricks is refused at lowering, never spelled here.
         m.insert("localtime", FunctionMapping {
             neo4j_name: "localtime",
-            clickhouse_name: "toTime",
+            clickhouse_name: "formatDateTime",
             databricks_name: None,
             arg_transform: Some(|args| {
                 if args.is_empty() {
-                    vec!["now()".to_string()]
+                    vec![
+                        "CAST(toTime(now()) AS DateTime)".to_string(),
+                        "'%H:%i:%S'".to_string(),
+                    ]
                 } else {
-                    vec![format!(
-                        "parseDateTime64BestEffort(toString({}), 3)",
-                        args[0]
-                    )]
+                    vec![
+                        format!(
+                            "CAST(toTime(parseDateTime64BestEffort(toString({}), 3)) AS DateTime)",
+                            args[0]
+                        ),
+                        "'%H:%i:%S'".to_string(),
+                    ]
                 }
             }),
         });
 
-        // time() -> toTime(arg) (#1487), mirroring localtime above. The
-        // no-TIME-type dialect is refused at lowering, not spelled here.
+        // time() — same spelling family as localtime above (#1487).
         m.insert("time", FunctionMapping {
             neo4j_name: "time",
-            clickhouse_name: "toTime",
+            clickhouse_name: "formatDateTime",
             databricks_name: None,
             arg_transform: Some(|args| {
                 if args.is_empty() {
-                    vec!["now()".to_string()]
+                    vec![
+                        "CAST(toTime(now()) AS DateTime)".to_string(),
+                        "'%H:%i:%S'".to_string(),
+                    ]
                 } else {
-                    vec![format!(
-                        "parseDateTime64BestEffort(toString({}), 3)",
-                        args[0]
-                    )]
+                    vec![
+                        format!(
+                            "CAST(toTime(parseDateTime64BestEffort(toString({}), 3)) AS DateTime)",
+                            args[0]
+                        ),
+                        "'%H:%i:%S'".to_string(),
+                    ]
                 }
             }),
         });
