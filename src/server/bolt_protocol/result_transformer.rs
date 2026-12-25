@@ -226,7 +226,8 @@ pub fn transform_row(
     // Check for multi-label scan results (has {alias}_label, {alias}_id, {alias}_properties columns)
     // A translation that names every item's columns has none.
     if metadata.iter().any(|m| m.columns.is_none()) {
-        if let Some(transformed) = try_transform_multi_label_row(&row, metadata, id_mapper)? {
+        if let Some(transformed) = try_transform_multi_label_row(&row, metadata, id_mapper, schema)?
+        {
             return Ok(transformed);
         }
     }
@@ -246,6 +247,15 @@ pub fn transform_row(
                     .strip_suffix(".*")
                     .unwrap_or(&meta.field_name);
                 let mut node = transform_to_node(&meta.entity_row(&row), var_name, labels, schema)?;
+                // #1474: a declared-Float whole-number property packs as a
+                // Float, as in a graph value (this flat arm, arm-local —
+                // `transform_to_node` itself stays type-agnostic).
+                crate::graph_catalog::graph_value_floats::coerce_element_properties_floats(
+                    &mut node.properties,
+                    Some(labels),
+                    None,
+                    schema,
+                );
                 // Assign session-scoped integer ID from id_mapper
                 node.id = id_mapper.get_or_assign(&node.element_id);
                 // Use the Node's packstream encoding
@@ -288,6 +298,15 @@ pub fn transform_row(
                         );
                     }
                 }
+                // #1474: a declared-Float whole-number property packs as a
+                // Float, as in a graph value (arm-local, as for a node).
+                let rel_type_name = rel.rel_type.clone();
+                crate::graph_catalog::graph_value_floats::coerce_element_properties_floats(
+                    &mut rel.properties,
+                    None,
+                    Some(&rel_type_name),
+                    schema,
+                );
                 // Assign session-scoped integer IDs from id_mapper
                 rel.id = id_mapper.get_or_assign(&rel.element_id);
                 rel.start_node_id = id_mapper.get_or_assign(&rel.start_node_element_id);
@@ -2496,6 +2515,7 @@ fn try_transform_multi_label_row(
     row: &HashMap<String, Value>,
     metadata: &[ReturnItemMetadata],
     id_mapper: &mut super::id_mapper::IdMapper,
+    schema: &GraphSchema,
 ) -> Result<Option<Vec<BoltValue>>, String> {
     // Find return items that might be multi-label nodes
     // Multi-label results have columns: {alias}_label, {alias}_id, {alias}_properties
@@ -2527,7 +2547,7 @@ fn try_transform_multi_label_row(
             };
 
             // Extract and parse properties JSON
-            let properties: HashMap<String, Value> = match row.get(&props_col) {
+            let mut properties: HashMap<String, Value> = match row.get(&props_col) {
                 Some(Value::String(json_str)) => {
                     serde_json::from_str(json_str).unwrap_or_else(|_| HashMap::new())
                 }
@@ -2537,6 +2557,15 @@ fn try_transform_multi_label_row(
                 }
                 _ => HashMap::new(),
             };
+
+            // #1474: declared-Float whole numbers pack as Floats, as in the
+            // flat Node arm.
+            crate::graph_catalog::graph_value_floats::coerce_element_properties_floats(
+                &mut properties,
+                Some(std::slice::from_ref(&label)),
+                None,
+                schema,
+            );
 
             // Generate element_id
             let element_id = generate_node_element_id(&label, &[&id]);
@@ -3234,6 +3263,116 @@ graph_schema:
                 .all(|v| matches!(v, BoltValue::Json(Value::Null))),
             "{out:?}"
         );
+    }
+
+    /// #1474 (fix round 1): a flat `RETURN n` / `RETURN r` packs a
+    /// declared-Float whole-number property as a Bolt Float (`0xC1` + f64),
+    /// not as an Integer.
+    #[test]
+    fn a_flat_return_packs_declared_floats_as_float() {
+        let schema = crate::graph_catalog::config::GraphSchemaConfig::from_yaml_str(
+            r#"
+name: t
+graph_schema:
+  nodes:
+    - label: Widget
+      database: test
+      table: widgets
+      node_id: id
+      property_mappings: {id: id, f: f, n: n}
+      property_types: {f: float, n: integer}
+  edges:
+    - type: LINK
+      database: test
+      table: links
+      from_id: from_id
+      to_id: to_id
+      from_node: Widget
+      to_node: Widget
+      property_mappings: {w: w}
+      property_types: {w: float}
+"#,
+        )
+        .expect("parse schema")
+        .to_graph_schema()
+        .expect("to graph schema");
+        let float_bytes = |f: f64| {
+            let mut b = vec![0xC1u8];
+            b.extend_from_slice(&f.to_be_bytes());
+            b
+        };
+        let has_float = |bytes: &[u8], f: f64| {
+            let needle = float_bytes(f);
+            bytes.windows(needle.len()).any(|w| w == needle.as_slice())
+        };
+        let mut ids = super::super::id_mapper::IdMapper::new();
+
+        let node_meta = ReturnItemMetadata {
+            field_name: "n".to_string(),
+            item_type: ReturnItemType::Node {
+                labels: vec!["Widget".to_string()],
+            },
+            columns: Some(vec![
+                ("id".to_string(), "n.id".to_string()),
+                ("f".to_string(), "n.f".to_string()),
+                ("n".to_string(), "n.n".to_string()),
+            ]),
+        };
+        let node_row: HashMap<String, Value> = [
+            ("n.id".to_string(), Value::from(1)),
+            ("n.f".to_string(), Value::from(2)),
+            ("n.n".to_string(), Value::from(7)),
+        ]
+        .into();
+        let out = transform_row(
+            node_row,
+            std::slice::from_ref(&node_meta),
+            &schema,
+            &mut ids,
+        )
+        .unwrap();
+        match &out[0] {
+            BoltValue::PackstreamBytes(bytes) => {
+                assert!(
+                    has_float(bytes, 2.0),
+                    "flat node f packs Float: {bytes:02x?}"
+                );
+                assert!(!has_float(bytes, 7.0), "declared Integer stays Integer");
+            }
+            other => panic!("expected packstream node, got {other:?}"),
+        }
+
+        let rel_meta = ReturnItemMetadata {
+            field_name: "r".to_string(),
+            item_type: ReturnItemType::Relationship {
+                rel_types: vec!["LINK".to_string()],
+                from_label: Some("Widget".to_string()),
+                to_label: Some("Widget".to_string()),
+                direction: Some("Outgoing".to_string()),
+            },
+            columns: Some(vec![
+                ("#fromId".to_string(), "r.from_id".to_string()),
+                ("#toId".to_string(), "r.to_id".to_string()),
+                ("w".to_string(), "r.w".to_string()),
+            ]),
+        };
+        let rel_row: HashMap<String, Value> = [
+            ("r.from_id".to_string(), Value::from(1)),
+            ("r.to_id".to_string(), Value::from(2)),
+            ("r.w".to_string(), Value::from(5)),
+        ]
+        .into();
+        let out =
+            transform_row(rel_row, std::slice::from_ref(&rel_meta), &schema, &mut ids).unwrap();
+        match &out[0] {
+            BoltValue::PackstreamBytes(bytes) => {
+                assert!(
+                    has_float(bytes, 5.0),
+                    "flat rel w packs Float: {bytes:02x?}"
+                );
+            }
+            other => panic!("expected packstream relationship, got {other:?}"),
+        }
     }
 
     /// ELEMENT_IDENTITY.md I5a: the number of an `id()` item whose key is

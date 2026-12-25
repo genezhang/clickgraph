@@ -9,7 +9,9 @@
 //! the property `Float`. Undeclared properties, unknown labels/types and
 //! non-integer numbers are unchanged; HTTP JSON is untouched.
 
-use serde_json::Value;
+use std::collections::HashMap;
+
+use serde_json::{Map, Value};
 
 use super::graph_schema::GraphSchema;
 use super::schema_types::SchemaType;
@@ -58,6 +60,43 @@ pub fn coerce_graph_value_floats(value: &mut Value, schema: &GraphSchema) {
             }
         }
         _ => {}
+    }
+}
+
+/// #1474 (fix round 1) for a flat element's property map (Bolt
+/// `RETURN n`/`RETURN r`, whose properties never form a graph-value JSON
+/// object): the same declaration lookup as
+/// [`coerce_graph_value_floats`], applied to the map itself by way of a
+/// synthetic element object.
+pub fn coerce_element_properties_floats(
+    properties: &mut HashMap<String, Value>,
+    labels: Option<&[String]>,
+    rel_type: Option<&str>,
+    schema: &GraphSchema,
+) {
+    let mut probe = Map::new();
+    if let Some(labels) = labels {
+        probe.insert(
+            "labels".to_string(),
+            Value::Array(labels.iter().map(|l| Value::String(l.clone())).collect()),
+        );
+    }
+    if let Some(rel_type) = rel_type {
+        probe.insert("type".to_string(), Value::String(rel_type.to_string()));
+    }
+    probe.insert(
+        "properties".to_string(),
+        Value::Object(
+            properties
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        ),
+    );
+    let mut probe = Value::Object(probe);
+    coerce_graph_value_floats(&mut probe, schema);
+    if let Some(obj) = probe.get("properties").and_then(Value::as_object) {
+        *properties = obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     }
 }
 
