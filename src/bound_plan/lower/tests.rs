@@ -5921,6 +5921,142 @@ graph_schema:
     );
 }
 
+/// #1574: an element of a mixed-type list is a `Variant` on ClickHouse
+/// (`use_variant_as_common_type`), whose NULL `count`/`toString` treat as a
+/// value. The element is exported plain (a cast to `Dynamic` breaks
+/// `IN`, joins and ordering — review); only count/count(DISTINCT)/
+/// collect/toString spell present-only. A one-shape list is
+/// byte-identical (untracked, no present-only spelling).
+#[test]
+fn unwound_variant_element_spells_present_only_1574() {
+    let plain = sql("MATCH (x:User) UNWIND [x.name, x.age] AS e RETURN e");
+    assert!(
+        plain.contains(r#"__cg_element AS "v1""#),
+        "element must export plain: {plain}"
+    );
+    assert!(
+        !plain.contains("CAST(__cg_element AS"),
+        "element must not be cast: {plain}"
+    );
+    // `IN` over the plain element (the reviewer's regression shape).
+    let in_list =
+        sql("MATCH (x:User) UNWIND [x.name, x.age] AS e WITH e WHERE e IN ['a', 'c'] RETURN e");
+    assert!(
+        !in_list.contains("CAST(__cg_element AS"),
+        "IN shape must not cast the element: {in_list}"
+    );
+    // A one-type list unwound (SQL-only shape: no column types known, so
+    // tracked): RETURN / ORDER BY / min spell as before, no cast.
+    for q in [
+        "MATCH (u:User) UNWIND [u.name, u.city] AS v RETURN v, count(*) AS c",
+        "MATCH (u:User) UNWIND [u.name, u.city] AS v RETURN v ORDER BY v",
+        "MATCH (u:User) UNWIND [u.name, u.city] AS v RETURN min(v) AS m",
+    ] {
+        let got = sql(q);
+        assert!(
+            !got.contains("CAST(__cg_element AS"),
+            "{q}: element must not be cast: {got}"
+        );
+    }
+    // Option 2 (#1574, live-proved): count/count(DISTINCT)/collect/toString
+    // of a Variant NULL spell apart from every other consumer.
+    has(
+        "MATCH (x:User) UNWIND [x.name, x.age] AS e RETURN count(e) AS c",
+        &["countIf(NOT isNull(w1.v1))"],
+    );
+    has(
+        "MATCH (x:User) UNWIND [x.name, x.age] AS e RETURN count(DISTINCT e) AS c",
+        &["uniqExactIf(w1.v1, NOT isNull(w1.v1))"],
+    );
+    // Over unwound rows `collect` is the ordered form, already
+    // conditioned on `NOT isNull` (spec check); the unordered scalar form
+    // spells `groupArrayIf(v, NOT isNull(v))` in `aggregate_value`.
+    has(
+        "MATCH (x:User) UNWIND [x.name, x.age] AS e RETURN collect(e) AS c",
+        &["groupArrayIf((tuple(w2.__o0, w2.__o1), w2.v1), NOT isNull(w2.v1))"],
+    );
+    has(
+        "MATCH (x:User) UNWIND [x.name, x.age] AS e RETURN toString(e) AS t",
+        &["if(isNull(w1.v1), NULL, toString(w1.v1))"],
+    );
+    let one_shape = sql("UNWIND [1, 2] AS x RETURN count(x) AS c");
+    assert!(
+        !one_shape.contains("CAST(__cg_element AS"),
+        "one-shape list must not be cast: {one_shape}"
+    );
+    assert!(
+        !one_shape.contains("countIf(NOT isNull"),
+        "one-shape count must stay plain: {one_shape}"
+    );
+    assert!(one_shape.contains("__cg_element AS"), "{one_shape}");
+    let got = squash(
+        &databricks_sql(
+            "MATCH (x:User) UNWIND [x.name, x.age] AS e RETURN count(e) AS c",
+            &social(),
+        )
+        .unwrap(),
+    );
+    assert!(
+        !got.contains("CAST(__cg_element AS"),
+        "Databricks export must not cast the element: {got}"
+    );
+    assert!(
+        got.contains("count_if(NOT isnull("),
+        "Databricks count must spell present-only: {got}"
+    );
+}
+
+/// #1574 review: `UNWIND x.v` over several labels is tracked when *some*
+/// label's column is an `Array(Variant)` — `shape` classes differing
+/// column types (or an undeclared one) `Mixed`, and that label's Variant
+/// NULLs would otherwise be counted and printed. The element exports
+/// plain; only the count spells present-only.
+#[test]
+fn unwound_variant_any_label_column_tracks_1574() {
+    let schema = GraphSchemaConfig::from_yaml_str(
+        r#"
+name: variant_any_label
+graph_schema:
+  nodes:
+    - label: A
+      database: db
+      table: a
+      node_id: id
+      property_mappings: {id: id, v: v}
+      column_types: {id: UInt64, v: 'Array(Variant(Int64, String))'}
+    - label: B
+      database: db
+      table: b
+      node_id: id
+      property_mappings: {id: id, v: v}
+      column_types: {id: UInt64, v: 'Array(String)'}
+    - label: C
+      database: db
+      table: c
+      node_id: id
+      property_mappings: {id: id, v: v}
+  edges: []
+"#,
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap();
+    for q in [
+        "MATCH (x:A|B) UNWIND x.v AS e RETURN count(e) AS c",
+        "MATCH (x:A|C) UNWIND x.v AS e RETURN count(e) AS c",
+    ] {
+        let got = lowered(q, &schema, &LowerOptions::default());
+        assert!(
+            !got.contains("CAST(__cg_element AS"),
+            "{q}: element must not be cast in\n{got}"
+        );
+        assert!(
+            got.contains("countIf(NOT isNull("),
+            "{q}: no present-only count in\n{got}"
+        );
+    }
+}
+
 /// S7c: a list of nodes, relationships or paths, and a property of an
 /// element, are lists S7e lowers.
 #[test]

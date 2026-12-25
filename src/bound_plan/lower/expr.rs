@@ -2573,6 +2573,14 @@ impl Lowerer<'_> {
         // it as `UInt8` (`'1'`), so it is cast first, as a returned one is
         // (#1470).
         if let (true, [arg]) = (f.name.eq_ignore_ascii_case("tostring"), f.args.as_slice()) {
+            // #1574 option 2: `toString` of a `Variant` NULL is `''`, not
+            // NULL (live-proved on 25.8 and 26.7).
+            if self.is_variant_unwound(arg) {
+                let value = render_expr_to_sql_plain(&self.expr(arg, items)?);
+                return Ok(RenderExpr::Raw(
+                    current_function_mapper().to_string_or_null(&value),
+                ));
+            }
             if self.kind(arg) == Kind::Boolean
                 && !matches!(arg, LogicalExpr::Literal(lx::Literal::Boolean(_)))
             {
@@ -2763,6 +2771,44 @@ impl Lowerer<'_> {
             if matches!(self.kind(arg), Kind::List(_)) && !self.holds_elements(arg) && !case {
                 if let null_list::ListNull::When(c) = self.list_null(arg, items)? {
                     return self.aggregate_present_list(&name, arg, &c, distinct, items);
+                }
+            }
+        }
+        // #1574 option 2 (live-proved on 25.8 and 26.7): a `Variant` NULL
+        // is counted by `count`/`count(DISTINCT …)` and kept by
+        // `groupArray`, so a variant-unwound value is counted present-only
+        // and collected present-only. `coalesce`, grouping and DISTINCT
+        // read it as NULL already; an ordered `collect()` already
+        // conditions on `NOT isNull` below.
+        if let (Some(arg), "count" | "collect") = (arg, name.as_str()) {
+            if self.is_variant_unwound(arg) {
+                let m = current_function_mapper();
+                if name == "count" {
+                    let value = render_expr_to_sql_plain(&self.expr(arg, items)?);
+                    return Ok(RenderExpr::Raw(if distinct {
+                        m.count_distinct_non_null(&value)
+                    } else {
+                        m.count_non_null(&value)
+                    }));
+                }
+                if self.collect_order.is_none() {
+                    let Some(spelling) = m.lists() else {
+                        return unsupported(
+                            "collect() of a variant-unwound value in this SQL dialect",
+                        );
+                    };
+                    let value = render_expr_to_sql_plain(&self.element(arg, items)?);
+                    let present = format!("NOT {}", (spelling.is_null)(&value));
+                    let list = (spelling.collect_if)(&value, &present);
+                    let list = if distinct {
+                        (spelling.distinct)(&list)
+                    } else {
+                        list
+                    };
+                    return Ok(RenderExpr::ScalarFnCall(ScalarFnCall {
+                        name: "coalesce".to_string(),
+                        args: vec![RenderExpr::Raw(list), RenderExpr::List(Vec::new())],
+                    }));
                 }
             }
         }

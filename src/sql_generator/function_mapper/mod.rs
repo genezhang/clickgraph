@@ -176,6 +176,23 @@ pub(crate) trait FunctionMapper: Send + Sync {
     /// already nullable. `expr` is a pre-rendered SQL fragment.
     fn cast_bool(&self, expr: &str) -> String;
 
+    /// `count({expr})` of an element unwound from a list that may hold
+    /// it as a `Variant` (#1574): a `Variant` NULL is counted by `count`
+    /// on both ClickHouse versions, so count the rows where it is
+    /// present. CH: `countIf(NOT isNull(v))`. Spark: `count_if(NOT isnull(v))`.
+    fn count_non_null(&self, expr: &str) -> String;
+
+    /// `count(DISTINCT {expr})` of such an element (#1574): a `Variant`
+    /// NULL is one more distinct value to `count(DISTINCT …)`, so count
+    /// the distinct present values only.
+    /// CH: `uniqExactIf(v, NOT isNull(v))`.
+    fn count_distinct_non_null(&self, expr: &str) -> String;
+
+    /// `toString({expr})` of such an element (#1574): `toString` of a
+    /// `Variant` NULL is `''`, not NULL, on ClickHouse, so a NULL reads
+    /// NULL and any other value its text.
+    fn to_string_or_null(&self, expr: &str) -> String;
+
     /// `a` equals `b`, NULL equal to NULL, as one condition a hash join can
     /// key on (`a = b OR (a IS NULL AND b IS NULL)` is not, in a join of
     /// three or more relations). `a` and `b` are pre-rendered SQL.
