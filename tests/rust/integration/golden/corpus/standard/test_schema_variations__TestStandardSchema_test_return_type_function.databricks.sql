@@ -28,7 +28,7 @@ SELECT
       e.country AS `p2_v2_country`, 
       NULL AS `p2_v2_created_at`, 
       e.email_address AS `p2_v2_email`, 
-      e.is_active AS `p2_v2_is_active`, 
+      CAST(e.is_active AS BOOLEAN) AS `p2_v2_is_active`, 
       e.full_name AS `p2_v2_name`, 
       NULL AS `p2_v2_post_id`, 
       e.registration_date AS `p2_v2_registration_date`, 

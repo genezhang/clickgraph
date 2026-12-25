@@ -3,7 +3,7 @@ SELECT
       v0.city AS "a.city", 
       v0.country AS "a.country", 
       v0.email_address AS "a.email", 
-      v0.is_active AS "a.is_active", 
+      CAST(v0.is_active AS Nullable(Bool)) AS "a.is_active", 
       v0.full_name AS "a.name", 
       v0.registration_date AS "a.registration_date", 
       v0.user_id AS "a.user_id"

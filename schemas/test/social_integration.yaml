@@ -27,6 +27,15 @@ graph_schema:
         is_active: is_active
         country: country
         city: city
+      property_types:
+        user_id: integer
+        name: string
+        email: string
+        age: integer
+        registration_date: date
+        is_active: boolean
+        country: string
+        city: string
 
     - label: Post
       database: test_integration
@@ -38,6 +47,12 @@ graph_schema:
         content: post_content
         created_at: post_date
         author_id: author_id
+      property_types:
+        post_id: integer
+        title: string
+        content: string
+        created_at: date
+        author_id: integer
 
   edges:
     - type: FOLLOWS
@@ -50,6 +65,8 @@ graph_schema:
       to_node: User
       property_mappings:
         follow_date: follow_date
+      property_types:
+        follow_date: date
 
     - type: LIKED
       database: test_integration
@@ -61,6 +78,8 @@ graph_schema:
       to_node: Post
       property_mappings:
         like_date: like_date
+      property_types:
+        like_date: date
 
     - type: AUTHORED
       database: test_integration

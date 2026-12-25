@@ -1634,3 +1634,13 @@
 {"cypher": "UNWIND [[1, 2], [3], null] AS l RETURN l", "name": "unwind_a_list_literal_with_a_null_list_element_1419", "schema": "social_integration"}
 {"cypher": "RETURN [[1, 2], [3], null] AS l", "name": "a_list_literal_with_a_null_list_element_1419", "schema": "social_integration"}
 {"cypher": "UNWIND ['héllo'] AS s RETURN size(s) AS n", "name": "size_of_an_unwound_string_element_1419", "schema": "social_integration"}
+{"cypher": "UNWIND [3] AS x RETURN x / 2 AS v", "name": "operand_class_1605_unwound_int_division", "schema": "social_integration"}
+{"cypher": "UNWIND range(1, 4) AS x RETURN x / 2 AS v", "name": "operand_class_1605_range_int_division", "schema": "social_integration"}
+{"cypher": "UNWIND [-7] AS x RETURN x / 2 AS v", "name": "operand_class_1605_negative_int_division", "schema": "social_integration"}
+{"cypher": "WITH [3, 4] AS l RETURN l[0] / 2 AS v", "name": "operand_class_1605_subscript_int_division", "schema": "social_integration"}
+{"cypher": "RETURN size([1, 2, 3]) / 2 AS v", "name": "operand_class_1605_size_int_division", "schema": "social_integration"}
+{"cypher": "UNWIND [1] AS x RETURN x = '1' AS v", "name": "operand_class_1605_unwound_int_eq_string", "schema": "social_integration"}
+{"cypher": "UNWIND [1] AS x RETURN x <> '1' AS v", "name": "operand_class_1605_unwound_int_ne_string", "schema": "social_integration"}
+{"cypher": "UNWIND [1] AS x RETURN x IN ['1'] AS v", "name": "operand_class_1605_unwound_int_in_string", "schema": "social_integration"}
+{"cypher": "UNWIND ['1'] AS s RETURN s = 1 AS v", "name": "operand_class_1605_unwound_string_eq_int", "schema": "social_integration"}
+{"cypher": "UNWIND [1.5] AS x RETURN x = '1.5' AS v", "name": "operand_class_1605_unwound_float_eq_string", "schema": "social_integration"}
