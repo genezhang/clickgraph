@@ -250,6 +250,16 @@ pub(crate) trait FunctionMapper: Send + Sync {
         "Dynamic"
     }
 
+    /// The name of the function that materializes `expr` (its value
+    /// computed, not constant-folded into a shared type), where the
+    /// dialect has one: CH `materialize`. Two constant `Dynamic`
+    /// columns in one row otherwise share a type tag in ClickHouse
+    /// (`CAST(true AS Dynamic), CAST(1 AS Dynamic)` reads back
+    /// `true, true`, #1573 review), which `materialize` prevents.
+    fn materialize_name(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Tuple / struct constructor for composite-key comparisons (e.g.,
     /// `tuple(a, b) = tuple(c, d)`). CH: `tuple`. Spark: `struct`.
     /// Both spellings preserve element-wise ordering and equality.
@@ -584,6 +594,16 @@ pub(crate) struct Lists {
     pub aggregate_if: fn(&str, &str, &str) -> String,
     /// A 64-bit hash of the value `{0}` (a list of tuples).
     pub fingerprint: fn(&str) -> String,
+    /// The boolean `{0}` false where it is NULL: keeps an equality over a
+    /// `Dynamic` value from becoming a join key (which ClickHouse refuses
+    /// on 26.7 and joins to no rows on 25.8) (#1607; #1621 shares it).
+    pub null_safe_bool: fn(&str) -> String,
+    /// Whether the `Dynamic`/`VARIANT` value `{0}` is a boolean: a
+    /// bool-and-number element compared with a proved number (or
+    /// boolean) is never equal across the kinds, whatever the null-safe
+    /// guard above does to the equality (ClickHouse reads `Dynamic`
+    /// `true` as `1`, #1573 review).
+    pub dynamic_is_bool: fn(&str) -> String,
 }
 
 /// An entry of a map ([`Lists::map_of`]).

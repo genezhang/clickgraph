@@ -11902,8 +11902,8 @@ fn a_list_of_literals_of_no_common_type_is_an_array_call_1491() {
 #[test]
 fn bool_number_list_spells_dynamic_1573() {
     let got = squash(&sql("RETURN [true, 1] AS l"));
-    assert!(got.contains("CAST(true AS Dynamic)"), "{got}");
-    assert!(got.contains("CAST(1 AS Dynamic)"), "{got}");
+    assert!(got.contains("CAST(materialize(true) AS Dynamic)"), "{got}");
+    assert!(got.contains("CAST(materialize(1) AS Dynamic)"), "{got}");
     for (q, list) in [
         ("RETURN [true, false] AS l", "[true, false]"),
         ("RETURN [1, 2.5] AS l", "[1, 2.5]"),
@@ -11946,10 +11946,13 @@ fn bool_number_property_list_spells_dynamic_1573() {
     };
     let got = lowered(true, "MATCH (n:P) RETURN [n.flag, n.cnt] AS l");
     assert!(
-        got.contains("v0.flag AS Nullable(Bool)) AS Dynamic"),
+        got.contains("CAST(materialize(CAST(v0.flag AS Nullable(Bool))) AS Dynamic)"),
         "{got}"
     );
-    assert!(got.contains("CAST(v0.cnt AS Dynamic)"), "{got}");
+    assert!(
+        got.contains("CAST(materialize(v0.cnt) AS Dynamic)"),
+        "{got}"
+    );
     let got = lowered(false, "MATCH (n:P) RETURN [n.flag, n.cnt] AS l");
     assert!(!got.contains("Dynamic"), "{got}");
     // The other dialect spells the same cast `VARIANT` (mapper hook, no
@@ -11975,6 +11978,92 @@ fn bool_number_property_list_spells_dynamic_1573() {
     );
     assert!(got.contains("AS VARIANT"), "{got}");
     assert!(!got.contains("AS Dynamic"), "{got}");
+}
+
+/// #1573 review: a filter equality/`IN` over an unwound bool-and-number
+/// element must not become a join on the `Dynamic` key (no rows on
+/// ClickHouse 25.8, Code 44 on 26.7): guarded `ifNull(…, false)` in
+/// filter position (the #1623 `join_key_guard` pattern), plain in
+/// projection.
+#[test]
+fn bool_number_join_key_guarded_1573() {
+    for q in [
+        "UNWIND [1, 2, false] AS x MATCH (u:User) WHERE u.user_id = x RETURN u.name",
+        "UNWIND [1, 2, false] AS x MATCH (u:User) WHERE u.user_id IN [x] RETURN u.name",
+    ] {
+        let got = squash(&sql(q));
+        assert!(got.contains("ifNull("), "{q}: {got}");
+    }
+    let got = squash(&sql("UNWIND [1, 2, false] AS x RETURN x = 1 AS e"));
+    assert!(!got.contains("ifNull("), "{got}");
+}
+
+/// #1573 review: a subscript read off a bool-and-number list whose
+/// element type is known casts back to that type, so `sum`/`AND`/a
+/// filter consume a native value (`sum` of a `Dynamic` is Code 43);
+/// an unproved index keeps the `Dynamic` read.
+#[test]
+fn bool_number_subscript_cast_back_1573() {
+    let got = squash(&sql("WITH [true, 1] AS l RETURN sum(l[1]) AS s"));
+    assert!(got.contains("AS Nullable(Int64))"), "{got}");
+    let got = squash(&sql("WITH [true, 1] AS l RETURN l[0] AND true AS e"));
+    assert!(got.contains("AS Nullable(Bool))"), "{got}");
+    let got = squash(&sql("WITH [true, 1] AS l UNWIND [1] AS i RETURN l[i] AS c"));
+    assert!(!got.contains("AS Nullable(Int64))"), "{got}");
+    let schema = GraphSchemaConfig::from_yaml_str(
+        "name: boolnum\n\
+         graph_schema:\n  \
+         nodes:\n    - label: P\n      database: db\n      table: p\n      \
+         node_id: id\n      property_mappings: {id: id, flag: flag, cnt: cnt}\n      \
+         property_types: {flag: boolean, cnt: integer}\n      \
+         column_types: {flag: Bool, cnt: UInt64}\n  \
+         edges: []\n",
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap();
+    let lowered = |q: &str| {
+        squash(
+            &translate_bound_plan(q, &schema, &ReadOptions::default())
+                .unwrap_or_else(|e| panic!("{q}: {e}"))
+                .sql,
+        )
+    };
+    let got = lowered("MATCH (n:P) WITH [n.flag, n.cnt] AS l RETURN l[1] AS c");
+    assert!(got.contains("AS Nullable(Int64))"), "{got}");
+    let got = lowered("MATCH (n:P) WITH [n.flag, n.cnt] AS l RETURN l[0] AS f");
+    assert!(got.contains("AS Nullable(Bool))"), "{got}");
+}
+
+/// #1573 review: a `NULL` element and a nested bool list recurse the
+/// `Dynamic` spelling; `materialize` keeps two `Dynamic` columns of
+/// constants from sharing a type tag.
+#[test]
+fn bool_number_null_nested_materialize_1573() {
+    for (q, parts) in [
+        (
+            "RETURN [true, null, 1] AS l",
+            [
+                "CAST(materialize(true) AS Dynamic)",
+                "CAST(materialize(NULL) AS Dynamic)",
+                "CAST(materialize(1) AS Dynamic)",
+            ]
+            .as_slice(),
+        ),
+        (
+            "RETURN [[true], [1]] AS l",
+            [
+                "CAST(materialize([true]) AS Dynamic)",
+                "CAST(materialize([1]) AS Dynamic)",
+            ]
+            .as_slice(),
+        ),
+    ] {
+        let got = squash(&sql(q));
+        for p in parts {
+            assert!(got.contains(p), "{q}: missing `{p}` in {got}");
+        }
+    }
 }
 
 /// #1491: a list of scalars is ordered natively only where its elements are

@@ -9,7 +9,9 @@
 //!
 //! A list with a `NULL` is left as it was: a `Variant`'s NULL is counted by
 //! `count()` and printed `''` (or `ᴺᵁᴸᴸ`) by `toString()`, so a list the
-//! engine could not run before would run with wrong answers.
+//! engine could not run before would run with wrong answers. Exception
+//! (#1573 review): a bool-and-number list spells its elements `Dynamic`
+//! with or without a `NULL` among them, so its values stay right.
 
 use crate::render_plan::render_expr::{Literal, RenderExpr};
 
@@ -109,12 +111,42 @@ pub(crate) fn render_elements_of_no_common_type(elements: &[RenderExpr]) -> bool
     of_no_common_type(elements, &render_literal_type)
 }
 
-/// Whether the printed list's elements are literals meeting as a
-/// bool-and-number list (#1573): the list the plain spelling coerces.
+/// Whether a meeting type holds a bool-and-number meet at any depth
+/// (#1573): the elements themselves meet as `BoolNumber`, or are lists
+/// whose elements do (`[[true], [1]]` meets as `List(BoolNumber)`).
+pub(crate) fn contains_bool_number(t: &LiteralType) -> bool {
+    match t {
+        LiteralType::BoolNumber => true,
+        LiteralType::List(inner) => contains_bool_number(inner),
+        _ => false,
+    }
+}
+
+/// A literal element's type for the bool-and-number detection (`#1573`
+/// review): unlike [`render_literal_type`], a `NULL` meets any type
+/// here, so `[true, null, 1]` is detected (its `Dynamic` spelling
+/// holds the `NULL`); no-common-type detection keeps its own kind.
+fn render_bool_number_type(e: &RenderExpr) -> Option<Option<LiteralType>> {
+    Some(Some(match e {
+        RenderExpr::Literal(Literal::Null) => LiteralType::Any,
+        RenderExpr::Literal(Literal::Integer(_) | Literal::Float(_)) => LiteralType::Number,
+        RenderExpr::Literal(Literal::Boolean(_)) => LiteralType::Boolean,
+        RenderExpr::Literal(Literal::String(_)) => LiteralType::String,
+        RenderExpr::List(inner) => match meeting_type(inner, &render_bool_number_type)? {
+            Some(t) => LiteralType::List(Box::new(t)),
+            None => return None,
+        },
+        _ => return None,
+    }))
+}
+
+/// Whether the printed list's elements are literals meeting as (or
+/// containing) a bool-and-number list (#1573): the list the plain
+/// spelling coerces.
 pub(crate) fn render_elements_meet_bool_number(elements: &[RenderExpr]) -> bool {
     matches!(
-        meeting_type(elements, &render_literal_type),
-        Some(Some(LiteralType::BoolNumber))
+        meeting_type(elements, &render_bool_number_type),
+        Some(Some(ref t)) if contains_bool_number(t)
     )
 }
 
@@ -149,5 +181,15 @@ mod tests {
         );
         assert_eq!(meet(vec![n(), f()]), Some(Some(LiteralType::Number)));
         assert_eq!(meet(vec![b(true), s()]), Some(None));
+        // #1573 review: a `NULL` element and a nested bool/number list
+        // still meet as bool-and-number (the printer's detection).
+        let null = RenderExpr::Literal(Literal::Null);
+        assert!(render_elements_meet_bool_number(&[b(true), null, n()]));
+        assert!(render_elements_meet_bool_number(&[
+            RenderExpr::List(vec![b(true)]),
+            RenderExpr::List(vec![n()]),
+        ]));
+        assert!(!render_elements_meet_bool_number(&[b(true), s()]));
+        assert!(!render_elements_meet_bool_number(&[n(), f()]));
     }
 }
