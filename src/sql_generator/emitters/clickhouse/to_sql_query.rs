@@ -533,6 +533,31 @@ fn is_temporal_component_fn(fn_lower: &str) -> bool {
     )
 }
 
+/// The interval-sum spelling of a direct `duration({map})` operand (#1068
+/// round 1, F2): mirrors the pre-#1068 emitter arm exactly. `None` for an
+/// unknown unit (the caller keeps the rendered operand).
+fn duration_interval_render(
+    entries: &[(String, RenderExpr)],
+    dialect: crate::sql_generator::SqlDialect,
+) -> Option<String> {
+    if entries.is_empty() {
+        return super::function_translator::interval_expr_for_unit("days", "0", dialect);
+    }
+    let mut parts = Vec::new();
+    for (key, value) in entries {
+        super::function_translator::duration_unit(key)?;
+        parts.push(super::function_translator::interval_expr_for_unit(
+            &key.to_ascii_lowercase(),
+            &value.to_sql(),
+            dialect,
+        )?);
+    }
+    Some(match parts.len() {
+        1 => parts.remove(0),
+        _ => format!("({})", parts.join(" + ")),
+    })
+}
+
 /// Interval arithmetic on epoch-millis: wrap non-interval operands as a
 /// timestamp, do the `+`/`-`, and convert the result back to epoch-millis.
 /// Dialect-aware via the function mapper — ClickHouse:
@@ -554,6 +579,38 @@ fn render_interval_arithmetic(op: &OperatorApplication, rendered: &[String]) -> 
             r.contains("make_dt_interval(") || r.contains("make_ym_interval(")
         }
         _ => r.contains("toInterval"),
+    };
+
+    // F2 (#1068 round 1): a direct (unlowered) syntactic `duration({map})`
+    // operand now renders its ISO bare spelling; substitute the interval
+    // sum so the marker sniffing below fires as it did before #1068.
+    // Bound-plan lowering already substituted a Raw interval operand, which
+    // is not a `ScalarFnCall` and passes through untouched.
+    let owned_effective: Vec<String>;
+    let rendered: &[String] = if (op.operator == Operator::Addition
+        || op.operator == Operator::Subtraction)
+        && rendered.len() == 2
+    {
+        let mut effective: Vec<String> = rendered.to_vec();
+        for (idx, operand) in op.operands.iter().enumerate() {
+            let RenderExpr::ScalarFnCall(f) = operand else {
+                continue;
+            };
+            if !f.name.eq_ignore_ascii_case("duration") {
+                continue;
+            }
+            if let [RenderExpr::MapLiteral(entries)] = f.args.as_slice() {
+                if let Some(interval) = duration_interval_render(entries, dialect) {
+                    if let Some(slot) = effective.get_mut(idx) {
+                        *slot = interval;
+                    }
+                }
+            }
+        }
+        owned_effective = effective;
+        &owned_effective
+    } else {
+        rendered
     };
 
     if (op.operator == Operator::Addition || op.operator == Operator::Subtraction)
@@ -4113,6 +4170,36 @@ mod tests {
                 "toString(parseDateTime64BestEffort('2024-03-15T10:30:00', 3))"
             );
         });
+    }
+
+    /// F2 (#1068 round 1): a direct-`RenderExpr` `datetime + duration({map})`
+    /// (no lowering) still spells the duration operand as the interval sum,
+    /// so `render_interval_arithmetic`'s marker sniffing fires exactly as
+    /// before #1068 — the ISO spelling is for bare values only.
+    #[test]
+    fn duration_operand_keeps_interval_in_direct_render_1068() {
+        let duration = RenderExpr::ScalarFnCall(ScalarFnCall {
+            name: "duration".to_string(),
+            args: vec![RenderExpr::MapLiteral(vec![(
+                "days".to_string(),
+                RenderExpr::Literal(Literal::Integer(1)),
+            )])],
+        });
+        let expr = RenderExpr::OperatorApplicationExp(OperatorApplication {
+            operator: Operator::Addition,
+            operands: vec![
+                temporal_call("datetime", Some("2024-03-15T10:30:00")),
+                duration,
+            ],
+        });
+        assert_eq!(
+            expr.to_sql(),
+            "parseDateTime64BestEffort('2024-03-15T10:30:00', 3) + toIntervalDay(1)"
+        );
+        assert_eq!(
+            expr.to_sql_without_table_alias(),
+            "parseDateTime64BestEffort('2024-03-15T10:30:00', 3) + toIntervalDay(1)"
+        );
     }
 
     // ---- #855: three-valued IN / NOT IN when the list holds an explicit null ----

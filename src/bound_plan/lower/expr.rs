@@ -523,9 +523,10 @@ impl Lowerer<'_> {
             }
             // `duration({...}).days` folds to that component (#1068): the
             // syntactic form only (a carried variable's access stays loud in
-            // the `PropertyAccessExp` arm below). As written: `weeks` stays
-            // its own component, a missing component is 0, and `nanoseconds`
-            // combines the sub-second components.
+            // the `PropertyAccessExp` arm below). Weeks fold into `.days`
+            // (as the bare value and the interval spell them); other
+            // components are as written, a missing component is 0, and
+            // `nanoseconds` combines the sub-second components.
             LogicalExpr::ArraySubscript { array, index }
                 if duration_map_entries(array).is_some() =>
             {
@@ -573,6 +574,52 @@ impl Lowerer<'_> {
                     }
                 } else if unit.is_sub_second() {
                     return unsupported(format!("component '{key}' of a duration"));
+                } else if unit == DurationUnit::Days {
+                    // Weeks fold into days (#1068): the bare value spells the
+                    // weeks as days (`P14D`) and the interval is 14 days, so
+                    // `.days` is `days + 7 * weeks`, expression-aware like
+                    // the nanoseconds arm above.
+                    let mut terms: Vec<String> = Vec::new();
+                    let mut total: i128 = 0;
+                    let mut all_literal = true;
+                    for (k, v) in entries {
+                        let factor = match duration_unit(k) {
+                            Some(DurationUnit::Days) => 1i128,
+                            Some(DurationUnit::Weeks) => 7,
+                            _ => continue,
+                        };
+                        match v {
+                            LogicalExpr::Literal(lx::Literal::Integer(i)) => {
+                                total += factor * i128::from(*i);
+                                terms.push(if factor == 1 {
+                                    i.to_string()
+                                } else {
+                                    format!("(7 * {i})")
+                                });
+                            }
+                            _ => {
+                                all_literal = false;
+                                let sql = render_expr_to_sql_plain(&self.expr(v, items)?);
+                                terms.push(if factor == 1 {
+                                    sql
+                                } else {
+                                    format!("(7 * ({sql}))")
+                                });
+                            }
+                        }
+                    }
+                    if terms.is_empty() {
+                        RenderExpr::Literal(Literal::Integer(0))
+                    } else if all_literal {
+                        match i64::try_from(total) {
+                            Ok(total) => RenderExpr::Literal(Literal::Integer(total)),
+                            Err(_) => RenderExpr::Raw(format!("({})", terms.join(" + "))),
+                        }
+                    } else if terms.len() == 1 {
+                        RenderExpr::Raw(terms.remove(0))
+                    } else {
+                        RenderExpr::Raw(format!("({})", terms.join(" + ")))
+                    }
                 } else {
                     match entries.iter().find(|(k, _)| duration_unit(k) == Some(unit)) {
                         Some((_, value)) => self.expr(value, items)?,
@@ -977,10 +1024,11 @@ impl Lowerer<'_> {
     ) -> Result<RenderExpr, LowerError> {
         use lx::Operator as O;
         // #1068 remainder: a syntactic `duration({...})` operand chooses its
-        // spelling by context here — interval form beside a temporal operand
-        // (the emitter's `render_interval_arithmetic` seam), loud for
-        // duration ± duration and for ordering comparisons. Equality and
-        // bare contexts take the ISO string (`duration_bare`).
+        // spelling by context here — interval form in `+`/`-`/`*`/`/`
+        // arithmetic beside a non-duration operand (the emitter's
+        // `render_interval_arithmetic` seam), loud for duration op duration
+        // and for ordering comparisons. Equality and bare contexts take the
+        // ISO string (`duration_bare`).
         {
             let orders = matches!(
                 op.operator,
@@ -994,14 +1042,24 @@ impl Lowerer<'_> {
             {
                 return unsupported("an ordering comparison over durations");
             }
-            if matches!(op.operator, O::Addition | O::Subtraction) && op.operands.len() == 2 {
+            // `+`/`-` (unary minus is `0 - duration{...}`) and `*`/`/` of one
+            // syntactic duration keep the interval form (#1068 round 1);
+            // two durations are loud in either group.
+            if matches!(
+                op.operator,
+                O::Addition | O::Subtraction | O::Multiplication | O::Division
+            ) && op.operands.len() == 2
+            {
                 let durations: Vec<bool> = op
                     .operands
                     .iter()
                     .map(|o| duration_map_entries(o).is_some())
                     .collect();
                 if durations == [true, true] {
-                    return unsupported("adding or subtracting two durations");
+                    return unsupported(match op.operator {
+                        O::Multiplication | O::Division => "multiplying or dividing two durations",
+                        _ => "adding or subtracting two durations",
+                    });
                 }
                 if let Some(idx) = durations.iter().position(|d| *d) {
                     let entries = duration_map_entries(&op.operands[idx]).unwrap();

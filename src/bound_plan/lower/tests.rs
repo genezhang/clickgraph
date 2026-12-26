@@ -12400,6 +12400,27 @@ fn duration_component_access_folds_1068() {
         "WITH duration({days: 2}) AS d RETURN d.days AS x",
         "a property of a value",
     );
+    // F3 (#1068 round 1): weeks fold into days (the bare value spells `P14D`
+    // and the interval is 14 days, so `.days` must agree); expression-aware.
+    has("RETURN duration({weeks: 2}).days AS d", &["14 AS \"d\""]);
+    has(
+        "RETURN duration({weeks: 2, days: 1}).days AS d",
+        &["15 AS \"d\""],
+    );
+    has(
+        "MATCH (a:User) RETURN duration({weeks: a.user_id}).days AS d",
+        &["7 * (v0.user_id)"],
+    );
+    // Settled pins: `.weeks` is the as-written component; other components
+    // are as-written too (no overflow normalization in access — the spec
+    // secures normalization for the folded literal VALUE, and only the
+    // weeks->days fold is mandated for access). Neo4j oracle unavailable
+    // in this environment; revisit if an oracle disagrees.
+    has("RETURN duration({weeks: 2}).weeks AS d", &["2 AS \"d\""]);
+    has(
+        "RETURN duration({minutes: 60}).minutes AS d",
+        &["60 AS \"d\""],
+    );
 }
 
 #[test]
@@ -12422,5 +12443,39 @@ fn duration_plus_duration_refused_1068() {
     has(
         "RETURN duration({days: 1}) = duration({days: 1}) AS e",
         &["CAST(true AS Nullable(Bool))"],
+    );
+}
+
+/// F1 (#1068 round 1): `*`/`/`/unary-minus of one syntactic `duration()`
+/// keep the interval form (main's spelling composed), so
+/// `datetime + duration * 2` stays interval arithmetic; two durations are
+/// loud.
+#[test]
+fn duration_product_and_negation_stay_interval_1068() {
+    let got = squash(&sql(
+        "RETURN datetime('2024-03-15T10:30:00') + duration({days: 1}) * 2 AS d",
+    ));
+    assert!(
+        got.contains("toIntervalDay(1)"),
+        "missing interval in\n{got}"
+    );
+    assert!(!got.contains("'P1D'"), "duration spelled ISO in\n{got}");
+    has("RETURN duration({days: 1}) * 2 AS d", &["toIntervalDay(1)"]);
+    has("RETURN duration({days: 2}) / 2 AS d", &["toIntervalDay(2)"]);
+    has("RETURN 2 * duration({days: 1}) AS d", &["toIntervalDay(1)"]);
+    // Unary minus is `0 - duration` at the parser: interval form as well.
+    let got = squash(&sql("RETURN -duration({days: 1}) AS d"));
+    assert!(
+        got.contains("toIntervalDay(1)"),
+        "missing interval in\n{got}"
+    );
+    assert!(!got.contains("'P1D'"), "duration spelled ISO in\n{got}");
+    not_lowered(
+        "RETURN duration({days: 1}) * duration({days: 2}) AS d",
+        "multiplying or dividing two durations",
+    );
+    not_lowered(
+        "RETURN duration({days: 1}) / duration({days: 2}) AS d",
+        "multiplying or dividing two durations",
     );
 }
