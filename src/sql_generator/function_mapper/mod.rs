@@ -153,10 +153,29 @@ pub(crate) trait FunctionMapper: Send + Sync {
 
     /// `toString()` of a datetime: the ISO-8601 `T` between the date and the
     /// time (Neo4j `1984-10-11T12:31:14`), where the dialect's stringifier
-    /// spells a space (`1984-10-11 12:31:14`, #1068). `expr` is pre-rendered
-    /// SQL of an arg the classifier proved `RenderType::DateTime` — a `Date`
-    /// (no time-of-day to separate) never reaches this.
+    /// spells a space (`1984-10-11 12:31:14`, #1068), with the fraction's
+    /// trailing zeros trimmed (Neo4j prints no fraction when zero and no
+    /// trailing zeros otherwise). `expr` is pre-rendered SQL of an arg the
+    /// classifier proved `RenderType::DateTime` — a `Date` (no time-of-day
+    /// to separate) never reaches this. Applied only flag-on; the bare wire
+    /// keeps the dialect's fraction scale (documented #1068 divergence).
     fn to_string_datetime(&self, expr: &str) -> String;
+
+    /// `duration({...})` of expression components as an ISO-8601 string
+    /// (`P[n]Y[n]M[n]DT[n]H[n]M[n]S`, zero components omitted, #1068). Each
+    /// part is pre-rendered SQL, `None` when the component is absent; weeks
+    /// are already folded into `days` and literal sub-second units into
+    /// `seconds` by the caller. Expression components are NOT normalized
+    /// (pinned residual, #1068 point 5).
+    fn duration_iso8601(
+        &self,
+        years: Option<&str>,
+        months: Option<&str>,
+        days: Option<&str>,
+        hours: Option<&str>,
+        minutes: Option<&str>,
+        seconds: Option<&str>,
+    ) -> String;
 
     /// Cast a boolean-typed expression to the dialect's native boolean so it
     /// surfaces on the wire as `true`/`false` rather than `1`/`0` (#1057).
@@ -495,6 +514,63 @@ pub(crate) struct CypherUnion {
     pub any: fn(&str) -> String,
     /// The number of a row in the order of the keys `{0}` (`ORDER BY` text).
     pub row_number: fn(&str) -> String,
+}
+
+/// The shared `concat('P', …)` assembly of
+/// [`FunctionMapper::duration_iso8601`] (#1068): `stringify` is the dialect's
+/// number-to-text cast (`toString` / `string`); `if` and `concat` spell the
+/// same on both dialects. Zero components are omitted, `T` appears only with
+/// a time part, and an all-zero duration is `PT0S`.
+pub(crate) fn duration_iso8601_concat(
+    stringify: fn(&str) -> String,
+    years: Option<&str>,
+    months: Option<&str>,
+    days: Option<&str>,
+    hours: Option<&str>,
+    minutes: Option<&str>,
+    seconds: Option<&str>,
+) -> String {
+    let part = |sql: Option<&str>, suffix: &str| match sql {
+        Some(x) => format!("if({x} <> 0, concat({}, '{suffix}'), '')", stringify(x)),
+        None => String::new(),
+    };
+    let any_nz = |parts: [Option<&str>; 3]| -> String {
+        let conds: Vec<String> = parts
+            .into_iter()
+            .flatten()
+            .map(|x| format!("{x} <> 0"))
+            .collect();
+        if conds.is_empty() {
+            "0".to_string()
+        } else {
+            conds.join(" OR ")
+        }
+    };
+    let date_nz = any_nz([years, months, days]);
+    let time_nz = any_nz([hours, minutes, seconds]);
+    let all_zero_parts: Vec<String> = [years, months, days, hours, minutes, seconds]
+        .into_iter()
+        .flatten()
+        .map(|x| format!("{x} = 0"))
+        .collect();
+    let all_zero = if all_zero_parts.is_empty() {
+        "1".to_string()
+    } else {
+        all_zero_parts.join(" AND ")
+    };
+    let mut args: Vec<String> = vec![
+        "'P'".to_string(),
+        part(years, "Y"),
+        part(months, "M"),
+        part(days, "D"),
+        format!("if({time_nz}, 'T', if({date_nz}, '', 'T'))"),
+        part(hours, "H"),
+        part(minutes, "M"),
+        part(seconds, "S"),
+        format!("if({all_zero}, '0S', '')"),
+    ];
+    args.retain(|a| !a.is_empty());
+    format!("concat({})", args.join(", "))
 }
 
 /// The dialect's parts of lists ([`FunctionMapper::lists`]). Every argument

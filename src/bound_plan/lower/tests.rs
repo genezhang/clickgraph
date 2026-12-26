@@ -12273,3 +12273,209 @@ fn negated_float_literal_in_wrapped_band_1606() {
         "float division became intDiv in\n{div}"
     );
 }
+
+// ---- #1068 remainder: duration ISO values ----
+
+#[test]
+fn duration_literal_renders_iso8601_1068() {
+    has(
+        "RETURN duration({days: 2, hours: 3}) AS d",
+        &["'P2DT3H' AS \"d\""],
+    );
+    has(
+        "RETURN duration({months: 3, days: 5, hours: 2}) AS d",
+        &["'P3M5DT2H'"],
+    );
+    has("RETURN duration({weeks: 2}) AS d", &["'P14D'"]);
+    has("RETURN duration({}) AS d", &["'PT0S'"]);
+    has(
+        "RETURN duration({seconds: 1, milliseconds: 500}) AS d",
+        &["'PT1.5S'"],
+    );
+    has(
+        "RETURN duration({years: 1, months: 2, days: 3, hours: 4, minutes: 5, seconds: 6}) AS d",
+        &["'P1Y2M3DT4H5M6S'"],
+    );
+}
+
+/// Point-5 decision (#1068 review Minor): the all-literal fold NORMALIZES
+/// overflow (seconds>=60, minutes>=60, hours>=24 roll upward), so literal
+/// durations that denote the same span fold to the same string and equality
+/// is exact.
+#[test]
+fn duration_literal_overflow_normalizes_1068() {
+    has("RETURN duration({minutes: 60}) AS d", &["'PT1H'"]);
+    has("RETURN duration({hours: 1}) AS d", &["'PT1H'"]);
+    has("RETURN duration({seconds: 90}) AS d", &["'PT1M30S'"]);
+    has("RETURN duration({hours: 26}) AS d", &["'P1DT2H'"]);
+    // Both fold to the same literal, so the equality constant-folds to true.
+    has(
+        "RETURN duration({minutes: 60}) = duration({hours: 1}) AS e",
+        &["CAST(true AS Nullable(Bool))"],
+    );
+}
+
+/// Point-5 decision, expression side (#1068): the `duration_iso8601` builder
+/// does NOT normalize expression components, so cross-unit equality of
+/// expression durations may miss (`duration({minutes: x})` at x=60 spells
+/// `PT60M`, not `PT1H`). Pinned residual; literal-vs-literal equality is
+/// exact (see above).
+#[test]
+fn duration_expression_components_are_not_normalized_1068() {
+    let got = squash(&sql(
+        "MATCH (a:User) RETURN duration({minutes: a.user_id}) AS d",
+    ));
+    assert!(got.contains("concat('P'"), "missing builder in\n{got}");
+    assert!(got.contains("'M'"), "missing minutes part in\n{got}");
+    assert!(
+        !got.contains("intDiv") && !got.contains(" % "),
+        "expression components unexpectedly normalized in\n{got}"
+    );
+}
+
+#[test]
+fn duration_expression_components_iso8601_1068() {
+    // Expression components spell the dialect `concat` builder (#1068).
+    has(
+        "MATCH (a:User) RETURN duration({days: a.user_id, hours: 3}) AS d",
+        &["concat('P'", "'D'", "'T'"],
+    );
+    // A literal sub-second component folds into the seconds fragment.
+    has(
+        "MATCH (a:User) RETURN duration({seconds: a.user_id, milliseconds: 500}) AS d",
+        &["+ 0.5"],
+    );
+    has(
+        "MATCH (a:User) RETURN duration({hours: a.user_id, milliseconds: 500}) AS d",
+        &["toString(0.5)"],
+    );
+    // A non-literal sub-second component is loud (named cut).
+    not_lowered(
+        "MATCH (a:User) RETURN duration({seconds: a.user_id, nanoseconds: a.user_id}) AS d",
+        "non-literal sub-second",
+    );
+    // duration() of a carried map stays refused.
+    not_lowered(
+        "WITH {days: 5} AS m RETURN duration(m) AS d",
+        "duration() of a map",
+    );
+}
+
+#[test]
+fn datetime_plus_duration_stays_interval_1068() {
+    // Arithmetic keeps the interval spelling (byte-identical goldens).
+    let got = squash(&sql(
+        "RETURN datetime('2024-03-15T10:30:00') + duration({days: 1}) AS d",
+    ));
+    assert!(
+        got.contains("toIntervalDay(1)"),
+        "missing interval in\n{got}"
+    );
+    assert!(!got.contains("'P1D'"), "duration spelled ISO in\n{got}");
+    has(
+        "RETURN datetime('2024-03-15T10:30:00') - duration({days: 1}) AS d",
+        &["toIntervalDay(1)"],
+    );
+}
+
+#[test]
+fn duration_component_access_folds_1068() {
+    has(
+        "RETURN duration({days: 2, hours: 3}).days AS d",
+        &["2 AS \"d\""],
+    );
+    has(
+        "RETURN duration({days: 2, hours: 3}).hours AS d",
+        &["3 AS \"d\""],
+    );
+    // A missing component folds to 0.
+    has("RETURN duration({days: 2}).minutes AS d", &["0 AS \"d\""]);
+    // Sub-second components combine into nanoseconds.
+    has(
+        "RETURN duration({milliseconds: 500}).nanoseconds AS d",
+        &["500000000 AS \"d\""],
+    );
+    // Component access on a carried variable stays loud (named residual).
+    not_lowered(
+        "WITH duration({days: 2}) AS d RETURN d.days AS x",
+        "a property of a value",
+    );
+    // F3 (#1068 round 1): weeks fold into days (the bare value spells `P14D`
+    // and the interval is 14 days, so `.days` must agree); expression-aware.
+    has("RETURN duration({weeks: 2}).days AS d", &["14 AS \"d\""]);
+    has(
+        "RETURN duration({weeks: 2, days: 1}).days AS d",
+        &["15 AS \"d\""],
+    );
+    has(
+        "MATCH (a:User) RETURN duration({weeks: a.user_id}).days AS d",
+        &["7 * (v0.user_id)"],
+    );
+    // Settled pins: `.weeks` is the as-written component; other components
+    // are as-written too (no overflow normalization in access — the spec
+    // secures normalization for the folded literal VALUE, and only the
+    // weeks->days fold is mandated for access). Neo4j oracle unavailable
+    // in this environment; revisit if an oracle disagrees.
+    has("RETURN duration({weeks: 2}).weeks AS d", &["2 AS \"d\""]);
+    has(
+        "RETURN duration({minutes: 60}).minutes AS d",
+        &["60 AS \"d\""],
+    );
+}
+
+#[test]
+fn duration_plus_duration_refused_1068() {
+    not_lowered(
+        "RETURN duration({days: 1}) + duration({days: 2}) AS d",
+        "adding or subtracting two durations",
+    );
+    not_lowered(
+        "RETURN duration({days: 1}) - duration({days: 2}) AS d",
+        "adding or subtracting two durations",
+    );
+    // Ordering comparisons over durations are loud (ISO strings do not
+    // order like durations).
+    not_lowered(
+        "RETURN duration({days: 1}) < duration({days: 2}) AS e",
+        "ordering comparison over durations",
+    );
+    // Equality compares the normalized ISO strings (folds to true here).
+    has(
+        "RETURN duration({days: 1}) = duration({days: 1}) AS e",
+        &["CAST(true AS Nullable(Bool))"],
+    );
+}
+
+/// F1 (#1068 round 1): `*`/`/`/unary-minus of one syntactic `duration()`
+/// keep the interval form (main's spelling composed), so
+/// `datetime + duration * 2` stays interval arithmetic; two durations are
+/// loud.
+#[test]
+fn duration_product_and_negation_stay_interval_1068() {
+    let got = squash(&sql(
+        "RETURN datetime('2024-03-15T10:30:00') + duration({days: 1}) * 2 AS d",
+    ));
+    assert!(
+        got.contains("toIntervalDay(1)"),
+        "missing interval in\n{got}"
+    );
+    assert!(!got.contains("'P1D'"), "duration spelled ISO in\n{got}");
+    has("RETURN duration({days: 1}) * 2 AS d", &["toIntervalDay(1)"]);
+    has("RETURN duration({days: 2}) / 2 AS d", &["toIntervalDay(2)"]);
+    has("RETURN 2 * duration({days: 1}) AS d", &["toIntervalDay(1)"]);
+    // Unary minus is `0 - duration` at the parser: interval form as well.
+    let got = squash(&sql("RETURN -duration({days: 1}) AS d"));
+    assert!(
+        got.contains("toIntervalDay(1)"),
+        "missing interval in\n{got}"
+    );
+    assert!(!got.contains("'P1D'"), "duration spelled ISO in\n{got}");
+    not_lowered(
+        "RETURN duration({days: 1}) * duration({days: 2}) AS d",
+        "multiplying or dividing two durations",
+    );
+    not_lowered(
+        "RETURN duration({days: 1}) / duration({days: 2}) AS d",
+        "multiplying or dividing two durations",
+    );
+}
