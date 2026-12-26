@@ -1,331 +1,232 @@
-# Spec: Temporal output ISO-8601 (#1068)
+# Temporal output: ISO-8601 wire, constructors, durations (#1068, #1487)
 
-Status: PARTIAL — datetime facet implemented (T separator on wire + toString); duration facet deferred.
-Owner: hari2353
+Status: **partial, plan below** (2026-12-26, review #1619). The ISO
+datetime output that exists today is opt-in; the #1487 map constructors
+are specced and implemented on a parallel branch (PR #1629, not yet on
+main); the #1068 duration model and fraction trimming are specced and
+pending. Nothing in this file claims a form is landed unless §1 says so
+at upstream/main `1d1c4557`.
 
-## Problem
+## 1. True current state (upstream/main `1d1c4557`)
 
-Temporal values render in non-ISO-8601 form:
-1. datetime uses space separator (2024-03-15 10:30:00.000) instead of T (2024-03-15T10:30:00).
-2. duration renders as array [2, 3] instead of ISO-8601 string P2DT3H.
+- **ISO datetime output is opt-in, default off.** It is the separate
+  `DATETIME_ISO8601_SETTING` (`date_time_output_format = 'iso'`,
+  `src/sql_generator/mod.rs:170`), added to the session settings only
+  when the flag is on (`session_settings_with`, `mod.rs:176`;
+  `portable_sql_with`, `mod.rs:228`). `SEMANTIC_SESSION_SETTINGS`
+  (`mod.rs:156`) is only `join_use_nulls` + `use_variant_as_common_type`
+  — ISO is not always-on. The flag defaults off
+  (`src/config.rs:149` field, `:231`/`:269` off;
+  `CLICKGRAPH_DATETIME_ISO8601` env fallback in
+  `src/server/query_context.rs:187`), set from server config
+  (`src/server/mod.rs:149`) or `cg --datetime-iso8601`.
+- **`toString()` of a datetime: T-wrap, flag-gated.** When the flag is on
+  and the render classifier proves the argument is a datetime, the
+  emitter wraps it through `FunctionMapper::to_string_datetime`
+  (`function_mapper/mod.rs:159`; ClickHouse `replace(toString(x), ' ',
+  'T')` at `clickhouse.rs:388`, Databricks `replace(string(x), ' ', 'T')`
+  at `databricks.rs:177`; gate at
+  `src/sql_generator/emitters/clickhouse/to_sql_query.rs:2280`). A `Date`
+  argument and an unknown argument stay byte-identical. Flag off,
+  `toString` is exactly as before. Today the wrap swaps only the
+  separator: the fraction keeps ClickHouse's scale (`.000`) — trimming
+  is §3, pending.
+- **String constructors work.** `datetime('…')`, `localdatetime('…')`,
+  `date('…')` string forms are mapped (registry at
+  `function_registry.rs:226`/`:267`/`:1029`); `datetime({epochmillis: x})`
+  keeps its identity path (`epoch_millis_datetime`,
+  `type_inference.rs:179`, consumed in `to_sql_query.rs` immediately
+  after the `duration({map})` arm).
+- **Map constructors and `time()` do not.** `date({year:…})`,
+  `datetime({…})`, `localdatetime({…})` feed the map to a parse function
+  or `toDate` (Code 43); `time('…')` has no registry entry (Code 46).
+- **Duration wire today is the interval sum.** `duration({days:2,
+  hours:3})` renders `(toIntervalDay(2) + toIntervalHour(3))` (arm at
+  `to_sql_query.rs:2110`, units via `interval_expr_for_unit`,
+  `function_translator.rs:271`); its wire form is `[2, 3]`, not
+  `P2DT3H`. Temporal ± duration arithmetic reads through this spelling
+  today and keeps doing so under §3.
 
-## Resolution (datetime facet)
+## 2. #1487 — Temporal map constructors and `time()` (PR #1629, pending)
 
-Both facets of the datetime part are addressed (PR implementing this spec):
+Problem: `localdatetime({year:2024, month:3, day:15})`,
+`datetime({…})`, `date({…})` are loud engine errors (Code 43);
+`time('10:30:00')` is Code 46. Oracle: the Neo4j values (2024-03-15,
+2024-03-15T00:00, 10:30:00).
 
-- **Wire (bare values):** `date_time_output_format = 'iso'` is added to
-  `SEMANTIC_SESSION_SETTINGS`, so every ClickHouse output path (HTTP, chdb
-  embedded, SQL-only via `portable_sql`) renders DateTime/DateTime64 as
-  `2024-03-15T10:30:00.000Z` (T between date and time plus a zone offset).
-  String-valued settings are quoted in `SETTINGS`/`SET` clauses (`setting_sql`)
-  while client option values stay raw.
-- **`toString()` of a datetime:** the emitter wraps the call in
-  `replace(toString(<arg>), ' ', 'T')` when the classifier proves the arg is
-  `RenderType::DateTime` (#1068), via `FunctionMapper::to_string_datetime`
-  (ClickHouse: `replace(toString(x), ' ', 'T')`; Databricks:
-  `replace(string(x), ' ', 'T')`). A `Date` arg (no time-of-day) and an
-  unknown arg stay byte-identical. `localdatetime` maps to the same branch and
-  gains the T while staying zone-less, matching Neo4j's LocalDateTime form.
+Plan (as implemented on PR #1629, branch
+`fix/1487-temporal-constructors`): one dialect-parameter helper,
+`temporal_component_expr(fn_lower, entries, dialect)`, in
+`function_translator.rs` beside `interval_expr_for_unit`, called on the
+structured `MapLiteral` the lowering already passes through
+(`src/bound_plan/lower/expr.rs` constructor arm; renderer arm beside
+`duration({map})` at `to_sql_query.rs:2110`). No SQL-text reparsing.
 
-## Design decision needed (still open)
-
-- **Duration:** needs a Duration type model. Defer to a separate design cycle.
-- **Fraction trimming:** Neo4j trims trailing zero groups in the fraction
-  (`1984-10-11T12:31:14` when zero); ClickHouse's `iso` output keeps the
-  column scale (`.000`). Byte-exact trimming is deferred pending a live Neo4j
-  oracle — the current form keeps the separator/offset fix that is the issue's
-  core complaint and stays consistent with ClickHouse's precision.
-
-## Effort
-
-M/L — datetime part done (S); duration part is L (type model).
-
-## Success criteria
-
-1. `toString(datetime('2024-03-15T10:30:00'))` → `2024-03-15T10:30:00.000` (T separator) ✓
-2. Bare `RETURN datetime('2024-03-15T10:30:00')` → `2024-03-15T10:30:00.000Z` (T + offset) ✓
-3. `duration({days:2, hours:3})` → `P2DT3H` — deferred (needs Duration type model)
-4. Corpus goldens: no SQL-text change for toString-of-datetime queries in the
-   corpus ratchet (none exercise toString over a datetime), so no golden churn.
-
----
-
-## Appendix — Wave 1 additions (2026-12-24)
-
-The sections above are the landed-facet record, reproduced verbatim.
-This appendix was appended 2026-12-24 without rewriting them (the file
-was untracked in the checkout this branch forked from upstream
-`5f8aef77`, where it does not exist; the text above is the fork-main
-record). It specs the two remainders owned here: #1487 (temporal
-constructor forms) and #1068 (Duration model, fraction trimming, and
-the flag reconciliation). Citations are at `5f8aef77`.
-
-### #1487 — Temporal constructors `localdatetime({map})`, `datetime({map})`, `date({map})`, `time()` fail
-
-#### Problem
-
-`localdatetime('2024-03-15T10:30:00')` is fixed upstream. Still loud at
-the engine today (Wave 0 matrix, #1487 PARTLY-FIXED, re-verified):
-
-| Cypher | SQL emitted today | Result |
-|---|---|---|
-| `localdatetime({year:2024, month:3, day:15})` | `parseDateTime64BestEffort(map('day', toString(15), …), 3)` | Code 43 |
-| `datetime({year:2024, month:3, day:15})` | `parseDateTime64BestEffort(map(...), 3)` | Code 43 |
-| `date({year:2024, month:3, day:15})` | `toDate(map(...))` | Code 43 |
-| `time('10:30:00')` | `time('10:30:00')` (unmapped) | Code 46 |
-
-Seams: registry mappings `datetime`
-(`src/sql_generator/emitters/clickhouse/function_registry.rs:226-239`),
-`date` (`:267-285`), `localdatetime` (`:1029-1042`), `localtime`
-(`:1045-1056`, the `toTime` precedent); no `time` entry exists. The
-lowering already passes a constructor's map argument through as a
-structured `MapLiteral` (`src/bound_plan/lower/expr.rs:2549-2560`
-constructor list, `:2603` `map_as_is`, defined `expr.rs:689-700`), and
-the renderer already special-cases `duration({map})` on that
-structure (`src/sql_generator/emitters/clickhouse/to_sql_query.rs:2110-2145`)
-beside the shared dialect helper `interval_expr_for_unit`
-(`src/sql_generator/emitters/clickhouse/function_translator.rs:271-315`).
-The epoch-millis map form is handled separately and stays:
-`epoch_millis_datetime` (`src/sql_generator/emitters/clickhouse/type_inference.rs:179-189`),
-consumed at `to_sql_query.rs:2147-2152`.
-
-#### Resolution
-
-Component-form spellings from a new dialect-parameter helper
-`temporal_component_expr(fn_lower, entries, dialect)` in
-`function_translator.rs` beside `interval_expr_for_unit`, called from
-a sibling arm to the `duration({map})` arm at `to_sql_query.rs:2111`
-(same structured `MapLiteral`, so no SQL-text reparsing). Per form:
-
-- `date({year[, month[, day]]})` → CH `makeDate(y, m, d)`,
-  Spark `make_date(y, m, d)`. Defaults `month=1`, `day=1` (Neo4j);
-  `year` absent ⇒ loud `unsupported`.
-- `datetime({components})` / `localdatetime({components})` →
-  CH `makeDateTime64(y, m, d, h, mi, s + nanosecond/1e9, 3)` (plus a
-  timezone argument only in the `UTC` case below),
-  Spark `make_timestamp(y, m, d, h, mi, s + nanosecond/1e9)`.
-  Defaults `month=1`, `day=1`, `hour=minute=second=nanosecond=0`;
-  `year` absent ⇒ loud. `timezone` absent or the literal `'UTC'` ⇒
-  supported (`makeDateTime64(..., 'UTC')` on CH; no argument on Spark).
-  Any other `timezone` value ⇒ loud `unsupported` on both dialects
-  (named residual: zone conversion is a follow-up, and silently
-  dropping a zone would be a wrong answer).
-- `datetime({epochmillis: x})` keeps today's identity path
-  (`to_sql_query.rs:2147-2152`) byte-identical and takes precedence.
-  `epochseconds` map form ⇒ loud `unsupported` (named scope cut; it
-  is Code 43 today, so loud is no regression).
-- `time('10:30:00')` → CH `toTime(x)`, a new registry entry mirroring
-  `localtime` (`function_registry.rs:1045-1056`), whose string form
-  the issue confirms works. A string literal carrying a zone offset
-  (a trailing `Z` or `±hh:mm` after the time) ⇒ loud at lowering:
-  `toTime` is the zone-less spelling and dropping an offset silently
-  would be wrong. `time({map})` ⇒ loud `unsupported` (named scope
-  cut; the component helper does not grow a time-of-day form here).
-- Databricks: `datetime` gains `databricks_name: Some("to_timestamp")`
-  and `localdatetime` likewise, replacing today's CH-name fallback
-  (`name_for`, `function_registry.rs:201-208`, which emits
+- `date({year[, month[, day]]})` → CH `makeDate(y, m, d)`, Spark
+  `make_date(y, m, d)`. Defaults month = day = 1 (Neo4j); `year` absent
+  ⇒ refused (§Refusal placement).
+- `datetime({components})` / `localdatetime({components})` → CH
+  `makeDateTime64(y, m, d, h, mi, s, fraction, 3[, 'UTC'])`, Spark
+  `make_timestamp(y, m, d, h, mi, s + nanosecond/1e9)`. Defaults
+  month = day = 1, time components 0.
+  **Live-proven deviation 1 — the fraction rides the fraction argument
+  (ClickHouse).** ClickHouse's signature is `(…, second, fraction,
+  precision)` at scale 3: putting `s + nanosecond/1e9` in the seconds
+  argument truncates, and a lone `3` after it is 3 ms of fraction, not
+  millisecond precision (live-verified on 25.8 and 26.7 in PR #1629).
+  So the nanoseconds fold into the fraction argument in milliseconds:
+  `makeDateTime64(2024, 1, 1, 0, 0, 0, 500000000 / 1e6, 3)` for
+  `nanosecond: 500000000`; no nanosecond ⇒ fraction `0`. `timezone`
+  absent or the literal `'UTC'` ⇒ supported (`'UTC'` argument on CH, no
+  argument on Spark); any other timezone ⇒ refused.
+- `datetime({epochmillis: x})` keeps today's identity path byte-identical
+  and takes precedence. `epochseconds` ⇒ refused (today Code 43, so
+  refusal is no regression).
+- `time('…')` / `localtime('…')` and their no-argument forms:
+  **live-proven deviation 2 — the value spells as a String.**
+  `formatDateTime(CAST(toTime(parseDateTime64BestEffort(toString(arg), 3))
+  AS DateTime), '%H:%i:%S')`; no argument:
+  `formatDateTime(CAST(toTime(now()) AS DateTime), '%H:%i:%S')`.
+  Why not plain `toTime`: it rejects a String argument on 25.8
+  (Code 43), and through the parse it renders that version's fixed-date
+  DateTime (`1970-01-02 10:30:00`) — a wrong value on the wire, since
+  the server forwards ClickHouse JSON verbatim. On 26.7 `toTime`
+  returns its new Time type and renders correctly, but 25.8 has no Time
+  type outside `enable_time_time64_type`, so the formatted String is
+  the exact Neo4j time-of-day on both generations. A component of a
+  `time()` (`time('…').hour`) reads the typed form
+  (`CAST(toTime(…) AS DateTime)`), not the String. A string literal
+  carrying a zone offset (`Z`/`±hh:mm`) ⇒ refused (the zone-less
+  spelling would silently drop it). `time({map})`/`localtime({map})` ⇒
+  refused (named scope cut).
+- Databricks: `datetime`/`localdatetime` gain `to_timestamp` names,
+  replacing today's ClickHouse-name fallback (which emits
   `parseDateTime64BestEffort` on Spark). `time()`/`localtime()` on
-  Databricks ⇒ loud `unsupported` (Spark has no TIME type; a
-  timestamp spelling would change the value's type). The refusal
-  rides the same helper/arm (helper returns `None` ⇒ `unsupported`),
-  not a dialect `if` at a call site.
+  Databricks ⇒ refused (Spark has no TIME value; a timestamp spelling
+  would change the value's type).
 
-Rejected: building a string from the components and feeding
-`parseDateTime64BestEffort`. It round-trips through the engine's
-lenient parser (locale/offset surprises, silent component drops) for
-no benefit over the component constructors, which are exact.
+**Live-proven deviation 3 — refusal placement is the lowering.**
+`temporal_component_expr` returns `None` for everything it cannot
+spell (missing `year`, unknown component incl. `epochseconds`, non-`'UTC'`
+timezone, a `time({map})`, a zone-offset literal, `time`/`localtime`
+where the dialect has none). The constructor arm in the lowering
+(`expr.rs`) is the caller that turns `None` into the pipeline's own
+`unsupported(...)`: the helper's spelling is discarded there (an
+accepted call lowers as the scalar call it was, and the emitter spells
+its map argument through the same helper). Refused forms therefore fail
+with ClickGraph's `Unsupported` at lowering — never a map fed to a
+parse function at the engine, never an offset silently dropped, never
+a call-site dialect `if`.
 
-Rejected: supporting non-`UTC` timezones now via `at_timezone` /
-engine zone arguments. Correct zone semantics differ per dialect and
-per form; that is its own design cycle, and loud refusal is the
-honest interim (today every form is a loud engine error anyway).
+Rejected: building a string from components and feeding
+`parseDateTime64BestEffort` (lenient-parser surprises for no benefit);
+supporting non-`UTC` zones now (its own design cycle; refusal is the
+honest interim — every form is a loud engine error today).
 
-#### Acceptance
+Acceptance (PR #1629): unit rows for each spelling above, the fraction
+fold (`nanosecond: 500000000` ⇒ `500000000 / 1e6` in the fraction
+argument), `'UTC'` accepted / `'+01:00'` and missing-`year` refused,
+`epochmillis` byte-identical, `time('10:30:00')` carrying the
+`formatDateTime(CAST(toTime(…` spelling and its offset/map refusals,
+`time('…').hour` reading the typed form; corpus rows (both dialects,
+`temporal_constructor_*`); live on 25.8 and 26.7 every problem row
+returns the Neo4j value with the version-pinned exact value + meta
+type (String `"10:30:00"` for `time()` on both generations), refused
+forms stay loud with `Unsupported`.
 
-- Unit: `temporal_map_constructors_1487` (tests.rs: `date({year:2024,
-  month:3, day:15})` SQL contains `makeDate(2024, 3, 15)`;
-  `datetime({year:2024})` contains `makeDateTime64(2024, 1, 1, 0, 0,
-  0, 3)` defaults; `nanosecond: 500000000` folds into the seconds
-  argument; `timezone: 'UTC'` accepted, `timezone: '+01:00'` and
-  missing-`year` refused; `datetime({epochmillis: x})` byte-identical
-  to today), `time_constructor_maps_to_time_1487` (`time('10:30:00')`
-  contains `toTime(`; offset literal refused).
-- Corpus rows (schema `social_integration`, both-dialect goldens):
-  the four Problem rows plus `date({year: 2024})`,
-  `datetime({year: 2024, month: 3, day: 15, hour: 10, minute: 30})`.
-  Databricks goldens assert `make_date(`/`make_timestamp(`/`to_timestamp(`
-  and the intended Databricks churn is listed line-by-line in the PR.
-- Live (both ClickHouse versions): every Problem row returns the
-  Neo4j value (2024-03-15, 2024-03-15T00:00, 10:30:00) instead of
-  Code 43/46; refused forms stay loud with ClickGraph's own
-  `Unsupported`, not ClickHouse codes. No `toDate(map(...))` or
-  `parseDateTime64BestEffort(map(...))` text remains (unit grep).
+## 3. #1068 remainder — Duration model, fraction trimming (pending)
 
-### #1068 remainder — Duration type model, fraction trimming, flag reconciliation
+Nothing in this section is implemented at upstream/main `1d1c4557`
+(verified by grep: no `duration_iso8601` spelling, `to_string_datetime`
+is the plain separator swap). Status per item is stated inline.
 
-#### Problem
+**Opt-in stays.** Flipping the ISO default on is rejected: it changes
+the wire format for every existing client (space → `T`, added zone,
+fraction scale) and needs its own migration decision. Flag-on is the
+ISO mode this spec proves; flag-off stays byte-identical.
 
-`duration({days:2, hours:3})` renders as the interval sum
-`(toIntervalDay(2) + toIntervalHour(3))` (seam:
-`to_sql_query.rs:2110-2145` over `interval_expr_for_unit`,
-`function_translator.rs:271-315`), whose wire form is `[2, 3]`, not
-Neo4j's `P2DT3H`. The landed text above defers exactly this ("needs a
-Duration type model") and defers fraction trimming pending a Neo4j
-oracle.
+**Fraction trimming — `toString()` only, flag on (pending).** Neo4j
+prints no fraction when zero and no trailing zeros otherwise
+(`1984-10-11T12:31:14`, `…14.5`); ClickHouse's iso output keeps the
+column scale (`.000`). Extend `to_string_datetime` with the two-step
+trim the distinct key already uses (`plain_text` clock,
+`clickhouse.rs:126`), after the separator swap:
 
-**Reconciliation with the text above.** It claims
-`date_time_output_format = 'iso'` was added to
-`SEMANTIC_SESSION_SETTINGS`. At `5f8aef77` that is not so:
-`SEMANTIC_SESSION_SETTINGS` is only `join_use_nulls` +
-`use_variant_as_common_type` (`src/sql_generator/mod.rs:156-157`);
-the ISO setting is the separate opt-in `DATETIME_ISO8601_SETTING`
-(`mod.rs:166-170`), included only when the flag is on
-(`session_settings_with`, `mod.rs:184-186`; `portable_sql_with`,
-`mod.rs:228-241`), and the `toString` T-wrap is gated on the same
-flag (`to_sql_query.rs:2273-2289`). The flag defaults off
-(`src/config.rs:149,231,269` — `CLICKGRAPH_DATETIME_ISO8601`),
-plumbed via `src/server/query_context.rs:162-203` (env fallback for
-embedded at `:187-188`), set from server config
-(`src/server/mod.rs:149`) or `cg --datetime-iso8601`. This section
-supersedes the landed claim; the landed text is not rewritten here.
+- ClickHouse: `replaceRegexpOne(replaceRegexpOne(x, '\.[0-9]*[1-9])0+$',
+  '\1'), '\.0+$', '')` (keep through the last non-zero digit, then
+  drop a bare `.0…`).
+- Databricks (amendment): the same two steps through Spark's
+  `regexp_replace` — `regexp_replace(replace(string(x), ' ', 'T'),
+  '(\.[0-9]*[1-9])0+$', '$1')`, then `regexp_replace(…, '\.0+$', '')`
+  (`$1` is Spark's/Java's backreference; precedent `databricks.rs`
+  `day_or_time_text`). Spark has no `replaceRegexpOne`; trimming is in
+  scope for both dialects, no Spark residual.
 
-#### Resolution
-
-**Datetime output stays opt-in (default off).** Rejected: flipping
-the default on — it changes the wire format for every existing client
-(space → `T`, added zone, fraction scale) in a wave whose mandate is
-silent-wrong fixes, and needs its own migration decision. Flag-on is
-the ISO mode this spec proves; flag-off stays byte-identical.
-
-**Fraction trimming applies to `toString()` only, flag on.** Extend
-`to_string_datetime` (mapper hook `mod.rs:154-159`; CH impl
-`clickhouse.rs:388-392`, today a plain space→`T` replace; Spark impl
-`databricks.rs:177`) with the trailing-zero trim the distinct key
-already uses (`plain_text` clock, `clickhouse.rs:129-132`):
-`replaceRegexpOne(replaceRegexpOne(x, '\.[0-9]*[1-9])0+$', '\1'),
-'\.0+$', '')` after the separator swap. Neo4j prints no fraction when
-zero and no trailing zeros otherwise
-(`1984-10-11T12:31:14`, `…14.5`). The bare wire form keeps ClickHouse's
-iso scale (`.000Z`, landed success criterion 2 above): trimming it
+The bare wire form keeps ClickHouse's iso scale (`.000Z`): trimming it
 would mean wrapping every datetime projection, rejected for blast
 radius. This is the documented, accepted divergence.
 
-**Duration: ISO string as the bare value, interval as the arithmetic
-operand.** No new value type in this wave (rejected below). The
-lowering (`expr.rs:2549-2609` constructor arm) chooses the spelling
-by context:
+**Duration — ISO string as the bare value, interval as the arithmetic
+operand (pending).** No new value type in this wave. The lowering
+chooses the spelling by context:
 
-- *Bare-value contexts* — a projection item, a `toString()` argument,
-  a list element, a CASE branch: `duration({map})` spells the ISO
-  string `P[n]Y[n]M[n]DT[n]H[n]M[n]S`.
+- *Bare-value contexts* (projection item, `toString()` argument, list
+  element, CASE branch): `duration({map})` spells the ISO string
+  `P[n]Y[n]M[n]DT[n]H[n]M[n]S`.
   - All components literal integers ⇒ fold to the literal string at
-    lowering (`weeks` ×7 into days; literal sub-second components
-    fold into one fractional second, trimmed: 500 ms ⇒ `PT0.5S`;
-    all-zero ⇒ `PT0S`).
+    lowering (weeks ×7 into days; literal sub-second components fold
+    into one fractional second, trimmed: 500 ms ⇒ `PT0.5S`; all-zero
+    ⇒ `PT0S`).
   - Expression components in Y/M/W/D/H/M/S ⇒ a new mapper hook
-    `duration_iso8601(parts)`: CH `concat('P', if(<y> <> 0,
-    concat(toString(<y>), 'Y'), ''), …, 'T', …)` with zero components
-    omitted; Spark the same shape through its string cast. A
-    non-literal sub-second component ⇒ loud `unsupported` (named
-    cut; literal sub-second folds above).
-  - `duration(m)` of a carried map stays refused (existing test,
-    `src/bound_plan/lower/tests.rs:7218-7221`).
-- *Arithmetic contexts* — `temporal ± duration({map})` keeps today's
-  interval-sum spelling and `render_interval_arithmetic`
-  (`to_sql_query.rs:543-…`): the operator lowering requests the
-  interval form for a `duration()` operand when the other operand is
-  temporal-typed. `duration ± duration` as a bare value ⇒ loud
-  `unsupported` (today it mis-renders as an interval sum — loud is an
-  improvement, not a regression); ordering comparisons (`<` …) with a
-  `duration()` operand ⇒ loud (ISO strings do not order like
-  durations). Equality of durations compares the ISO strings, which
-  is exact.
-- *Component access* — `duration({…}).days` (and `months`, `years`,
+    `duration_iso8601(parts)`: CH
+    `concat('P', if(<y> <> 0, concat(toString(<y>), 'Y'), ''), …, 'T', …)`
+    with zero components omitted; Spark the same shape through its
+    string cast. A non-literal sub-second component ⇒ refused at
+    lowering (named cut; literal sub-second folds above).
+  - `duration(m)` of a carried map stays refused (existing lowering
+    test precedent).
+- *Arithmetic contexts*: `temporal ± duration({map})` keeps today's
+  interval-sum spelling (`to_sql_query.rs:2110`, `interval_expr_for_unit`)
+  — the operator lowering requests the interval form for a `duration()`
+  operand when the other operand is temporal-typed.
+  `duration ± duration` as a bare value ⇒ refused at lowering (today it
+  mis-renders as an interval sum — refusal is an improvement); ordering
+  comparisons with a `duration()` operand ⇒ refused (ISO strings do not
+  order like durations). Equality of durations compares the ISO
+  strings, which is exact.
+- *Component access*: `duration({…}).days` (and `months`, `years`,
   `hours`, `minutes`, `seconds`, `nanoseconds`) on a syntactic
-  `duration({...})` folds to that component (new sub-arm in the
-  `PropertyAccessExp` lowering, `expr.rs:299-344`, before the
-  `parse_var` failure). Component access on a carried variable ⇒
-  loud `unsupported` (named residual; it needs kind tracking this
-  wave does not add).
+  `duration({…})` folds to that component (a sub-arm in the
+  property-access lowering, before the variable-parse failure).
+  Component access on a carried variable ⇒ refused at lowering (named
+  residual; needs kind tracking this wave does not add).
 
-Rejected: a full Duration value type (new `RenderType`, Bolt Duration
-packstream, typed wire values on HTTP/embedded). It is the faithful
-end state but changes result serialization on every transport at
-once; the string model matches Neo4j's wire form for the repro
-(`P2DT3H`) while arithmetic keeps its proven interval path. The
-issue's "wire types should carry the temporal/duration type" bullet
-is explicitly deferred to that follow-up spec.
+Rejected: a full Duration value type (new render type, Bolt packstream,
+typed wire values on every transport at once). The string model matches
+Neo4j's wire form for the repro (`P2DT3H`) while arithmetic keeps its
+proven interval path; the typed-wire bullet is deferred to a follow-up
+spec.
 
-#### Acceptance
+Acceptance when implemented: unit rows `duration({days:2, hours:3})` →
+`'P2DT3H'`, `{months:3, days:5, hours:2}` → `'P3M5DT2H'`, `{weeks:2}` →
+`'P14D'`, all-zero → `'PT0S'`, `{seconds:1, milliseconds:500}` →
+`'PT1.5S'`; expression components carrying the mapper `concat(` builder
+with non-literal `nanoseconds` refused; `datetime + duration` interval
+goldens byte-identical; component-access fold; `duration + duration`
+refused; flag-on `toString(datetime('…T10:30:00.500'))` carrying the
+trim (CH `replaceRegexpOne`, Spark `regexp_replace` with `$1`, no
+`replaceRegexpOne` in the Spark text) and flag-off byte-identical.
+Corpus rows (both dialects): bare `duration({days:2, hours:3})`,
+`datetime({…}) + duration({days:1})` (interval form unchanged),
+`toString(datetime('…'))` (flag-off golden unchanged; flag-on spelling
+asserted by unit/live). Live on both ClickHouse versions, flag on and
+off: flag-on `toString` → `…T10:30:00` / `…T10:30:00.5`, bare wire
+keeps `.000Z` (documented), flag-off byte-identical to today; bare
+`duration({days:2, hours:3})` → `P2DT3H` on HTTP and Bolt;
+`datetime + duration` values unchanged. Databricks: ISO-builder golden;
+Spark oracle where credentials allow.
 
-- Unit: `duration_literal_renders_iso8601_1068`
-  (`duration({days:2, hours:3})` → `'P2DT3H'` literal;
-  `duration({months:3, days:5, hours:2})` → `'P3M5DT2H'`;
-  `duration({weeks:2})` → `'P14D'`; all-zero → `'PT0S'`;
-  `duration({seconds:1, milliseconds:500})` → `'PT1.5S'`),
-  `duration_expression_components_iso8601_1068` (SQL carries the
-  mapper `concat(` builder; non-literal `nanoseconds` refused),
-  `datetime_plus_duration_stays_interval_1068` (existing interval
-  goldens byte-identical), `duration_component_access_folds_1068`,
-  `duration_plus_duration_refused_1068`,
-  `tostring_datetime_trims_fraction_1068` (flag on: SQL contains the
-  trim `replaceRegexpOne`; flag off: byte-identical to today —
-  `with_datetime_iso8601` test precedent at `to_sql_query.rs:4024-4031`).
-- Corpus rows (schema `social_integration`, both dialects):
-  `RETURN duration({days: 2, hours: 3}) AS d`,
-  `RETURN datetime({year: 2024, month: 3, day: 15}) + duration({days: 1}) AS d`
-  (interval form unchanged), `RETURN toString(datetime('2024-03-15T10:30:00')) AS s`
-  (golden under the flag-off corpus default is unchanged; the flag-on
-  spelling is asserted by unit/live rows).
-- Live (both ClickHouse versions, flag on and off): flag-on
-  `toString(datetime('2024-03-15T10:30:00'))` → `2024-03-15T10:30:00`
-  (no fraction), `…T10:30:00.500` → `…T10:30:00.5`; bare wire keeps
-  `.000Z` (documented); flag-off output byte-identical to today.
-  Bare `duration({days:2, hours:3})` → `P2DT3H` on HTTP and Bolt;
-  `datetime + duration` values unchanged. Databricks: ISO-builder
-  golden; Spark oracle run if credentials available.
-
-#### Amendment: Spark fraction-trim spelling (2026-12-24)
-
-The #1068 Resolution above extends `to_string_datetime` with
-ClickHouse's `replaceRegexpOne(...)` and cites the Spark impl
-(`src/sql_generator/function_mapper/databricks.rs:177-180`, today
-`replace(string(x), ' ', 'T')`). Spark SQL has no `replaceRegexpOne`;
-that sentence is superseded for the Databricks branch by this
-spelling, same two-step trim (keep through the last non-zero digit,
-then drop a bare `.0…`), through Spark's `regexp_replace` (precedent
-in the same mapper: `day_or_time_text`, `databricks.rs:153`):
-
-```
-regexp_replace(
-  regexp_replace(replace(string(<expr>), ' ', 'T'),
-                 '(\.[0-9]*[1-9])0+$', '$1'),
-  '\.0+$', '')
-```
-
-(`$1` is Spark's/Java's backreference; Rust-source escaping follows
-the `databricks.rs:153` precedent.) Trimming is therefore in scope
-for both dialects — no Spark residual. Acceptance row, added to the
-matrix above: unit `spark_tostring_datetime_trims_fraction_1068`
-(Databricks mapper test: output contains `regexp_replace` and `$1`,
-and contains no `replaceRegexpOne`), plus the Spark oracle row
-(`toString(datetime('…T10:30:00.500'))` → `…T10:30:00.5`) where
-credentials are available; golden-only evidence otherwise, as
-recorded for the other Databricks rows.
-
-#### Reconciliation ledger for the landed text above (2026-12-24)
-
-Each landed line, mapped to its current status. The landed text is
-not edited; this ledger is the supersession record.
-
-| Landed text | Current status |
-|---|---|
-| Status (`:3`): "PARTIAL — datetime facet implemented (T separator on wire + toString); duration facet deferred" | **Superseded in part.** At `5f8aef77` the datetime facet is implemented *flag-on only* (default off — see the #1068 reconciliation above). "Duration deferred" is superseded by the appendix: specced (bare ISO string model), implementation pending. |
-| Resolution, wire bullet (`:16-21`): `date_time_output_format = 'iso'` in `SEMANTIC_SESSION_SETTINGS`, always-on | **Incorrect at `5f8aef77`.** The setting is the separate opt-in `DATETIME_ISO8601_SETTING` (`src/sql_generator/mod.rs:170`), added only when the flag is on (`:184-186`). Decision above: opt-in stays. |
-| Resolution, `toString()` bullet (`:22-28`): classifier-proved wrap via `FunctionMapper::to_string_datetime` | **Mechanism stands, gate omitted in landed text.** The wrap fires only with the flag on (`to_sql_query.rs:2280-2288`). Flag-on, the appendix now also trims the fraction (Spark spelling per the amendment above). |
-| "Design decision needed (still open)" — Duration (`:30-32`) | **Decided** in the appendix (string-value model; arithmetic stays interval; carried-variable component access loud). Heading superseded. |
-| "Design decision needed (still open)" — Fraction trimming (`:33-37`) | **Decided** in the appendix: trim in `toString()` on both dialects; bare wire keeps the `.000` scale as the documented divergence. Heading superseded. |
-| Success criterion 1 (`:45`): `toString(datetime(...))` → `…T10:30:00.000` ✓ | **Superseded flag-on:** trimmed form `…T10:30:00` (no fraction; `.500` → `.5`). Flag-off the value has a space separator and `.000`, as before this spec. |
-| Success criterion 2 (`:46`): bare wire → `…T10:30:00.000Z` ✓ | **Stands, flag-on only** (landed text implied unconditional). |
-| Success criterion 3 (`:47`): `duration({days:2, hours:3})` → `P2DT3H` — deferred | **Decided, implementation pending.** Owned by the appendix Acceptance (`duration_literal_renders_iso8601_1068` et al.). |
-| Success criterion 4 (`:48-49`): no golden churn for toString-of-datetime | **Stood for the landed change.** The appendix changes (flag-on trimming, bare duration spelling) do churn goldens and are justified line-by-line in their implementation PRs. |
+Implemented-vs-pending ledger: landed today — opt-in ISO setting and
+flag-gated `toString` T-wrap (§1), string constructors, interval-sum
+duration wire. Pending on PR #1629 — §2 map constructors and `time()`.
+Pending, no branch — §3 trimming and the duration ISO model.
