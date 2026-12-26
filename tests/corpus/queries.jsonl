@@ -1558,3 +1558,6 @@
 {"cypher": "RETURN -1.8e19", "name": "negated_float_band_1_8e19", "schema": "social_integration"}
 {"cypher": "UNWIND [-9.3e18] AS x RETURN x", "name": "unwind_negated_float_band", "schema": "social_integration"}
 {"cypher": "RETURN -1e19 < 0", "name": "negated_float_band_comparison", "schema": "social_integration"}
+{"cypher": "RETURN duration({days: 2, hours: 3}) AS d", "name": "duration_bare_iso_1068", "schema": "social_integration"}
+{"cypher": "RETURN datetime({year: 2024, month: 3, day: 15}) + duration({days: 1}) AS d", "name": "datetime_plus_duration_interval_1068", "schema": "social_integration"}
+{"cypher": "RETURN toString(datetime('2024-03-15T10:30:00')) AS s", "name": "tostring_datetime_flag_off_1068", "schema": "social_integration"}

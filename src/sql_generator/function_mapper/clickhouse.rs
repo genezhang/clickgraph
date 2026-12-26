@@ -386,9 +386,33 @@ impl FunctionMapper for ClickhouseFunctionMapper {
     }
 
     fn to_string_datetime(&self, expr: &str) -> String {
-        // #1068: swap only the separator, keeping the fraction and the
-        // zone-less (localdatetime) form ClickHouse's toString spells.
-        format!("replace(toString({expr}), ' ', 'T')")
+        // #1068: swap the separator, then trim the fraction's trailing zeros
+        // (two-step distinct-key trim, `plain_text` clock precedent): keep
+        // through the last non-zero digit, then drop a bare `.0…`.
+        format!(
+            "replaceRegexpOne(replaceRegexpOne(replace(toString({expr}), ' ', 'T'), \
+             '(\\.[0-9]*[1-9])0+$', '\\1'), '\\.0+$', '')"
+        )
+    }
+
+    fn duration_iso8601(
+        &self,
+        years: Option<&str>,
+        months: Option<&str>,
+        days: Option<&str>,
+        hours: Option<&str>,
+        minutes: Option<&str>,
+        seconds: Option<&str>,
+    ) -> String {
+        super::duration_iso8601_concat(
+            |x| format!("toString({x})"),
+            years,
+            months,
+            days,
+            hours,
+            minutes,
+            seconds,
+        )
     }
 
     fn logical_xor(&self, a: &str, b: &str) -> String {
@@ -963,12 +987,13 @@ mod tests {
     #[test]
     fn to_string_datetime_spells_iso_t_separator() {
         // #1068: Neo4j toString(datetime) = "2024-03-15T10:30:00"; CH's
-        // toString spells a space. `replace` keeps the fraction and the
-        // zone-less (localdatetime) form, swapping only the separator.
+        // toString spells a space and keeps the fraction scale. Swap the
+        // separator (zone-less localdatetime form kept), then trim the
+        // fraction's trailing zeros (#1068 remainder).
         let m = ClickhouseFunctionMapper;
         assert_eq!(
             m.to_string_datetime("parseDateTime64BestEffort('2024-03-15T10:30:00', 3)"),
-            "replace(toString(parseDateTime64BestEffort('2024-03-15T10:30:00', 3)), ' ', 'T')"
+            "replaceRegexpOne(replaceRegexpOne(replace(toString(parseDateTime64BestEffort('2024-03-15T10:30:00', 3)), ' ', 'T'), '(\\.[0-9]*[1-9])0+$', '\\1'), '\\.0+$', '')"
         );
     }
 

@@ -175,8 +175,33 @@ impl FunctionMapper for DatabricksFunctionMapper {
     }
 
     fn to_string_datetime(&self, expr: &str) -> String {
-        // #1068: the same Neo4j target; Spark's `string()` spells a space.
-        format!("replace(string({expr}), ' ', 'T')")
+        // #1068 (Spark amendment): the same two-step trim as ClickHouse,
+        // through Spark's `regexp_replace` (`$1` backreference; `\.` escaping
+        // follows the `day_or_time_text` precedent above).
+        format!(
+            "regexp_replace(regexp_replace(replace(string({expr}), ' ', 'T'), \
+             '(\\.[0-9]*[1-9])0+$', '$1'), '\\.0+$', '')"
+        )
+    }
+
+    fn duration_iso8601(
+        &self,
+        years: Option<&str>,
+        months: Option<&str>,
+        days: Option<&str>,
+        hours: Option<&str>,
+        minutes: Option<&str>,
+        seconds: Option<&str>,
+    ) -> String {
+        super::duration_iso8601_concat(
+            |x| format!("string({x})"),
+            years,
+            months,
+            days,
+            hours,
+            minutes,
+            seconds,
+        )
     }
 
     fn logical_xor(&self, a: &str, b: &str) -> String {
@@ -686,6 +711,28 @@ mod tests {
         assert_eq!(
             m.percentile_aggregate("t.x", "0.9", false),
             "try_element_at(array_sort(collect_list(t.x)), greatest(1, cast(ceil(0.9 * count(t.x)) as int)))"
+        );
+    }
+
+    /// #1068 remainder (Spark amendment): flag-on `toString(datetime)` trims
+    /// the fraction through Spark's `regexp_replace` (`$1` backreference);
+    /// `replaceRegexpOne` is ClickHouse-only and must not appear.
+    #[test]
+    fn spark_tostring_datetime_trims_fraction_1068() {
+        let m = for_dialect(SqlDialect::Databricks);
+        let got = m.to_string_datetime("parseDateTime64BestEffort('2024-03-15T10:30:00', 3)");
+        assert!(
+            got.contains("regexp_replace"),
+            "missing regexp_replace in\n{got}"
+        );
+        assert!(got.contains("$1"), "missing $1 backreference in\n{got}");
+        assert!(
+            !got.contains("replaceRegexpOne"),
+            "ClickHouse spelling leaked into Spark in\n{got}"
+        );
+        assert_eq!(
+            got,
+            "regexp_replace(regexp_replace(replace(string(parseDateTime64BestEffort('2024-03-15T10:30:00', 3)), ' ', 'T'), '(\\.[0-9]*[1-9])0+$', '$1'), '\\.0+$', '')"
         );
     }
 

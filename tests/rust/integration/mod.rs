@@ -9,6 +9,7 @@ mod corpus_sweep;
 #[cfg(feature = "databricks")]
 mod databricks_introspect_tests;
 mod distinct_key_live_tests;
+mod duration_iso_live_tests;
 mod id_number_endpoint_tests;
 mod metrics_endpoint_tests;
 mod negated_float_live_tests;

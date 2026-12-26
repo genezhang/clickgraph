@@ -35,6 +35,10 @@ use crate::render_plan::render_expr::{
     RenderExpr, ScalarFnCall, TableAlias,
 };
 use crate::sql_generator::emitters::clickhouse::to_sql_query::render_expr_to_sql_plain;
+use crate::sql_generator::emitters::clickhouse::{
+    duration_iso8601_literal, duration_iso_parts, duration_unit, interval_expr_for_unit,
+    DurationUnit,
+};
 use crate::sql_generator::function_mapper::{current_function_mapper, MapEntry};
 
 use super::elements::Elem;
@@ -45,6 +49,20 @@ use crate::bound_plan::expr::subquery_var;
 use crate::bound_plan::types::{BindingKind, BindingSource, SubqueryKind, VarId};
 
 type Items = HashMap<VarId, RenderExpr>;
+
+/// The entries of a syntactic `duration({...})` (#1068), `None` otherwise.
+fn duration_map_entries(e: &LogicalExpr) -> Option<&Vec<(String, LogicalExpr)>> {
+    let LogicalExpr::ScalarFnCall(f) = e else {
+        return None;
+    };
+    if !f.name.eq_ignore_ascii_case("duration") {
+        return None;
+    }
+    match f.args.as_slice() {
+        [LogicalExpr::MapLiteral(entries)] => Some(entries),
+        _ => None,
+    }
+}
 
 impl Lowerer<'_> {
     /// `v.prop` for a node or relationship binding.
@@ -503,6 +521,65 @@ impl Lowerer<'_> {
                 // An element out of range would be a tuple of defaults.
                 return unsupported("an element or slice of a list of nodes or relationships");
             }
+            // `duration({...}).days` folds to that component (#1068): the
+            // syntactic form only (a carried variable's access stays loud in
+            // the `PropertyAccessExp` arm below). As written: `weeks` stays
+            // its own component, a missing component is 0, and `nanoseconds`
+            // combines the sub-second components.
+            LogicalExpr::ArraySubscript { array, index }
+                if duration_map_entries(array).is_some() =>
+            {
+                let entries = duration_map_entries(array).unwrap();
+                let LogicalExpr::Literal(lx::Literal::String(raw_key)) = index.as_ref() else {
+                    return unsupported("a non-literal component of a duration");
+                };
+                let key = crate::utils::sql_literal::cypher_string_value(raw_key);
+                let Some(unit) = duration_unit(&key) else {
+                    return unsupported(format!("component '{key}' of a duration"));
+                };
+                for (k, _) in entries {
+                    if duration_unit(k).is_none() {
+                        return unsupported(format!("duration() with unknown unit '{k}'"));
+                    }
+                }
+                if unit == DurationUnit::Nanoseconds {
+                    let mut terms: Vec<String> = Vec::new();
+                    let mut total: i128 = 0;
+                    let mut all_literal = true;
+                    for (k, v) in entries {
+                        let factor = duration_unit(k).and_then(|u| u.sub_second_ns());
+                        let Some(factor) = factor else { continue };
+                        match v {
+                            LogicalExpr::Literal(lx::Literal::Integer(i)) => {
+                                total += factor * i128::from(*i);
+                                terms.push(format!("({i} * {factor})"));
+                            }
+                            _ => {
+                                all_literal = false;
+                                let sql = render_expr_to_sql_plain(&self.expr(v, items)?);
+                                terms.push(format!("({sql} * {factor})"));
+                            }
+                        }
+                    }
+                    if terms.is_empty() {
+                        RenderExpr::Literal(Literal::Integer(0))
+                    } else if all_literal {
+                        match i64::try_from(total) {
+                            Ok(total) => RenderExpr::Literal(Literal::Integer(total)),
+                            Err(_) => RenderExpr::Raw(format!("({})", terms.join(" + "))),
+                        }
+                    } else {
+                        RenderExpr::Raw(format!("({})", terms.join(" + ")))
+                    }
+                } else if unit.is_sub_second() {
+                    return unsupported(format!("component '{key}' of a duration"));
+                } else {
+                    match entries.iter().find(|(k, _)| duration_unit(k) == Some(unit)) {
+                        Some((_, value)) => self.expr(value, items)?,
+                        None => RenderExpr::Literal(Literal::Integer(0)),
+                    }
+                }
+            }
             // `m['k']` of a map: as `m.k` (S11m), for a literal key.
             LogicalExpr::ArraySubscript { array, index }
                 if matches!(self.kind(array), Kind::Map(_)) =>
@@ -699,6 +776,85 @@ impl Lowerer<'_> {
         Ok(RenderExpr::MapLiteral(entries))
     }
 
+    /// The interval-sum SQL of a syntactic `duration({...})` in arithmetic
+    /// context (#1068): the emitter arm's spelling, requested here by the
+    /// operator lowering when the other operand is temporal-typed (any
+    /// non-duration operand keeps today's interval form byte-identical).
+    fn duration_interval_sql(
+        &self,
+        entries: &[(String, LogicalExpr)],
+        items: &Items,
+    ) -> Result<String, LowerError> {
+        let dialect = self.options.dialect;
+        if entries.is_empty() {
+            return Ok(interval_expr_for_unit("days", "0", dialect).unwrap_or_default());
+        }
+        let mut parts: Vec<String> = Vec::new();
+        for (key, value) in entries {
+            if duration_unit(key).is_none() {
+                return unsupported(format!("duration() with unknown unit '{key}'"));
+            }
+            if self.holds_maps(value) || self.holds_elements(value) {
+                return unsupported("duration() with a map or element component");
+            }
+            let value_sql = render_expr_to_sql_plain(&self.expr(value, items)?);
+            match interval_expr_for_unit(&key.to_ascii_lowercase(), &value_sql, dialect) {
+                Some(sql) => parts.push(sql),
+                None => return unsupported(format!("duration() with unknown unit '{key}'")),
+            }
+        }
+        match parts.len() {
+            1 => Ok(parts.remove(0)),
+            _ => Ok(format!("({})", parts.join(" + "))),
+        }
+    }
+
+    /// A bare `duration({...})` (#1068): the ISO-8601 string. All-literal
+    /// components fold at lowering (normalized, point 5); expression
+    /// components spell the dialect's `duration_iso8601` builder. A
+    /// non-literal sub-second component is loud (named cut).
+    fn duration_bare(
+        &self,
+        entries: &[(String, LogicalExpr)],
+        items: &Items,
+    ) -> Result<RenderExpr, LowerError> {
+        let mut parts: Vec<(DurationUnit, Option<i128>, String)> = Vec::new();
+        for (key, value) in entries {
+            let Some(unit) = duration_unit(key) else {
+                return unsupported(format!("duration() with unknown unit '{key}'"));
+            };
+            if self.holds_maps(value) || self.holds_elements(value) {
+                return unsupported("duration() with a map or element component");
+            }
+            let lit = match value {
+                LogicalExpr::Literal(lx::Literal::Integer(i)) => Some(i128::from(*i)),
+                _ => None,
+            };
+            if unit.is_sub_second() && lit.is_none() {
+                return unsupported("duration() with a non-literal sub-second component");
+            }
+            let sql = render_expr_to_sql_plain(&self.expr(value, items)?);
+            parts.push((unit, lit, sql));
+        }
+        if parts.iter().all(|(_, lit, _)| lit.is_some()) {
+            let literals: Vec<(DurationUnit, i128)> = parts
+                .iter()
+                .map(|(unit, lit, _)| (*unit, lit.unwrap()))
+                .collect();
+            let iso = duration_iso8601_literal(&literals);
+            return Ok(RenderExpr::Literal(Literal::String(iso)));
+        }
+        let assembled = duration_iso_parts(&parts);
+        Ok(RenderExpr::Raw(current_function_mapper().duration_iso8601(
+            assembled.years.as_deref(),
+            assembled.months.as_deref(),
+            assembled.days.as_deref(),
+            assembled.hours.as_deref(),
+            assembled.minutes.as_deref(),
+            assembled.seconds.as_deref(),
+        )))
+    }
+
     fn all(&self, xs: &[LogicalExpr], items: &Items) -> Result<Vec<RenderExpr>, LowerError> {
         xs.iter().map(|x| self.expr(x, items)).collect()
     }
@@ -820,6 +976,55 @@ impl Lowerer<'_> {
         filter: bool,
     ) -> Result<RenderExpr, LowerError> {
         use lx::Operator as O;
+        // #1068 remainder: a syntactic `duration({...})` operand chooses its
+        // spelling by context here — interval form beside a temporal operand
+        // (the emitter's `render_interval_arithmetic` seam), loud for
+        // duration ± duration and for ordering comparisons. Equality and
+        // bare contexts take the ISO string (`duration_bare`).
+        {
+            let orders = matches!(
+                op.operator,
+                O::LessThan | O::LessThanEqual | O::GreaterThan | O::GreaterThanEqual
+            );
+            if orders
+                && op
+                    .operands
+                    .iter()
+                    .any(|o| duration_map_entries(o).is_some())
+            {
+                return unsupported("an ordering comparison over durations");
+            }
+            if matches!(op.operator, O::Addition | O::Subtraction) && op.operands.len() == 2 {
+                let durations: Vec<bool> = op
+                    .operands
+                    .iter()
+                    .map(|o| duration_map_entries(o).is_some())
+                    .collect();
+                if durations == [true, true] {
+                    return unsupported("adding or subtracting two durations");
+                }
+                if let Some(idx) = durations.iter().position(|d| *d) {
+                    let entries = duration_map_entries(&op.operands[idx]).unwrap();
+                    let interval = self.duration_interval_sql(entries, items)?;
+                    let operands = op
+                        .operands
+                        .iter()
+                        .enumerate()
+                        .map(|(i, o)| {
+                            if i == idx {
+                                Ok(RenderExpr::Raw(interval.clone()))
+                            } else {
+                                self.expr(o, items)
+                            }
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    return Ok(RenderExpr::OperatorApplicationExp(OperatorApplication {
+                        operator: op.operator,
+                        operands,
+                    }));
+                }
+            }
+        }
         if let Some(e) = self.id_comparison(op)? {
             return Ok(e);
         }
@@ -2581,6 +2786,14 @@ impl Lowerer<'_> {
                     name: f.name.clone(),
                     args: vec![RenderExpr::Raw(current_function_mapper().cast_bool(&value))],
                 }));
+            }
+        }
+        // #1068 remainder: a bare `duration({...})` spells its ISO-8601
+        // string (arithmetic contexts are intercepted in `operator_body`
+        // before this is reached).
+        if f.name.eq_ignore_ascii_case("duration") {
+            if let [LogicalExpr::MapLiteral(entries)] = f.args.as_slice() {
+                return self.duration_bare(entries, items);
             }
         }
         // A map given to another function: its values are held as values of
