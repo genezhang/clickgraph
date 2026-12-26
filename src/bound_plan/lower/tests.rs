@@ -3773,16 +3773,19 @@ graph_schema:
       table: people
       node_id: id
       property_mappings: { id: id, name: name }
+      property_types: { id: integer, name: string }
     - label: Post
       database: db
       table: posts
       node_id: id
       property_mappings: { id: id, title: title }
+      property_types: { id: integer, title: string }
     - label: Company
       database: db
       table: companies
       node_id: id
       property_mappings: { id: id, name: name }
+      property_types: { id: integer, name: string }
   edges:
     - type: KNOWS
       database: db
@@ -3792,6 +3795,7 @@ graph_schema:
       from_node: Person
       to_node: Person
       property_mappings: { since: since, w: w }
+      property_types: { since: integer, w: integer }
     - type: LIKES
       database: db
       table: likes
@@ -3802,6 +3806,7 @@ graph_schema:
       to_node: Post
       view_parameters: [tenant]
       property_mappings: { since: since }
+      property_types: { since: integer }
     - type: LIKES
       database: db
       table: likes_co
@@ -3811,6 +3816,7 @@ graph_schema:
       to_node: Company
       use_final: true
       property_mappings: { since: liked_on }
+      property_types: { since: integer }
     - type: MENTIONS
       database: db
       table: pm
@@ -5196,10 +5202,10 @@ fn poly_schema() -> GraphSchema {
 name: poly
 graph_schema:
   nodes:
-    - { label: User, database: db, table: users, node_id: id, property_mappings: { id: id, name: name } }
-    - { label: Group, database: db, table: groups, node_id: id, property_mappings: { id: id, name: name } }
-    - { label: Doc, database: db, table: objects, node_id: id, label_column: kind, label_value: doc, property_mappings: { id: id, title: title } }
-    - { label: Dir, database: db, table: objects, node_id: id, label_column: kind, label_value: dir, property_mappings: { id: id, title: title } }
+    - { label: User, database: db, table: users, node_id: id, property_mappings: { id: id, name: name }, property_types: { id: integer, name: string } }
+    - { label: Group, database: db, table: groups, node_id: id, property_mappings: { id: id, name: name }, property_types: { id: integer, name: string } }
+    - { label: Doc, database: db, table: objects, node_id: id, label_column: kind, label_value: doc, property_mappings: { id: id, title: title }, property_types: { id: integer, title: string } }
+    - { label: Dir, database: db, table: objects, node_id: id, label_column: kind, label_value: dir, property_mappings: { id: id, title: title }, property_types: { id: integer, title: string } }
   edges:
     - polymorphic: true
       database: db
@@ -5514,8 +5520,8 @@ name: lower_filtered_end
 graph_schema:
   nodes:
     - { label: A, database: db, table: a, node_id: id, filter: "cur = 1", use_final: true,
-        property_mappings: { id: id, name: name } }
-    - { label: B, database: db, table: b, node_id: id, property_mappings: { id: id } }
+        property_mappings: { id: id, name: name }, property_types: { id: integer, name: string } }
+    - { label: B, database: db, table: b, node_id: id, property_mappings: { id: id }, property_types: { id: integer } }
   edges:
     - { type: R, database: db, table: r, from_id: s, to_id: d, from_node: A, to_node: B,
         property_mappings: {} }
@@ -7410,7 +7416,7 @@ fn composite_walk_schema() -> GraphSchema {
 name: composite_walk
 graph_schema:
   nodes:
-    - { label: Acct, database: db, table: acct, node_id: [bank, num], property_mappings: { bank: bank, num: num, owner: owner } }
+    - { label: Acct, database: db, table: acct, node_id: [bank, num], property_mappings: { bank: bank, num: num, owner: owner }, property_types: { bank: string, num: string, owner: string } }
   edges:
     - { type: SENT, database: db, table: sent, from_node: Acct, to_node: Acct, from_id: [fb, fnum], to_id: [tb, tnum], property_mappings: {} }
     - { type: PAID, database: db, table: paid, from_node: Acct, to_node: Acct, from_id: [fb, fnum], to_id: [tb, tnum], edge_id: tid, property_mappings: {} }
@@ -8481,11 +8487,13 @@ graph_schema:
       table: users
       node_id: user_id
       property_mappings: { user_id: user_id, age: age, born: born_year }
+      property_types: { user_id: integer, age: integer, born: integer }
     - label: Post
       database: db
       table: posts
       node_id: post_id
       property_mappings: { post_id: post_id, ts: ts, label: computed }
+      property_types: { post_id: integer, ts: integer, label: string }
   edges:
     - type: FOLLOWS
       database: db
@@ -10676,25 +10684,25 @@ graph_schema:
       database: db
       table: a
       node_id: id
-      column_types: {id: UInt64}
+      column_types: {id: UInt64, name: String}
       property_mappings: {name: name}
     - label: B
       database: db
       table: b
       node_id: code
-      column_types: {code: String}
+      column_types: {code: String, name: String}
       property_mappings: {name: name}
     - label: C
       database: db
       table: c
       node_id: id
-      column_types: {id: Int64}
+      column_types: {id: Int64, name: String}
       property_mappings: {name: name}
     - label: D
       database: db
       table: d
       node_id: day
-      column_types: {day: Date}
+      column_types: {day: Date, name: String}
       property_mappings: {name: name}
   edges:
     - type: AB
@@ -10792,8 +10800,8 @@ graph_schema:
                 "{at: 'DateTime(''Asia/Tokyo'')', b_code: String}",
             )
             .replace(
-                "column_types: {day: Date}",
-                "column_types: {day: 'DateTime(''UTC'')'}",
+                "column_types: {day: Date, name: String}",
+                "column_types: {day: 'DateTime(''UTC'')', name: String}",
             ),
     );
     let got = lowered("MATCH (n) RETURN count(DISTINCT n)", &zoned, &options);
@@ -10879,8 +10887,8 @@ graph_schema:
     let one_kind = schema(
         &YAML
             .replace(
-                "column_types: {code: String}",
-                "column_types: {code: UInt64}",
+                "column_types: {code: String, name: String}",
+                "column_types: {code: UInt64, name: String}",
             )
             .replace(
                 "{a_id: UInt64, b_code: String}",
@@ -10890,7 +10898,10 @@ graph_schema:
                 "{at: DateTime, b_code: String}",
                 "{at: UInt64, b_code: UInt64}",
             )
-            .replace("column_types: {day: Date}", "column_types: {day: UInt64}"),
+            .replace(
+                "column_types: {day: Date, name: String}",
+                "column_types: {day: UInt64, name: String}",
+            ),
     );
     for q in [
         "MATCH (n) RETURN count(DISTINCT n)",
@@ -11212,30 +11223,31 @@ graph_schema:
       database: db
       table: m
       node_id: [a, b, c]
-      column_types: {a: String, b: UInt32, c: "Nullable(String)"}
+      column_types: {a: String, b: UInt32, c: "Nullable(String)", name: String}
       property_mappings: {name: name}
     - label: K
       database: db
       table: k
       node_id: [a, b, c]
-      column_types: {a: String, b: UInt32, c: String}
+      column_types: {a: String, b: UInt32, c: String, name: String}
       property_mappings: {name: name}
     - label: U
       database: db
       table: u
       node_id: [a, b, c]
+      column_types: {name: String}
       property_mappings: {name: name}
     - label: A
       database: db
       table: an
       node_id: [a, b, c]
-      column_types: {a: "Nullable(String)", b: "Nullable(UInt32)", c: "Nullable(String)"}
+      column_types: {a: "Nullable(String)", b: "Nullable(UInt32)", c: "Nullable(String)", name: String}
       property_mappings: {name: name}
     - label: S
       database: db
       table: s
       node_id: id
-      column_types: {id: "Nullable(Int64)"}
+      column_types: {id: "Nullable(Int64)", name: String}
       property_mappings: {name: name}
   edges:
     - type: E
@@ -11734,6 +11746,7 @@ graph_schema:
       table: u
       node_id: uid
       property_mappings: { uid: uid, name: name }
+      property_types: { uid: integer, name: string }
   edges:
     - type: F
       database: db
@@ -11888,7 +11901,12 @@ fn a_list_of_literals_of_no_common_type_is_an_array_call_1491() {
             "RETURN [1, 'a'] = [1, null] AS e",
             "CAST(null AS Nullable(Bool))",
         ),
-        ("RETURN 'z' IN [1, 'a'] AS e", "'z' IN [1, 'a']"),
+        // #1605: a proved string against each proved-disjoint element is
+        // never found, per element.
+        (
+            "RETURN 'z' IN [1, 'a'] AS e",
+            "CAST((false OR false) AS Nullable(Bool))",
+        ),
     ] {
         let got = squash(&sql(q));
         assert!(got.contains(list) && !got.contains("array("), "{q}: {got}");
@@ -12272,4 +12290,332 @@ fn negated_float_literal_in_wrapped_band_1606() {
         !div.contains("intDiv"),
         "float division became intDiv in\n{div}"
     );
+}
+/// #1605: a `User` schema whose `user_id` is declared an integer when
+/// `typed`, undeclared otherwise.
+fn user_schema_1605(typed: bool) -> GraphSchema {
+    let types = match typed {
+        true => "      property_types: { user_id: integer }\n",
+        false => "",
+    };
+    GraphSchemaConfig::from_yaml_str(&format!(
+        r#"
+name: operand_class_1605
+graph_schema:
+  nodes:
+    - label: User
+      database: db
+      table: users
+      node_id: user_id
+      property_mappings: {{ user_id: user_id, name: full_name }}
+{types}  edges: []
+"#
+    ))
+    .unwrap()
+    .to_graph_schema()
+    .unwrap()
+}
+
+/// #1605: `int / int` of non-constant operands truncates (`intDiv`), as
+/// the constants already do.
+#[test]
+fn unwound_int_division_is_intdiv_1605() {
+    for q in [
+        "UNWIND [3] AS x RETURN x / 2 AS d",
+        "UNWIND range(1, 4) AS x RETURN x / 2 AS d",
+        "UNWIND [-7] AS x RETURN x / 2 AS d",
+        "WITH [3, 4] AS l RETURN l[0] / 2 AS d",
+        "RETURN size([1, 2, 3]) / 2 AS d",
+    ] {
+        let got = squash(&sql(q));
+        assert!(got.contains("intDiv("), "{q}: no intDiv in\n{got}");
+        assert!(!got.contains("/ 2"), "{q}: plain division in\n{got}");
+    }
+    let schema = user_schema_1605(true);
+    let got = squash(
+        &translate_bound_plan(
+            "MATCH (u:User) RETURN u.user_id / 2 AS d",
+            &schema,
+            &ReadOptions::default(),
+        )
+        .unwrap()
+        .sql,
+    );
+    assert!(
+        got.contains("intDiv("),
+        "declared property: no intDiv in\n{got}"
+    );
+    assert!(
+        !got.contains("/ 2"),
+        "declared property: plain division in\n{got}"
+    );
+}
+
+/// #1605: a float operand keeps float division.
+#[test]
+fn float_division_stays_float_1605() {
+    for q in [
+        "UNWIND [1.5] AS x RETURN x / 2 AS d",
+        "UNWIND [1.5] AS x RETURN x / 2.0 AS d",
+        "UNWIND [3] AS x RETURN x / 2.0 AS d",
+    ] {
+        let got = squash(&sql(q));
+        assert!(got.contains("/ 2"), "{q}: no plain division in\n{got}");
+        assert!(!got.contains("intDiv("), "{q}: intDiv in\n{got}");
+    }
+}
+
+/// #1605 (maintainer rework, VALUE_TYPES.md §1): division whose operand
+/// types are not known (or not numeric) keeps today's plain `/` exactly:
+/// no `intDiv`, no refusal.
+#[test]
+fn unproved_division_stays_plain_1605() {
+    let schema = user_schema_1605(false);
+    for (q, s) in [
+        ("MATCH (u:User) RETURN u.user_id / 2 AS d", &schema),
+        ("RETURN 'a' / 2 AS d", &social()),
+    ] {
+        let got = squash(
+            &translate_bound_plan(q, s, &ReadOptions::default())
+                .unwrap_or_else(|e| panic!("{q}: {e}"))
+                .sql,
+        );
+        assert!(got.contains("/ 2"), "{q}: no plain division in\n{got}");
+        assert!(!got.contains("intDiv("), "{q}: intDiv in\n{got}");
+    }
+}
+
+/// #1605: proved-disjoint classes are never equal (`=` false, `<>` true,
+/// ordering NULL), whatever ClickHouse would coerce.
+#[test]
+fn cross_type_equality_is_false_1605() {
+    for (q, value) in [
+        ("UNWIND [1] AS x RETURN x = '1' AS e", "false"),
+        ("UNWIND [1] AS x RETURN x <> '1' AS e", "true"),
+        ("UNWIND [1.5] AS x RETURN x = '1.5' AS e", "false"),
+        ("UNWIND [1.5] AS x RETURN x = true AS e", "false"),
+        ("UNWIND [0] AS x RETURN x = false AS e", "false"),
+        ("UNWIND ['1'] AS s RETURN s = 1 AS e", "false"),
+        ("UNWIND [1] AS x RETURN x IN ['1'] AS e", "false"),
+    ] {
+        let got = squash(&sql(q));
+        let want = format!("ELSE {value} END");
+        assert!(got.contains(&want), "{q}: missing `{want}` in\n{got}");
+        assert!(got.contains("IS NULL"), "{q}: no IS NULL guard in\n{got}");
+        assert!(
+            !got.contains("= '1'"),
+            "{q}: plain cross-type equality in\n{got}"
+        );
+    }
+    let got = squash(&sql("UNWIND [1] AS x RETURN x < 'a' AS e"));
+    assert!(
+        got.contains("NULL AS \"e\""),
+        "ordering: no NULL arm in\n{got}"
+    );
+    assert!(
+        !got.contains("< 'a'"),
+        "ordering: plain comparison in\n{got}"
+    );
+}
+
+/// #1605: a declared-integer property against a string never matches.
+#[test]
+fn declared_int_property_eq_string_1605() {
+    let schema = user_schema_1605(true);
+    let got = squash(
+        &translate_bound_plan(
+            "MATCH (u:User) WHERE u.user_id = '1' RETURN u.name AS n",
+            &schema,
+            &ReadOptions::default(),
+        )
+        .unwrap()
+        .sql,
+    );
+    assert!(
+        got.contains("ELSE false END"),
+        "no-rows arm missing in\n{got}"
+    );
+    assert!(!got.contains("user_id = '1'"), "plain comparison in\n{got}");
+}
+
+/// #1605: two operands of unknown (undeclared) type compare plainly --
+/// no CASE, no refusal (today's SQL, VALUE_TYPES.md §1).
+#[test]
+fn both_unknown_equality_stays_plain_1605() {
+    let schema = user_schema_1605(false);
+    let got = squash(
+        &translate_bound_plan(
+            "MATCH (u:User) RETURN u.user_id = u.name AS e",
+            &schema,
+            &ReadOptions::default(),
+        )
+        .unwrap()
+        .sql,
+    );
+    assert!(
+        got.contains("v0.user_id = v0.full_name"),
+        "unproved comparison not plain in\n{got}"
+    );
+    assert!(!got.contains("ELSE false"), "unproved CASE in\n{got}");
+}
+
+/// #1605: a parameter's type is the caller's; comparing with one stays
+/// plain even on a declared column.
+#[test]
+fn parameter_equality_stays_plain_1605() {
+    let schema = user_schema_1605(true);
+    let got = squash(
+        &translate_bound_plan(
+            "MATCH (u:User) WHERE u.user_id = $id RETURN u.name AS n",
+            &schema,
+            &ReadOptions::default(),
+        )
+        .unwrap()
+        .sql,
+    );
+    assert!(
+        got.contains("= $id"),
+        "no plain parameter comparison in\n{got}"
+    );
+    assert!(!got.contains("ELSE false"), "parameter CASE in\n{got}");
+}
+
+/// Fix round 1 (F1): a label that maps a property without declaring or
+/// discovering its type leaves an unlabeled property unknown, however
+/// another label declares it: today's plain SQL on its rows (no intDiv,
+/// no false CASE), the declared label alone still typed.
+#[test]
+fn mapped_untyped_label_leaves_property_unknown_1605() {
+    let schema = GraphSchemaConfig::from_yaml_str(
+        r#"
+name: mapped_untyped_1605
+graph_schema:
+  nodes:
+    - label: User
+      database: db
+      table: users
+      node_id: id
+      property_mappings: { id: id, code: code }
+      property_types: { code: integer }
+    - label: Post
+      database: db
+      table: posts
+      node_id: id
+      property_mappings: { id: id, code: code }
+  edges: []
+"#,
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap();
+    for q in [
+        "MATCH (n) RETURN n.code / 2 AS d",
+        "MATCH (n) WHERE n.code = 'x' RETURN n.id AS i",
+    ] {
+        let got = squash(
+            &translate_bound_plan(q, &schema, &ReadOptions::default())
+                .unwrap_or_else(|e| panic!("{q}: {e}"))
+                .sql,
+        );
+        assert!(
+            !got.contains("intDiv(") && !got.contains("ELSE false"),
+            "{q}: typed arm on an unproved property in\n{got}"
+        );
+    }
+    let got = squash(
+        &translate_bound_plan(
+            "MATCH (n) WHERE n.code = 'x' RETURN n.id AS i",
+            &schema,
+            &ReadOptions::default(),
+        )
+        .unwrap()
+        .sql,
+    );
+    assert!(
+        got.contains("= 'x'"),
+        "unproved comparison not plain in\n{got}"
+    );
+    // The declared label alone still classes the property.
+    let got = squash(
+        &translate_bound_plan(
+            "MATCH (u:User) RETURN u.code / 2 AS d",
+            &schema,
+            &ReadOptions::default(),
+        )
+        .unwrap()
+        .sql,
+    );
+    assert!(
+        got.contains("intDiv("),
+        "declared label: no intDiv in\n{got}"
+    );
+}
+
+/// Fix round 1 (F2), maintainer rework: an unproved value against a list
+/// of proved element class keeps today's plain `IN` -- no CASE, no refusal.
+#[test]
+fn undeclared_in_proved_list_stays_plain_1605() {
+    let schema = user_schema_1605(false);
+    // RETURN: today's three-valued `IN` spelling (`has(...)`).
+    let got = squash(
+        &translate_bound_plan(
+            "MATCH (u:User) RETURN u.user_id IN range(1, 3) AS e",
+            &schema,
+            &ReadOptions::default(),
+        )
+        .unwrap()
+        .sql,
+    );
+    assert!(
+        got.contains("has(range(1,"),
+        "typed arm on an unproved value in\n{got}"
+    );
+    // WHERE: the plain dialect `IN`.
+    let got = squash(
+        &translate_bound_plan(
+            "MATCH (u:User) WHERE u.user_id IN range(1, 3) RETURN u.name AS n",
+            &schema,
+            &ReadOptions::default(),
+        )
+        .unwrap()
+        .sql,
+    );
+    assert!(
+        got.contains("IN range(1,"),
+        "typed arm on an unproved value in\n{got}"
+    );
+}
+
+/// Fix round 1 (F3): a variable unwound from a parameter (or a subscript
+/// of one) stays plain against a proved partner, as a parameter does.
+#[test]
+fn unwound_parameter_equality_stays_plain_1605() {
+    let schema = user_schema_1605(true);
+    for q in [
+        "UNWIND $p AS x RETURN x = 1 AS e",
+        "WITH $p AS l RETURN l[0] = 1 AS e",
+    ] {
+        let got = squash(
+            &translate_bound_plan(q, &schema, &ReadOptions::default())
+                .unwrap_or_else(|e| panic!("{q}: {e}"))
+                .sql,
+        );
+        assert!(
+            got.contains("= 1"),
+            "{q}: no plain parameter comparison in\n{got}"
+        );
+        assert!(!got.contains("ELSE false"), "{q}: parameter CASE in\n{got}");
+    }
+}
+
+/// #1605: a literal NULL operand is exempt from the typed arms and keeps
+/// the plain always-NULL comparison.
+#[test]
+fn null_literal_comparison_stays_null_1605() {
+    let got = squash(&sql("UNWIND [1] AS x RETURN x = NULL AS e"));
+    assert!(
+        got.contains("CAST(null AS Nullable(Bool))"),
+        "always-NULL arm changed in\n{got}"
+    );
+    assert!(!got.contains("ELSE false"), "NULL CASE in\n{got}");
 }

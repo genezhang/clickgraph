@@ -508,6 +508,28 @@ pub enum IdentityPart<'a> {
 }
 
 impl RelationshipSchema {
+    /// The denormalized end columns carrying `property` (#1605): one
+    /// `(end label, physical column)` per end whose denorm properties
+    /// name it — by logical property name, or by the physical column
+    /// itself where a caller already resolved it. The schema-pattern
+    /// dispatch home for denorm property lookup (ratchet canon).
+    pub fn denormalized_property_columns(&self, property: &str) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for (label, props) in [
+            (&self.from_node, &self.from_node_properties),
+            (&self.to_node, &self.to_node_properties),
+        ] {
+            let Some(props) = props else { continue };
+            if let Some(col) = props
+                .get(property)
+                .or_else(|| props.values().find(|c| *c == property))
+            {
+                out.push((label.clone(), col.clone()));
+            }
+        }
+        out
+    }
+
     /// Whether a part of its `edge_id` may be NULL, as its column's type says
     /// (ELEMENT_IDENTITY.md I6d; unknown types: not).
     pub fn edge_id_nullable(&self) -> bool {

@@ -1558,3 +1558,13 @@
 {"cypher": "RETURN -1.8e19", "name": "negated_float_band_1_8e19", "schema": "social_integration"}
 {"cypher": "UNWIND [-9.3e18] AS x RETURN x", "name": "unwind_negated_float_band", "schema": "social_integration"}
 {"cypher": "RETURN -1e19 < 0", "name": "negated_float_band_comparison", "schema": "social_integration"}
+{"cypher": "UNWIND [3] AS x RETURN x / 2 AS v", "name": "operand_class_1605_unwound_int_division", "schema": "social_integration"}
+{"cypher": "UNWIND range(1, 4) AS x RETURN x / 2 AS v", "name": "operand_class_1605_range_int_division", "schema": "social_integration"}
+{"cypher": "UNWIND [-7] AS x RETURN x / 2 AS v", "name": "operand_class_1605_negative_int_division", "schema": "social_integration"}
+{"cypher": "WITH [3, 4] AS l RETURN l[0] / 2 AS v", "name": "operand_class_1605_subscript_int_division", "schema": "social_integration"}
+{"cypher": "RETURN size([1, 2, 3]) / 2 AS v", "name": "operand_class_1605_size_int_division", "schema": "social_integration"}
+{"cypher": "UNWIND [1] AS x RETURN x = '1' AS v", "name": "operand_class_1605_unwound_int_eq_string", "schema": "social_integration"}
+{"cypher": "UNWIND [1] AS x RETURN x <> '1' AS v", "name": "operand_class_1605_unwound_int_ne_string", "schema": "social_integration"}
+{"cypher": "UNWIND [1] AS x RETURN x IN ['1'] AS v", "name": "operand_class_1605_unwound_int_in_string", "schema": "social_integration"}
+{"cypher": "UNWIND ['1'] AS s RETURN s = 1 AS v", "name": "operand_class_1605_unwound_string_eq_int", "schema": "social_integration"}
+{"cypher": "UNWIND [1.5] AS x RETURN x = '1.5' AS v", "name": "operand_class_1605_unwound_float_eq_string", "schema": "social_integration"}

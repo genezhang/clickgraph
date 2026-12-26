@@ -114,7 +114,7 @@ SELECT
       12 * (year(timestamp_millis(1354157106851)) - year(timestamp_millis(w5.p3_v10_creationDate))) + month(timestamp_millis(1354157106851)) - month(timestamp_millis(w5.p3_v10_creationDate)) + 1 AS `v14`, 
       w5.v11 AS `v15`
 FROM with_w5 AS w5
-WHERE w5.v11 / (12 * (year(timestamp_millis(1354157106851)) - year(timestamp_millis(w5.p3_v10_creationDate))) + month(timestamp_millis(1354157106851)) - month(timestamp_millis(w5.p3_v10_creationDate)) + 1) < 1
+WHERE div(w5.v11, 12 * (year(timestamp_millis(1354157106851)) - year(timestamp_millis(w5.p3_v10_creationDate))) + month(timestamp_millis(1354157106851)) - month(timestamp_millis(w5.p3_v10_creationDate)) + 1) < 1
 ), 
 with_w7 AS (
 SELECT 
