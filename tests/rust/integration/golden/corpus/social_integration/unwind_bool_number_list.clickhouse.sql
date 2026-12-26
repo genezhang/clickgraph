@@ -3,7 +3,7 @@ SELECT
       __cg_element AS "v0", 
       __cg_position AS "__o0"
 FROM system.one AS __cg_one
-ARRAY JOIN array(CAST(true AS Dynamic), CAST(1 AS Dynamic)) AS __cg_element, arrayEnumerate(array(CAST(true AS Dynamic), CAST(1 AS Dynamic))) AS __cg_position
+ARRAY JOIN array(CAST(materialize(true) AS Dynamic), CAST(materialize(1) AS Dynamic)) AS __cg_element, arrayEnumerate(array(CAST(materialize(true) AS Dynamic), CAST(materialize(1) AS Dynamic))) AS __cg_position
 )
 SELECT 
       w1.v0 AS "x"

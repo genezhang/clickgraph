@@ -489,6 +489,7 @@ impl FunctionMapper for DatabricksFunctionMapper {
             aggregate_if: |f, v, c| format!("{f}(CASE WHEN {c} THEN {v} END)"),
             fingerprint: |v| format!("xxhash64({v})"),
             typed_empty: |t| format!("CAST(array() AS ARRAY<{}>)", elem_type_name(t)),
+            dynamic_is_bool: |v| format!("schema_of_variant({v}) = 'BOOLEAN'"),
             // A VARIANT object's keys, sorted (its order).
             map_keys: |m| format!("map_keys(CAST({m} AS MAP<STRING, VARIANT>))"),
             // A VARIANT object: each value keeps its type, maps of any keys
