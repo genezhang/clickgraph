@@ -8,10 +8,10 @@
 //! (`lengthUTF8`), not bytes; an array's `size()` is unchanged.
 //! (c) UNWIND of a scalar property whose column type is known (declared
 //! `column_types`, as a discovered column reaches lowering) wraps it as a
-//! one-element list: one row per user. An `Array` column still spreads.
-//! The unknown-type shape keeps its loud ClickHouse error, and a
-//! `Dynamic` column (never wrapped) is loud too: ARRAY JOIN refuses
-//! `arrayConcat` of a Dynamic (Code 53) on both versions.
+//! one-element list: one row per user. An `Array` column still spreads,
+//! and a proven `Dynamic` column spreads through an `Array(Dynamic)`
+//! cast. The unknown-type shape keeps its loud ClickHouse error and is
+//! never cast.
 //!
 //! Skipped without `CLICKHOUSE_URL`, like the other live tiers. Run on
 //! both versions by pointing `CLICKHOUSE_URL` at each in turn, e.g.:
@@ -225,19 +225,17 @@ async fn unwind_of_a_known_scalar_column_on_live_clickhouse() {
         .collect();
     tags.sort();
     assert_eq!(tags, ["a", "b", "c"], "{got:?}");
-    // A Dynamic column holding lists is never wrapped (that would
-    // silently give one row holding the list). It does not spread live
-    // either: `arrayConcat` of a Dynamic is a Dynamic, which ARRAY JOIN
-    // refuses (Code 53, both versions) — loud, not silent. EXPLICIT_SCOPE
-    // S15e(c)'s "elements still spread" claim is contradicted live for
-    // Dynamic (see the task report); no lowering change is made for it.
-    let sql = clickgraph::clickhouse_query_generator::cypher_to_sql(
-        "MATCH (u:User) UNWIND u.dyn AS t RETURN t",
-        &schema,
-    )
-    .unwrap();
-    let text = post_error(&sql).await;
-    assert!(text.contains("Dynamic"), "{sql}: {text}");
+    // A Dynamic column holding lists spreads (never wrapped, which would
+    // silently give one row holding the list): proven Dynamic columns are
+    // cast to Array(Dynamic) before ARRAY JOIN (#1419 review round 1;
+    // `arrayConcat` alone is a Dynamic, refused Code 53 on both versions).
+    let got = rows("MATCH (u:User) UNWIND u.dyn AS t RETURN t", &schema).await;
+    let mut tags: Vec<String> = got
+        .iter()
+        .map(|r| r["t"].as_str().unwrap().to_string())
+        .collect();
+    tags.sort();
+    assert_eq!(tags, ["x", "y", "z"], "{got:?}");
 }
 
 /// #1419(c): with the type unknown, UNWIND of a String column keeps its
@@ -254,6 +252,11 @@ async fn unwind_of_an_unknown_typed_scalar_column_is_loud_on_live_clickhouse() {
         &schema,
     )
     .unwrap();
+    // Never the Dynamic cast: that spelling is for a proven Dynamic
+    // column only (a CAST of a String column to Array(Dynamic) would
+    // error loudly anyway — Code 130, verified live — but the unknown
+    // shape does not reach it).
+    assert!(!sql.contains("Array(Dynamic)"), "{sql}");
     let text = post_error(&sql).await;
     assert!(
         text.contains("arrayConcat") && text.contains("String"),

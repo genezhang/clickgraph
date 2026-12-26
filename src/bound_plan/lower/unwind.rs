@@ -204,6 +204,11 @@ impl Shape {
     }
 }
 
+/// Whether `t` is, at any nesting depth, a float type.
+fn type_has_float(t: &KeyPartType) -> bool {
+    t.schema == SchemaType::Float || t.array_element().is_some_and(|e| type_has_float(&e))
+}
+
 impl Lowerer<'_> {
     /// Whether the elements of list `e` are provably of one type that
     /// ClickHouse orders natively and Cypher orders the same way: literals of
@@ -729,6 +734,31 @@ impl<'s> Lowerer<'s> {
         kinds.into_iter().reduce(Kind::either)
     }
 
+    /// Whether `e` is a property whose column is proven `Dynamic` in every
+    /// label / type (declared or discovered column types, #1419 review):
+    /// narrow by construction — an unknown column type proves nothing, so
+    /// an unknown scalar stays on the loud `list_only` spelling. Read by
+    /// `UNWIND` only, like [`Self::plain_column_kind`].
+    fn proven_dynamic_column(&self, e: &LogicalExpr) -> bool {
+        if self.no_column_kinds.get() {
+            return false;
+        }
+        let LogicalExpr::PropertyAccessExp(pa) = e else {
+            return false;
+        };
+        let PropertyValue::Column(p) = &pa.column else {
+            return false;
+        };
+        let Some(v) = parse_var(&pa.table_alias.0) else {
+            return false;
+        };
+        let columns = self.property_columns(v, p);
+        !columns.is_empty()
+            && columns
+                .iter()
+                .all(|t| t.is_some_and(|t| t.raw.eq_ignore_ascii_case("Dynamic")))
+    }
+
     /// The kind of `e` with properties' column types left unread: what a
     /// check written before they were read (T2a) decides on.
     pub(super) fn kind_before_column_types(&self, e: &LogicalExpr) -> Kind {
@@ -904,6 +934,14 @@ impl<'s> Lowerer<'s> {
             });
         }
         if !(gap || nested_gap) {
+            return None;
+        }
+        // A float anywhere beside the gap: folding the float in first
+        // meets every integer in Float64, in whatever order the elements
+        // stand, and a UInt64 above 2^53 cast to Float64 loses digits
+        // silently (live: 9007199254740993 → ...992). No cast: the list
+        // stands as before, loud or in the backend's exact type.
+        if present.iter().any(type_has_float) {
             return None;
         }
         let meeting = meeting?;
@@ -1510,7 +1548,25 @@ impl<'s> Lowerer<'s> {
                 RenderExpr::Raw((spelling.value_list)(&render_expr_to_sql_plain(&e)))
             }
             Kind::Unknown | Kind::Null => {
-                RenderExpr::Raw((spelling.list_only)(&render_expr_to_sql_plain(&e)))
+                let only = (spelling.list_only)(&render_expr_to_sql_plain(&e));
+                // A proven Dynamic column (#1419 review): `arrayConcat` of
+                // it is a Dynamic, which ARRAY JOIN refuses (Code 53, live
+                // on 25.8 and 26.7). Cast to Array(Dynamic) so the lists it
+                // holds spread; arrayConcat still refuses a scalar or a
+                // map it holds, loudly (Code 43, live). An unknown column
+                // is never cast (proven Dynamic only).
+                match kind == Kind::Unknown
+                    && self.options.dialect.is_clickhouse()
+                    && self.proven_dynamic_column(expr)
+                {
+                    true => RenderExpr::Raw(format!(
+                        "CAST({only} AS {})",
+                        self.options
+                            .dialect
+                            .cast_target(&KeyPartType::parse("Array(Dynamic)"))
+                    )),
+                    false => RenderExpr::Raw(only),
+                }
             }
             Kind::Element(_) => return unsupported("UNWIND of a node or relationship"),
         };
