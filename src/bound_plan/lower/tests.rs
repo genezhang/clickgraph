@@ -5815,6 +5815,77 @@ graph_schema:
     assert!(!got.contains("if(isNull("), "{got}");
 }
 
+/// #1419(a): a list literal whose elements are lists and NULL meets in one
+/// type per element (list_meeting_type, recursively). ClickHouse refuses
+/// both `CAST(NULL AS Array(...))` (Code 70) and `Nullable(Array(...))`
+/// (Code 43) on 25.8 and 26.7 alike (live oracle), and a typed empty array
+/// in the NULL slot would read back as `[]`, not NULL, wherever no row
+/// condition carries it (RETURN, WITH): so the elements are spelled as
+/// `Dynamic`, which holds a NULL list beside lists on both versions.
+#[test]
+fn unwind_a_list_literal_with_a_null_list_element_1419() {
+    has(
+        "UNWIND [[1, 2], [3], null] AS l RETURN l",
+        &["[CAST([1, 2] AS Dynamic), CAST([3] AS Dynamic), CAST(NULL AS Dynamic)]"],
+    );
+}
+
+/// #1419(a) sibling: the same literal in RETURN fails the same way (the
+/// type is the literal's, not UNWIND's), and meets the same way.
+#[test]
+fn a_list_literal_with_a_null_list_element_1419() {
+    has(
+        "RETURN [[1, 2], [3], null] AS l",
+        &["[CAST([1, 2] AS Dynamic), CAST([3] AS Dynamic), CAST(NULL AS Dynamic)]"],
+    );
+}
+
+/// #1419(b): `size()` of a proven string counts codepoints, not bytes:
+/// an UNWIND element (or WITH-carried one) whose source list's elements
+/// are strings, or a declared-String property. A CTE column's type is not
+/// guessed at render time; the proof is at lowering (`Lowerer::shape`).
+#[test]
+fn size_of_an_unwound_string_element_1419() {
+    has(
+        "UNWIND ['héllo'] AS s RETURN size(s) AS n",
+        &["lengthUTF8("],
+    );
+    has(
+        "UNWIND ['héllo'] AS s WITH s RETURN size(s) AS n",
+        &["lengthUTF8("],
+    );
+    // An array's size is unchanged: no guessing CTE columns.
+    let got = sql("UNWIND [[1, 2]] AS s RETURN size(s) AS n");
+    assert!(!got.contains("lengthUTF8("), "{got}");
+    // A declared-String property.
+    let schema = GraphSchemaConfig::from_yaml_str(
+        r#"
+name: t
+graph_schema:
+  nodes:
+    - label: User
+      database: db
+      table: users
+      node_id: user_id
+      property_mappings: { user_id: user_id, name: full_name }
+      property_types: { name: string }
+      column_types: { user_id: UInt64, full_name: String }
+  edges: []
+"#,
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap();
+    let got = translate_bound_plan(
+        "MATCH (u:User) RETURN size(u.name) AS n",
+        &schema,
+        &ReadOptions::default(),
+    )
+    .unwrap()
+    .sql;
+    assert!(got.contains("lengthUTF8("), "{got}");
+}
+
 /// S7c: rows in an order keep it, each row's elements after it in list
 /// order: the rows are numbered first.
 #[test]

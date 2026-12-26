@@ -314,6 +314,31 @@ impl Lowerer<'_> {
             _ => Shape::Mixed,
         }
     }
+
+    /// Whether `e` is proven a string at lowering, for `size()` (#1419):
+    /// a variable (an UNWIND element, or one a WITH carried) whose source
+    /// shape is `Str`, or a `String`-typed column of one type in every
+    /// label / type; or a property declared `String` in every label / type
+    /// (`property_types`). Never a guess about a CTE column: `lengthUTF8`
+    /// rejects arrays, so an unproven `size()` keeps `length`.
+    pub(super) fn proven_string(&self, e: &LogicalExpr) -> bool {
+        (match self.shape(e, 8) {
+            Shape::Str => true,
+            Shape::Typed(t) => t == "string",
+            _ => false,
+        }) || match e {
+            LogicalExpr::PropertyAccessExp(pa) => {
+                let (PropertyValue::Column(p), Some(v)) =
+                    (&pa.column, parse_var(&pa.table_alias.0))
+                else {
+                    return false;
+                };
+                let declared = self.declared_types(v, p);
+                !declared.is_empty() && declared.iter().all(|t| *t == Some(&SchemaType::String))
+            }
+            _ => false,
+        }
+    }
 }
 
 /// What a map key's value is in every map of a list that has the key
@@ -790,12 +815,31 @@ impl<'s> Lowerer<'s> {
     /// values). `None` unless every element's type is known (a property of a
     /// known column type, an integer or NULL literal), and where they have
     /// one: the SQL as before. The target is Nullable.
+    ///
+    /// #1419(a): a list-literal element's type is `Array(inner)`, computed
+    /// the same way recursively, so lists of lists meet as scalars do
+    /// (`[[n.id], [-1]]` at `Array(Nullable(Int128))`). A NULL element
+    /// beside list elements (`[[1, 2], [3], null]`) has no such cast on
+    /// ClickHouse: `CAST(NULL AS Array(...))` is refused (Code 70) and
+    /// `Nullable(Array(...))` is not a type (Code 43), on 25.8 and 26.7
+    /// alike (live oracle), and a typed empty array in the NULL slot reads
+    /// back as `[]` wherever no row condition carries it (RETURN, WITH).
+    /// So the elements are spelled as `Dynamic`, which holds a NULL list
+    /// beside lists on both versions. ClickHouse only: another dialect
+    /// has no meeting type (`common_type_where_none` is `None` there, as
+    /// before) and holds NULL arrays natively.
     pub(super) fn list_meeting_type(&self, xs: &[LogicalExpr]) -> Option<String> {
+        if xs.is_empty() || !self.options.dialect.is_clickhouse() {
+            return None;
+        }
+        // The T4a known set, as before: negative integers and properties of
+        // a known column type (positive literals are left to the backend's
+        // own common type unless a signed partner leaves a gap).
         let mut known = Vec::new();
+        let mut present: Vec<KeyPartType> = Vec::new();
+        let mut null_element = false;
         for x in xs {
             match x {
-                // A literal is of the narrowest type holding it: a negative
-                // one is signed.
                 LogicalExpr::Literal(lx::Literal::Integer(n)) if *n < 0 => {
                     known.push(KeyPartType::parse("Int64"))
                 }
@@ -809,7 +853,7 @@ impl<'s> Lowerer<'s> {
                 {
                     known.push(KeyPartType::parse("Int64"))
                 }
-                LogicalExpr::Literal(lx::Literal::Null) => {}
+                LogicalExpr::Literal(lx::Literal::Null) => null_element = true,
                 LogicalExpr::PropertyAccessExp(pa) => {
                     let (PropertyValue::Column(p), Some(v)) =
                         (&pa.column, parse_var(&pa.table_alias.0))
@@ -823,14 +867,230 @@ impl<'s> Lowerer<'s> {
                     }
                     known.push(first.clone());
                 }
-                _ => return None,
+                _ => {}
+            }
+            match self.literal_element_type(x)? {
+                Some(t) => present.push(t),
+                None => null_element = true,
             }
         }
-        let mut target = self.options.dialect.common_type_where_none(&known)?;
-        // Nullable always: a column element (one there is, the `UInt64`) may
-        // be NULL whatever its declared type says, and NULL literals join.
-        target.nullable = true;
-        Some(self.options.dialect.cast_target(&target))
+        let complex = present.iter().any(KeyPartType::is_complex);
+        if null_element && complex {
+            return Some(
+                self.options
+                    .dialect
+                    .cast_target(&KeyPartType::parse("Dynamic")),
+            );
+        }
+        let gap = self
+            .options
+            .dialect
+            .common_type_where_none(&known)
+            .is_some();
+        // A cast is owed only where the backend has no common type: the
+        // scalar gap above, or a nested pair meeting in one (a `UInt64`
+        // beside a signed integer, inside lists). Where it has one
+        // (`Float64` for an integer and a float, a wider integer), the
+        // literal stands as before.
+        let mut meeting: Option<KeyPartType> = None;
+        let mut nested_gap = false;
+        for t in &present {
+            meeting = Some(match meeting {
+                None => t.clone(),
+                Some(m) => {
+                    nested_gap |= self.element_needs_cast(&m, t);
+                    self.meet_element_types(&m, t)?
+                }
+            });
+        }
+        if !(gap || nested_gap) {
+            return None;
+        }
+        let meeting = meeting?;
+        match meeting.array_element() {
+            // `Array(Nullable(inner))`: the array itself is never Nullable
+            // (not a ClickHouse type); its elements are.
+            Some(inner) if meeting.is_complex() => {
+                let mut inner = inner;
+                if !inner.is_complex() {
+                    inner.nullable = true;
+                }
+                let target = self.array_of(&inner);
+                Some(self.options.dialect.cast_target(&target))
+            }
+            _ => {
+                // Nullable always: a column element may be NULL whatever
+                // its declared type says, and NULL literals join.
+                let mut target = meeting;
+                target.nullable = true;
+                Some(self.options.dialect.cast_target(&target))
+            }
+        }
+    }
+
+    /// The concrete type of list element `x` (`None` inside: the NULL
+    /// literal, of no type; `None` outside: not known here, so the whole
+    /// literal is left uncast, as before). A positive integer literal is a
+    /// `UInt64` here: only a meeting that needs a cast reads it.
+    fn literal_element_type(&self, x: &LogicalExpr) -> Option<Option<KeyPartType>> {
+        let some = |raw: &str| Some(Some(KeyPartType::parse(raw)));
+        match x {
+            LogicalExpr::Literal(lx::Literal::Null) => Some(None),
+            LogicalExpr::Literal(lx::Literal::Integer(n)) => {
+                some(if *n < 0 { "Int64" } else { "UInt64" })
+            }
+            LogicalExpr::Literal(lx::Literal::Float(_)) => some("Float64"),
+            LogicalExpr::Literal(lx::Literal::String(_)) => some("String"),
+            LogicalExpr::Literal(lx::Literal::Boolean(_)) => some("Bool"),
+            LogicalExpr::Operator(op) | LogicalExpr::OperatorApplicationExp(op)
+                if op.operator == lx::Operator::Subtraction
+                    && op
+                        .operands
+                        .iter()
+                        .all(|o| matches!(o, LogicalExpr::Literal(lx::Literal::Integer(_)))) =>
+            {
+                some("Int64")
+            }
+            LogicalExpr::PropertyAccessExp(pa) => {
+                let (PropertyValue::Column(p), Some(v)) =
+                    (&pa.column, parse_var(&pa.table_alias.0))
+                else {
+                    return None;
+                };
+                let types = self.property_columns(v, p);
+                let first = types.first().copied().flatten()?;
+                if types.iter().any(|t| *t != Some(first)) {
+                    return None;
+                }
+                Some(Some(first.clone()))
+            }
+            LogicalExpr::List(ys) => {
+                let has_null = ys
+                    .iter()
+                    .any(|y| matches!(y, LogicalExpr::Literal(lx::Literal::Null)));
+                let has_list = ys.iter().any(|y| matches!(y, LogicalExpr::List(_)));
+                if has_null && has_list {
+                    // Spelled `Array(Dynamic)` by its own literal arm.
+                    for y in ys {
+                        self.literal_element_type(y)?;
+                    }
+                    return some("Array(Dynamic)");
+                }
+                Some(Some(self.array_of(&self.literal_meeting(ys)?)))
+            }
+            _ => None,
+        }
+    }
+
+    /// The type the elements of list literal `xs` meet in, concretely
+    /// (`None`: none of them is of a known type, or they do not meet).
+    fn literal_meeting(&self, xs: &[LogicalExpr]) -> Option<KeyPartType> {
+        let mut meeting: Option<KeyPartType> = None;
+        let mut null_element = false;
+        for x in xs {
+            match self.literal_element_type(x)? {
+                Some(t) => {
+                    meeting = Some(match meeting {
+                        None => t,
+                        Some(m) => self.meet_element_types(&m, &t)?,
+                    });
+                }
+                None => null_element = true,
+            }
+        }
+        let mut meeting = meeting?;
+        meeting.nullable |= null_element;
+        Some(meeting)
+    }
+
+    /// `Array(inner)`, spelled for this dialect (a complex `inner` is not
+    /// Nullable-wrapped: not a ClickHouse type).
+    fn array_of(&self, inner: &KeyPartType) -> KeyPartType {
+        let mut inner = inner.clone();
+        if inner.is_complex() {
+            inner.nullable = false;
+        }
+        KeyPartType::parse(&format!(
+            "Array({})",
+            self.options.dialect.cast_target(&inner)
+        ))
+    }
+
+    /// Whether `a` and `b` have no common type in this dialect (the
+    /// `UInt64` / signed gap, at any nesting depth): meeting them needs a
+    /// cast, where every other pair keeps the backend's own common type.
+    fn element_needs_cast(&self, a: &KeyPartType, b: &KeyPartType) -> bool {
+        if a.raw.eq_ignore_ascii_case(&b.raw) {
+            return false;
+        }
+        if let (Some(ai), Some(bi)) = (a.array_element(), b.array_element()) {
+            return self.element_needs_cast(&ai, &bi);
+        }
+        self.options
+            .dialect
+            .common_type_where_none(&[a.clone(), b.clone()])
+            .is_some()
+    }
+
+    /// The type `a` and `b` meet in, concretely: the same type; arrays of
+    /// types that meet; integers in the widest type holding both (the
+    /// dialect's gap type where ClickHouse has no common type); a float
+    /// with a number in `Float64`. `None` otherwise.
+    fn meet_element_types(&self, a: &KeyPartType, b: &KeyPartType) -> Option<KeyPartType> {
+        let nullable = a.nullable || b.nullable;
+        let typed = |mut t: KeyPartType| {
+            t.nullable = nullable;
+            t
+        };
+        if a.raw.eq_ignore_ascii_case(&b.raw) {
+            return Some(typed(a.clone()));
+        }
+        if a.raw.eq_ignore_ascii_case("Dynamic") || b.raw.eq_ignore_ascii_case("Dynamic") {
+            return Some(KeyPartType::parse("Dynamic"));
+        }
+        if let (Some(ai), Some(bi)) = (a.array_element(), b.array_element()) {
+            let inner = self.meet_element_types(&ai, &bi)?;
+            return Some(typed(self.array_of(&inner)));
+        }
+        let rank = |t: &KeyPartType| -> Option<(bool, u32)> {
+            let raw = t.raw.to_ascii_lowercase();
+            let (signed, bits) = if let Some(b) = raw.strip_prefix("int") {
+                (true, b)
+            } else if let Some(b) = raw.strip_prefix("uint") {
+                (false, b)
+            } else {
+                return None;
+            };
+            let bits: u32 = bits.parse().ok()?;
+            matches!(bits, 8 | 16 | 32 | 64).then_some((signed, bits))
+        };
+        if let (Some((sa, ba)), Some((sb, bb))) = (rank(a), rank(b)) {
+            if let Some(t) = self
+                .options
+                .dialect
+                .common_type_where_none(&[a.clone(), b.clone()])
+            {
+                return Some(typed(t));
+            }
+            let raw = match (sa, sb) {
+                (true, true) => format!("Int{}", ba.max(bb)),
+                (false, false) => format!("UInt{}", ba.max(bb)),
+                _ => {
+                    let (s, u) = if sa { (ba, bb) } else { (bb, ba) };
+                    if s >= u {
+                        format!("Int{s}")
+                    } else if u == 64 {
+                        "Int128".to_string()
+                    } else {
+                        format!("Int{}", 2 * u)
+                    }
+                }
+            };
+            return Some(typed(KeyPartType::parse(&raw)));
+        }
+        let number = |t: &KeyPartType| t.schema == SchemaType::Float || rank(t).is_some();
+        (number(a) && number(b) && (a.schema == SchemaType::Float || b.schema == SchemaType::Float))
+            .then(|| typed(KeyPartType::parse("Float64")))
     }
 
     /// Whether `e` is never a boolean: a number or a string (`Kind::Scalar`
