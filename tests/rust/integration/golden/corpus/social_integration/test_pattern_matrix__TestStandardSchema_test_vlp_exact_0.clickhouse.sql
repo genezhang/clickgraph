@@ -27,8 +27,8 @@ vlp_v1_path AS (
     SELECT * FROM vlp_v1_path_inner WHERE hop_count >= 2
 )
 SELECT 
-      CAST(v0.is_active AS Nullable(Bool)) AS "a.is_active", 
-      CAST(v2.is_active AS Nullable(Bool)) AS "b.is_active"
+      v0.is_active AS "a.is_active", 
+      v2.is_active AS "b.is_active"
 FROM vlp_v1_path AS v1
 JOIN test_integration.users_test AS v0 ON v1.start_id = v0.user_id
 JOIN test_integration.users_test AS v2 ON v1.end_id = v2.user_id

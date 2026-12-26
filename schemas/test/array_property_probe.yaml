@@ -25,9 +25,6 @@ graph_schema:
       node_id: owner_id
       property_mappings:
         name: owner_name
-      column_types:
-        owner_id: UInt32
-        owner_name: String
 
     - label: Item
       database: default
@@ -35,9 +32,6 @@ graph_schema:
       node_id: id
       property_mappings:
         tags: tags
-      column_types:
-        id: UInt32
-        tags: Array(String)
 
   edges:
     - type: OWNS

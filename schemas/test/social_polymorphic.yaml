@@ -15,10 +15,6 @@ graph_schema:
         user_id: user_id
         name: full_name
         email: email_address
-      property_types:
-        user_id: integer
-        name: string
-        email: string
 
     - label: Post
       database: brahmand
@@ -29,11 +25,6 @@ graph_schema:
         title: content
         content: content
         created: created_at
-      property_types:
-        post_id: integer
-        title: string
-        content: string
-        created: datetime
 
   edges:
     - polymorphic: true
@@ -54,6 +45,3 @@ graph_schema:
       property_mappings:
         created_at: timestamp
         weight: interaction_weight
-      property_types:
-        created_at: datetime
-        weight: float

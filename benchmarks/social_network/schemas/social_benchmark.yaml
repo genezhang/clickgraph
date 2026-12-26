@@ -20,13 +20,7 @@ graph_schema:
       # `u.registration_date + duration({days:7})`). Consumed by DDL generation
       # and the classifier only — inert for existing translation goldens.
       property_types:
-        user_id: integer
-        name: string
-        email: string
         registration_date: date
-        is_active: boolean
-        country: string
-        city: string
 
     - label: Post
       database: social
@@ -39,11 +33,7 @@ graph_schema:
         date: post_date
         author_id: author_id
       property_types:
-        post_id: integer
-        title: string
-        content: string
         date: datetime
-        author_id: integer
 
   edges:
     - type: FOLLOWS
