@@ -1,16 +1,16 @@
 WITH RECURSIVE vlp_v1_bfs AS (
-    SELECT DISTINCT start_node.user_id AS start_id, start_node.user_id AS node, CAST(0 AS UInt32) AS depth, CAST(1 AS UInt256) AS paths, CAST(1 AS UInt8) AS new
-    FROM test_integration.users AS start_node
-    WHERE start_node.user_id IS NOT NULL AND (start_node.name = 'Alice')
+    SELECT DISTINCT vlp_v1_start.user_id AS start_id, vlp_v1_start.user_id AS node, CAST(0 AS UInt32) AS depth, CAST(1 AS UInt256) AS paths, CAST(1 AS UInt8) AS new
+    FROM test_integration.users AS vlp_v1_start
+    WHERE vlp_v1_start.user_id IS NOT NULL AND (vlp_v1_start.name = 'Alice')
     UNION ALL
-    SELECT vlp_v1_frontier.start_id AS start_id, end_node.user_id AS node, CAST(vlp_v1_frontier.depth + 1 AS UInt32) AS depth, CAST(sum(vlp_v1_frontier.paths) AS UInt256) AS paths, CAST(1 AS UInt8) AS new
+    SELECT vlp_v1_frontier.start_id AS start_id, vlp_v1_end.user_id AS node, CAST(vlp_v1_frontier.depth + 1 AS UInt32) AS depth, CAST(sum(vlp_v1_frontier.paths) AS UInt256) AS paths, CAST(1 AS UInt8) AS new
     FROM vlp_v1_bfs AS vlp_v1_frontier
-    JOIN test_integration.follows AS rel ON rel.follower_id = vlp_v1_frontier.node
-    JOIN test_integration.users AS end_node ON end_node.user_id = rel.followed_id
+    JOIN test_integration.follows AS vlp_v1_rel ON vlp_v1_rel.follower_id = vlp_v1_frontier.node
+    JOIN test_integration.users AS vlp_v1_end ON vlp_v1_end.user_id = vlp_v1_rel.followed_id
     WHERE vlp_v1_frontier.new = 1
-      AND (vlp_v1_frontier.start_id, end_node.user_id) NOT IN (SELECT start_id, node FROM vlp_v1_bfs)
-      AND vlp_v1_frontier.start_id NOT IN (SELECT start_id FROM vlp_v1_bfs GROUP BY start_id HAVING countIf(node IN (SELECT end_node.user_id FROM test_integration.users AS end_node WHERE (end_node.name = 'Diana'))) >= (SELECT count(DISTINCT end_node.user_id) FROM (SELECT end_node.user_id FROM test_integration.users AS end_node WHERE (end_node.name = 'Diana')) AS end_node))
-    GROUP BY vlp_v1_frontier.start_id, end_node.user_id, vlp_v1_frontier.depth
+      AND (vlp_v1_frontier.start_id, vlp_v1_end.user_id) NOT IN (SELECT start_id, node FROM vlp_v1_bfs)
+      AND vlp_v1_frontier.start_id NOT IN (SELECT start_id FROM vlp_v1_bfs GROUP BY start_id HAVING countIf(node IN (SELECT vlp_v1_end.user_id FROM test_integration.users AS vlp_v1_end WHERE (vlp_v1_end.name = 'Diana'))) >= (SELECT count(DISTINCT vlp_v1_end.user_id) FROM (SELECT vlp_v1_end.user_id FROM test_integration.users AS vlp_v1_end WHERE (vlp_v1_end.name = 'Diana')) AS vlp_v1_end))
+    GROUP BY vlp_v1_frontier.start_id, vlp_v1_end.user_id, vlp_v1_frontier.depth
     UNION ALL
     SELECT start_id, node, depth, paths, CAST(0 AS UInt8) AS new
     FROM vlp_v1_bfs
@@ -19,7 +19,7 @@ WITH RECURSIVE vlp_v1_bfs AS (
 vlp_v1_path AS (
     SELECT start_id, node AS end_id, depth AS hop_count FROM vlp_v1_bfs ARRAY JOIN range(accurateCast(paths, 'UInt64')) AS copy
     WHERE new = 1 AND depth >= 1
-      AND node IN (SELECT end_node.user_id FROM test_integration.users AS end_node WHERE (end_node.name = 'Diana'))
+      AND node IN (SELECT vlp_v1_end.user_id FROM test_integration.users AS vlp_v1_end WHERE (vlp_v1_end.name = 'Diana'))
 )
 SELECT 
       count(*) AS "path_count"
