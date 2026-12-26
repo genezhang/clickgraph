@@ -5350,6 +5350,535 @@ slice that will handle it.
         of another arity than the node's id, which the lowering refuses
         first (`standard_edge`), unreachable.
 
+## 11. Wave 2 (2026-12-26): S15 — bound-plan coverage, identity and search aliases
+
+The nine Wave 2 issues of the 37-issue programme
+(`docs/superpowers/specs/2026-12-24-clickgraph-open-issues-37-design.md`, W2
+row), re-verified in Wave 0 (matrix on #1618) and re-probed at `1d1c4557`
+(sql-only; every refusal below quoted from the lowered-attempt error).
+S15 extends the S11 coverage list; it rewrites none of it. The maintainer
+rules that bind every slice below, from the Wave 1 reviews: typed and proved
+where provable, today's behaviour elsewhere, loud only where this section
+says loud; no silent wrong answers, and no legacy fallback — post-S11j a
+shape either lowers correctly or refuses with `Unsupported` naming it.
+One recorded exception, and only one: S15i's undiscovered-types text
+keys keep today's behaviour where no type was ever supplied for an id
+part (the discovered-types path is proved live there). That carve-out
+is a spec-internal decision recorded by this section (2026-12-26, spec
+author; not yet maintainer-ratified — implementation PRs cite it as
+such), made because a cast target cannot be invented without type
+knowledge and refusing would drop the corpus census on schemas that
+declare no column types. It extends to no other slice.
+Implementation lands one PR per shape family, each citing its S15 slice,
+its failing tests first (unit in `src/bound_plan/lower/tests.rs`, corpus
+rows, live Neo4j-oracle rows on ClickHouse 25.8 and 26.7), and the usual
+gates (fmt, clippy `-D warnings`, lib suite, `corpus_sweep`, ratchet).
+Dialect spellings enter through `FunctionMapper` only; no proposal here
+nests a CTE, resolves a name backwards, or reads the schema outside
+`QueryContext`.
+
+- [ ] **S15a: lists of nodes or relationships of several labels or types
+  (#1380).**
+  - Problem: a list whose elements are nodes of different labels (or
+    relationships of different types) is refused, and pre-S11j the legacy
+    pipeline answered it with bare ids. Oracle (Neo4j, `social_integration`):
+    `MATCH p = (a:User)-[:LIKED]->(x:Post) RETURN collect(nodes(p))` is a
+    list of lists of nodes; `RETURN [a, x]` is `[a, x]` as nodes. Today both
+    refuse: `[a, x]` at `lower/expr.rs:424` ("a list of nodes or
+    relationships of several labels or types, or with values", gated by
+    `one_shape` at `expr.rs:3093`), `collect(nodes(p))` because a mixed
+    path carries no element tuples (`Lowerer::path_elem`,
+    `lower/unwind.rs:94`, refuses when the path's nodes disagree on label;
+    the walk scan says the same at `lower/mod.rs:5148`). One-label lists
+    already lower as values (`elements_value`/`list_value`,
+    `lower/elements.rs:438`/`465`; `elem_value` at `elements.rs:365`).
+  - Resolution, per shape (no blanket lowering): a mixed list **as a
+    RETURN/WITH item lowers as graph values**: each element is spelled by
+    its own label's `elem_value` map (the spelling `RETURN nodes(p)` of a
+    mixed path already uses, `lower/value.rs`), the list an array of those
+    maps. `collect(nodes(p))` of a mixed path likewise collects the path's
+    **values** (`GraphRef::Nodes` at `value.rs:105`), never tuples.
+    Loud, as today: a mixed list in a grouping/DISTINCT key, `ORDER BY` an
+    element, `+` of lists of different labels, `IN`, and a property read
+    of a mixed element — each keeps an `Unsupported` naming the shape.
+    Rejected: widening the element tuple to a union tuple (one slot set
+    padded with NULLs per label): the S11f review proved padded spellings
+    duplicate under UNION/DISTINCT, and a tuple's slots are one label's
+    properties in one order (`Layout`, `elements.rs:41`) — the map is the
+    one spelling every consumer already reads.
+  - Acceptance: units `a_list_of_nodes_of_several_labels_returns_their_values_1380`
+    and `collect_nodes_of_a_mixed_path_returns_their_values_1380`
+    (SQL spells two different labels' maps; the one-label shapes byte-
+    unchanged), updating `a_list_mixing_labels_or_values_is_not_lowered`
+    (`tests.rs:7000`) so only the loud contexts stay refused; corpus rows
+    `mixed_label_list_literal_returns_nodes` and
+    `collect_nodes_of_mixed_path`; live Neo4j-oracle rows on ClickHouse
+    25.8 and 26.7 (both repro queries, plus the same lists through a WITH),
+    compared as node values, not ids.
+- [ ] **S15b: `count` / `CASE` / slice / `min` of lists of nodes, and
+  pattern comprehensions of nodes (#1378).**
+  - Problem (oracle table in #1378, Neo4j 5.26 on a Person/KNOWS graph;
+    re-probed at `1d1c4557` on the benchmark schema, refusals verbatim):
+    `count([(a)-[:KNOWS]->(b) | b])` refuses at `lower/subquery.rs:671`
+    ("a pattern comprehension of nodes, relationships, paths or maps");
+    `count(CASE WHEN a.age > 26 THEN bs END)` at `lower/expr.rs:478`
+    ("CASE of nodes or relationships of a list");
+    `count(bs[null..1])`, `count(bs[ages[5]..])` and `min(bs)` at
+    `lower/expr.rs:504` ("an element or slice of a list of nodes or
+    relationships") or `expr.rs:2743` ("min() of lists of nodes or
+    relationships"). `collect(DISTINCT bs)` and `count(DISTINCT bs)`
+    already lower (`expr.rs:2718` S11b; probe at `1d1c4557` spells
+    `groupArray(DISTINCT …)` of tuples mapped to values) — pin, do not
+    redo. Legacy answered every row wrongly (per-row sizes for the count,
+    4 for 2 on the CASE, bare ids for `min`/`collect(DISTINCT bs)`).
+  - Resolution, per shape:
+    - Pattern comprehension of nodes/relationships **lowers**: the
+      refusal at `subquery.rs:671` goes for `holds_elements`, the
+      comprehension collects element **tuples** (`self.element(p)`, the
+      same spelling `collect(b)` aggregates) and registers
+      `List(Element)` never-NULL, so S11b's `count()` of a never-NULL
+      element list (`expr.rs:2718`, `never_null_element_list` at
+      `expr.rs:2328`) applies unchanged, and a returned comprehension
+      maps tuples to values at the item (`elements_value`).
+      Rejected: collecting maps inside the subquery — DISTINCT/count
+      equality would be map equality (`Dynamic`) instead of the tuple
+      identity S11b proved (parallel relationships, whole tuples).
+    - `CASE` of element lists **lowers over held lists**: a CASE whose
+      branches are element lists of one element kind (or NULL) spells the
+      held form (`null_list.rs` held lists + NULL condition, as
+      `lower/expr.rs:483`'s neighbours do for nullable lists), and
+      `never_null_element_list` learns the CASE form so `count()` counts
+      the rows where it is not NULL. A CASE mixing element kinds stays
+      refused at `expr.rs:478`.
+    - Index and slice of an element list **lower**: `bs[i]` is an element
+      (kind `Element`, tuple read bounds-checked, out-of-range the NULL
+      element `elem_value` already spells); `bs[i..j]` is a list slice of
+      tuples; a NULL bound makes the slice/index NULL (held form), so
+      `count(bs[null..1])` counts 0 rows as Neo4j does. A property of an
+      indexed element (`bs[0].name`) lowers as the tuple-slot read
+      `elem_property` (`elements.rs:342`) already spells for comprehension
+      elements. Loud remains: grouping/DISTINCT/`ORDER BY` by an indexed
+      element (its identity grouping is unproven). Rejected: lowering
+      only inside `count()` — an element is an element at every consumer
+      the kind reaches, and a `count`-only patch would strand `size()`.
+    - `min`/`max` of a list of nodes or relationships stays **loud**
+      (refusal at `expr.rs:2743` retained, corpus error golden): Neo4j
+      orders nodes by `elementId`; ClickHouse orders the tuple lists
+      lexicographically through its property slots, so a lowered `min`
+      can silently pick a different list when two lists share an element
+      id sequence. Rejected: an order-key spelling (mapper
+      `order_element_key`, `clickhouse.rs` lists) — it needs its own
+      live oracle proof against Neo4j's order, named here as the
+      follow-up, not smuggled into this slice.
+  - Acceptance: units `count_of_a_pattern_comprehension_of_nodes_1378`,
+    `count_of_a_case_of_a_list_of_nodes_1378`,
+    `element_and_slice_of_a_list_of_nodes_1378` (index, slice, NULL bound,
+    `bs[0].name`, `count` of each), `min_of_a_list_of_nodes_is_refused_1378`
+    (moved into `what_is_not_lowered_yet`, `tests.rs:935`); existing
+    `counts_of_lists_of_nodes_and_relationships` (`tests.rs:8005`) gains
+    the DISTINCT pins; corpus rows for the four issue shapes (the `min`
+    row an error golden); live Neo4j-oracle rows on ClickHouse 25.8 and
+    26.7 reproducing the #1378 table (counts 5 / 2 / 0, slice counts,
+    DISTINCT collects), `min` refused on both.
+- [ ] **S15c: plain `UNION` of a list of nodes built two ways (#1362).**
+  - Problem: `MATCH (a:Acct)-[:SENT]->(b:Acct) RETURN [a, b] AS l UNION
+    MATCH p = (a:Acct)-[:SENT]->(b:Acct) RETURN nodes(p) AS l` (and the
+    `relationships(p)` sibling) — loud on ClickHouse (Wave 0 matrix said
+    sql-level FIXED-STALE; the maintainer's live correction on #1618:
+    plain `UNION` fails Code 44/386, `UNION ALL` works). At `1d1c4557`
+    the arms **are** unified as values at SQL level (both spell arrays of
+    `Map(String, Dynamic)` element values). The mismatch one step later:
+    each arm exports its identity column for the plain-UNION dedup
+    (`lower/union.rs:219`: the `[a, b]` arm's is the tuple list, the
+    `nodes(p)` arm's is the element-id text list) and the arms meet in
+    one `UNION ALL` (`union.rs:328`) whose common type does not exist
+    (Code 386); only the identity column *count* is checked across arms
+    (`union.rs:262`).
+  - Resolution, in two steps — representation first, keying second.
+    (1) **Canonical identity spelling, in every arm, at the push sites:**
+    a list column's identity is the list of its elements' identity
+    **texts**, in the one spelling `path_key` already produces for
+    `nodes(p)`/`relationships(p)` (`lower/value.rs:1059`, exported at
+    `value.rs:840`): a node is `walk_key_sql(label, identity_text(parts))`
+    (`lower/mod.rs:1829`; `identity_text` at `value.rs:173` — one part its
+    text, composite parts their tuple text), a relationship is
+    `rel_key` (`value.rs:192`). The `[a, b]` arm reaches the same form
+    from its tuples: a helper beside `elem_identity`
+    (`lower/elements.rs:325`) maps each tuple's `Layout` identity slots
+    (`elements.rs:41`) through `walk_key_sql` (node label as the string
+    literal `node_key` spells it, `value.rs:1165`) or `rel_key`
+    (relationship), recursing per list depth exactly as `list_value`
+    does (`elements.rs:465`, `__cg_e` parameters), and the elements-value
+    push at `lower/mod.rs:7949` registers those texts instead of the
+    tuple list `e`. Carried (WITH) graph values inherit the canonical
+    form — their keys were built at these same sites. Single-element
+    typed identities (`mod.rs:8258`) are unchanged: under plain `UNION`
+    both arms hold the same label/type (different ones refuse at
+    `union.rs` `mixed_elements`), so their physical identity columns
+    already spell alike. (2) **Keying, on top:** the identity export at
+    `union.rs:230` wraps each (now representation-identical) identity in
+    `(spelling.distinct_key)(…)`, as the value columns already are at
+    `union.rs:392` (`function_mapper/clickhouse.rs:548`, Databricks
+    `variant_key`): all arms' `__cg_k{m}` are one `String` type, the
+    `UNION ALL` step type-checks (no Code 386), the final `GROUP BY`
+    identity columns (`union.rs:397`) are groupable strings (no Code
+    44), and — representations being equal before keying — equal lists
+    key equal and dedup. Rejected: `distinct_key` alone (the first
+    draft of this slice): it unifies only the type — it keys by kind and
+    text (`plain_key`, `clickhouse.rs:157`), and a tuple list's text is
+    not a text list's text, so the shared list would still split into
+    two rows, silently; rejected: the tuple list as canonical form (a
+    mixed walk's `nodes(p)` has no tuple type — `path_elem` refuses it,
+    `lower/unwind.rs:94` — the identity texts are the one spelling both
+    arms can produce); rejected: dropping the identity columns
+    (parallel relationships of one type would merge — the S11b defect);
+    rejected: casting in the final SELECT (the arms have already failed
+    to union by then); rejected: rewriting plain `UNION` as `UNION ALL`
+    + `DISTINCT` in the printer (the dedup keying is the same problem
+    one level up, and arm order/identity columns are lost).
+  - Acceptance: unit `plain_union_of_a_list_literal_and_nodes_p_1362`
+    (both arms' `__cg_k0` spell the canonical identity texts —
+    `walk_key_sql`/`rel_key` forms — each wrapped in the distinct key;
+    UNION ALL shape byte-unchanged); corpus rows
+    `union_list_literal_nodes_p` and `union_list_literal_relationships_p`
+    (plain and ALL variants); live rows on ClickHouse 25.8 **and** 26.7
+    against that canonical form: plain `UNION` returns **one** row for a
+    list both arms return (its canonical identity texts are equal across
+    arms, so the final `GROUP BY __cg_k{m}` dedups it), `UNION ALL`
+    keeps both rows, the `relationships(p)` sibling likewise, against
+    the Neo4j oracle.
+- [ ] **S15d: `collect(x) + [n]` grouping a list's node by identity
+  (#1425).**
+  - Problem (both dialects, loud): `MATCH (u:User) OPTIONAL MATCH
+    (u)-[:FOLLOWS]->(f:User) WITH u, collect(f) + [u] AS l RETURN
+    [x IN l | x.user_id]` fails because the grouping CTE groups `u` by its
+    identity only (`GROUP BY v0.user_id` at `1d1c4557`) while `[u]`'s
+    tuple is built from **all** of `u`'s property columns
+    (`arrayConcat(groupArrayIf(tuple(o1.…)), [tuple(v0.user_id,
+    v0.city, …)])`), so ClickHouse refuses the ungrouped columns (Code
+    215 class). The tuple proper: `elem_tuple` (`lower/elements.rs:269`)
+    over the `Layout` slots (`elements.rs:41`).
+  - Resolution: a grouped element's tuple columns are **determined by
+    the grouped identity** and read as such — registered in
+    `Body::determined` (`lower/mod.rs:1972`) at the tuple build under an
+    aggregating projection, so the grouped rendering wraps each
+    non-identity slot in the mapper's `any()` (`mod.rs:9368`), exactly
+    as graph-value columns already are determined by their keys
+    (`mod.rs:7944`) and map keys by their map (S11m review). The identity
+    columns themselves stay the `GROUP BY` keys. Rejected: grouping by
+    every tuple column (the issue's alternative): in layouts holding
+    several rows per id (denormalized/embedded) that splits one Cypher
+    node into several groups and changes the `collect` — `any()` is the
+    house reading of a functional dependency (node-property check,
+    `#531`, off by default reads any one value). Guard: determination
+    registers only where the element's identity columns are in the
+    `GROUP BY`; a tuple built under no such grouping keeps today's
+    refusal path (the aggregation itself refuses the ungrouped column).
+  - Acceptance: unit `collect_plus_a_grouped_node_in_an_aggregation_1425`
+    (tuple slots `any()`-wrapped, `GROUP BY` the identity alone) and its
+    Databricks twin via `databricks_sql`; corpus row
+    `collect_plus_grouped_node`; live rows on ClickHouse 25.8 and 26.7
+    (issue repro, lists compared as multisets of ids) and a Databricks
+    rendered-SQL assert (Spark live run is owner-credentialed; name the
+    oracle query in the PR).
+- [ ] **S15e: UNWIND of a list with a NULL element, `size()` of a UTF-8
+  element, UNWIND of a scalar (#1419).** Three facets, separately.
+  - (a) `UNWIND [[1,2],[3],null] AS l RETURN l` lowers at `1d1c4557`
+    (ARRAY JOIN of the literal) and fails live `NO_COMMON_TYPE`: the
+    literal's meeting type (`list_meeting_type`, `lower/unwind.rs:793`)
+    knows integer/property elements only and returns none for nested
+    lists, so no element is cast. Resolution: extend `list_meeting_type`
+    recursively — list-literal elements meet at `Array(Nullable(inner))`
+    (inner meeting type computed the same way), the target Nullable — so
+    the cast application at `lower/expr.rs:440` spells every element
+    (the NULL one included) at that type. Rejected: an UNWIND-local
+    rewrite (the same literal in `RETURN` fails the same way; the type
+    is the literal's, not UNWIND's). Oracle-limited branch, decided by
+    the live row: if either ClickHouse version refuses a cast of the
+    NULL literal at that type, the NULL slot spells as the typed empty
+    array with its NULL carried by the held-list condition
+    (`null_list.rs`) — the pinned outcome (3 rows, third NULL) is the
+    same either way. Unit `unwind_a_list_literal_with_a_null_list_element_1419`
+    (+ the `RETURN` sibling `a_list_literal_with_a_null_list_element_1419`);
+    corpus rows for both; live on 25.8 and 26.7.
+  - (b) `UNWIND ['héllo'] AS s RETURN size(s)` returns 6 (bytes); Neo4j
+    5. The #962 upgrade (`clickhouse_utf8_string_fn`, `to_sql_query.rs:746`)
+    now fires only for an argument `infer_render_type` proves is a
+    string (`to_sql_query.rs:736`); an UNWIND element is a CTE column, so
+    `size` falls to `length` (`list_size`, `function_mapper/mod.rs:73`).
+    Resolution: prove the string at lowering, where the proof exists —
+    `Lowerer::shape` (`lower/unwind.rs:222`) already classifies a list
+    literal's elements (`Str`), and `unwind()` registers the element's
+    kind (`lower/unwind.rs:1191`); size-of-a-proven-string then spells
+    through a new `FunctionMapper` hook beside `list_size` (ClickHouse
+    `lengthUTF8`, Databricks `length` — Spark counts codepoints already),
+    taken in the `size()` arm of `scalar_fn` (`lower/expr.rs:2365`) when
+    the argument is an UNWIND element (or `WITH`-carried UNWIND element)
+    whose source shape is `Str`, or a declared-`String` property.
+    Rejected: teaching `infer_render_type` to guess CTE columns (the #962
+    rule is proven-string-only because `lengthUTF8` rejects arrays — a
+    guess breaks every array `size`); rejected: blanket `lengthUTF8`
+    for all `size()` (same array break). Unit
+    `size_of_an_unwound_string_element_1419`; corpus row; live rows
+    (`'héllo'` → 5, a two-byte and a four-byte string, an array `size`
+    unchanged) on 25.8 and 26.7.
+  - (c) `MATCH (u:User) UNWIND u.name AS n` with an undeclared property
+    type: with the column's type **known** (declared `column_types` or
+    discovered) this already lowers correctly — `unwind_kind`
+    (`lower/unwind.rs:668`) reads a plain scalar column as `Scalar` and
+    `unwind()` wraps it one-element (`value_list`), pinned by
+    `an_undeclared_scalar_property_unwinds_as_a_one_element_list_1419`
+    and `an_unwind_wraps_only_a_column_known_to_be_a_plain_value_1419`
+    (`tests.rs:5673`/`5718`). With the type **unknown** it stays today's
+    behaviour (the `list_only` spelling, `arrayConcat`, same)
+    `function_mapper/clickhouse.rs:540`): loud on a String column, correct
+    on an `Array`/`Dynamic` column holding lists. Resolution: **keep
+    both** — wrap only what is proven a plain value (`plain_column_kind`,
+    `unwind.rs:680`); never wrap an unknown column. Rejected: blanket
+    wrap of Unknown (a list-valued `Dynamic` column would silently
+    become one row holding the list — a wrong answer, not a loud one).
+    Acceptance is therefore a live proof, not new lowering: with a
+    discovered String column the query returns one row per user on
+    ClickHouse 25.8/26.7; with `Array`/`Dynamic` columns the elements
+    still spread (existing units pin the SQL); the unknown-type shape
+    keeps its loud ClickHouse error, asserted as such.
+- [ ] **S15f: `reduce()` accumulator typing; parser shapes pinned
+  (#1381).**
+  - Problem: `reduce(acc = [], x IN collect(b) | acc + [x])` (and
+    `acc + x` over lists of lists) lowers with the accumulator spelled
+    bare `[]` (`arrayFold(…, [])` at `1d1c4557`), typed `Array(Nothing)`
+    by ClickHouse (Code 53/43) — loud, but at the wrong locus with the
+    wrong message. The parser facets (`x[1].name`, `x[-1].name` in a
+    comprehension, `all()` over a list of lists, backticked variables)
+    already lower and are pinned by `a_property_of_any_value_1381`
+    (`tests.rs:10004`) and `escaped_names_lower_as_the_names_1489`
+    (`tests.rs:9891`).
+  - Resolution: type the empty accumulator from the **list's element
+    class** where provable, in the `ReduceExpr` arm
+    (`lower/expr.rs:483`): when the initial value is an empty list
+    literal (or NULL-typed list) and the folded list's element kind is
+    known, spell the initial as a typed empty array of that element
+    type through a `FunctionMapper` lists hook (ClickHouse
+    `CAST([], 'Array(<t>)')`; Databricks `CAST(array() AS ARRAY<<t>>)`):
+    an element list's `<t>` is its tuple type from the `Layout` slots'
+    schema column types (`elements.rs:41` slot columns; any slot of
+    unknown type → refuse), a scalar list's `<t>` where the source
+    proves it (list literal's meeting type, an `Array(T)` column's `T`
+    via `property_columns`). Unprovable → `Unsupported` at lowering
+    ("reduce() with an untyped [] accumulator") instead of ClickHouse's
+    Code 53. Rejected: a universal `Array(String)`/`Array(Dynamic)`
+    initial (silently coerces numeric folds); rejected: leaving the
+    bare `[]` (today's loud-at-ClickHouse is the worst locus, and the
+    corpus then locks a broken shape). The accumulator's **element
+    variable** gets its `local_kinds` registration here too (S15h) —
+    `acc + [x]` already reads `x` as the tuple; typing `acc` is the
+    remaining half.
+  - Acceptance: units `reduce_with_an_empty_list_accumulator_1381`
+    (element list: typed `Array(Tuple(…))` initial; scalar list of
+    literals likewise) and `reduce_with_an_untyped_empty_accumulator_is_refused_1381`;
+    corpus rows for both repro shapes; live rows on 25.8 and 26.7
+    (reduce over `collect(b)` and over a list of lists, empty and
+    non-empty sources — the empty source is the `Array(Nothing)` repro).
+    Parser shapes: no new lowering; the two existing units are the pins,
+    and the corpus gains no row (their shapes ride `reachable` regressions
+    in S15h's acceptance).
+- [ ] **S15g: Bolt `UNION` `id()`, and the impossible-arm facet (#1383).**
+  - Problem: over Bolt, `MATCH (p:Post) WHERE p.post_id = 1 RETURN id(p)
+    AS i UNION ALL MATCH (u:User) WHERE u.user_id = 1 RETURN id(u) AS i`
+    returns the raw keys `[1], [1]` — a Post and a User collide, neither
+    the session-encoded id `RETURN id(n)` gives outside a `UNION`. At
+    `1d1c4557` the ClickHouse arms **do** encode (element-id text,
+    `concat('Post:', …)`: `labeled_node_id_item`, `lower/mod.rs:8530`,
+    reached through `mixed_ids` → `AsValues`, `lower/union.rs:448`), but
+    the re-lowered column's result kind is `Value`, so
+    `return_item_metadata` (`src/translate.rs:103`) reports `Scalar` and
+    the Bolt transformer never numbers it — outside a UNION the same
+    item is `IdFunction` (`result_transformer.rs:403`) and encodes.
+    Second facet: a UNION with an impossible arm (`MATCH …-[:NOPE]->…`)
+    fails over Bolt with the legacy "Invalid relationship pattern" while
+    HTTP (the bound plan) answers it (the NULL element's function rule,
+    S11d).
+  - Resolution: keep the column's **kind**, not its text: when
+    `AsValues` was triggered by `mixed_ids` alone, the final shape's
+    column kind is rewritten `Value → ElementIdNumber` at the union's
+    return (`lower/union.rs` `lower()`), so metadata reports
+    `ElementIdNumber` (`translate.rs:108`) and the existing transformer
+    arm (`result_transformer.rs:484`) computes the session number from
+    the element-id text each arm already spelled — NULL stays NULL,
+    Post 1 and User 1 number differently, and `id() = N` read-back
+    (S11l) works for the column. Rejected: special-casing `UNION` in
+    the Bolt handler by query text (the `is_browser_count_union`
+    intercept at `handler.rs:271` is the shape of that mistake — text
+    matching cannot know a column is `id()`s, and a missed spelling
+    silently returns keys); rejected: numbering in SQL (the number is
+    the session's `IdMapper`, Rust-side by construction, S11l).
+    The impossible-arm facet needs no new code path — Bolt reaches the
+    same translation (`ReadOptions` with the session id mapper,
+    `handler.rs:3121`) — acceptance proves it live; any divergence found
+    there is fixed at that seam, not by a handler special case.
+  - Acceptance: unit `a_union_of_ids_keeps_the_element_id_kind_1383`
+    (shape kind + metadata type asserted; HTTP/JSON still returns the
+    element-id text, library unchanged); **Bolt live** (the acceptance
+    that decides it): the repro over Bolt returns the same numbers as
+    the two single-arm `RETURN id(…)` queries on the same session, Post
+    ≠ User, under plain `UNION` and `UNION ALL`, and the impossible-arm
+    UNION answers (NULL ids) over Bolt as over HTTP; ClickHouse 25.8
+    and 26.7 rows for the SQL half.
+- [ ] **S15h: functions of a `reduce` element; `label()` of a non-node
+  (#1383, lower-priority facet).**
+  - Problem: `reduce(s = '', x IN bs | s + label(x))` (likewise `type(x)`,
+    `labels(x)[0]`, `x.name` over a list of nodes) spells `label(v5)`
+    into `arrayFold` — ClickHouse "unknown function", loud. And
+    `label(null)` / `label(a.name)` pass through verbatim on both
+    pipelines (`SELECT label(NULL)`, `label(v0.full_name)` at
+    `1d1c4557`); Neo4j has no `label()` (it is ClickGraph's, S11d) — a
+    non-node argument should refuse, at bind/lower time, not in
+    ClickHouse. Root cause of the first: the comprehension registers
+    its parameter's kind (`local_kinds`, `lower/expr.rs:613`; mirrored
+    for lambdas at `lower/unwind.rs:563`) but the `ReduceExpr` arm
+    (`lower/expr.rs:483`) registers neither local, so `x` reads
+    `Unknown`: the element functions (`expr.rs:2410` `label`/`type` of a
+    list element) never fire, and `x.name` refuses as "a property of a
+    value".
+  - Resolution: register both locals in the `ReduceExpr` arm exactly as
+    the comprehension does — variable `:= kind(list).element()`,
+    accumulator `:= kind(initial)` (for `[]`, the element-list kind
+    S15f derives) — and remove them on exit. `label(x)`/`type(x)` then
+    take the proven element arm (`expr.rs:2410`, NULL-element-guarded),
+    `labels(x)[0]` the element `labels` spelling, `x.name` the
+    tuple-slot read (`elem_property`, `elements.rs:342`) that
+    `[x IN bs | x.name]` already proves. Rejected: special-casing each
+    function inside reduce (a dozen sites re-deriving one fact the kind
+    map exists to carry). For `label()` of a non-node: refuse in
+    `scalar_fn`'s dispatch (`lower/expr.rs:2365`) where kinds
+    exist — `label`/`type`/`labels`/`id`/`elementId` of an argument
+    whose kind is a scalar/NULL/map (not `Element`, not an entity scan,
+    not a reduce/comprehension local of element kind) is `Unsupported`
+    naming the function and argument ("label() of a non-node"), before
+    any generic passthrough. Rejected: binder rejection in
+    `bound_plan/expr.rs` — the binder is kind-blind (`NameEnv` returns
+    ids, `expr.rs:68`); it cannot tell a reduce element local from a
+    string property, and refusing there would break the proven shapes.
+    (Deviation from the issue's "bind time" wording, recorded: the
+    refusal is at bind/lower dispatch, the first place kinds exist;
+    the observable contract — a named refusal, never an unknown-function
+    ClickHouse error — is the issue's.)
+  - Acceptance: units `functions_of_a_reduce_element_1383` (`label(x)`,
+    `type(x)`, `labels(x)[0]`, `x.name` over a node list; spelled, no
+    `label(` passthrough) and `label_of_a_non_node_is_refused_1383`
+    (`label(null)`, `label(a.name)`, `label(1)`; `type`/`labels` of a
+    scalar likewise), corpus rows accepted + error goldens; live rows
+    on 25.8/26.7 against Neo4j's `labels(x)[0]`/`type(x)` readings.
+- [ ] **S15i: canonical typed key fold with discovered types (#1360).**
+  - Problem: three text-keyed relations join a relationship's end to a
+    node by comparing **texts** of id parts — the multi-definition
+    shortest-path search (S7b3b: `concat(label, ':', toString(id))`), the
+    composite-id shortest path (S8d2a: `toString(tuple(c1, c2))`), and
+    by-keys multi-definition walks (S8d2b) — so equal values of different
+    column types miss silently (`Date` vs `DateTime`, `Bool` vs `UInt8`,
+    `FixedString` vs `String`; the reverse pair `Float32`/`Float64`
+    matches wrongly). The fold exists (`walk_key_targets`,
+    `lower/mod.rs:649`, callers `mod.rs:4188`/`5125`/`5515`;
+    `path_key_targets` at `mod.rs:776`; `Search.key` casts at
+    `lower/path.rs:394`) with discovery-fed units
+    (`union_walk_casts_mixed_type_end_keys_1360`, `tests.rs:4018`, and
+    siblings at `4138`/`4226`/`4312`/`4459`), but a schema-only probe
+    (no part types known) still spells both sides raw — no fold can fire
+    without types — and the S7b3b facet (whose `Search.casts` is empty by
+    design, keys arriving pre-cast from the walk CTEs,
+    `lower/path.rs:1473`) has no live proof.
+  - Resolution: the fold is the mechanism; S15i is proof + the one
+    missing spelling. (1) Every text-keyed relation folds **both**
+    sides through the same per-part CAST target (`value::cast_key_part`,
+    `lower/value.rs:226`; times fold to the `DAY_OR_TIME` text,
+    `value.rs:234`), the target folded across all arms of the walk so
+    the shared node key and every end agree (`walk_key_targets`).
+    (2) S7b3b: prove the pre-cast claim end-to-end (the union walk's
+    node CTE keys are cast at `mod.rs:5515`; the search reads those
+    CTE keys) — if any spelling path reaches the search with raw texts,
+    it takes the same fold at `UnionWalk::search` (`path.rs:1465`).
+    Rejected: comparing id columns typed (`=`) in the search/walk CTEs —
+    a multi-label key is one text by construction (labels differ per
+    row, composite parts have no single column to join on); the fold
+    makes the text comparison value-true, which is the property every
+    consumer needs. Recorded carve-out — the single exception to §11's
+    "lowers correctly or refuses" rule, stated identically there: with
+    **no** type knowledge on a part (schema-only, undiscovered),
+    today's text key stands, and a silent miss remains possible only
+    in that case. Provenance, recorded honestly: a spec-internal
+    decision of this Wave 2 spec (2026-12-26, spec author; not yet
+    maintainer-ratified — the implementation PR cites it as such), on
+    the stated rationale that a cast target cannot be invented without
+    type knowledge and refusing would drop the corpus census on the
+    benchmark schema (which declares no column types). The carve-out
+    covers undiscovered types only: wherever types are known —
+    declared or discovered — the fold must fire, and the live rows
+    below prove it; it extends to no other slice and no other shape
+    in this one.
+  - Acceptance: unit `a_union_shortest_path_casts_mixed_type_keys_1360`
+    (S7b3b fixture: `Date` ids, `DateTime` ends over two edge tables,
+    fold visible on both CTE keys); **live rows on ClickHouse 25.8 and
+    26.7 with real tables** for all three facets — the issue's `Day`
+    walk (`Date` vs `DateTime`, was 0 rows), a `Bool`/`UInt8` pair, a
+    `FixedString(3)`/`String` pair, a composite-id shortest path
+    (S8d2a), and the S7b3b multi-definition shortest path — each equal
+    to the single-definition typed walk's rows; schema-only SQL asserted
+    unchanged (the carve-out's pin).
+- [ ] **S15j: namespace the search's baked aliases (#1542).**
+  - Problem: the #1515 device namespaced the search templates' own
+    aliases (`vlp_{var}_frontier`, `vlp_{var}_seed`, `vlp_{var}_reached`),
+    but the baked conjunct aliases are still the fixed words `START`
+    (`start_node`), `END` (`end_node`), `REL` (`rel`) — constants at
+    `lower/path.rs:62` — emitted at `Search` construction
+    (`PathCall::search` at `path.rs:481`: the composite guards
+    `path.rs:532`, `table_node_object(…, START/END)` at `path.rs:542`,
+    `table_rel_object(…, REL)` at `path.rs:548`; `UnionWalk::search` at
+    `path.rs:1465`) and read throughout the templates (`search_cte`
+    `path.rs:635` still spells the literals `"start_node"`/`"end_node"`/
+    `"rel"` at `649`, `734`; `path_search_cte` at `765`). A **node**
+    table named `rel` (edge table `f`) puts alias `rel` (over `db.f`)
+    and table name `db.rel` in one scope — the #1515 mechanism reversed,
+    with the carried path's `toString(tuple(rel.from_id, rel.to_id))`
+    reads exposed the same way. `docs/design/VLP_SEARCH_ALIASES.md:54`
+    deferred exactly this ("a schema table named `rel` (et al.) gets its
+    own follow-up issue when proven broken"); #1542 is that proof shape.
+  - Resolution: the baked aliases take the same namespaced fate at
+    `Search` construction, derived from `Search.var` — `vlp_{var}_start`,
+    `vlp_{var}_end`, `vlp_{var}_rel` — carried fields on `Search`
+    (set in both constructions, `path.rs:481` and `path.rs:1465`), with
+    every `RenderExpr` and value object read through them at once (the
+    guards, the node/rel values and tuples, `edge_text`, the templates'
+    `AS` spellings and `{REL}`/`{START}`/`{END}` reads, the tie-back at
+    `path.rs:1099`). No call-site text changes: the names derive from
+    `var`, the lowering's own counter (`v{N}`), never query text — two
+    searches in one query stay apart. Rejected: renaming per template
+    text only (the baked conjuncts are the collision, #1515's boundary
+    note verbatim); rejected: detecting a colliding table name and
+    renaming only then (a schema-pattern branch the ratchet forbids,
+    and a second spelling to golden). Scope named: the non-search
+    walk generator's base-case aliases (`path_cte`'s pushed predicates
+    over `START`/`END`, `path.rs:260`) ride the generator's templates,
+    not `Search` — same class, separate follow-up, stated here so the
+    slice does not smuggle it. `START_LABEL`/`END_LABEL` are column
+    names, not aliases, and keep their spelling.
+  - Acceptance: units `a_search_over_a_node_table_named_rel_1542`
+    (lowered SQL has no bare `AS rel`/`AS start_node`/`AS end_node` in
+    the search scope; every read agrees with its alias) and its
+    Databricks twin; corpus: a row over a new minimal schema (node
+    table `rel`, edge table `f`, `shortestPath` returning `length(p)`
+    and `p`), goldens regenerated **once** with the alias text as the
+    sole diff, justified line-by-line exactly as #1515/#1541 did;
+    live rows on ClickHouse 25.8 and 26.7 over real `rel`/`f` tables
+    (both repro queries answer; the #1515-class identifier error absent),
+    Spark rendered-SQL asserted alias-consistent.
+
+Wave 2 sequencing note: S15a/S15b share the element-value seam and land
+together or S15a first; S15c is independent; S15d–S15f ride the
+aggregation/UNWIND typing seams; S15g/S15h share the `ResultKind` +
+local-kind seams; S15i is live-proof-led; S15j is alias-text-led with
+its one golden regeneration. No slice renames a construct another slice
+owns.
+
 ## Appendix A — post-assembly repair passes (48, plus CTE flattening, at `e1241a9c`)
 
 **A. WITH finalization (`with_to_cte/mod.rs` unless noted)**
