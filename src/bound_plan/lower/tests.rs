@@ -5765,7 +5765,6 @@ graph_schema:
     // A column that can hold a list, not known to be a value: as before.
     for ty in [
         "SimpleAggregateFunction(anyLast, Array(Int64))",
-        "Dynamic",
         "Variant(Array(Int64), String)",
         "Map(String, Int64)",
     ] {
@@ -5773,6 +5772,44 @@ graph_schema:
         assert!(got.contains("arrayConcat(v0.v)"), "{ty}: {got}");
         assert!(!got.contains("[v0.v])"), "{ty}: {got}");
     }
+    // A proven Dynamic column (#1419 review): cast to Array(Dynamic) so
+    // ARRAY JOIN spreads the lists it holds. `arrayConcat` alone is a
+    // Dynamic, which ARRAY JOIN refuses (Code 53, live on 25.8 and 26.7);
+    // the cast keeps arrayConcat's refusal of scalars and maps.
+    let got = unwind_of("Dynamic");
+    assert!(
+        got.contains("ARRAY JOIN CAST(arrayConcat(v0.v) AS Array(Dynamic)) AS __cg_element"),
+        "Dynamic: {got}"
+    );
+    // An unknown-type column is never cast: it stays on arrayConcat,
+    // loud on a scalar column at ClickHouse.
+    let schema = GraphSchemaConfig::from_yaml_str(
+        r#"
+name: t
+graph_schema:
+  nodes:
+    - label: T
+      database: db
+      table: t
+      node_id: id
+      property_mappings: { id: id, v: v }
+  edges: []
+"#,
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap();
+    let got = squash(
+        &translate_bound_plan(
+            "MATCH (t:T) UNWIND t.v AS x RETURN x",
+            &schema,
+            &ReadOptions::default(),
+        )
+        .unwrap()
+        .sql,
+    );
+    assert!(got.contains("arrayConcat(v0.v)"), "unknown: {got}");
+    assert!(!got.contains("Array(Dynamic)"), "unknown: {got}");
 }
 
 /// #1419: a property held as a list by one label and as a value by another
@@ -5813,6 +5850,77 @@ graph_schema:
     );
     assert!(got.contains("arrayConcat("), "{got}");
     assert!(!got.contains("if(isNull("), "{got}");
+}
+
+/// #1419(a): a list literal whose elements are lists and NULL meets in one
+/// type per element (list_meeting_type, recursively). ClickHouse refuses
+/// both `CAST(NULL AS Array(...))` (Code 70) and `Nullable(Array(...))`
+/// (Code 43) on 25.8 and 26.7 alike (live oracle), and a typed empty array
+/// in the NULL slot would read back as `[]`, not NULL, wherever no row
+/// condition carries it (RETURN, WITH): so the elements are spelled as
+/// `Dynamic`, which holds a NULL list beside lists on both versions.
+#[test]
+fn unwind_a_list_literal_with_a_null_list_element_1419() {
+    has(
+        "UNWIND [[1, 2], [3], null] AS l RETURN l",
+        &["[CAST([1, 2] AS Dynamic), CAST([3] AS Dynamic), CAST(NULL AS Dynamic)]"],
+    );
+}
+
+/// #1419(a) sibling: the same literal in RETURN fails the same way (the
+/// type is the literal's, not UNWIND's), and meets the same way.
+#[test]
+fn a_list_literal_with_a_null_list_element_1419() {
+    has(
+        "RETURN [[1, 2], [3], null] AS l",
+        &["[CAST([1, 2] AS Dynamic), CAST([3] AS Dynamic), CAST(NULL AS Dynamic)]"],
+    );
+}
+
+/// #1419(b): `size()` of a proven string counts codepoints, not bytes:
+/// an UNWIND element (or WITH-carried one) whose source list's elements
+/// are strings, or a declared-String property. A CTE column's type is not
+/// guessed at render time; the proof is at lowering (`Lowerer::shape`).
+#[test]
+fn size_of_an_unwound_string_element_1419() {
+    has(
+        "UNWIND ['héllo'] AS s RETURN size(s) AS n",
+        &["lengthUTF8("],
+    );
+    has(
+        "UNWIND ['héllo'] AS s WITH s RETURN size(s) AS n",
+        &["lengthUTF8("],
+    );
+    // An array's size is unchanged: no guessing CTE columns.
+    let got = sql("UNWIND [[1, 2]] AS s RETURN size(s) AS n");
+    assert!(!got.contains("lengthUTF8("), "{got}");
+    // A declared-String property.
+    let schema = GraphSchemaConfig::from_yaml_str(
+        r#"
+name: t
+graph_schema:
+  nodes:
+    - label: User
+      database: db
+      table: users
+      node_id: user_id
+      property_mappings: { user_id: user_id, name: full_name }
+      property_types: { name: string }
+      column_types: { user_id: UInt64, full_name: String }
+  edges: []
+"#,
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap();
+    let got = translate_bound_plan(
+        "MATCH (u:User) RETURN size(u.name) AS n",
+        &schema,
+        &ReadOptions::default(),
+    )
+    .unwrap()
+    .sql;
+    assert!(got.contains("lengthUTF8("), "{got}");
 }
 
 /// S7c: rows in an order keep it, each row's elements after it in list
@@ -10502,6 +10610,46 @@ graph_schema:
     )
     .unwrap();
     assert!(!spark.contains("CAST("), "{spark}");
+}
+
+/// #1419 review: a float beside a UInt64/signed gap must never fold the
+/// gap away into `Float64` — in either order, a `UInt64` above 2^53 would
+/// silently lose precision (`9007199254740993` cast to Float64 is
+/// `...992`, live). The list is left uncast as before (loud, or the
+/// backend's exact common type), never quietly rounded.
+#[test]
+fn a_float_beside_an_integer_gap_is_not_cast_over_the_gap_1419() {
+    let schema = crate::graph_catalog::config::GraphSchemaConfig::from_yaml_str(
+        r#"
+name: lower_float_gap_list
+graph_schema:
+  nodes:
+    - label: Item
+      database: db
+      table: item
+      node_id: id
+      column_types: {id: UInt64, k: Int64}
+      property_mappings: {id: id, k: k}
+  edges: []
+"#,
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap();
+    let options = crate::bound_plan::lower::LowerOptions::default();
+    for q in [
+        "MATCH (n:Item) RETURN [1.5, n.id, -1] AS l",
+        "MATCH (n:Item) RETURN [n.id, -1, 1.5] AS l",
+        "MATCH (n:Item) RETURN [[1.5], [n.id], [-1]] AS l",
+        "MATCH (n:Item) RETURN [[n.id], [-1], [1.5]] AS l",
+    ] {
+        let got = lowered(q, &schema, &options);
+        assert!(!got.contains("Float64"), "{q}:\n{got}");
+        assert!(!got.contains("CAST(v0.id"), "{q}:\n{got}");
+    }
+    // Without the float, the gap still meets in Int128 as before.
+    let got = lowered("MATCH (n:Item) RETURN [n.id, -1] AS l", &schema, &options);
+    assert!(got.contains("CAST(v0.id AS Nullable(Int128))"), "{got}");
 }
 
 /// ELEMENT_IDENTITY.md I1 (#1358): where a `UInt64` node id meets `Int64`

@@ -2543,6 +2543,13 @@ impl Lowerer<'_> {
                         _ => size,
                     });
                 }
+                // Of a proven string: codepoints, not bytes (#1419(b)).
+                // ClickHouse `length` of a string counts bytes; a NULL
+                // string's `lengthUTF8` is NULL on both versions (live).
+                _ if self.proven_string(arg) => {
+                    let s = render_expr_to_sql_plain(&self.expr(arg, items)?);
+                    return Ok(RenderExpr::Raw(current_function_mapper().string_size(&s)));
+                }
                 _ => {}
             }
         }

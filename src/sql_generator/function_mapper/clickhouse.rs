@@ -326,6 +326,10 @@ impl FunctionMapper for ClickhouseFunctionMapper {
         "hasAny"
     }
 
+    fn string_size(&self, s: &str) -> String {
+        format!("lengthUTF8({s})")
+    }
+
     fn cast_int64(&self) -> &'static str {
         "toInt64"
     }

@@ -74,6 +74,14 @@ pub(crate) trait FunctionMapper: Send + Sync {
         format!("length({list})")
     }
 
+    /// The number of codepoints of the proven string `{0}` (`size()` of a
+    /// string, #1419): CH `lengthUTF8` (its `length` counts bytes), Spark
+    /// `length` (already codepoints). Taken only where the lowering proves
+    /// a string (`Lowerer::proven_string`): `lengthUTF8` rejects arrays.
+    fn string_size(&self, s: &str) -> String {
+        format!("length({s})")
+    }
+
     /// The clause that repeats each row once per element of the lists
     /// `(list, alias, position alias)`, read in step (the n-th row reads
     /// each list's n-th element), each element's position (increasing along
