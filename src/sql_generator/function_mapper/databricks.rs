@@ -223,6 +223,15 @@ impl FunctionMapper for DatabricksFunctionMapper {
         format!("array({elems})")
     }
 
+    fn cast_dynamic(&self, expr: &str) -> String {
+        // #1573: a `VARIANT` holds a bool or a number as itself.
+        format!("CAST({expr} AS VARIANT)")
+    }
+
+    fn dynamic_type(&self) -> &'static str {
+        "VARIANT"
+    }
+
     fn tuple_constructor(&self) -> &'static str {
         // Spark's `struct(a, b, c)` is the analogue of CH's `tuple()`:
         // element-wise ordering and equality match.
@@ -393,6 +402,8 @@ impl FunctionMapper for DatabricksFunctionMapper {
             null_as_empty: false,
             aggregate_if: |f, v, c| format!("{f}(CASE WHEN {c} THEN {v} END)"),
             fingerprint: |v| format!("xxhash64({v})"),
+            null_safe_bool: |b| format!("coalesce({b}, false)"),
+            dynamic_is_bool: |v| format!("schema_of_variant({v}) = 'BOOLEAN'"),
             // A VARIANT object's keys, sorted (its order).
             map_keys: |m| format!("map_keys(CAST({m} AS MAP<STRING, VARIANT>))"),
             // A VARIANT object: each value keeps its type, maps of any keys
@@ -642,6 +653,9 @@ mod tests {
         assert_eq!(m.cast_float64(), "double");
         assert_eq!(m.cast_string(), "string");
         assert_eq!(m.cast_bool("x > 2"), "CAST(x > 2 AS BOOLEAN)");
+        // #1573: a bool-and-number list's elements cast to `VARIANT`.
+        assert_eq!(m.cast_dynamic("true"), "CAST(true AS VARIANT)");
+        assert_eq!(m.dynamic_type(), "VARIANT");
         // #1065: Spark defaults NULLS FIRST/ASC + NULLS LAST/DESC (ANSI) —
         // Neo4j is the opposite on both, so each direction is explicit.
         assert_eq!(m.order_by_nulls_clause(false), " NULLS LAST");

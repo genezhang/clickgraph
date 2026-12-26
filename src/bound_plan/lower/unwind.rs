@@ -204,6 +204,30 @@ impl Shape {
     }
 }
 
+/// A literal element's type for the bool-and-number detection (#1573
+/// review): a `NULL` meets any type here, so `[true, null, 1]` and
+/// `[[true], [1]]` are detected. `None`: not a literal list element.
+fn literal_bool_number_type(
+    e: &LogicalExpr,
+) -> Option<Option<crate::sql_generator::literal_list::LiteralType>> {
+    use crate::sql_generator::literal_list::LiteralType;
+    Some(Some(match e {
+        LogicalExpr::Literal(lx::Literal::Null) => LiteralType::Any,
+        LogicalExpr::Literal(lx::Literal::Integer(_) | lx::Literal::Float(_)) => {
+            LiteralType::Number
+        }
+        LogicalExpr::Literal(lx::Literal::Boolean(_)) => LiteralType::Boolean,
+        LogicalExpr::Literal(lx::Literal::String(_)) => LiteralType::String,
+        LogicalExpr::List(xs) => {
+            match crate::sql_generator::literal_list::meeting_type(xs, &literal_bool_number_type)? {
+                Some(t) => LiteralType::List(Box::new(t)),
+                None => return None,
+            }
+        }
+        _ => return None,
+    }))
+}
+
 impl Lowerer<'_> {
     /// Whether the elements of list `e` are provably of one type that
     /// ClickHouse orders natively and Cypher orders the same way: literals of
@@ -217,6 +241,213 @@ impl Lowerer<'_> {
             self.shape(e, 8),
             Shape::List(s) if !matches!(*s, Shape::Mixed | Shape::List(_))
         )
+    }
+
+    /// Whether list `xs` provably holds a boolean beside a number, and
+    /// nothing else (#1573): every element is a boolean (`Kind::Boolean`,
+    /// `Shape::Bool`, a `Bool`-typed property column) or a number
+    /// (`Shape::Num`, a numeric `Shape::Typed` column), with at least one
+    /// of each. The printer cannot see column types, so a property list
+    /// of this shape is spelled by the lowering as a list of the any-type
+    /// value; any unproved element leaves the list as it was.
+    pub(super) fn list_is_bool_and_number(&self, xs: &[LogicalExpr]) -> bool {
+        // #1573 review: a `NULL` element is neutral here (it meets any
+        // type): `[true, null, 1]` is a bool-and-number list whose
+        // `NULL` spells `CAST(NULL AS Dynamic)` with the rest.
+        let mut boolean = false;
+        let mut number = false;
+        for x in xs {
+            if self.kind(x) == Kind::Null {
+                continue;
+            }
+            match self.element_bool_or_number(x) {
+                Some(true) => boolean = true,
+                Some(false) => number = true,
+                None => return false,
+            }
+        }
+        boolean && number
+    }
+
+    /// Whether `x` is provably a boolean (`Some(true)`) or a number
+    /// (`Some(false)`), else `None` (#1573 review): a boolean kind, a
+    /// boolean shape, a numeric shape, or a property of one declared
+    /// or column type. Shared by the bool-and-number list prover and
+    /// the join guard's type-disjoint exclusion.
+    pub(super) fn element_bool_or_number(&self, x: &LogicalExpr) -> Option<bool> {
+        if self.kind(x) == Kind::Boolean {
+            return Some(true);
+        }
+        match self.shape(x, 8) {
+            Shape::Bool => Some(true),
+            Shape::Num => Some(false),
+            Shape::Typed(t) => {
+                let t = t
+                    .strip_prefix("nullable(")
+                    .and_then(|t| t.strip_suffix(')'))
+                    .unwrap_or(&t);
+                if t == "bool" {
+                    Some(true)
+                } else if ["int", "uint", "float", "decimal", "bfloat"]
+                    .iter()
+                    .any(|p| t.starts_with(p))
+                {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether list expression `e` is spelled with `Dynamic` elements
+    /// as a bool-and-number list (#1573 review): a literal list meeting
+    /// as bool-and-number at any depth, a property list
+    /// [`Self::list_is_bool_and_number`] proves, a parameter (its value
+    /// may be one, and is spelled so at substitution), or a variable a
+    /// `WITH` projected one. Its element reads are `Dynamic` reads:
+    /// guarded in a filter join (#1623 pattern), cast back where an
+    /// index picks a known type.
+    pub(super) fn is_dynamic_bool_number_list(&self, e: &LogicalExpr) -> bool {
+        self.is_dynamic_bool_number_list_at(e, 8)
+    }
+
+    fn is_dynamic_bool_number_list_at(&self, e: &LogicalExpr, depth: usize) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        match e {
+            LogicalExpr::Parameter(_) => true,
+            LogicalExpr::List(xs) => {
+                self.list_is_bool_and_number(xs)
+                    || matches!(
+                        crate::sql_generator::literal_list::meeting_type(
+                            xs,
+                            &literal_bool_number_type
+                        ),
+                        Some(Some(ref t))
+                            if crate::sql_generator::literal_list::contains_bool_number(t)
+                    )
+            }
+            LogicalExpr::TableAlias(lx::TableAlias(n)) => parse_var(n)
+                .and_then(|v| self.projected.get(&v))
+                .is_some_and(|src| self.is_dynamic_bool_number_list_at(src, depth - 1)),
+            _ => false,
+        }
+    }
+
+    /// The elements of list expression `e`, following a `WITH` item to
+    /// its source list; `None` where `e` is no written-out list.
+    fn resolve_list_elements(&self, e: &LogicalExpr, depth: usize) -> Option<Vec<LogicalExpr>> {
+        if depth == 0 {
+            return None;
+        }
+        match e {
+            LogicalExpr::List(xs) => Some(xs.clone()),
+            LogicalExpr::TableAlias(lx::TableAlias(n)) => parse_var(n)
+                .and_then(|v| self.projected.get(&v))
+                .and_then(|src| self.resolve_list_elements(src, depth - 1)),
+            _ => None,
+        }
+    }
+
+    /// The cast target a subscript read off a bool-and-number list
+    /// takes, where the index picks an element of a known type (#1573
+    /// review): the read is `Dynamic`, which `sum`, `AND` and a filter
+    /// refuse (Codes 43/59), so it casts back to the element's type.
+    /// `None`: not such a list, no literal index, out of range, or the
+    /// element's type is not proved (the read stays `Dynamic`).
+    pub(super) fn bool_number_subscript_target(
+        &self,
+        array: &LogicalExpr,
+        index: &LogicalExpr,
+    ) -> Option<KeyPartType> {
+        if !self.is_dynamic_bool_number_list(array) {
+            return None;
+        }
+        let xs = self.resolve_list_elements(array, 8)?;
+        let LogicalExpr::Literal(lx::Literal::Integer(i)) = index else {
+            return None;
+        };
+        let idx = match *i >= 0 {
+            true => *i as usize,
+            false => xs.len().checked_sub((*i).unsigned_abs() as usize)?,
+        };
+        xs.get(idx)
+            .and_then(|x| self.bool_number_element_target(x, 8))
+    }
+
+    /// The type element `x` of a bool-and-number list is known to be,
+    /// where proved: a literal's type, a boolean expression's, a
+    /// property's declared or column type, a `WITH` item's source.
+    fn bool_number_element_target(&self, x: &LogicalExpr, depth: usize) -> Option<KeyPartType> {
+        if depth == 0 {
+            return None;
+        }
+        let typed = |t: &str| Some(KeyPartType::parse(t));
+        match x {
+            LogicalExpr::Literal(lx::Literal::Integer(_)) => typed("Int64"),
+            LogicalExpr::Literal(lx::Literal::Float(_)) => typed("Float64"),
+            LogicalExpr::Literal(lx::Literal::Boolean(_)) => typed("Bool"),
+            LogicalExpr::Literal(lx::Literal::String(_)) => typed("String"),
+            LogicalExpr::Literal(lx::Literal::Null) => None,
+            LogicalExpr::PropertyAccessExp(pa) => {
+                let (PropertyValue::Column(p), Some(v)) =
+                    (&pa.column, parse_var(&pa.table_alias.0))
+                else {
+                    return None;
+                };
+                let declared = self.declared_types(v, p);
+                if !declared.is_empty() && declared.iter().all(|t| t.is_some()) {
+                    let first = declared[0].unwrap();
+                    if declared.iter().all(|t| *t == Some(first)) {
+                        return match first {
+                            SchemaType::Boolean => typed("Bool"),
+                            SchemaType::Integer => typed("Int64"),
+                            SchemaType::Float => typed("Float64"),
+                            SchemaType::String => typed("String"),
+                            _ => None,
+                        };
+                    }
+                    return None;
+                }
+                let columns = self.property_columns(v, p);
+                let first = columns.first().copied().flatten()?;
+                if columns.iter().any(|t| *t != Some(first)) {
+                    return None;
+                }
+                let raw = first.raw.to_ascii_lowercase();
+                let raw = raw
+                    .strip_prefix("nullable(")
+                    .and_then(|t| t.strip_suffix(')'))
+                    .unwrap_or(&raw);
+                if raw == "bool" {
+                    typed("Bool")
+                } else if let Some(n) = raw.strip_prefix("uint") {
+                    typed(&format!("UInt{n}"))
+                } else if let Some(n) = raw.strip_prefix("int") {
+                    typed(&format!("Int{n}"))
+                } else if let Some(n) = raw.strip_prefix("float") {
+                    typed(&format!("Float{n}"))
+                } else if raw == "string" {
+                    typed("String")
+                } else {
+                    None
+                }
+            }
+            LogicalExpr::TableAlias(lx::TableAlias(n)) => parse_var(n)
+                .and_then(|v| self.projected.get(&v))
+                .and_then(|src| self.bool_number_element_target(src, depth - 1)),
+            LogicalExpr::ScalarFnCall(f) if f.name.eq_ignore_ascii_case("toInteger") => {
+                typed("Int64")
+            }
+            LogicalExpr::ScalarFnCall(f) if f.name.eq_ignore_ascii_case("toFloat") => {
+                typed("Float64")
+            }
+            _ if self.kind(x) == Kind::Boolean => typed("Bool"),
+            _ => None,
+        }
     }
 
     fn shape(&self, e: &LogicalExpr, depth: usize) -> Shape {

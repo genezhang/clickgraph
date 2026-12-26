@@ -36,14 +36,17 @@ fn escape_string(s: &str) -> String {
 }
 
 /// The type of a parameter value as the literal [`format_parameter`] writes
-/// it (`literal_list`): a boolean is a number there; a `NULL` or an object is
-/// no literal that makes a list a call (a list with a `NULL` is left as it
-/// was: a `Variant`'s NULL is counted, see `literal_list`).
+/// it (`literal_list`): a boolean is its own type there (#1573: a
+/// bool-and-number list meets as `BoolNumber`, not as a number); a `NULL`
+/// or an object is no literal that makes a list a call (a list with a
+/// `NULL` is left as it was: a `Variant`'s NULL is counted, see
+/// `literal_list`).
 fn json_literal_type(value: &Value) -> Option<Option<literal_list::LiteralType>> {
     use literal_list::LiteralType;
     Some(Some(match value {
         Value::Null => return None,
-        Value::Bool(_) | Value::Number(_) => LiteralType::Number,
+        Value::Bool(_) => LiteralType::Boolean,
+        Value::Number(_) => LiteralType::Number,
         Value::String(_) => LiteralType::String,
         Value::Array(items) => match literal_list::meeting_type(items, &json_literal_type)? {
             Some(t) => LiteralType::List(Box::new(t)),
@@ -51,6 +54,34 @@ fn json_literal_type(value: &Value) -> Option<Option<literal_list::LiteralType>>
         },
         Value::Object(_) => return None,
     }))
+}
+
+/// A value's type for the bool-and-number detection (#1573 review):
+/// unlike [`json_literal_type`], a `NULL` meets any type here, so
+/// `[true, null, 1]` is detected; no-common-type detection keeps its
+/// own kind (a list with a `NULL` is left as it was there).
+fn json_bool_number_type(value: &Value) -> Option<Option<literal_list::LiteralType>> {
+    use literal_list::LiteralType;
+    Some(Some(match value {
+        Value::Null => LiteralType::Any,
+        Value::Bool(_) => LiteralType::Boolean,
+        Value::Number(_) => LiteralType::Number,
+        Value::String(_) => LiteralType::String,
+        Value::Array(items) => match literal_list::meeting_type(items, &json_bool_number_type)? {
+            Some(t) => LiteralType::List(Box::new(t)),
+            None => return None,
+        },
+        Value::Object(_) => return None,
+    }))
+}
+
+/// Whether parameter list `arr` meets as (or contains) a
+/// bool-and-number list (#1573), `NULL` elements included.
+fn json_meets_bool_number(arr: &[Value]) -> bool {
+    matches!(
+        literal_list::meeting_type(arr, &json_bool_number_type),
+        Some(Some(ref t)) if literal_list::contains_bool_number(t)
+    )
 }
 
 /// Format a parameter value as SQL literal
@@ -61,6 +92,15 @@ fn json_literal_type(value: &Value) -> Option<Option<literal_list::LiteralType>>
 /// # Returns
 /// String representation suitable for direct SQL insertion
 fn format_parameter(value: &Value) -> Result<String, ParameterSubstitutionError> {
+    format_parameter_in(value, false)
+}
+
+/// [`format_parameter`] inside a spelling that holds each value's own
+/// type (a `Variant` list of no common type, a `Dynamic` bool-and-number
+/// list, #1573): a boolean there spells `true`/`false`, where a bare
+/// boolean among numbers spells `1`/`0`. `dynamic` propagates down:
+/// a boolean inside a cast `Dynamic` subtree keeps its type too.
+fn format_parameter_in(value: &Value, dynamic: bool) -> Result<String, ParameterSubstitutionError> {
     match value {
         Value::String(s) => Ok(format!("'{}'", escape_string(s))),
 
@@ -95,7 +135,13 @@ fn format_parameter(value: &Value) -> Result<String, ParameterSubstitutionError>
             }
         }
 
-        Value::Bool(b) => Ok(if *b { "1".to_string() } else { "0".to_string() }),
+        Value::Bool(b) => Ok(if dynamic {
+            b.to_string()
+        } else if *b {
+            "1".to_string()
+        } else {
+            "0".to_string()
+        }),
 
         Value::Array(arr) => {
             // `[1, 'a']` of literals has no type in ClickHouse (Code 386);
@@ -103,15 +149,25 @@ fn format_parameter(value: &Value) -> Result<String, ParameterSubstitutionError>
             // is a `Bool`: `true`, where among numbers (`1`, as ever) it
             // would read as one.
             let mixed = literal_list::of_no_common_type(arr, &json_literal_type);
+            // #1573: a bool and a number meet in `BoolNumber` (a `NULL`
+            // among them meets any type here); every element spells as
+            // a `Dynamic`, the boolean as `true`/`false` inside its
+            // cast (not the bare-Bool `1`/`0`), materialized so two
+            // constant `Dynamic` columns share no type tag.
+            let bool_number = json_meets_bool_number(arr);
+            let elem_dynamic = dynamic || mixed || bool_number;
             let items: Result<Vec<String>, _> = arr
                 .iter()
-                .map(|item| match item {
-                    Value::Bool(b) if mixed => Ok(b.to_string()),
-                    _ => format_parameter(item),
+                .map(|item| {
+                    let rendered = format_parameter_in(item, elem_dynamic)?;
+                    Ok(match bool_number {
+                        true => format!("CAST(materialize({rendered}) AS Dynamic)"),
+                        false => rendered,
+                    })
                 })
                 .collect();
             let items = items?.join(", ");
-            Ok(match mixed {
+            Ok(match mixed || bool_number {
                 true => format!("array({items})"),
                 false => format!("[{items}]"),
             })
@@ -369,6 +425,27 @@ mod tests {
         ] {
             assert_eq!(format_parameter(&value).unwrap(), sql, "{value}");
         }
+    }
+
+    /// #1573: a bool-and-number parameter list spells every element
+    /// `CAST(... AS Dynamic)`; the boolean inside the cast is
+    /// `true`/`false`, not the bare-Bool `1`/`0`.
+    #[test]
+    fn bool_number_parameter_1573() {
+        assert_eq!(
+            format_parameter(&json!([true, 1])).unwrap(),
+            "array(CAST(materialize(true) AS Dynamic), CAST(materialize(1) AS Dynamic))"
+        );
+        assert_eq!(
+            format_parameter(&json!([true, null, 1])).unwrap(),
+            "array(CAST(materialize(true) AS Dynamic), CAST(materialize(NULL) AS Dynamic), CAST(materialize(1) AS Dynamic))"
+        );
+        assert_eq!(
+            format_parameter(&json!([[true], [1]])).unwrap(),
+            "array(CAST(materialize([true]) AS Dynamic), CAST(materialize([1]) AS Dynamic))"
+        );
+        assert_eq!(format_parameter(&json!([true, false])).unwrap(), "[1, 0]");
+        assert_eq!(format_parameter(&json!([1, 2.5])).unwrap(), "[1, 2.5]");
     }
 
     #[test]
