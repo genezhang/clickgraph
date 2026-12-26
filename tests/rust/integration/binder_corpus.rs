@@ -139,7 +139,9 @@ fn the_corpus_lowers_on_databricks() {
 /// #1607: `social_integration/subscript_map_key_1607_*` (typed casts; +4 → 1487).
 /// #1574: `unwind_variant_null_literal_1574` and
 /// `unwind_variant_null_literal_count_1574` (two rows, both lower → 1485).
-const LOWERED: usize = 1537;
+/// #1419: three UNWIND facet rows (a null list element, unwound and
+/// returned; `size()` of an unwound string) (+3 → 1540).
+const LOWERED: usize = 1540;
 
 /// The census of the corpus (not of `CENSUS_CORPUS`) lowers [`LOWERED`].
 fn locked(lowered: usize) {
