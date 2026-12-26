@@ -5361,6 +5361,14 @@ rules that bind every slice below, from the Wave 1 reviews: typed and proved
 where provable, today's behaviour elsewhere, loud only where this section
 says loud; no silent wrong answers, and no legacy fallback — post-S11j a
 shape either lowers correctly or refuses with `Unsupported` naming it.
+One recorded exception, and only one: S15i's undiscovered-types text
+keys keep today's behaviour where no type was ever supplied for an id
+part (the discovered-types path is proved live there). That carve-out
+is a spec-internal decision recorded by this section (2026-12-26, spec
+author; not yet maintainer-ratified — implementation PRs cite it as
+such), made because a cast target cannot be invented without type
+knowledge and refusing would drop the corpus census on schemas that
+declare no column types. It extends to no other slice.
 Implementation lands one PR per shape family, each citing its S15 slice,
 its failing tests first (unit in `src/bound_plan/lower/tests.rs`, corpus
 rows, live Neo4j-oracle rows on ClickHouse 25.8 and 26.7), and the usual
@@ -5486,30 +5494,59 @@ nests a CTE, resolves a name backwards, or reads the schema outside
     one `UNION ALL` (`union.rs:328`) whose common type does not exist
     (Code 386); only the identity column *count* is checked across arms
     (`union.rs:262`).
-  - Resolution: spell every exported identity column through the
-    dialect's canonical equality key in **every** arm — the
-    `CypherUnion::distinct_key` text (`union.rs:392` already keys the
-    value columns that way in the final SELECT; `function_mapper/
-    clickhouse.rs:562`, Databricks `variant_key`): the identity export at
-    `union.rs:230` wraps each identity expression in `(spelling.
-    distinct_key)(…)`, so all arms' `__cg_k{m}` are one `String` type,
-    the `UNION ALL` step type-checks, and the final `GROUP BY` keys are
-    strings ClickHouse groups (no `Dynamic`/`Variant` group key, Code
-    44). Equality is the DISTINCT equality the key already defines
-    (`1` = `1.0`, kinds apart), which is what plain `UNION` dedups by.
-    Rejected: dropping the identity columns (parallel relationships of
-    one type would merge — the S11b defect, whole tuples exist to tell
-    them apart); rejected: casting in the final SELECT (the arms have
-    already failed to union by then); rejected: rewriting plain `UNION`
-    as `UNION ALL` + `DISTINCT` in the printer (the dedup keying is the
-    same problem one level up, and arm order/identity columns are lost).
+  - Resolution, in two steps — representation first, keying second.
+    (1) **Canonical identity spelling, in every arm, at the push sites:**
+    a list column's identity is the list of its elements' identity
+    **texts**, in the one spelling `path_key` already produces for
+    `nodes(p)`/`relationships(p)` (`lower/value.rs:1059`, exported at
+    `value.rs:840`): a node is `walk_key_sql(label, identity_text(parts))`
+    (`lower/mod.rs:1829`; `identity_text` at `value.rs:173` — one part its
+    text, composite parts their tuple text), a relationship is
+    `rel_key` (`value.rs:192`). The `[a, b]` arm reaches the same form
+    from its tuples: a helper beside `elem_identity`
+    (`lower/elements.rs:325`) maps each tuple's `Layout` identity slots
+    (`elements.rs:41`) through `walk_key_sql` (node label as the string
+    literal `node_key` spells it, `value.rs:1165`) or `rel_key`
+    (relationship), recursing per list depth exactly as `list_value`
+    does (`elements.rs:465`, `__cg_e` parameters), and the elements-value
+    push at `lower/mod.rs:7949` registers those texts instead of the
+    tuple list `e`. Carried (WITH) graph values inherit the canonical
+    form — their keys were built at these same sites. Single-element
+    typed identities (`mod.rs:8258`) are unchanged: under plain `UNION`
+    both arms hold the same label/type (different ones refuse at
+    `union.rs` `mixed_elements`), so their physical identity columns
+    already spell alike. (2) **Keying, on top:** the identity export at
+    `union.rs:230` wraps each (now representation-identical) identity in
+    `(spelling.distinct_key)(…)`, as the value columns already are at
+    `union.rs:392` (`function_mapper/clickhouse.rs:548`, Databricks
+    `variant_key`): all arms' `__cg_k{m}` are one `String` type, the
+    `UNION ALL` step type-checks (no Code 386), the final `GROUP BY`
+    identity columns (`union.rs:397`) are groupable strings (no Code
+    44), and — representations being equal before keying — equal lists
+    key equal and dedup. Rejected: `distinct_key` alone (the first
+    draft of this slice): it unifies only the type — it keys by kind and
+    text (`plain_key`, `clickhouse.rs:157`), and a tuple list's text is
+    not a text list's text, so the shared list would still split into
+    two rows, silently; rejected: the tuple list as canonical form (a
+    mixed walk's `nodes(p)` has no tuple type — `path_elem` refuses it,
+    `lower/unwind.rs:94` — the identity texts are the one spelling both
+    arms can produce); rejected: dropping the identity columns
+    (parallel relationships of one type would merge — the S11b defect);
+    rejected: casting in the final SELECT (the arms have already failed
+    to union by then); rejected: rewriting plain `UNION` as `UNION ALL`
+    + `DISTINCT` in the printer (the dedup keying is the same problem
+    one level up, and arm order/identity columns are lost).
   - Acceptance: unit `plain_union_of_a_list_literal_and_nodes_p_1362`
-    (every arm's `__cg_k0` spelled through the distinct key; UNION ALL
-    shape byte-unchanged); corpus rows `union_list_literal_nodes_p` and
-    `union_list_literal_relationships_p` (plain and ALL variants); live
-    rows on ClickHouse 25.8 **and** 26.7: plain `UNION` dedups the shared
-    list to one row, `UNION ALL` keeps both, the `relationships(p)`
-    sibling likewise, against the Neo4j oracle.
+    (both arms' `__cg_k0` spell the canonical identity texts —
+    `walk_key_sql`/`rel_key` forms — each wrapped in the distinct key;
+    UNION ALL shape byte-unchanged); corpus rows
+    `union_list_literal_nodes_p` and `union_list_literal_relationships_p`
+    (plain and ALL variants); live rows on ClickHouse 25.8 **and** 26.7
+    against that canonical form: plain `UNION` returns **one** row for a
+    list both arms return (its canonical identity texts are equal across
+    arms, so the final `GROUP BY __cg_k{m}` dedups it), `UNION ALL`
+    keeps both rows, the `relationships(p)` sibling likewise, against
+    the Neo4j oracle.
 - [ ] **S15d: `collect(x) + [n]` grouping a list's node by identity
   (#1425).**
   - Problem (both dialects, loud): `MATCH (u:User) OPTIONAL MATCH
@@ -5764,14 +5801,20 @@ nests a CTE, resolves a name backwards, or reads the schema outside
     a multi-label key is one text by construction (labels differ per
     row, composite parts have no single column to join on); the fold
     makes the text comparison value-true, which is the property every
-    consumer needs. Named residual, decided: with **no** type knowledge
-    on a part (schema-only, undiscovered), today's text key stands —
-    a cast target cannot be invented, and refusing would drop the
-    corpus census on the benchmark schema (which declares no column
-    types); the live server path (discovered types) is where the fold
-    is proved. This residual is oracle-limited by construction and is
-    stated, not hidden: a silent miss remains possible only where no
-    type was ever supplied.
+    consumer needs. Recorded carve-out — the single exception to §11's
+    "lowers correctly or refuses" rule, stated identically there: with
+    **no** type knowledge on a part (schema-only, undiscovered),
+    today's text key stands, and a silent miss remains possible only
+    in that case. Provenance, recorded honestly: a spec-internal
+    decision of this Wave 2 spec (2026-12-26, spec author; not yet
+    maintainer-ratified — the implementation PR cites it as such), on
+    the stated rationale that a cast target cannot be invented without
+    type knowledge and refusing would drop the corpus census on the
+    benchmark schema (which declares no column types). The carve-out
+    covers undiscovered types only: wherever types are known —
+    declared or discovered — the fold must fire, and the live rows
+    below prove it; it extends to no other slice and no other shape
+    in this one.
   - Acceptance: unit `a_union_shortest_path_casts_mixed_type_keys_1360`
     (S7b3b fixture: `Date` ids, `DateTime` ends over two edge tables,
     fold visible on both CTE keys); **live rows on ClickHouse 25.8 and
@@ -5780,7 +5823,7 @@ nests a CTE, resolves a name backwards, or reads the schema outside
     `FixedString(3)`/`String` pair, a composite-id shortest path
     (S8d2a), and the S7b3b multi-definition shortest path — each equal
     to the single-definition typed walk's rows; schema-only SQL asserted
-    unchanged (the residual's pin).
+    unchanged (the carve-out's pin).
 - [ ] **S15j: namespace the search's baked aliases (#1542).**
   - Problem: the #1515 device namespaced the search templates' own
     aliases (`vlp_{var}_frontier`, `vlp_{var}_seed`, `vlp_{var}_reached`),
