@@ -116,9 +116,10 @@ fn the_corpus_lowers_on_databricks() {
 /// `ldbc_official/bi_bi_4` (a `UNION` body) and
 /// `social_integration/correlated_call_union_all`.
 /// #1606: four negated band-float corpus rows (+4 → 1483).
-/// #1605 interim (rebase): refusals still in code; final census is
-/// recomputed by the review-fix commit on top of this branch.
-const LOWERED: usize = 1325;
+/// #1605: ten operand-class corpus rows (+10 → 1493). Unproved operands
+/// keep today's SQL (VALUE_TYPES.md §1), so no row is refused for type
+/// unknowns and no `.err` goldens come from this slice.
+const LOWERED: usize = 1493;
 
 /// The census of the corpus (not of `CENSUS_CORPUS`) lowers [`LOWERED`].
 fn locked(lowered: usize) {

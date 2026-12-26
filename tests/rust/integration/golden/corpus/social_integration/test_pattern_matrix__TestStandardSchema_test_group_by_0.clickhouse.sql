@@ -1,5 +1,5 @@
 SELECT 
-      CAST(v0.is_active AS Nullable(Bool)) AS "n.is_active", 
+      v0.is_active AS "n.is_active", 
       count(v0.user_id) AS "cnt"
 FROM test_integration.users_test AS v0
 GROUP BY v0.is_active

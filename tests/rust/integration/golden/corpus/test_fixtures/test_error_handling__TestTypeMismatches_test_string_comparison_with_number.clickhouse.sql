@@ -1,6 +1,6 @@
 SELECT 
       v0.name AS "a.name"
 FROM test_integration.users AS v0
-WHERE NULL
+WHERE v0.name > 30
 
 -- column a.name: Value [("a.name", "a.name")]

@@ -900,48 +900,6 @@ impl Lowerer<'_> {
             false => None,
         }
     }
-
-    /// Whether `e` is a parameter (#1605), followed through a projection,
-    /// an UNWIND of it, a subscript of it and the negation form: what a
-    /// comparison leaves plain, its type being the caller's value at
-    /// substitution time.
-    pub(super) fn is_parameter(&self, e: &LogicalExpr) -> bool {
-        self.is_parameter_at(e, 8)
-    }
-
-    fn is_parameter_at(&self, e: &LogicalExpr, depth: usize) -> bool {
-        if depth == 0 {
-            return false;
-        }
-        match e {
-            LogicalExpr::Parameter(_) => true,
-            LogicalExpr::TableAlias(lx::TableAlias(n)) => {
-                let Some(v) = parse_var(n) else {
-                    return false;
-                };
-                match self.unwound_lists.get(&v) {
-                    Some(list) => self.is_parameter_at(list, depth - 1),
-                    None => self
-                        .projected
-                        .get(&v)
-                        .is_some_and(|s| self.is_parameter_at(s, depth - 1)),
-                }
-            }
-            LogicalExpr::ArraySubscript { array, .. } => self.is_parameter_at(array, depth - 1),
-            LogicalExpr::Operator(op) | LogicalExpr::OperatorApplicationExp(op) => {
-                match op.operator {
-                    lx::Operator::Subtraction => match op.operands.as_slice() {
-                        [LogicalExpr::Literal(lx::Literal::Integer(0)), x] => {
-                            self.is_parameter_at(x, depth - 1)
-                        }
-                        _ => false,
-                    },
-                    _ => false,
-                }
-            }
-            _ => false,
-        }
-    }
 }
 
 /// What a map key's value is in every map of a list that has the key

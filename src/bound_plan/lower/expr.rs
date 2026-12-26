@@ -1010,21 +1010,19 @@ impl Lowerer<'_> {
         // #1605: Cypher `int / int` truncates; the dialect's `/` never
         // does. Both proved integers go through the mapper's integer
         // division (byte-identical to the render classifier's constants
-        // form); a proved float keeps `/`; anything else -- either class
-        // unproved, or proved non-numeric, a parameter included -- is
-        // refused rather than answered with float division.
+        // form); a proved float keeps `/`; anything unproved keeps
+        // today's plain `/` (VALUE_TYPES.md §1: an unknown type keeps
+        // today's SQL exactly).
         if let (O::Division, [a, b]) = (op.operator, op.operands.as_slice()) {
-            match (self.operand_class(a), self.operand_class(b)) {
-                (Some(Class::Int), Some(Class::Int)) => {
-                    let a_sql = render_expr_to_sql_plain(&self.expr(a, items)?);
-                    let b_sql = render_expr_to_sql_plain(&self.expr(b, items)?);
-                    return Ok(RenderExpr::Raw(format!(
-                        "{}({a_sql}, {b_sql})",
-                        current_function_mapper().integer_division()
-                    )));
-                }
-                (Some(Class::Float), _) | (_, Some(Class::Float)) => {}
-                _ => return unsupported("division of operands of unknown type"),
+            if let (Some(Class::Int), Some(Class::Int)) =
+                (self.operand_class(a), self.operand_class(b))
+            {
+                let a_sql = render_expr_to_sql_plain(&self.expr(a, items)?);
+                let b_sql = render_expr_to_sql_plain(&self.expr(b, items)?);
+                return Ok(RenderExpr::Raw(format!(
+                    "{}({a_sql}, {b_sql})",
+                    current_function_mapper().integer_division()
+                )));
             }
         }
         Ok(RenderExpr::OperatorApplicationExp(OperatorApplication {
@@ -1077,9 +1075,8 @@ impl Lowerer<'_> {
     ///
     /// #1605 generalises the `apart` arms to proved operand classes
     /// (`disjoint`): proved-disjoint classes are never equal and have no
-    /// order; one side proved and the other not (non-parameter) is
-    /// refused; a parameter side, and both sides unproved (the waiver),
-    /// stay plain.
+    /// order. Where a class is unproved on either side the operator
+    /// keeps today's SQL exactly (VALUE_TYPES.md §1).
     pub(super) fn boolean_operator(
         &self,
         op: &LOp,
@@ -1098,23 +1095,6 @@ impl Lowerer<'_> {
         // the typed arms, as `x = NULL` keeps its always-NULL lowering.
         let nullish = |e: &LogicalExpr| {
             matches!(e, LogicalExpr::Literal(lx::Literal::Null)) || self.kind(e) == Kind::Null
-        };
-        // #1605 one-side-proved: one operand's class proved, the other's
-        // (non-parameter, non-NULL) not. The dialect would coerce exactly
-        // where one partner's type is known, so refuse. A parameter's
-        // type is the caller's (plain); both unknown stays plain (the
-        // waiver, VALUE_TYPING_SPELLING.md #1605).
-        let one_side = |x: &LogicalExpr, y: &LogicalExpr| {
-            // A list on either side is not this arm's business: list
-            // equality is the dialect's array equality (and the list arms
-            // above), whatever the other side's class proof.
-            !nullish(x)
-                && !nullish(y)
-                && !self.is_parameter(x)
-                && !self.is_parameter(y)
-                && class(x).is_some() != class(y).is_some()
-                && !matches!(class(x), Some(Class::List(_)))
-                && !matches!(class(y), Some(Class::List(_)))
         };
         // Lists of which one may hold a boolean where the other holds a
         // number or a string: ClickHouse compares them as numbers. Lists of
@@ -1168,13 +1148,11 @@ impl Lowerer<'_> {
                 Ok(Some(RenderExpr::Literal(Literal::Null)))
             }
             O::In | O::NotIn => {
-                // #1605: an element proved disjoint from `a`, or one whose
-                // comparison with `a` is one-side-proved, routes through
+                // #1605: an element proved disjoint from `a` routes through
                 // the per-element equalities as an `apart` element does.
+                // An element whose class is unproved keeps today's `IN`.
                 let mixed = match b {
-                    LogicalExpr::List(xs) => xs
-                        .iter()
-                        .any(|x| apart(a, x) || disjoint(a, x) || one_side(a, x)),
+                    LogicalExpr::List(xs) => xs.iter().any(|x| apart(a, x) || disjoint(a, x)),
                     _ => false,
                 };
                 if mixed {
@@ -1217,12 +1195,12 @@ impl Lowerer<'_> {
                     return unsupported("a boolean looked up in a list of other values (IN)");
                 }
                 // #1605: a proved class against a list of a proved-disjoint
-                // element class is never found; against an unclassed list
-                // (non-parameter), one side proved is refused, as above.
-                // A literal list took the per-element route or is empty.
+                // element class is never found. A literal list took the
+                // per-element route or is empty; anything unproved keeps
+                // today's `IN` (the fallthrough below).
                 if !matches!(b, LogicalExpr::List(_)) && !nullish(a) {
-                    match (class(a), class(b)) {
-                        (Some(cx), Some(Class::List(elem))) if cx.disjoint(&elem) => {
+                    if let (Some(cx), Some(Class::List(elem))) = (class(a), class(b)) {
+                        if cx.disjoint(&elem) {
                             let negated = op.operator == O::NotIn;
                             let m = current_function_mapper();
                             let x_sql = render_expr_to_sql_plain(&self.expr(a, items)?);
@@ -1241,47 +1219,9 @@ impl Lowerer<'_> {
                                 m.list_size(&held_sql),
                             )))));
                         }
-                        (Some(_), None)
-                            if !self.is_parameter(a)
-                                && !self.is_parameter(b)
-                                && !matches!(b, LogicalExpr::Literal(lx::Literal::Null))
-                                && !matches!(class(a), Some(Class::List(_))) =>
-                        {
-                            return unsupported(
-                                "a comparison involving an operand of unknown type",
-                            );
-                        }
-                        // The mirror: the value unproved, the list's
-                        // element class proved (fix round 1).
-                        (None, Some(Class::List(_)))
-                            if !self.is_parameter(a) && !self.is_parameter(b) =>
-                        {
-                            // Lower first, as the one-side equality arm does.
-                            self.expr(a, items)?;
-                            self.expr(b, items)?;
-                            return unsupported(
-                                "a comparison involving an operand of unknown type",
-                            );
-                        }
-                        _ => {}
                     }
                 }
                 Ok(None)
-            }
-            // #1605: one side proved, the other not (see `one_side`).
-            O::Equal
-            | O::NotEqual
-            | O::LessThan
-            | O::GreaterThan
-            | O::LessThanEqual
-            | O::GreaterThanEqual
-                if one_side(a, b) =>
-            {
-                // Lower first, as the apart arm does: a refusal inside
-                // an operand (e.g. an untyped map key) is the clearer one.
-                self.expr(a, items)?;
-                self.expr(b, items)?;
-                unsupported("a comparison involving an operand of unknown type")
             }
             // A list's `+` was lowered before (`list_addition`); with NULL
             // it is NULL.

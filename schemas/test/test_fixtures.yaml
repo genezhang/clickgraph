@@ -20,10 +20,6 @@ graph_schema:
         user_id: user_id
         name: name
         age: age
-      property_types:
-        user_id: integer
-        name: string
-        age: integer
 
     # TestProduct nodes from test_integration.products
     - label: TestProduct
@@ -35,11 +31,6 @@ graph_schema:
         name: name
         price: price
         category: category
-      property_types:
-        product_id: integer
-        name: string
-        price: float
-        category: string
 
   edges:
     # TEST_FOLLOWS relationship: TestUser follows another TestUser
@@ -52,8 +43,6 @@ graph_schema:
       to_node: TestUser
       property_mappings:
         since: since
-      property_types:
-        since: date
 
     # TEST_PURCHASED relationship: TestUser purchases TestProduct
     - type: TEST_PURCHASED
@@ -66,9 +55,6 @@ graph_schema:
       property_mappings:
         purchase_date: purchase_date
         quantity: quantity
-      property_types:
-        purchase_date: date
-        quantity: integer
 
     # TEST_FRIENDS_WITH relationship: TestUsers are friends (bidirectional)
     - type: TEST_FRIENDS_WITH
@@ -80,5 +66,3 @@ graph_schema:
       to_node: TestUser
       property_mappings:
         since: since
-      property_types:
-        since: string

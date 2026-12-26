@@ -780,12 +780,7 @@ fn the_tenant_selects_the_parameterized_view() {
 fn inline_properties_and_unmapped_properties() {
     has(
         "MATCH (a:User {name: 'Alice Johnson'})-[:FOLLOWS {follow_date: '2024-01-01'}]->(b) RETURN b.city",
-        &[
-            "v0.full_name = 'Alice Johnson'",
-            // `follow_date` is declared `date`: against a string it never
-            // matches (#1605).
-            "CASE WHEN v1.follow_date IS NULL THEN NULL ELSE false END",
-        ],
+        &["v0.full_name = 'Alice Johnson'", "v1.follow_date = '2024-01-01'"],
     );
     // An undeclared property reads the same-named column, as on the legacy
     // path (a wide table needs no mapping per column; a missing column is a
@@ -1749,7 +1744,7 @@ fn a_returned_element_is_its_columns_under_its_name() {
     // properties (#1334).
     assert!(
         sql.starts_with(
-            &r#"SELECT v1.follower_id AS "r.from_id", v1.followed_id AS "r.to_id", v1.follow_date AS "r.follow_date", concat('FOLLOWS:', concat(EDGE), ':', toString(v1.follower_id), '->', toString(v1.followed_id), '-') AS "r.elementId", v0.age AS "x.age", v0.city AS "x.city", v0.country AS "x.country", v0.email_address AS "x.email", CAST(v0.is_active AS Nullable(Bool)) AS "x.is_active", v0.full_name AS "x.name", v0.registration_date AS "x.registration_date", v0.user_id AS "x.user_id", v0.full_name AS "a.name" FROM"#
+            &r#"SELECT v1.follower_id AS "r.from_id", v1.followed_id AS "r.to_id", v1.follow_date AS "r.follow_date", concat('FOLLOWS:', concat(EDGE), ':', toString(v1.follower_id), '->', toString(v1.followed_id), '-') AS "r.elementId", v0.age AS "x.age", v0.city AS "x.city", v0.country AS "x.country", v0.email_address AS "x.email", v0.is_active AS "x.is_active", v0.full_name AS "x.name", v0.registration_date AS "x.registration_date", v0.user_id AS "x.user_id", v0.full_name AS "a.name" FROM"#
                 .replace("EDGE", &edge_text("v1.follow_id"))
         ),
         "{sql}"
@@ -5902,7 +5897,7 @@ fn an_unwind_of_what_is_not_a_list() {
     );
     has(
         "MATCH (a:User) UNWIND a.name AS x RETURN x",
-        &["ARRAY JOIN if(isNull(v0.full_name), [], [v0.full_name]) AS __cg_element"],
+        &["ARRAY JOIN arrayConcat(v0.full_name) AS __cg_element"],
     );
     let schema = GraphSchemaConfig::from_yaml_str(
         r#"
@@ -6942,7 +6937,7 @@ fn a_list_of_nodes_holds_tuples_of_their_columns() {
         "MATCH (a:User) WITH collect(a) AS l UNWIND l AS x RETURN x.name AS n",
         &[
             "SELECT groupArrayIf(tuple(v0.user_id, v0.age, v0.city, v0.country, \
-             v0.email_address, CAST(v0.is_active AS Nullable(Bool)), v0.full_name, v0.registration_date, v0.user_id), \
+             v0.email_address, v0.is_active, v0.full_name, v0.registration_date, v0.user_id), \
              NOT isNull(v0.user_id)) AS \"v1\" FROM test_integration.users_test AS v0",
             "ARRAY JOIN w1.v1 AS __cg_element",
             r#"SELECT tupleElement(w2.v2, 7) AS "n""#,
@@ -9987,16 +9982,10 @@ fn escaped_names_are_quoted_in_the_sql_1489() {
             r"'k`l', CAST(2, 'Dynamic')",
         ],
     );
-    // Undeclared properties read the same-named column, quoted. (Both
-    // sides undeclared: the #1605 waiver keeps the plain comparison;
-    // `= 1` would now be a one-side-proved refusal.)
+    // Undeclared properties read the same-named column, quoted.
     has(
-        "MATCH (a:User) WHERE a.`q x` = a.`x;y` RETURN a.`é` AS e, a.`x;y` AS s",
-        &[
-            r#"v0."é" AS "e""#,
-            r#"v0."x;y" AS "s""#,
-            r#"v0."q x" = v0."x;y""#,
-        ],
+        "MATCH (a:User) WHERE a.`q x` = 1 RETURN a.`é` AS e, a.`x;y` AS s",
+        &[r#"v0."é" AS "e""#, r#"v0."x;y" AS "s""#, r#"v0."q x" = 1"#],
     );
 }
 
@@ -12376,22 +12365,23 @@ fn float_division_stays_float_1605() {
     }
 }
 
-/// #1605: division whose operand types are not known (or not numeric) is
-/// refused rather than read with the dialect's float division.
+/// #1605 (maintainer rework, VALUE_TYPES.md §1): division whose operand
+/// types are not known (or not numeric) keeps today's plain `/` exactly:
+/// no `intDiv`, no refusal.
 #[test]
-fn unknown_type_division_refused_1605() {
+fn unproved_division_stays_plain_1605() {
     let schema = user_schema_1605(false);
     for (q, s) in [
         ("MATCH (u:User) RETURN u.user_id / 2 AS d", &schema),
         ("RETURN 'a' / 2 AS d", &social()),
     ] {
-        match translate_bound_plan(q, s, &ReadOptions::default()) {
-            Err(e) if e.contains("division of operands of unknown type") => {}
-            other => panic!(
-                "{q}: expected refusal (division of operands of unknown type), got {:?}",
-                other.map(|t| t.sql)
-            ),
-        }
+        let got = squash(
+            &translate_bound_plan(q, s, &ReadOptions::default())
+                .unwrap_or_else(|e| panic!("{q}: {e}"))
+                .sql,
+        );
+        assert!(got.contains("/ 2"), "{q}: no plain division in\n{got}");
+        assert!(!got.contains("intDiv("), "{q}: intDiv in\n{got}");
     }
 }
 
@@ -12448,10 +12438,10 @@ fn declared_int_property_eq_string_1605() {
     assert!(!got.contains("user_id = '1'"), "plain comparison in\n{got}");
 }
 
-/// #1605 waiver lock: two operands of unknown (undeclared) type compare
-/// plainly -- no CASE, no refusal.
+/// #1605: two operands of unknown (undeclared) type compare plainly --
+/// no CASE, no refusal (today's SQL, VALUE_TYPES.md §1).
 #[test]
-fn both_unknown_equality_waiver_1605() {
+fn both_unknown_equality_stays_plain_1605() {
     let schema = user_schema_1605(false);
     let got = squash(
         &translate_bound_plan(
@@ -12464,9 +12454,9 @@ fn both_unknown_equality_waiver_1605() {
     );
     assert!(
         got.contains("v0.user_id = v0.full_name"),
-        "waiver comparison not plain in\n{got}"
+        "unproved comparison not plain in\n{got}"
     );
-    assert!(!got.contains("ELSE false"), "waiver CASE in\n{got}");
+    assert!(!got.contains("ELSE false"), "unproved CASE in\n{got}");
 }
 
 /// #1605: a parameter's type is the caller's; comparing with one stays
@@ -12492,7 +12482,8 @@ fn parameter_equality_stays_plain_1605() {
 
 /// Fix round 1 (F1): a label that maps a property without declaring or
 /// discovering its type leaves an unlabeled property unknown, however
-/// another label declares it: no intDiv, no false CASE on its rows.
+/// another label declares it: today's plain SQL on its rows (no intDiv,
+/// no false CASE), the declared label alone still typed.
 #[test]
 fn mapped_untyped_label_leaves_property_unknown_1605() {
     let schema = GraphSchemaConfig::from_yaml_str(
@@ -12517,24 +12508,33 @@ graph_schema:
     .unwrap()
     .to_graph_schema()
     .unwrap();
-    for (q, why) in [
-        (
-            "MATCH (n) RETURN n.code / 2 AS d",
-            "division of operands of unknown type",
-        ),
-        (
-            "MATCH (n) WHERE n.code = 'x' RETURN n.id AS i",
-            "a comparison involving an operand of unknown type",
-        ),
+    for q in [
+        "MATCH (n) RETURN n.code / 2 AS d",
+        "MATCH (n) WHERE n.code = 'x' RETURN n.id AS i",
     ] {
-        match translate_bound_plan(q, &schema, &ReadOptions::default()) {
-            Err(e) if e.contains(why) => {}
-            other => panic!(
-                "{q}: expected refusal ({why}), got {:?}",
-                other.map(|t| t.sql)
-            ),
-        }
+        let got = squash(
+            &translate_bound_plan(q, &schema, &ReadOptions::default())
+                .unwrap_or_else(|e| panic!("{q}: {e}"))
+                .sql,
+        );
+        assert!(
+            !got.contains("intDiv(") && !got.contains("ELSE false"),
+            "{q}: typed arm on an unproved property in\n{got}"
+        );
     }
+    let got = squash(
+        &translate_bound_plan(
+            "MATCH (n) WHERE n.code = 'x' RETURN n.id AS i",
+            &schema,
+            &ReadOptions::default(),
+        )
+        .unwrap()
+        .sql,
+    );
+    assert!(
+        got.contains("= 'x'"),
+        "unproved comparison not plain in\n{got}"
+    );
     // The declared label alone still classes the property.
     let got = squash(
         &translate_bound_plan(
@@ -12551,24 +12551,39 @@ graph_schema:
     );
 }
 
-/// Fix round 1 (F2): an unproved value against a list of proved element
-/// class is one-side-proved, as the mirror case is.
+/// Fix round 1 (F2), maintainer rework: an unproved value against a list
+/// of proved element class keeps today's plain `IN` -- no CASE, no refusal.
 #[test]
-fn undeclared_in_proved_list_refused_1605() {
+fn undeclared_in_proved_list_stays_plain_1605() {
     let schema = user_schema_1605(false);
-    for q in [
-        "MATCH (u:User) RETURN u.user_id IN range(1, 3) AS e",
-        "MATCH (u:User) WHERE u.user_id IN range(1, 3) RETURN u.name AS n",
-    ] {
-        match translate_bound_plan(q, &schema, &ReadOptions::default()) {
-            Err(e) if e.contains("a comparison involving an operand of unknown type") => {}
-            other => panic!(
-                "{q}: expected refusal (a comparison involving an operand of unknown type), \
-                 got {:?}",
-                other.map(|t| t.sql)
-            ),
-        }
-    }
+    // RETURN: today's three-valued `IN` spelling (`has(...)`).
+    let got = squash(
+        &translate_bound_plan(
+            "MATCH (u:User) RETURN u.user_id IN range(1, 3) AS e",
+            &schema,
+            &ReadOptions::default(),
+        )
+        .unwrap()
+        .sql,
+    );
+    assert!(
+        got.contains("has(range(1,"),
+        "typed arm on an unproved value in\n{got}"
+    );
+    // WHERE: the plain dialect `IN`.
+    let got = squash(
+        &translate_bound_plan(
+            "MATCH (u:User) WHERE u.user_id IN range(1, 3) RETURN u.name AS n",
+            &schema,
+            &ReadOptions::default(),
+        )
+        .unwrap()
+        .sql,
+    );
+    assert!(
+        got.contains("IN range(1,"),
+        "typed arm on an unproved value in\n{got}"
+    );
 }
 
 /// Fix round 1 (F3): a variable unwound from a parameter (or a subscript

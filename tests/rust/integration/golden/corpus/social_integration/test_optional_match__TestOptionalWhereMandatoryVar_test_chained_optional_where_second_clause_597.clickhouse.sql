@@ -9,7 +9,7 @@ JOIN test_integration.users_test AS v2 ON v1.followed_id = v2.user_id
 with_w2 AS (
 SELECT 
       v0.user_id AS "v0__user_id", 
-      CAST(v0.is_active AS Nullable(Bool)) AS "p2_v0_is_active", 
+      v0.is_active AS "p2_v0_is_active", 
       v0.user_id AS "p2_v0_user_id", 
       o1.v2__user_id AS "v2__user_id", 
       o1.p2_v2_user_id AS "p2_v2_user_id"

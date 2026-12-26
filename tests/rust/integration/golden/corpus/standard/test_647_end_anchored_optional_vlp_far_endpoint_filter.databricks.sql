@@ -41,7 +41,7 @@ optional_o3 AS (
 SELECT 
       d2.v0__user_id AS `v0__user_id`, 
       v2.user_id AS `v2__user_id`, 
-      CAST(v2.is_active AS BOOLEAN) AS `p2_v2_is_active`
+      v2.is_active AS `p2_v2_is_active`
 FROM vlp_v1_path AS v1
 JOIN optional_d2 AS d2 ON v1.start_id = d2.v0__user_id
 JOIN test_integration.users_test AS v2 ON v1.end_id = v2.user_id
