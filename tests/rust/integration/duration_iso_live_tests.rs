@@ -89,6 +89,17 @@ async fn live_rows(cypher: &str) -> Vec<Value> {
     PostingExecutor.execute_json(&sql, None).await.unwrap()
 }
 
+/// Whether CH rejects `cypher` (25.8 answers a JSON exception envelope →
+/// no rows; 26.7 answers plain text → executor error). The composed
+/// interval-product spelling is main-identical either way.
+async fn live_rejected(cypher: &str) -> bool {
+    let sql = clickgraph::clickhouse_query_generator::cypher_to_sql(cypher, &schema()).unwrap();
+    match PostingExecutor.execute_json(&sql, None).await {
+        Ok(rows) => rows.is_empty(),
+        Err(_) => true,
+    }
+}
+
 async fn ensure_default_schema() {
     let _ = GLOBAL_SCHEMAS.set(tokio::sync::RwLock::new(HashMap::new()));
     let schema = GraphSchemaConfig::from_yaml_file(
@@ -137,6 +148,31 @@ async fn duration_and_datetime_iso_values_on_live_clickhouse_1068() {
     // datetime + duration is unchanged (interval arithmetic).
     let rows = live_rows("RETURN datetime('2024-03-15T10:30:00') + duration({days: 1}) AS d").await;
     assert_eq!(rows[0]["d"], json!("2024-03-16 10:30:00.000"), "{rows:?}");
+
+    // Round 1: products/quotients of one duration keep main's interval
+    // spelling and compose into temporal `+` at the SQL level — verified
+    // live: CH itself rejects `Interval * Int` / `Interval / Int`
+    // (Code 43), exactly as main's identical SQL did. The spelling is
+    // main-identical; making the product execute would need
+    // component-scalar folding (semantics drift for `/`), out of F1 scope.
+    assert!(
+        live_rejected("RETURN datetime('2024-03-15T10:30:00') + duration({days: 1}) * 2 AS d")
+            .await
+    );
+    assert!(
+        live_rejected("RETURN datetime('2024-03-15T10:30:00') + duration({days: 2}) / 2 AS d")
+            .await
+    );
+    // Bare `-duration` keeps main's interval spelling end-to-end (the
+    // epoch-millis round-trip of `0 - toIntervalDay(1)`).
+    let rows = live_rows("RETURN -duration({days: 1}) AS d").await;
+    assert_eq!(rows[0]["d"], json!(-86400000), "{rows:?}");
+
+    // Round 1: weeks fold into `.days` access, agreeing with the bare value.
+    let rows = live_rows("RETURN duration({weeks: 2}).days AS d").await;
+    assert_eq!(rows[0]["d"], json!(14), "{rows:?}");
+    let rows = live_rows("RETURN duration({weeks: 2}).weeks AS d").await;
+    assert_eq!(rows[0]["d"], json!(2), "{rows:?}");
 
     // HTTP transport: the same production router seam, live executor.
     ensure_default_schema().await;
