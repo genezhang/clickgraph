@@ -35,19 +35,19 @@ FROM ldbc.Person_knows_Person AS e
 WHERE e.Person1Id <> e.Person2Id
 ), 
 vlp_v4_bfs AS (
-    SELECT DISTINCT start_node.id AS start_id, start_node.id AS node, CAST(0 AS INT) AS depth, CAST(1 AS INT) AS new
-    FROM ldbc.Person AS start_node
-    WHERE start_node.id IS NOT NULL AND (start_node.id IN (SELECT DISTINCT 
+    SELECT DISTINCT vlp_v4_start.id AS start_id, vlp_v4_start.id AS node, CAST(0 AS INT) AS depth, CAST(1 AS INT) AS new
+    FROM ldbc.Person AS vlp_v4_start
+    WHERE vlp_v4_start.id IS NOT NULL AND (vlp_v4_start.id IN (SELECT DISTINCT 
       w1.v2__id AS `id`
 FROM with_w1 AS w1))
     UNION ALL
-    (SELECT DISTINCT vlp_v4_frontier.start_id AS start_id, end_node.id AS node, CAST(vlp_v4_frontier.depth + 1 AS INT) AS depth, CAST(1 AS INT) AS new
+    (SELECT DISTINCT vlp_v4_frontier.start_id AS start_id, vlp_v4_end.id AS node, CAST(vlp_v4_frontier.depth + 1 AS INT) AS depth, CAST(1 AS INT) AS new
     FROM vlp_v4_bfs AS vlp_v4_frontier
-    JOIN v4_both AS rel ON rel.__cg_start_0 = vlp_v4_frontier.node
-    JOIN ldbc.Person AS end_node ON end_node.id = rel.__cg_end_0
+    JOIN v4_both AS vlp_v4_rel ON vlp_v4_rel.__cg_start_0 = vlp_v4_frontier.node
+    JOIN ldbc.Person AS vlp_v4_end ON vlp_v4_end.id = vlp_v4_rel.__cg_end_0
     WHERE vlp_v4_frontier.new = 1
       AND vlp_v4_frontier.depth < 3
-      AND (vlp_v4_frontier.start_id, end_node.id) NOT IN (SELECT start_id, node FROM vlp_v4_bfs)
+      AND (vlp_v4_frontier.start_id, vlp_v4_end.id) NOT IN (SELECT start_id, node FROM vlp_v4_bfs)
     UNION ALL
     SELECT start_id, node, depth, CAST(0 AS INT) AS new
     FROM vlp_v4_bfs
@@ -56,7 +56,7 @@ FROM with_w1 AS w1))
 vlp_v4_path AS (
     SELECT start_id, node AS end_id, depth AS hop_count FROM vlp_v4_bfs
     WHERE new = 1 AND depth >= 1
-      AND node IN (SELECT end_node.id FROM ldbc.Person AS end_node WHERE (end_node.id IN (SELECT DISTINCT 
+      AND node IN (SELECT vlp_v4_end.id FROM ldbc.Person AS vlp_v4_end WHERE (vlp_v4_end.id IN (SELECT DISTINCT 
       w1.v3__id AS `id`
 FROM with_w1 AS w1)))
 ), 

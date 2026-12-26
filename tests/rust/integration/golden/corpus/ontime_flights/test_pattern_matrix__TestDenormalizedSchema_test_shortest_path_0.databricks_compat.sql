@@ -26,17 +26,17 @@ WHERE NOT isnull(e.code)
 GROUP BY e.code
 ), 
 vlp_v1_bfs AS (
-    SELECT DISTINCT start_node.code AS start_id, start_node.code AS node, CAST(0 AS INT) AS depth, CAST(1 AS INT) AS new
-    FROM __cg_nodes_Airport AS start_node
-    WHERE start_node.code IS NOT NULL
+    SELECT DISTINCT vlp_v1_start.code AS start_id, vlp_v1_start.code AS node, CAST(0 AS INT) AS depth, CAST(1 AS INT) AS new
+    FROM __cg_nodes_Airport AS vlp_v1_start
+    WHERE vlp_v1_start.code IS NOT NULL
     UNION ALL
-    (SELECT DISTINCT vlp_v1_frontier.start_id AS start_id, end_node.code AS node, CAST(vlp_v1_frontier.depth + 1 AS INT) AS depth, CAST(1 AS INT) AS new
+    (SELECT DISTINCT vlp_v1_frontier.start_id AS start_id, vlp_v1_end.code AS node, CAST(vlp_v1_frontier.depth + 1 AS INT) AS depth, CAST(1 AS INT) AS new
     FROM vlp_v1_bfs AS vlp_v1_frontier
-    JOIN default.flights AS rel ON rel.Origin = vlp_v1_frontier.node
-    JOIN __cg_nodes_Airport AS end_node ON end_node.code = rel.Dest
+    JOIN default.flights AS vlp_v1_rel ON vlp_v1_rel.Origin = vlp_v1_frontier.node
+    JOIN __cg_nodes_Airport AS vlp_v1_end ON vlp_v1_end.code = vlp_v1_rel.Dest
     WHERE vlp_v1_frontier.new = 1
       AND vlp_v1_frontier.depth < 5
-      AND (vlp_v1_frontier.start_id, end_node.code) NOT IN (SELECT start_id, node FROM vlp_v1_bfs)
+      AND (vlp_v1_frontier.start_id, vlp_v1_end.code) NOT IN (SELECT start_id, node FROM vlp_v1_bfs)
     UNION ALL
     SELECT start_id, node, depth, CAST(0 AS INT) AS new
     FROM vlp_v1_bfs

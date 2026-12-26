@@ -2428,16 +2428,16 @@ fn a_shortest_path_is_a_breadth_first_search() {
         "MATCH p = shortestPath((a:User {user_id: 1})-[:FOLLOWS*]->(b:User)) \
          RETURN b.name AS n, length(p) AS l",
         &[
-            "WITH RECURSIVE vlp_v1_bfs AS ( SELECT DISTINCT start_node.user_id AS start_id, \
-             start_node.user_id AS node, CAST(0 AS UInt32) AS depth, CAST(1 AS UInt8) AS new \
-             FROM test_integration.users_test AS start_node \
-             WHERE start_node.user_id IS NOT NULL AND (start_node.user_id = 1) \
+            "WITH RECURSIVE vlp_v1_bfs AS ( SELECT DISTINCT vlp_v1_start.user_id AS start_id, \
+             vlp_v1_start.user_id AS node, CAST(0 AS UInt32) AS depth, CAST(1 AS UInt8) AS new \
+             FROM test_integration.users_test AS vlp_v1_start \
+             WHERE vlp_v1_start.user_id IS NOT NULL AND (vlp_v1_start.user_id = 1) \
              UNION ALL",
             "FROM vlp_v1_bfs AS vlp_v1_frontier \
-             JOIN test_integration.user_follows_test AS rel ON rel.follower_id = vlp_v1_frontier.node \
-             JOIN test_integration.users_test AS end_node ON end_node.user_id = rel.followed_id \
+             JOIN test_integration.user_follows_test AS vlp_v1_rel ON vlp_v1_rel.follower_id = vlp_v1_frontier.node \
+             JOIN test_integration.users_test AS vlp_v1_end ON vlp_v1_end.user_id = vlp_v1_rel.followed_id \
              WHERE vlp_v1_frontier.new = 1 \
-             AND (vlp_v1_frontier.start_id, end_node.user_id) NOT IN (SELECT start_id, node FROM vlp_v1_bfs) \
+             AND (vlp_v1_frontier.start_id, vlp_v1_end.user_id) NOT IN (SELECT start_id, node FROM vlp_v1_bfs) \
              UNION ALL SELECT start_id, node, depth, CAST(0 AS UInt8) AS new FROM vlp_v1_bfs \
              WHERE start_id IN (SELECT start_id FROM vlp_v1_bfs WHERE new = 1) )",
             "vlp_v1_path AS ( SELECT start_id, node AS end_id, depth AS hop_count \
@@ -2457,9 +2457,9 @@ fn a_shortest_path_is_a_breadth_first_search() {
     has(
         "MATCH p = shortestPath((a:User {user_id: 1})<-[:FOLLOWS*]-(b:User)) RETURN b.name AS n",
         &[
-            "WHERE start_node.user_id IS NOT NULL AND (start_node.user_id = 1)",
-            "ON rel.followed_id = vlp_v1_frontier.node",
-            "ON end_node.user_id = rel.follower_id",
+            "WHERE vlp_v1_start.user_id IS NOT NULL AND (vlp_v1_start.user_id = 1)",
+            "ON vlp_v1_rel.followed_id = vlp_v1_frontier.node",
+            "ON vlp_v1_end.user_id = vlp_v1_rel.follower_id",
             "JOIN test_integration.users_test AS v0 ON v1.start_id = v0.user_id",
             "JOIN test_integration.users_test AS v2 ON v1.end_id = v2.user_id",
         ],
@@ -2476,15 +2476,15 @@ fn all_shortest_paths_are_counted_by_the_search() {
          RETURN count(*) AS c",
         &[
             "CAST(0 AS UInt32) AS depth, CAST(1 AS UInt256) AS paths, CAST(1 AS UInt8) AS new",
-            "SELECT vlp_v1_frontier.start_id AS start_id, end_node.user_id AS node, \
+            "SELECT vlp_v1_frontier.start_id AS start_id, vlp_v1_end.user_id AS node, \
              CAST(vlp_v1_frontier.depth + 1 AS UInt32) AS depth, CAST(sum(vlp_v1_frontier.paths) AS UInt256) AS paths, \
              CAST(1 AS UInt8) AS new",
-            "GROUP BY vlp_v1_frontier.start_id, end_node.user_id, vlp_v1_frontier.depth UNION ALL \
+            "GROUP BY vlp_v1_frontier.start_id, vlp_v1_end.user_id, vlp_v1_frontier.depth UNION ALL \
              SELECT start_id, node, depth, paths, CAST(0 AS UInt8) AS new",
             "vlp_v1_path AS ( SELECT start_id, node AS end_id, depth AS hop_count FROM vlp_v1_bfs \
              ARRAY JOIN range(accurateCast(paths, 'UInt64')) AS copy \
-             WHERE new = 1 AND depth >= 1 AND node IN (SELECT end_node.user_id \
-             FROM test_integration.users_test AS end_node WHERE (end_node.user_id = 2)) )",
+             WHERE new = 1 AND depth >= 1 AND node IN (SELECT vlp_v1_end.user_id \
+             FROM test_integration.users_test AS vlp_v1_end WHERE (vlp_v1_end.user_id = 2)) )",
         ],
     );
 }
@@ -2603,11 +2603,11 @@ fn a_shortest_path_search_stops_at_its_ends() {
          RETURN length(p) AS l",
         &[
             "AND vlp_v1_frontier.start_id NOT IN (SELECT start_id FROM vlp_v1_bfs GROUP BY start_id \
-             HAVING countIf(node IN (SELECT end_node.user_id FROM test_integration.users_test \
-             AS end_node WHERE (end_node.user_id = 3))) >= (SELECT count(DISTINCT end_node.user_id) \
-             FROM (SELECT end_node.user_id FROM test_integration.users_test AS end_node \
-             WHERE (end_node.user_id = 3)) AS end_node))",
-            "WHERE new = 1 AND depth >= 1 AND node IN (SELECT end_node.user_id",
+             HAVING countIf(node IN (SELECT vlp_v1_end.user_id FROM test_integration.users_test \
+             AS vlp_v1_end WHERE (vlp_v1_end.user_id = 3))) >= (SELECT count(DISTINCT vlp_v1_end.user_id) \
+             FROM (SELECT vlp_v1_end.user_id FROM test_integration.users_test AS vlp_v1_end \
+             WHERE (vlp_v1_end.user_id = 3)) AS vlp_v1_end))",
+            "WHERE new = 1 AND depth >= 1 AND node IN (SELECT vlp_v1_end.user_id",
         ],
     );
     // `*0..0`: the first nodes only.
@@ -2623,8 +2623,8 @@ fn a_shortest_path_starts_at_an_end_pinned_by_its_identity() {
         "MATCH p = shortestPath((a:User)-[:FOLLOWS*]->(b:User {user_id: 5})) \
          WHERE a.city = 'Paris' RETURN count(*) AS c",
         &[
-            "WHERE start_node.user_id IS NOT NULL AND (start_node.user_id = 5)",
-            "ON rel.followed_id = vlp_v1_frontier.node",
+            "WHERE vlp_v1_start.user_id IS NOT NULL AND (vlp_v1_start.user_id = 5)",
+            "ON vlp_v1_rel.followed_id = vlp_v1_frontier.node",
             "JOIN test_integration.users_test AS v2 ON v1.start_id = v2.user_id",
         ],
     );
@@ -2725,7 +2725,7 @@ fn a_shortest_path_follows_relationships_its_property_map_allows() {
     has(
         "MATCH p = shortestPath((a:User {user_id: 1})-[:FOLLOWS*1.. {follow_date: '2024-01-01'}]->(b:User)) \
          RETURN count(*) AS c",
-        &["WHERE vlp_v1_frontier.new = 1 AND (rel.follow_date = '2024-01-01') AND (vlp_v1_frontier.start_id, end_node.user_id)"],
+        &["WHERE vlp_v1_frontier.new = 1 AND (vlp_v1_rel.follow_date = '2024-01-01') AND (vlp_v1_frontier.start_id, vlp_v1_end.user_id)"],
     );
     // Walked back by the relationships it allows.
     for f in ["shortestPath", "allShortestPaths"] {
@@ -2734,7 +2734,7 @@ fn a_shortest_path_follows_relationships_its_property_map_allows() {
                 "MATCH p = {f}((a:User {{user_id: 1}})-[:FOLLOWS*1.. {{follow_date: '2024-01-01'}}]->(b:User)) \
                  RETURN p"
             ),
-            &["WHERE w.frontier = 1 AND w.depth > 0 AND (rel.follow_date = '2024-01-01') )"],
+            &["WHERE w.frontier = 1 AND w.depth > 0 AND (vlp_v1_rel.follow_date = '2024-01-01') )"],
         );
     }
 }
@@ -3168,10 +3168,10 @@ fn a_shortest_path_is_walked_back_through_its_parents() {
         "MATCH p = shortestPath((a:User {user_id: 1})-[:FOLLOWS*]->(b:User {user_id: 2})) \
          RETURN p",
         &[
-            "CAST(0 AS UInt32) AS depth, start_node.user_id AS parent, CAST(1 AS UInt8) AS new",
-            "SELECT vlp_v1_frontier.start_id AS start_id, end_node.user_id AS node, \
+            "CAST(0 AS UInt32) AS depth, vlp_v1_start.user_id AS parent, CAST(1 AS UInt8) AS new",
+            "SELECT vlp_v1_frontier.start_id AS start_id, vlp_v1_end.user_id AS node, \
              CAST(vlp_v1_frontier.depth + 1 AS UInt32) AS depth, min(vlp_v1_frontier.node) AS parent, CAST(1 AS UInt8) AS new",
-            "GROUP BY vlp_v1_frontier.start_id, end_node.user_id, vlp_v1_frontier.depth UNION ALL \
+            "GROUP BY vlp_v1_frontier.start_id, vlp_v1_end.user_id, vlp_v1_frontier.depth UNION ALL \
              SELECT start_id, node, depth, parent, CAST(0 AS UInt8) AS new",
             // The search's rows are the walk's levels; it starts at the
             // paths' last nodes.
@@ -3179,24 +3179,24 @@ fn a_shortest_path_is_walked_back_through_its_parents() {
              arraySlice([node], 1, 0) AS path_nodes, CAST([], 'Array(String)') AS path_edges, \
              CAST([], 'Array(Map(String, Dynamic))') AS path_node_values, \
              CAST([], 'Array(Map(String, Dynamic))') AS path_rel_values, parent, \
-             CAST(1 AS UInt8) AS level, CAST(depth >= 1 AND node IN (SELECT end_node.user_id \
-             FROM test_integration.users_test AS end_node WHERE (end_node.user_id = 2)) AS UInt8) \
+             CAST(1 AS UInt8) AS level, CAST(depth >= 1 AND node IN (SELECT vlp_v1_end.user_id \
+             FROM test_integration.users_test AS vlp_v1_end WHERE (vlp_v1_end.user_id = 2)) AS UInt8) \
              AS frontier FROM vlp_v1_bfs WHERE new = 1 UNION ALL",
             // Each step goes back to the node's parent by one relationship.
             "SELECT w.start_id AS start_id, lv.parent AS node, CAST(w.depth - 1 AS UInt32) AS depth, \
              w.end_id AS end_id, w.hop_count AS hop_count, \
-             arrayConcat([end_node.user_id], w.path_nodes) AS path_nodes, \
-             arrayConcat([toString(rel.follow_id)], w.path_edges) AS path_edges, \
-             arrayConcat([map('elementId', CAST(concat('User:', toString(end_node.user_id), '-')",
+             arrayConcat([vlp_v1_end.user_id], w.path_nodes) AS path_nodes, \
+             arrayConcat([toString(vlp_v1_rel.follow_id)], w.path_edges) AS path_edges, \
+             arrayConcat([map('elementId', CAST(concat('User:', toString(vlp_v1_end.user_id), '-')",
             "w.parent AS parent, CAST(0 AS UInt8) AS level, CAST(1 AS UInt8) AS frontier, \
-             ROW_NUMBER() OVER (PARTITION BY w.start_id, w.end_id ORDER BY toString(rel.follow_id)) \
+             ROW_NUMBER() OVER (PARTITION BY w.start_id, w.end_id ORDER BY toString(vlp_v1_rel.follow_id)) \
              AS pick FROM vlp_v1_walk AS w \
              JOIN (SELECT start_id, node, parent FROM vlp_v1_walk WHERE level = 1) AS lv \
              ON lv.start_id = w.start_id AND lv.node = w.node \
              JOIN (SELECT * FROM test_integration.user_follows_test WHERE followed_id IN \
-             (SELECT node FROM vlp_v1_walk WHERE frontier = 1 AND depth > 0)) AS rel \
-             ON rel.follower_id = lv.parent AND rel.followed_id = w.node \
-             JOIN test_integration.users_test AS end_node ON end_node.user_id = w.node \
+             (SELECT node FROM vlp_v1_walk WHERE frontier = 1 AND depth > 0)) AS vlp_v1_rel \
+             ON vlp_v1_rel.follower_id = lv.parent AND vlp_v1_rel.followed_id = w.node \
+             JOIN test_integration.users_test AS vlp_v1_end ON vlp_v1_end.user_id = w.node \
              WHERE w.frontier = 1 AND w.depth > 0 ) WHERE pick = 1 UNION ALL",
             // The levels are carried while a path has steps left.
             "level, CAST(0 AS UInt8) AS frontier FROM vlp_v1_walk WHERE level = 1 AND start_id IN \
@@ -3205,9 +3205,9 @@ fn a_shortest_path_is_walked_back_through_its_parents() {
             "vlp_v1_path AS ( SELECT w.start_id AS start_id, w.end_id AS end_id, \
              w.hop_count AS hop_count, arrayConcat([w.start_id], w.path_nodes) AS path_nodes, \
              w.path_edges AS path_edges, arrayConcat([map('elementId', \
-             CAST(concat('User:', toString(start_node.user_id), '-')",
+             CAST(concat('User:', toString(vlp_v1_start.user_id), '-')",
             "w.path_rel_values AS path_rel_values FROM vlp_v1_walk AS w \
-             JOIN test_integration.users_test AS start_node ON start_node.user_id = w.start_id \
+             JOIN test_integration.users_test AS vlp_v1_start ON vlp_v1_start.user_id = w.start_id \
              WHERE w.frontier = 1 AND w.depth = 0 )",
             "FROM vlp_v1_path AS v1",
         ],
@@ -3223,7 +3223,7 @@ fn all_shortest_paths_are_walked_through_every_parent() {
     has(
         q,
         &[
-            "CAST(0 AS UInt32) AS depth, [start_node.user_id] AS parents, CAST(1 AS UInt8) AS new",
+            "CAST(0 AS UInt32) AS depth, [vlp_v1_start.user_id] AS parents, CAST(1 AS UInt8) AS new",
             "CAST(vlp_v1_frontier.depth + 1 AS UInt32) AS depth, groupUniqArray(vlp_v1_frontier.node) AS parents, \
              CAST(1 AS UInt8) AS new",
             "SELECT w.start_id AS start_id, lv.parent AS node, CAST(w.depth - 1 AS UInt32) AS depth",
@@ -3232,9 +3232,9 @@ fn all_shortest_paths_are_walked_through_every_parent() {
              JOIN (SELECT start_id, node, parent FROM vlp_v1_walk ARRAY JOIN parents AS parent \
              WHERE level = 1) AS lv ON lv.start_id = w.start_id AND lv.node = w.node \
              JOIN (SELECT * FROM test_integration.user_follows_test WHERE followed_id IN \
-             (SELECT node FROM vlp_v1_walk WHERE frontier = 1 AND depth > 0)) AS rel \
-             ON rel.follower_id = lv.parent AND rel.followed_id = w.node \
-             JOIN test_integration.users_test AS end_node ON end_node.user_id = w.node \
+             (SELECT node FROM vlp_v1_walk WHERE frontier = 1 AND depth > 0)) AS vlp_v1_rel \
+             ON vlp_v1_rel.follower_id = lv.parent AND vlp_v1_rel.followed_id = w.node \
+             JOIN test_integration.users_test AS vlp_v1_end ON vlp_v1_end.user_id = w.node \
              WHERE w.frontier = 1 AND w.depth > 0 ) UNION ALL",
         ],
     );
@@ -3329,7 +3329,7 @@ fn a_shortest_path_value_follows_the_pattern() {
     has(
         "MATCH p = shortestPath((a:User)<-[:FOLLOWS*]-(b:User {user_id: 1})) RETURN nodes(p) AS ns",
         &[
-            "ON rel.follower_id = lv.parent AND rel.followed_id = w.node",
+            "ON vlp_v1_rel.follower_id = lv.parent AND vlp_v1_rel.followed_id = w.node",
             "arrayReverse(v1.path_node_values)",
         ],
     );
@@ -3338,7 +3338,7 @@ fn a_shortest_path_value_follows_the_pattern() {
         "MATCH p = shortestPath((a:User {user_id: 1})<-[:FOLLOWS*]-(b:User)) RETURN nodes(p) AS ns";
     has(
         q,
-        &["ON rel.followed_id = lv.parent AND rel.follower_id = w.node"],
+        &["ON vlp_v1_rel.followed_id = lv.parent AND vlp_v1_rel.follower_id = w.node"],
     );
     assert!(!sql(q).contains("arrayReverse"));
 }
@@ -3530,9 +3530,9 @@ fn an_undirected_shortest_path_searches_and_walks_both_directions() {
     has(
         "MATCH p = shortestPath((a:User {user_id: 1})-[:FOLLOWS*]-(b:User {user_id: 2})) RETURN p",
         &[
-            "JOIN v1_both AS rel ON rel.__cg_start_0 = vlp_v1_frontier.node",
+            "JOIN v1_both AS vlp_v1_rel ON vlp_v1_rel.__cg_start_0 = vlp_v1_frontier.node",
             "JOIN (SELECT * FROM v1_both WHERE __cg_end_0 IN",
-            "ON rel.__cg_start_0 = lv.parent AND rel.__cg_end_0 = w.node",
+            "ON vlp_v1_rel.__cg_start_0 = lv.parent AND vlp_v1_rel.__cg_end_0 = w.node",
         ],
     );
 }
@@ -4530,34 +4530,35 @@ graph_schema:
     );
     // Part 0 is String on both sides: no cast (the parts already agree).
     assert!(
-        !got.contains("CAST(start_node.k AS") && !got.contains("CAST(rel.kk AS"),
+        !got.contains("CAST(vlp_v1_start.k AS") && !got.contains("CAST(vlp_v1_rel.kk AS"),
         "an agreeing part is not cast:\n{got}"
     );
     // Part 1 folds the node's Date with the edge's DateTime and the other
     // end's Date to one target, and every key spells it -- the seed, the
     // relationship's both ends, and the reached join.
     assert!(
-        got.contains("toString(tuple(start_node.k, CAST(start_node.v AS DateTime64(3))))"),
+        got.contains("toString(tuple(vlp_v1_start.k, CAST(vlp_v1_start.v AS DateTime64(3))))"),
         "the seed spells the folded part:\n{got}"
     );
     assert!(
         got.contains(
-            "JOIN db.ce1 AS rel ON \
-                      toString(tuple(rel.kk, CAST(rel.vv AS DateTime64(3)))) = vlp_v1_frontier.node"
+            "JOIN db.ce1 AS vlp_v1_rel ON \
+                      toString(tuple(vlp_v1_rel.kk, CAST(vlp_v1_rel.vv AS DateTime64(3)))) = vlp_v1_frontier.node"
         ),
         "the step joins the relationship's casted from key:\n{got}"
     );
     assert!(
         got.contains(
-            "JOIN db.pairs AS end_node ON \
-             toString(tuple(end_node.k, CAST(end_node.v AS DateTime64(3)))) = \
-             toString(tuple(rel.kk2, CAST(rel.vv2 AS DateTime64(3))))"
+            "JOIN db.pairs AS vlp_v1_end ON \
+             toString(tuple(vlp_v1_end.k, CAST(vlp_v1_end.v AS DateTime64(3)))) = \
+             toString(tuple(vlp_v1_rel.kk2, CAST(vlp_v1_rel.vv2 AS DateTime64(3))))"
         ),
         "the reached join casts both its sides:\n{got}"
     );
     // Never narrowed to the node's own Date.
     assert!(
-        !got.contains("CAST(start_node.v AS Date)") && !got.contains("CAST(rel.vv AS Date)"),
+        !got.contains("CAST(vlp_v1_start.v AS Date)")
+            && !got.contains("CAST(vlp_v1_rel.vv AS Date)"),
         "never narrow to the node's own type:\n{got}"
     );
 }
@@ -5432,15 +5433,15 @@ fn a_shortest_path_over_several_types_searches_their_union() {
     for part in [
         "concat('Person', ':', toString(e.pid)) AS \"__cg_start_key\", \
          concat('Company', ':', toString(e.cid)) AS \"__cg_end_key\" FROM db.likes_co AS e FINAL",
-        "SELECT DISTINCT start_node.__cg_key AS start_id, start_node.__cg_key AS node",
-        "JOIN v1_rels AS rel ON rel.__cg_start_key = vlp_v1_frontier.node \
-         JOIN vlp_v1_nodes AS end_node ON end_node.__cg_key = rel.__cg_end_key",
+        "SELECT DISTINCT vlp_v1_start.__cg_key AS start_id, vlp_v1_start.__cg_key AS node",
+        "JOIN v1_rels AS vlp_v1_rel ON vlp_v1_rel.__cg_start_key = vlp_v1_frontier.node \
+         JOIN vlp_v1_nodes AS vlp_v1_end ON vlp_v1_end.__cg_key = vlp_v1_rel.__cg_end_key",
         // The pairs' ends: the nodes of those identities.
-        "vlp_v1_ends AS ( SELECT start_node.__cg_label AS start_label, \
-         start_node.__cg_id_0 AS start_id, end_node.__cg_label AS end_label, \
-         end_node.__cg_id_0 AS end_id, p.hop_count AS hop_count FROM vlp_v1_path AS p \
-         JOIN vlp_v1_nodes AS start_node ON start_node.__cg_key = p.start_id \
-         JOIN vlp_v1_nodes AS end_node ON end_node.__cg_key = p.end_id )",
+        "vlp_v1_ends AS ( SELECT vlp_v1_start.__cg_label AS start_label, \
+         vlp_v1_start.__cg_id_0 AS start_id, vlp_v1_end.__cg_label AS end_label, \
+         vlp_v1_end.__cg_id_0 AS end_id, p.hop_count AS hop_count FROM vlp_v1_path AS p \
+         JOIN vlp_v1_nodes AS vlp_v1_start ON vlp_v1_start.__cg_key = p.start_id \
+         JOIN vlp_v1_nodes AS vlp_v1_end ON vlp_v1_end.__cg_key = p.end_id )",
         "FROM vlp_v1_ends AS v1",
         "v1.end_label = v2.__cg_label AND v1.end_id = v2.__cg_id_0",
     ] {
@@ -5454,14 +5455,14 @@ fn a_shortest_path_over_several_types_searches_their_union() {
          WHERE a.id = 1 RETURN p",
     );
     for part in [
-        "HAVING countIf(node IN (SELECT end_node.__cg_key FROM vlp_v1_nodes AS end_node \
-         WHERE (end_node.__cg_label = 'Post') AND ((end_node.__cg_label, end_node.__cg_id_0) \
+        "HAVING countIf(node IN (SELECT vlp_v1_end.__cg_key FROM vlp_v1_nodes AS vlp_v1_end \
+         WHERE (vlp_v1_end.__cg_label = 'Post') AND ((vlp_v1_end.__cg_label, vlp_v1_end.__cg_id_0) \
          IN (SELECT DISTINCT 'Post' AS \"label\", v2.id AS \"id\" FROM db.posts AS v2 \
          WHERE v2.id = 2))))",
         "groupUniqArray(vlp_v1_frontier.node) AS parents",
-        "arrayConcat([rel.__cg_key], w.path_edges) AS path_edges",
-        "arrayConcat([end_node.__cg_value], w.path_node_values) AS path_node_values",
-        "JOIN vlp_v1_nodes AS start_node ON start_node.__cg_key = w.start_id",
+        "arrayConcat([vlp_v1_rel.__cg_key], w.path_edges) AS path_edges",
+        "arrayConcat([vlp_v1_end.__cg_value], w.path_node_values) AS path_node_values",
+        "JOIN vlp_v1_nodes AS vlp_v1_start ON vlp_v1_start.__cg_key = w.start_id",
         "p.path_nodes AS path_nodes, p.path_edges AS path_edges",
     ] {
         assert!(got.contains(part), "missing `{part}` in\n{got}");
@@ -6246,7 +6247,7 @@ fn databricks_shortest_path_search() {
     // A NULL id starts no search: Spark's `(a, b) NOT IN` of a row holding
     // NULL rejects every pair (review: 0 rows for 98).
     assert!(
-        got.contains("WHERE start_node.user_id IS NOT NULL AND"),
+        got.contains("WHERE vlp_v1_start.user_id IS NOT NULL AND"),
         "{got}"
     );
     // Counted: a row per path, without their columns.
@@ -6280,7 +6281,7 @@ fn databricks_shortest_path_search() {
         .unwrap(),
     );
     assert!(
-        got.contains("concat(vlp_v1_frontier.path_nodes, array(end_node.user_id)) AS path_nodes"),
+        got.contains("concat(vlp_v1_frontier.path_nodes, array(vlp_v1_end.user_id)) AS path_nodes"),
         "{got}"
     );
     assert!(!got.contains("GROUP BY vlp_v1_frontier.start_id"), "{got}");
@@ -7627,13 +7628,13 @@ fn a_shortest_path_between_composite_ids_keys_nodes_by_their_tuples() {
         .sql,
     );
     for p in [
-        "toString(tuple(start_node.bank, start_node.num)) AS start_id",
-        "JOIN db.sent AS rel ON toString(tuple(rel.fb, rel.fnum)) = vlp_v2_frontier.node \
-         JOIN db.acct AS end_node ON toString(tuple(end_node.bank, end_node.num)) = \
-         toString(tuple(rel.tb, rel.tnum))",
+        "toString(tuple(vlp_v2_start.bank, vlp_v2_start.num)) AS start_id",
+        "JOIN db.sent AS vlp_v2_rel ON toString(tuple(vlp_v2_rel.fb, vlp_v2_rel.fnum)) = vlp_v2_frontier.node \
+         JOIN db.acct AS vlp_v2_end ON toString(tuple(vlp_v2_end.bank, vlp_v2_end.num)) = \
+         toString(tuple(vlp_v2_rel.tb, vlp_v2_rel.tnum))",
         // A row with a NULL end part relates no node (a key's text of NULL
         // would equal itself; review).
-        "(rel.fb IS NOT NULL) AND (rel.fnum IS NOT NULL)",
+        "(vlp_v2_rel.fb IS NOT NULL) AND (vlp_v2_rel.fnum IS NOT NULL)",
         "v2.start_id = toString(tuple(v0.bank, v0.num))",
         "v2.end_id = toString(tuple(v1.bank, v1.num))",
     ] {
@@ -9585,7 +9586,7 @@ graph_schema:
         "the Bool part is not cast:\n{got}"
     );
     assert!(
-        got.contains("CAST(start_node.d AS DateTime64(3))"),
+        got.contains("CAST(vlp_v1_start.d AS DateTime64(3))"),
         "the Date part is folded with the DateTime ends:\n{got}"
     );
 }
@@ -11767,7 +11768,7 @@ fn an_edge_table_named_f_does_not_shadow_the_bfs_frontier() {
     );
     assert!(got.contains("vlp_v1_bfs AS vlp_v1_frontier"), "{got}");
     assert!(
-        got.contains(" JOIN db.f AS rel ON rel.from_id = vlp_v1_frontier.node"),
+        got.contains(" JOIN db.f AS vlp_v1_rel ON vlp_v1_rel.from_id = vlp_v1_frontier.node"),
         "{got}"
     );
     assert!(!got.contains("vlp_v1_bfs AS f"), "{got}");
@@ -11824,6 +11825,115 @@ fn a_rowwise_bfs_names_its_seed_and_kept_steps() {
         !got.contains(" AS s ") && !got.contains(" AS reached"),
         "{got}"
     );
+}
+
+/// #1542: the repro schema — its node table is named `rel`, the search's
+/// baked relationship alias.
+fn rel_schema() -> GraphSchema {
+    GraphSchemaConfig::from_yaml_str(
+        r"
+name: lower_default_rel
+graph_schema:
+  nodes:
+    - label: U
+      database: db
+      table: rel
+      node_id: uid
+      property_mappings: { uid: uid, name: name }
+  edges:
+    - type: F
+      database: db
+      table: f
+      from_id: from_id
+      to_id: to_id
+      from_node: U
+      to_node: U
+      property_mappings: {}
+",
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap()
+}
+
+/// #1542: a search over a node table named `rel` — the #1515 mechanism
+/// reversed. The baked aliases (`start_node` / `end_node` / `rel`) take the
+/// namespaced fate at `Search` construction (`vlp_{var}_start` /
+/// `_end` / `_rel`), and every conjunct and value reads through them: the
+/// edge join no longer spells the node table's own name into the step's
+/// scope, so ClickHouse cannot bind `rel.` reads to `db.rel`.
+#[test]
+fn a_search_over_a_node_table_named_rel_1542() {
+    let schema = rel_schema();
+    let q =
+        "MATCH p = shortestPath((x:U {uid: 1})-[:F*1..5]->(y:U {uid: 2})) RETURN length(p) AS l";
+    let got = squash(
+        &translate_bound_plan(q, &schema, &ReadOptions::default())
+            .unwrap()
+            .sql,
+    );
+    assert!(got.contains("FROM db.rel AS vlp_v1_start"), "{got}");
+    assert!(
+        got.contains(" JOIN db.f AS vlp_v1_rel ON vlp_v1_rel.from_id = vlp_v1_frontier.node"),
+        "{got}"
+    );
+    assert!(
+        got.contains(" JOIN db.rel AS vlp_v1_end ON vlp_v1_end.uid = vlp_v1_rel.to_id"),
+        "{got}"
+    );
+    // The start conjunct reads through the namespaced alias too.
+    assert!(got.contains("vlp_v1_start.uid = 1"), "{got}");
+    assert!(!got.contains("AS start_node"), "{got}");
+    assert!(!got.contains("AS end_node"), "{got}");
+    assert!(!got.contains("AS rel ON"), "{got}");
+    // Carried path: the walk back's edge subquery, its node join, the
+    // first-node tie-back and the parallel-edge pick agree with the
+    // namespaced aliases.
+    let q = "MATCH p = shortestPath((x:U {uid: 1})-[:F*1..5]->(y:U {uid: 2})) RETURN p";
+    let got = squash(
+        &translate_bound_plan(q, &schema, &ReadOptions::default())
+            .unwrap()
+            .sql,
+    );
+    assert!(
+        got.contains(" JOIN db.rel AS vlp_v1_end ON vlp_v1_end.uid = w.node"),
+        "{got}"
+    );
+    assert!(
+        got.contains(" AS vlp_v1_rel ON vlp_v1_rel.from_id = lv.parent"),
+        "{got}"
+    );
+    assert!(
+        got.contains(" JOIN db.rel AS vlp_v1_start ON vlp_v1_start.uid = w.start_id"),
+        "{got}"
+    );
+    assert!(
+        got.contains("toString(tuple(vlp_v1_rel.from_id, vlp_v1_rel.to_id))"),
+        "{got}"
+    );
+    assert!(!got.contains("AS start_node"), "{got}");
+    assert!(!got.contains("AS end_node"), "{got}");
+    assert!(!got.contains("AS rel ON"), "{got}");
+    assert!(!got.contains(" rel.from_id"), "{got}");
+    assert!(!got.contains(" rel.to_id"), "{got}");
+    // Databricks twin: the row-wise step carries the same names.
+    for q in [
+        "MATCH p = shortestPath((x:U {uid: 1})-[:F*1..5]->(y:U {uid: 2})) RETURN length(p) AS l",
+        "MATCH p = shortestPath((x:U {uid: 1})-[:F*1..5]->(y:U {uid: 2})) RETURN p",
+    ] {
+        let got = squash(&databricks_sql(q, &schema).unwrap());
+        assert!(
+            got.contains(" AS vlp_v1_rel ON vlp_v1_rel.from_id ="),
+            "{q}: {got}"
+        );
+        assert!(
+            got.contains(" JOIN db.rel AS vlp_v1_end ON vlp_v1_end.uid = vlp_v1_rel.to_id"),
+            "{q}: {got}"
+        );
+        assert!(!got.contains("AS start_node"), "{q}: {got}");
+        assert!(!got.contains("AS end_node"), "{q}: {got}");
+        assert!(!got.contains("AS rel ON"), "{q}: {got}");
+    }
 }
 
 /// #1418 review: non-ASCII text split by an empty delimiter slices code
