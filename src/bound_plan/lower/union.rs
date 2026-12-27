@@ -243,8 +243,11 @@ fn lower_arms(
                     continue;
                 };
                 for e in identity {
+                    // Keyed alike in every arm (#1362): one type for
+                    // `__cg_k{m}`, so the arms' UNION ALL type-checks and
+                    // the final GROUP BY groups the strings.
                     plan.select.items.push(select(
-                        e.clone(),
+                        RenderExpr::Raw((spelling.distinct_key)(&render_expr_to_sql_plain(e))),
                         &format!("__cg_{alias}_k{identity_columns}"),
                     ));
                     identity_columns += 1;

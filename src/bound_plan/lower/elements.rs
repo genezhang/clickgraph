@@ -364,6 +364,63 @@ impl<'s> Lowerer<'s> {
             .collect()
     }
 
+    /// The canonical identity text of the element tuple `t` (SQL): as
+    /// `path_key` spells it (`walk_key_sql` for a node, `rel_key` for a
+    /// relationship), from the tuple's `Layout` identity slots (#1362).
+    pub(super) fn elem_identity_text(&self, t: &str, elem: &Elem) -> Result<String, LowerError> {
+        let layout = self.layout(elem)?;
+        let g = super::value::spelling()?;
+        let Some(spelling) = current_function_mapper().lists() else {
+            return unsupported("a list of nodes or relationships in this SQL dialect");
+        };
+        let ids: Vec<String> = layout
+            .identity_slots()
+            .into_iter()
+            .map(|i| (spelling.element)(t, i + 1))
+            .collect();
+        Ok(match elem {
+            Elem::Node(label) => super::walk_key_sql(&g, &super::value::string(label), &ids),
+            Elem::Rel { rel_type, from, to } => super::value::rel_key(&g, rel_type, from, to, &ids),
+        })
+    }
+
+    /// The identity of a list of nodes or relationships lowered to `e`: the
+    /// list of its elements' canonical identity texts ([`Self::elem_identity_text`]),
+    /// recursing per list depth as [`Self::list_value`] does. `None` for
+    /// anything else (a single element keeps its tuple identity).
+    pub(super) fn elements_identity(
+        &self,
+        item: &LogicalExpr,
+        e: &RenderExpr,
+    ) -> Result<Option<RenderExpr>, LowerError> {
+        match self.kind(item) {
+            Kind::List(k) if self.kinds_hold_elements(&k) => {
+                let kind = Kind::List(k);
+                let text = self.list_identity(&kind, &render_expr_to_sql_plain(e), 0)?;
+                Ok(Some(RenderExpr::Raw(text)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn list_identity(&self, kind: &Kind, list: &str, depth: usize) -> Result<String, LowerError> {
+        match kind {
+            Kind::Element(elem) => self.elem_identity_text(list, elem),
+            Kind::List(inner) => {
+                let Some(spelling) = current_function_mapper().lists() else {
+                    return unsupported("a list of nodes or relationships in this SQL dialect");
+                };
+                let x = match depth {
+                    0 => "__cg_e".to_string(),
+                    d => format!("__cg_e{d}"),
+                };
+                let value = self.list_identity(inner, &x, depth + 1)?;
+                Ok((spelling.map)(&x, &value, list))
+            }
+            _ => unsupported("internal: a list identity of no nodes or relationships"),
+        }
+    }
+
     /// Property `prop` of the element tuple `t`: its slot; an undeclared
     /// property is NULL where the element's properties are complete (or in
     /// Neo4j-compat mode), and otherwise not lowered (the tuple carries

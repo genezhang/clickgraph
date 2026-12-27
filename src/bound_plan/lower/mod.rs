@@ -8658,7 +8658,12 @@ impl<'s> Lowerer<'s> {
                             body.distinct_keys.push(e.clone());
                         }
                     }
-                    self.identities.push((it.name.clone(), vec![e]));
+                    // A list's identity is its elements' canonical identity
+                    // texts (#1362), not its tuple list: the one spelling a
+                    // `nodes(p)` / `relationships(p)` arm also registers.
+                    let identity = self.elements_identity(&it.expr, &e)?;
+                    self.identities
+                        .push((it.name.clone(), vec![identity.unwrap_or(e)]));
                     shape.push(ResultColumn {
                         name: it.name.clone(),
                         kind: ResultKind::Graph(ty),

@@ -7664,7 +7664,10 @@ fn a_union_keeps_elements_apart_by_identity() {
         &shapes_schema(),
     );
     assert!(
-        sql.contains(r#"'-') AS "__cg_w1_c3", 1 AS "__cg_w1_c4", v1.kid AS "__cg_w1_k0" FROM"#)
+        // The identity is keyed (#1362): `distinct_key(v1.kid)` as `__cg_w1_k0`.
+        sql.contains(
+            r#"1 AS "__cg_w1_c4", multiIf(((startsWith(replaceRegexpOne(dynamicType(CAST(v1.kid, 'Dynamic'))"#
+        ) && sql.contains(r#"AS "__cg_w1_k0" FROM"#)
             && sql.contains(r#"w2.__cg_w2_k0 AS "__cg_k0" FROM with_w2 AS w2"#)
             // Grouped by every column's key and the identity.
             && sql.contains(r#"SELECT any(w3.__cg_c0) AS "k.from_id","#)
@@ -7680,7 +7683,8 @@ fn a_union_keeps_elements_apart_by_identity() {
         &social(),
     );
     assert!(
-        sql.contains(r#"v1.__cg_rid_0 AS "__cg_w3_k3""#)
+        sql.contains("dynamicType(CAST(v1.__cg_rid_0, 'Dynamic'))")
+            && sql.contains(r#"AS "__cg_w3_k3""#)
             && sql.ends_with(
                 "toString(w7.__cg_c0)))), w7.__cg_k0, w7.__cg_k1, w7.__cg_k2, w7.__cg_k3"
             ),
@@ -7692,6 +7696,69 @@ fn a_union_keeps_elements_apart_by_identity() {
         &shapes_schema(),
     );
     assert!(!sql.contains("__cg_k0"), "{sql}");
+}
+
+/// #1362 (S15c): plain `UNION` of `[a, b]` and `nodes(p)` (and `[r]` /
+/// `relationships(p)`) — both arms' `__cg_k0` spell the canonical identity
+/// texts (`walk_key_sql` / `rel_key`, as `path_key` spells them), each
+/// wrapped in the distinct key, so the shared list dedups to one row.
+#[test]
+fn plain_union_of_a_list_literal_and_nodes_p_1362() {
+    let got = squash(&sql(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN [a, b] AS l \
+         UNION MATCH p = (a:User)-[:FOLLOWS]->(b:User) RETURN nodes(p) AS l",
+    ));
+    // The `[a, b]` arm: its tuples mapped to `walk_key_sql` texts, keyed.
+    assert!(
+        got.contains(
+            "dynamicType(CAST(arrayMap(__cg_e -> concat('User', ':', \
+             toString(tupleElement(__cg_e, 1))),"
+        ),
+        "{got}"
+    );
+    // The `nodes(p)` arm: `path_key`'s texts, keyed alike.
+    assert!(
+        got.contains("dynamicType(CAST([concat('User', ':', toString("),
+        "{got}"
+    );
+    assert_eq!(got.matches(r#"AS "__cg_w1_k0""#).count(), 1, "{got}");
+    assert_eq!(got.matches(r#"AS "__cg_w2_k0""#).count(), 1, "{got}");
+    assert!(got.ends_with("w3.__cg_k0"), "{got}");
+    // The `relationships(p)` sibling: `rel_key` texts from the tuples.
+    let got = squash(&sql(
+        "MATCH (a:User)-[r:FOLLOWS]->(b:User) RETURN [r] AS l \
+         UNION MATCH p = (a:User)-[:FOLLOWS]->(b:User) RETURN relationships(p) AS l",
+    ));
+    assert!(
+        got.contains(
+            "dynamicType(CAST(arrayMap(__cg_e -> concat('FOLLOWS:User:User:', \
+             toString(tupleElement(__cg_e, 3))),"
+        ),
+        "{got}"
+    );
+    assert!(
+        got.contains("dynamicType(CAST([concat('FOLLOWS:User:User:', toString("),
+        "{got}"
+    );
+    // Carried by a WITH, the list still registers the canonical texts.
+    let got = squash(&sql(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH [a, b] AS l RETURN l \
+         UNION MATCH p = (a:User)-[:FOLLOWS]->(b:User) RETURN nodes(p) AS l",
+    ));
+    assert!(
+        got.contains(
+            "dynamicType(CAST(arrayMap(__cg_e -> concat('User', ':', \
+             toString(tupleElement(__cg_e, 1))),"
+        ),
+        "{got}"
+    );
+    // UNION ALL exports no identity: its shape is unchanged.
+    let got = squash(&sql(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN [a, b] AS l \
+         UNION ALL MATCH p = (a:User)-[:FOLLOWS]->(b:User) RETURN nodes(p) AS l",
+    ));
+    assert!(!got.contains("__cg_k0"), "{got}");
+    assert!(got.contains(r#"AS "__cg_c0""#), "{got}");
 }
 
 /// S12d: on Spark a UNION's column of values is a VARIANT, grouped by a
