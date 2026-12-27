@@ -501,6 +501,7 @@ impl Lowerer<'_> {
                         self.reduce_acc_elem_type(
                             &r.expression,
                             parse_var(&r.accumulator),
+                            parse_var(&r.variable),
                             &t,
                             &x_kind,
                         )
@@ -651,17 +652,26 @@ impl Lowerer<'_> {
 
     /// The element type of a `reduce()` accumulator whose initial list
     /// is empty, and its kind: from the body's `acc + other` (the other
-    /// operand's element type), else the folded list's element type,
-    /// else (a fold over a list of lists by `acc + x`) its inner type;
-    /// the first a body of that accumulator a list of itself proves.
+    /// operand's proven element type), else the folded list's element
+    /// type, else (a fold over a list of lists by `acc + x`) its inner
+    /// type; the first a body of that accumulator a list of itself
+    /// proves. The two fallbacks are untrusted — their type is the
+    /// list's, not the body's — so they also require the body to be
+    /// structurally that fold (`acc`, `acc + [x]`, or `acc + x`, through
+    /// CASE branches): a transformed element (`acc + [toInteger(x)]`)
+    /// would otherwise pass on kinds alone and be silently coerced by
+    /// the server to the list's type (#1381 review).
     fn reduce_acc_elem_type(
         &self,
         body: &LogicalExpr,
         acc: Option<VarId>,
+        x: Option<VarId>,
         list_elem: &ElemType,
         list_elem_kind: &Kind,
     ) -> Option<(ElemType, Kind)> {
-        let mut candidates: Vec<(ElemType, Kind, bool)> = Vec::new();
+        // The trusted candidate: the proven element type of the other
+        // operand of a top-level `acc + other`.
+        let mut trusted: Option<(ElemType, Kind)> = None;
         if let (Some(acc), LogicalExpr::Operator(op) | LogicalExpr::OperatorApplicationExp(op)) =
             (acc, body)
         {
@@ -684,20 +694,32 @@ impl Lowerer<'_> {
                             Kind::List(inner) => *inner,
                             k => k,
                         };
-                        candidates.push((t, k, true));
+                        trusted = Some((t, k));
                     }
                 }
             }
         }
-        candidates.push((list_elem.clone(), list_elem_kind.clone(), false));
+        let mut candidates: Vec<(ElemType, Kind, bool, bool)> = Vec::new();
+        if let Some((t, k)) = trusted {
+            candidates.push((t, k, true, false));
+        }
+        // (type, kind, trusted, inner form)
+        candidates.push((list_elem.clone(), list_elem_kind.clone(), false, false));
         if let ElemType::Array(inner) = list_elem {
             let k = match list_elem_kind {
                 Kind::List(inner_kind) => (**inner_kind).clone(),
                 k => k.clone(),
             };
-            candidates.push(((**inner).clone(), k, false));
+            candidates.push(((**inner).clone(), k, false, true));
         }
-        for (t, k, trusted) in candidates {
+        let elem_is_array = matches!(list_elem, ElemType::Array(_));
+        for (t, k, trusted, inner_form) in candidates {
+            if !trusted
+                && !acc
+                    .is_some_and(|a| self.reduce_body_shape(body, a, x, inner_form, elem_is_array))
+            {
+                continue;
+            }
             let body_kind = match acc {
                 Some(a) => {
                     self.local_kinds
@@ -714,6 +736,58 @@ impl Lowerer<'_> {
             }
         }
         None
+    }
+
+    /// Whether `body` is structurally the fold `inner_form` assumes
+    /// (#1381 review): `acc` itself, `acc + [x]` (its elements are the
+    /// folded list's elements), or — for a list of lists — `acc + x`
+    /// (its elements are the inner list's), through CASE branches.
+    /// Anything else transforms the element, and the list's type says
+    /// nothing about the accumulator's.
+    fn reduce_body_shape(
+        &self,
+        body: &LogicalExpr,
+        acc: VarId,
+        x: Option<VarId>,
+        inner_form: bool,
+        elem_is_array: bool,
+    ) -> bool {
+        let is_var = |e: &LogicalExpr, v: VarId| matches!(e, LogicalExpr::TableAlias(lx::TableAlias(n)) if parse_var(n) == Some(v));
+        match body {
+            _ if is_var(body, acc) => true,
+            LogicalExpr::Case(c) => {
+                c.when_then
+                    .iter()
+                    .all(|(_, t)| self.reduce_body_shape(t, acc, x, inner_form, elem_is_array))
+                    && c.else_expr.as_ref().is_none_or(|e| {
+                        self.reduce_body_shape(e, acc, x, inner_form, elem_is_array)
+                    })
+            }
+            LogicalExpr::Operator(op) | LogicalExpr::OperatorApplicationExp(op)
+                if op.operator == lx::Operator::Addition && op.operands.len() == 2 =>
+            {
+                let (a, b) = (&op.operands[0], &op.operands[1]);
+                let other = if is_var(a, acc) {
+                    b
+                } else if is_var(b, acc) {
+                    a
+                } else {
+                    return false;
+                };
+                match other {
+                    // `acc + [x, …]`: only the element variable itself.
+                    LogicalExpr::List(xs) => {
+                        !inner_form
+                            && x.is_some_and(|x| !xs.is_empty() && xs.iter().all(|e| is_var(e, x)))
+                    }
+                    // `acc + x`: the element itself — for the element
+                    // form only when it is no list, for the inner form
+                    // (a list of lists) only then.
+                    _ => x.is_some_and(|x| is_var(other, x)) && inner_form == elem_is_array,
+                }
+            }
+            _ => false,
+        }
     }
 
     /// The type of one element of list `e`, where its source proves it

@@ -10070,6 +10070,11 @@ fn reduce_with_an_empty_list_accumulator_1381() {
         "RETURN reduce(acc = [], x IN [[1, 2], [3]] | acc + x) AS r",
         &["CAST([], 'Array(Int64)')"],
     );
+    // The canonical forms through a CASE's branches.
+    has(
+        "RETURN reduce(acc = [], x IN [1, 2] | CASE WHEN x > 1 THEN acc + [x] ELSE acc END) AS r",
+        &["CAST([], 'Array(Int64)')"],
+    );
     // An element list (`collect(b)`): slots are the id column, then the
     // declared properties in name order.
     let schema = typed_user_schema();
@@ -10137,6 +10142,23 @@ fn reduce_with_an_untyped_empty_accumulator_is_refused_1381() {
     not_lowered(
         "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH collect(b) AS bs \
          RETURN reduce(acc = [], x IN bs | acc + [x]) AS r",
+        "reduce() with an untyped [] accumulator",
+    );
+    // A transformed element: the accumulator's element type is not the
+    // list's (a `toInteger` of a string is a number, a `toString` of a
+    // number a string). Typing the initial from the list alone here
+    // would silently coerce in the server (#1381 review): refused.
+    not_lowered(
+        "RETURN reduce(acc = [], x IN ['1', '2'] | acc + [toInteger(x)]) AS r",
+        "reduce() with an untyped [] accumulator",
+    );
+    not_lowered(
+        "RETURN reduce(acc = [], x IN [1, 2] | acc + [toString(x)]) AS r",
+        "reduce() with an untyped [] accumulator",
+    );
+    // …also through a CASE branch.
+    not_lowered(
+        "RETURN reduce(acc = [], x IN ['1'] | CASE WHEN true THEN acc + [toInteger(x)] ELSE acc END) AS r",
         "reduce() with an untyped [] accumulator",
     );
 }
