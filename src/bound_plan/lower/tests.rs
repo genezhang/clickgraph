@@ -8507,6 +8507,13 @@ fn label_of_a_non_node_is_refused_1383() {
         "MATCH (a:User) RETURN label(null) AS z",
         "MATCH (a:User) RETURN label(a.name) AS z",
         "MATCH (a:User) RETURN label(1) AS z",
+        // Of a value of unknown kind (fix round 1): a nested call, a list
+        // of scalars, a parameter — nothing reaching the refusal can
+        // execute, so all five names refuse there.
+        "MATCH (a:User) RETURN label(label(a)) AS z",
+        "MATCH (a:User) RETURN label(id(a)) AS z",
+        "MATCH (a:User) RETURN label([1, 2]) AS z",
+        "MATCH (a:User) RETURN label($p) AS z",
     ] {
         not_lowered(q, "label() of a non-node");
     }

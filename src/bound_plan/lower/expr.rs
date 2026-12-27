@@ -2633,31 +2633,22 @@ impl Lowerer<'_> {
         if f.args.iter().any(|a| self.holds_maps(a) && map_arg(a)) {
             return unsupported(format!("{}() of a map", f.name));
         }
-        // `label()` &co of a value known not to be a node (or, for `type()`,
-        // a relationship): refused by name here, where kinds exist, never
-        // passed through as a ClickHouse unknown function (S15h, #1383).
-        // An element, an entity scan and a list-element local of element
-        // kind were handled above; an argument of unknown kind still passes.
-        if let [arg] = f.args.as_slice() {
-            let lower_name = f.name.to_ascii_lowercase();
-            let non_node = match lower_name.as_str() {
-                "label" | "labels" | "id" => Some(format!("{lower_name}() of a non-node")),
-                "elementid" => Some("elementId() of a non-node".to_string()),
-                "type" => Some("type() of a non-relationship".to_string()),
-                _ => None,
-            };
-            if let Some(why) = non_node {
-                // A property read is a value, never an element, whatever
-                // its column type is known as.
-                if matches!(arg, LogicalExpr::PropertyAccessExp(_))
-                    || matches!(
-                        self.kind(arg),
-                        Kind::Scalar | Kind::Boolean | Kind::Null | Kind::Map(_)
-                    )
-                {
-                    return unsupported(why);
-                }
-            }
+        // `label()` &co reaching here: refused by name, never passed through
+        // as a ClickHouse unknown function (S15h, #1383; fix round 1). Every
+        // legitimate arm — an element, an entity scan, a list-element local
+        // of element kind — was handled above, and none of the five names
+        // exists in either SQL dialect, so nothing reaching this block can
+        // execute whatever the argument's kind (scalar, list, parameter, a
+        // nested call): all refuse alike.
+        let lower_name = f.name.to_ascii_lowercase();
+        let non_node = match lower_name.as_str() {
+            "label" | "labels" | "id" => Some(format!("{lower_name}() of a non-node")),
+            "elementid" => Some("elementId() of a non-node".to_string()),
+            "type" => Some("type() of a non-relationship".to_string()),
+            _ => None,
+        };
+        if let Some(why) = non_node {
+            return unsupported(why);
         }
         // A list these read is held (a NULL one as `[]`, `null_list.rs`):
         // `head` / `last` of it is NULL; `isEmpty` reads its NULL
