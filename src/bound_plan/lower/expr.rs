@@ -2614,7 +2614,13 @@ impl Lowerer<'_> {
     }
 
     fn aggregate_fn(&self, f: &LAgg, items: &Items) -> Result<RenderExpr, LowerError> {
-        let value = self.aggregate_value(f, items)?;
+        // #1425: inside an aggregate an element tuple is per-row, so its
+        // grouped-by-identity slots take no `any()` wrap there (it would
+        // nest aggregates); the wrap resumes outside the aggregate.
+        let grouped = std::mem::take(&mut *self.grouped_elements.borrow_mut());
+        let value = self.aggregate_value(f, items);
+        *self.grouped_elements.borrow_mut() = grouped;
+        let value = value?;
         // A `collect()` over rows in no order, lowered stable: its values
         // in an order of their own (#1395).
         if f.name.eq_ignore_ascii_case("collect") && self.collect_order.is_none() {

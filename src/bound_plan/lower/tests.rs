@@ -9021,6 +9021,62 @@ fn an_optional_match_after_a_grouping_with_joins_on_the_keys() {
     );
 }
 
+/// #1425: `collect(f) + [u]` in an aggregating WITH: `u` is grouped by its
+/// identity alone, so the non-identity slots of `[u]`'s tuple are read as
+/// any one of their group's values (slot-level `any()` at the tuple build,
+/// not a select-item wrap), on both dialects. A tuple built inside an
+/// aggregate (`collect(u)`) keeps its bare slots (no nested aggregate), and
+/// with no grouping item for `u` nothing is wrapped (today's refusal path).
+#[test]
+fn collect_plus_a_grouped_node_in_an_aggregation_1425() {
+    let q = "MATCH (u:User) OPTIONAL MATCH (u)-[:FOLLOWS]->(f:User) \
+             WITH u, collect(f) + [u] AS l RETURN [x IN l | x.user_id] AS ids";
+    let got = squash(&sql(q));
+    assert!(
+        got.contains(
+            "[tuple(v0.user_id, any(v0.age), any(v0.city), any(v0.country), \
+                      any(v0.email_address), any(v0.is_active), any(v0.full_name), \
+                      any(v0.registration_date), any(v0.user_id))])"
+        ),
+        "grouped node's tuple slots any()-wrapped: {got}"
+    );
+    assert!(got.contains("GROUP BY v0.user_id"), "{got}");
+    assert!(!got.contains("GROUP BY v0.user_id, v0.age"), "{got}");
+    // A tuple inside the aggregate itself: no nested `any()`.
+    let got = squash(&sql(
+        "MATCH (u:User) OPTIONAL MATCH (u)-[:FOLLOWS]->(f:User) \
+         WITH u, collect(u) AS all, collect(f) + [u] AS l RETURN size(all) AS n",
+    ));
+    assert!(
+        got.contains("collect_if") || got.contains("groupArrayIf"),
+        "{got}"
+    );
+    assert!(
+        !got.contains("tuple(any(v0.user_id), any(v0.age)"),
+        "collect(u) tuple wrapped: {got}"
+    );
+    // No grouping item for `u`: refused (as before, at binding), never wrapped.
+    let err = translate_bound_plan(
+        "MATCH (u:User) OPTIONAL MATCH (u)-[:FOLLOWS]->(f:User) \
+         WITH collect(f) + [u] AS l RETURN [x IN l | x.user_id] AS ids",
+        &social(),
+        &ReadOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("neither aggregated nor a grouping key"),
+        "{err}"
+    );
+    // The Databricks twin: `any_value` slots, grouped by the identity alone.
+    let got = squash(&databricks_sql(q, &social()).unwrap());
+    assert!(
+        got.contains("any_value(v0.age, true)"),
+        "databricks slots unwrapped: {got}"
+    );
+    assert!(got.contains("GROUP BY v0.user_id"), "{got}");
+    assert!(!got.contains("GROUP BY v0.user_id, v0.age"), "{got}");
+}
+
 /// S11o6: `collect(CASE … THEN null ELSE [..] END)` collects the lists only
 /// (ClickHouse holds no NULL array: the NULL read `[]`, which it kept), and
 /// a list of values grouped by is grouped by its key (its items may be of

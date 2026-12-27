@@ -486,6 +486,7 @@ impl Query<'_> {
             final_items: false,
             collect_by_any: false,
             grouped_with: None,
+            grouped_elements: RefCell::new(HashSet::new()),
         }
     }
 }
@@ -1689,6 +1690,11 @@ struct Lowerer<'s> {
     /// The last WITH, when it aggregates: its CTE's alias, its grouping
     /// keys and its aggregated values (each determined by the keys).
     grouped_with: Option<(String, Vec<VarId>, Vec<VarId>)>,
+    /// The elements the projection being lowered groups by their identity
+    /// (an aggregating WITH's non-aggregate element items, #1425): their
+    /// tuple slots (`elements.rs`) read as any one of their group's values.
+    /// Empty inside an aggregate's argument (per-row slots there).
+    grouped_elements: RefCell<HashSet<VarId>>,
 }
 
 /// The elements of a path variable, in path order.
@@ -7630,6 +7636,28 @@ impl<'s> Lowerer<'s> {
         first_seen: Option<RenderExpr>,
     ) -> Result<(Body, Exports<'s>, Vec<ResultColumn>), LowerError> {
         let aggregating = p.aggregates();
+        // #1425: an aggregating WITH groups a non-aggregate element item by
+        // its identity (`export_element`'s keys below), so a list's tuple of
+        // it built in this projection (`collect(f) + [u]`) reads its
+        // non-identity slots as any one of their group's values
+        // (`elements.rs`). A RETURN groups every column it returns
+        // (`return_element`), so it needs no such reading; with no element
+        // item, nothing registers and the refusal path is unchanged.
+        let grouped = match (aggregating, cte) {
+            (true, Some(_)) => p
+                .items
+                .iter()
+                .filter(|it| !it.aggregate)
+                .filter_map(|it| match &it.expr {
+                    LogicalExpr::TableAlias(crate::query_planner::logical_expr::TableAlias(n)) => {
+                        parse_var(n).filter(|v| self.elem_of(*v).is_some())
+                    }
+                    _ => None,
+                })
+                .collect(),
+            _ => HashSet::new(),
+        };
+        let grouped_before = std::mem::replace(&mut *self.grouped_elements.borrow_mut(), grouped);
         // What each item is, for this projection's ORDER BY / WHERE (and the
         // next segment's reads of a WITH's).
         for it in &p.items {
@@ -8157,6 +8185,7 @@ impl<'s> Lowerer<'s> {
                 self.filters.push(e);
             }
         }
+        *self.grouped_elements.borrow_mut() = grouped_before;
         Ok((body, exports, shape))
     }
 
