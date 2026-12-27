@@ -480,12 +480,43 @@ impl Lowerer<'_> {
                 self.case(c, items)?
             }
             LogicalExpr::ReduceExpr(r) => {
+                let initial = self.expr(&r.initial_value, items)?;
+                let list = self.held_list(&r.list, items)?;
+                // Both locals, as a comprehension registers its parameter
+                // (`comprehension`): the variable is a list element, the
+                // accumulator is the initial value's kind (S15h, #1383).
+                let acc_kind = self.kind(&r.initial_value);
+                let var_kind = self.kind(&r.list).element();
+                let acc = parse_var(&r.accumulator);
+                let var = parse_var(&r.variable);
+                let (acc_prev, var_prev) = {
+                    let mut lk = self.local_kinds.borrow_mut();
+                    (
+                        acc.and_then(|v| lk.insert(v, acc_kind)),
+                        var.and_then(|v| lk.insert(v, var_kind)),
+                    )
+                };
+                let expression = self.expr(&r.expression, items);
+                {
+                    let mut lk = self.local_kinds.borrow_mut();
+                    for (v, prev) in [(acc, acc_prev), (var, var_prev)] {
+                        match (v, prev) {
+                            (Some(v), Some(p)) => {
+                                lk.insert(v, p);
+                            }
+                            (Some(v), None) => {
+                                lk.remove(&v);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 let reduce = RenderExpr::ReduceExpr(ReduceExpr {
                     accumulator: r.accumulator.clone(),
-                    initial_value: Box::new(self.expr(&r.initial_value, items)?),
+                    initial_value: Box::new(initial),
                     variable: r.variable.clone(),
-                    list: Box::new(self.held_list(&r.list, items)?),
-                    expression: Box::new(self.expr(&r.expression, items)?),
+                    list: Box::new(list),
+                    expression: Box::new(expression?),
                 });
                 // Over a NULL list (held as `[]`, `null_list.rs`): NULL.
                 match self.list_null(&r.list, items)? {
@@ -1803,6 +1834,16 @@ impl Lowerer<'_> {
         elem: &Elem,
         value: Literal,
     ) -> Result<RenderExpr, LowerError> {
+        self.elem_unless_null_expr(t, elem, RenderExpr::Literal(value))
+    }
+
+    /// `value` for an element, NULL where the element tuple `t` is NULL.
+    fn elem_unless_null_expr(
+        &self,
+        t: &RenderExpr,
+        elem: &Elem,
+        value: RenderExpr,
+    ) -> Result<RenderExpr, LowerError> {
         let id = self.elem_identity(t, elem)?;
         Ok(RenderExpr::Case(RenderCase {
             expr: None,
@@ -1810,7 +1851,7 @@ impl Lowerer<'_> {
                 super::null_test(&elem_presence(&id, elem), true),
                 RenderExpr::Literal(Literal::Null),
             )],
-            else_expr: Some(Box::new(RenderExpr::Literal(value))),
+            else_expr: Some(Box::new(value)),
         }))
     }
 
@@ -2418,6 +2459,9 @@ impl Lowerer<'_> {
                         &elem,
                         Literal::String(crate::utils::sql_literal::value_as_cypher_text(label)),
                     ),
+                    ("labels", Elem::Node(label)) => {
+                        self.elem_unless_null_expr(&t, &elem, self.node_labels(label))
+                    }
                     _ => unsupported(format!("{}() of a node or relationship of a list", f.name)),
                 };
             }
@@ -2588,6 +2632,32 @@ impl Lowerer<'_> {
         let map_arg = |a: &LogicalExpr| !matches!(a, LogicalExpr::MapLiteral(_)) || !constructor;
         if f.args.iter().any(|a| self.holds_maps(a) && map_arg(a)) {
             return unsupported(format!("{}() of a map", f.name));
+        }
+        // `label()` &co of a value known not to be a node (or, for `type()`,
+        // a relationship): refused by name here, where kinds exist, never
+        // passed through as a ClickHouse unknown function (S15h, #1383).
+        // An element, an entity scan and a list-element local of element
+        // kind were handled above; an argument of unknown kind still passes.
+        if let [arg] = f.args.as_slice() {
+            let lower_name = f.name.to_ascii_lowercase();
+            let non_node = match lower_name.as_str() {
+                "label" | "labels" | "id" => Some(format!("{lower_name}() of a non-node")),
+                "elementid" => Some("elementId() of a non-node".to_string()),
+                "type" => Some("type() of a non-relationship".to_string()),
+                _ => None,
+            };
+            if let Some(why) = non_node {
+                // A property read is a value, never an element, whatever
+                // its column type is known as.
+                if matches!(arg, LogicalExpr::PropertyAccessExp(_))
+                    || matches!(
+                        self.kind(arg),
+                        Kind::Scalar | Kind::Boolean | Kind::Null | Kind::Map(_)
+                    )
+                {
+                    return unsupported(why);
+                }
+            }
         }
         // A list these read is held (a NULL one as `[]`, `null_list.rs`):
         // `head` / `last` of it is NULL; `isEmpty` reads its NULL

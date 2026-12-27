@@ -8415,6 +8415,119 @@ fn id_of_a_node_of_several_labels_is_its_element_id() {
     );
 }
 
+/// S15g (#1383): a UNION column of `id()`s of different labels keeps the
+/// element-id kind, so Bolt numbers it (metadata `ElementIdNumber`) while
+/// HTTP and the library still read the element-id text. An impossible arm's
+/// `id()` is NULL of that kind, so the UNION answers it.
+#[test]
+fn a_union_of_ids_keeps_the_element_id_kind_1383() {
+    use crate::server::bolt_protocol::result_transformer::ReturnItemType as T;
+    for union in ["UNION ALL", "UNION"] {
+        let q = format!(
+            "MATCH (p:Post) WHERE p.post_id = 1 RETURN id(p) AS i {union} \
+             MATCH (u:User) WHERE u.user_id = 1 RETURN id(u) AS i"
+        );
+        let (sql, shape) = shaped(&q, &social());
+        assert!(
+            matches!(shape[0].kind, ResultKind::ElementIdNumber)
+                && sql.contains("concat('Post:', toString(v0.post_id), '-')")
+                && sql.contains("concat('User:', toString(v2.user_id), '-')"),
+            "{union}: {shape:?}\n{sql}"
+        );
+        let (_, stmt) = crate::open_cypher_parser::parse_cypher_statement(&q).unwrap();
+        let bound = crate::translate::translate_read(
+            stmt,
+            &social(),
+            crate::translate::ReadOptions {
+                cypher: q.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!(bound.return_metadata()[0].item_type, T::ElementIdNumber),
+            "{union}: {:?}",
+            bound.return_metadata()
+        );
+    }
+    // Impossible arm: its id() is NULL (no rows, or a NULL row under
+    // OPTIONAL MATCH), and the UNION still answers.
+    for q in [
+        "MATCH (a:User)-[:NOPE]->(b:User) RETURN id(a) AS i \
+         UNION ALL MATCH (u:User) RETURN id(u) AS i",
+        "MATCH (a:User) OPTIONAL MATCH (a)-[:NOPE]->(b:User) RETURN id(b) AS i \
+         UNION ALL MATCH (u:User) RETURN id(u) AS i",
+        "MATCH (u:User) RETURN id(u) AS i \
+         UNION ALL MATCH (a:User)-[:NOPE]->(b:User) RETURN id(a) AS i",
+    ] {
+        let (sql, shape) = shaped(q, &social());
+        assert!(
+            matches!(shape[0].kind, ResultKind::ElementIdNumber) && sql.contains("NULL"),
+            "{q}: {shape:?}\n{sql}"
+        );
+    }
+}
+
+/// S15h (#1383): `label(x)` / `type(x)` / `labels(x)[0]` / `x.name` of a
+/// `reduce` element spell as a comprehension element's do, with no
+/// `label(` passthrough into `arrayFold`.
+#[test]
+fn functions_of_a_reduce_element_1383() {
+    let (sql, _) = shaped(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) \
+         RETURN reduce(s = '', x IN [a] | s + label(x)) AS z",
+        &social(),
+    );
+    assert!(!sql.contains("label(") && sql.contains("'User'"), "{sql}");
+    let (sql, _) = shaped(
+        "MATCH (a:User)-[r:FOLLOWS]->(b:User) \
+         RETURN reduce(s = '', x IN [r] | s + type(x)) AS z",
+        &social(),
+    );
+    assert!(!sql.contains("type(") && sql.contains("'FOLLOWS'"), "{sql}");
+    let (sql, _) = shaped(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) \
+         RETURN reduce(s = '', x IN [a] | s + labels(x)[0]) AS z",
+        &social(),
+    );
+    assert!(!sql.contains("labels(") && sql.contains("'User'"), "{sql}");
+    let (sql, _) = shaped(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) \
+         RETURN reduce(s = '', x IN [a] | s + x.name) AS z",
+        &social(),
+    );
+    assert!(sql.contains("tupleElement("), "{sql}");
+}
+
+/// S15h (#1383): `label()` (and `type` / `labels` / `id` / `elementId`) of a
+/// non-node value is refused by name, never passed through to ClickHouse.
+#[test]
+fn label_of_a_non_node_is_refused_1383() {
+    for q in [
+        "MATCH (a:User) RETURN label(null) AS z",
+        "MATCH (a:User) RETURN label(a.name) AS z",
+        "MATCH (a:User) RETURN label(1) AS z",
+    ] {
+        not_lowered(q, "label() of a non-node");
+    }
+    not_lowered(
+        "MATCH (a:User) RETURN type(a.name) AS z",
+        "type() of a non-relationship",
+    );
+    not_lowered(
+        "MATCH (a:User) RETURN labels(a.name) AS z",
+        "labels() of a non-node",
+    );
+    not_lowered(
+        "MATCH (a:User) RETURN id(a.name) AS z",
+        "id() of a non-node",
+    );
+    not_lowered(
+        "MATCH (a:User) RETURN elementId(1) AS z",
+        "elementId() of a non-node",
+    );
+}
+
 /// A UNION ALL column whose arms hold nodes of different labels, or
 /// relationships of different definitions, is a value in every arm (S11f).
 #[test]
