@@ -9077,6 +9077,42 @@ fn collect_plus_a_grouped_node_in_an_aggregation_1425() {
     assert!(!got.contains("GROUP BY v0.user_id, v0.age"), "{got}");
 }
 
+/// #1425 review: a standalone non-aggregate item embedding a grouped node's
+/// tuple (`[u] AS s`) is grouped by that node's identity, not by its lowered
+/// expr: the slot `any()`s belong in the SELECT, never in a GROUP BY key
+/// (an aggregate there is an engine refusal).
+#[test]
+fn a_standalone_list_of_a_grouped_node_groups_by_its_identity_1425() {
+    let q = "MATCH (u:User) OPTIONAL MATCH (u)-[:FOLLOWS]->(f:User) \
+             WITH u, [u] AS s, collect(f) AS fs \
+             RETURN [x IN s | x.user_id] AS ids, size(fs) AS n";
+    let group_by_of = |got: &str| {
+        let at = got.find("GROUP BY").expect("a GROUP BY");
+        let rest = &got[at..];
+        let end = rest.find(") SELECT").unwrap_or(rest.len());
+        rest[..end].to_string()
+    };
+    let got = squash(&sql(q));
+    let group_by = group_by_of(&got);
+    assert!(
+        !group_by.contains("any("),
+        "any() in GROUP BY: {group_by}\n{got}"
+    );
+    assert!(
+        group_by.contains("[tuple(v0.user_id)]"),
+        "not grouped by the identity tuple: {group_by}\n{got}"
+    );
+    // The SELECT still reads the tuple's slots as any of the group's.
+    assert!(got.contains("[tuple(v0.user_id, any(v0.age)"), "{got}");
+    let got = squash(&databricks_sql(q, &social()).unwrap());
+    let group_by = group_by_of(&got);
+    assert!(
+        !group_by.contains("any_value("),
+        "any_value() in GROUP BY: {group_by}\n{got}"
+    );
+    assert!(got.contains("any_value(v0.age, true)"), "{got}");
+}
+
 /// S11o6: `collect(CASE … THEN null ELSE [..] END)` collects the lists only
 /// (ClickHouse holds no NULL array: the NULL read `[]`, which it kept), and
 /// a list of values grouped by is grouped by its key (its items may be of

@@ -56,15 +56,7 @@ async fn rows(cypher: &str) -> Vec<Value> {
     json["data"].as_array().unwrap().clone()
 }
 
-/// The issue repro, lists compared as multisets of ids (the collected
-/// part's order is the rows' order). Users 2, 3 and 4 follow nobody: their
-/// `collect(f)` is empty and the list is `[u]` alone.
-#[tokio::test]
-async fn collect_plus_a_grouped_node_on_live_clickhouse() {
-    if std::env::var("CLICKHOUSE_URL").is_err() {
-        println!("skipping: CLICKHOUSE_URL not set (offline suite)");
-        return;
-    }
+async fn setup() {
     for sql in [
         "CREATE DATABASE IF NOT EXISTS live_1425",
         "DROP TABLE IF EXISTS live_1425.follows",
@@ -80,6 +72,27 @@ async fn collect_plus_a_grouped_node_on_live_clickhouse() {
     ] {
         post(sql).await;
     }
+}
+
+async fn teardown() {
+    for sql in [
+        "DROP TABLE IF EXISTS live_1425.follows",
+        "DROP TABLE IF EXISTS live_1425.users",
+    ] {
+        post(sql).await;
+    }
+}
+
+/// The issue repro, lists compared as multisets of ids (the collected
+/// part's order is the rows' order). Users 2, 3 and 4 follow nobody: their
+/// `collect(f)` is empty and the list is `[u]` alone.
+#[tokio::test]
+async fn collect_plus_a_grouped_node_on_live_clickhouse() {
+    if std::env::var("CLICKHOUSE_URL").is_err() {
+        println!("skipping: CLICKHOUSE_URL not set (offline suite)");
+        return;
+    }
+    setup().await;
     let got = rows(
         "MATCH (u:User) OPTIONAL MATCH (u)-[:FOLLOWS]->(f:User) \
          WITH u, collect(f) + [u] AS l RETURN [x IN l | x.user_id] AS ids",
@@ -100,10 +113,21 @@ async fn collect_plus_a_grouped_node_on_live_clickhouse() {
         .collect();
     lists.sort();
     assert_eq!(lists, [vec![1, 2, 3], vec![2], vec![3], vec![4]], "{got:?}");
-    for sql in [
-        "DROP TABLE IF EXISTS live_1425.follows",
-        "DROP TABLE IF EXISTS live_1425.users",
-    ] {
-        post(sql).await;
-    }
+    // Fix round 1: a standalone `[u]` item in the aggregating WITH groups by
+    // `u`'s identity (its tuple's `any()` slots stay in the SELECT, out of the
+    // GROUP BY key, where an engine refuses an aggregate). One test for both
+    // shapes: they share the tables, and test threads run in parallel.
+    let got = rows(
+        "MATCH (u:User) OPTIONAL MATCH (u)-[:FOLLOWS]->(f:User) \
+         WITH u, [u] AS s, collect(f) AS fs \
+         RETURN [x IN s | x.user_id] AS ids, size(fs) AS n",
+    )
+    .await;
+    let mut rows: Vec<(u64, u64)> = got
+        .iter()
+        .map(|r| (r["ids"][0].as_u64().unwrap(), r["n"].as_u64().unwrap()))
+        .collect();
+    rows.sort_unstable();
+    assert_eq!(rows, [(1, 2), (2, 0), (3, 0), (4, 0)], "{got:?}");
+    teardown().await;
 }
