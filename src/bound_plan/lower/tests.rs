@@ -4219,6 +4219,165 @@ graph_schema:
     );
 }
 
+/// #1360 / S15i (S7b3b): a multi-definition shortest path keys its nodes by
+/// the walk CTEs' identity texts, and `UnionWalk::search` spells no cast of
+/// its own (`Search.casts` empty by design) because both CTEs arrive cast.
+/// This pins that claim end to end: the nodes CTE's `KEY` and every rels
+/// arm's `__cg_start_key` / `__cg_end_key` carry the fold, and the search
+/// only reads those columns -- it builds no raw `toString(id)` key of its
+/// own. Fixture: `Day` ids are `Date`, E1's ends are `DateTime`, E2's are
+/// `Date`, over two edge tables; the fold across all arms widens every
+/// part to `DateTime64(3)` on both sides.
+#[test]
+fn a_union_shortest_path_casts_mixed_type_keys_1360() {
+    use crate::graph_catalog::column_info::{ColumnInfo, DiscoveredColumns};
+    let config = crate::graph_catalog::config::GraphSchemaConfig::from_yaml_str(
+        r#"
+name: lower_union_shortest_keys
+graph_schema:
+  nodes:
+    - label: Day
+      database: db
+      table: days
+      node_id: d
+      auto_discover_columns: true
+      property_mappings: {}
+  edges:
+    - type: E1
+      database: db
+      table: e1
+      from_id: d1
+      to_id: d2
+      from_node: Day
+      to_node: Day
+      auto_discover_columns: true
+      property_mappings: {}
+    - type: E2
+      database: db
+      table: e2
+      from_id: d1
+      to_id: d2
+      from_node: Day
+      to_node: Day
+      auto_discover_columns: true
+      property_mappings: {}
+"#,
+    )
+    .unwrap();
+    let col = |n: &str, t: &str| ColumnInfo::new(n.to_string(), t.to_string());
+    let mut columns = DiscoveredColumns::default();
+    columns.insert("db", "days", vec![col("d", "Date"), col("nm", "String")]);
+    columns.insert(
+        "db",
+        "e1",
+        vec![col("d1", "DateTime"), col("d2", "DateTime")],
+    );
+    columns.insert("db", "e2", vec![col("d1", "Date"), col("d2", "Date")]);
+    let schema = config.to_graph_schema_with_columns(&columns).unwrap();
+    let q = "MATCH p = shortestPath((a:Day)-[:E1|E2*1..]->(b:Day)) RETURN count(*)";
+    let options = crate::bound_plan::lower::LowerOptions::default();
+    let got = lowered(q, &schema, &options);
+
+    let seg = |from: &str, to: &str| {
+        let a = got
+            .find(from)
+            .unwrap_or_else(|| panic!("{from} in:\n{got}"));
+        let b = got[a..]
+            .find(to)
+            .map(|i| a + i)
+            .unwrap_or_else(|| panic!("{to} after {from} in:\n{got}"));
+        &got[a..b]
+    };
+    // The nodes CTE's key is folded.
+    let nodes = seg("vlp_v1_nodes AS (", "v1_rels AS (");
+    assert!(
+        nodes.contains("toString(CAST(e.d AS DateTime64(3)))") && nodes.contains("\"__cg_key\""),
+        "the node CTE key carries the fold:\n{nodes}"
+    );
+    // Every rels arm's end keys carry the same fold (two arms, two casts
+    // per end column: `__cg_start_key` from `d1`, `__cg_end_key` from `d2`).
+    let rels = seg("v1_rels AS (", "vlp_v1_bfs AS (");
+    for end in ["e.d1", "e.d2"] {
+        let cast = format!("toString(CAST({end} AS DateTime64(3)))");
+        assert_eq!(
+            rels.matches(&cast).count(),
+            2,
+            "both arms spell {cast}:\n{rels}"
+        );
+    }
+    assert!(
+        rels.contains("\"__cg_start_key\"") && rels.contains("\"__cg_end_key\""),
+        "the rels CTE carries the end keys:\n{rels}"
+    );
+    // The search reads the CTEs' keys and builds no raw key of its own.
+    let bfs = seg("vlp_v1_bfs AS (", "vlp_v1_path AS (");
+    assert!(
+        bfs.contains("start_node.__cg_key AS node")
+            && bfs.contains("rel.__cg_start_key = vlp_v1_frontier.node")
+            && bfs.contains("end_node.__cg_key = rel.__cg_end_key"),
+        "the search joins the pre-cast CTE keys:\n{bfs}"
+    );
+    assert!(
+        !bfs.contains("toString("),
+        "the search spells no raw text key:\n{bfs}"
+    );
+    assert!(
+        !got.contains("CAST(e.d1 AS Date)") && !got.contains("CAST(e.d AS Date)"),
+        "nothing is cast down to Date:\n{got}"
+    );
+
+    // The carve-out's pin (S15i, spec-internal decision, not yet
+    // maintainer-ratified): with no type knowledge on a part the text key
+    // stands raw -- no cast can be invented without a type.
+    let raw_config = crate::graph_catalog::config::GraphSchemaConfig::from_yaml_str(
+        r#"
+name: lower_union_shortest_keys_raw
+graph_schema:
+  nodes:
+    - label: Day
+      database: db
+      table: days
+      node_id: d
+      property_mappings: {d: d, nm: nm}
+  edges:
+    - type: E1
+      database: db
+      table: e1
+      from_id: d1
+      to_id: d2
+      from_node: Day
+      to_node: Day
+      property_mappings: {}
+    - type: E2
+      database: db
+      table: e2
+      from_id: d1
+      to_id: d2
+      from_node: Day
+      to_node: Day
+      property_mappings: {}
+"#,
+    )
+    .unwrap();
+    let raw = lowered(q, &raw_config.to_graph_schema().unwrap(), &options);
+    for key in [
+        "toString(e.d)) AS \"__cg_key\"",
+        "toString(e.d1)) AS \"__cg_start_key\"",
+        "toString(e.d2)) AS \"__cg_end_key\"",
+    ] {
+        assert!(
+            raw.contains(key),
+            "schema-only key stays raw ({key}):\n{raw}"
+        );
+    }
+    assert!(
+        !raw.contains("CAST(e.d AS")
+            && !raw.contains("CAST(e.d1 AS")
+            && !raw.contains("CAST(e.d2 AS"),
+        "no fold without types:\n{raw}"
+    );
+}
+
 /// #1360: a Nullable key column must not be cast to a non-nullable type —
 /// that is `Code: 349 Cannot convert NULL value to non-Nullable type`, the
 /// regression the first version introduced.
