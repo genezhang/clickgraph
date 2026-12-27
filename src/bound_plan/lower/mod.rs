@@ -338,6 +338,7 @@ fn lower_pass(
         as_values: BTreeSet::new(),
         unstable: &unstable,
         stable,
+        plain_union: false,
     };
     if let BoundOp::Union {
         arms,
@@ -376,6 +377,10 @@ struct Query<'a> {
     /// Lower what depends on the order an evaluation produces rows in to
     /// the same rows and values on every evaluation ([`Lowerer::stable`]).
     stable: bool,
+    /// This query is an arm of a plain (not ALL) UNION, whose returned
+    /// identities are exported for the dedup (`union.rs`): a list identity
+    /// whose texts a walk would cast is refused there (#1362 review).
+    plain_union: bool,
 }
 
 /// A lowered query ending in RETURN ([`Query::lower`]).
@@ -496,6 +501,7 @@ impl Query<'_> {
             unordered_numbers: HashSet::new(),
             unstable: BTreeSet::new(),
             stable: self.stable,
+            plain_union: self.plain_union,
             final_items: false,
             collect_by_any: false,
             grouped_with: None,
@@ -1743,6 +1749,8 @@ struct Lowerer<'s> {
     /// after their own keys (ties broken). Set for a second lowering when
     /// the first reads such a CTE more than once ([`lower_over`]).
     stable: bool,
+    /// This lowering is a plain UNION arm ([`Query::plain_union`]).
+    plain_union: bool,
     /// The final SELECT's items are being lowered.
     final_items: bool,
     /// The projection being lowered collects in the order of such a number.
@@ -2204,6 +2212,7 @@ impl<'s> Lowerer<'s> {
                     as_values: BTreeSet::new(),
                     unstable: &unstable,
                     stable: self.stable,
+                    plain_union: false,
                 };
                 let mut ctes = std::mem::take(&mut self.ctes);
                 let arm = query.lower(plan, &mut ctes);
@@ -2271,6 +2280,7 @@ impl<'s> Lowerer<'s> {
             as_values: BTreeSet::new(),
             unstable: &unstable,
             stable: self.stable,
+            plain_union: false,
         };
         // The arms' CTEs name themselves after the ones already lowered.
         let lowered = union::lower(&query, arms, arm_columns, all, self.ctes.len(), false)?;

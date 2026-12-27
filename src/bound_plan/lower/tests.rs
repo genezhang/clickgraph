@@ -7761,6 +7761,115 @@ fn plain_union_of_a_list_literal_and_nodes_p_1362() {
     assert!(got.contains(r#"AS "__cg_c0""#), "{got}");
 }
 
+/// #1360's Day schema (`Date` nodes; `E1` ends `DateTime`, `E2` ends `Date`,
+/// types fed by discovery): a walk over `E1|E2` casts both sides' key texts
+/// to `DateTime64(3)`, where a tuple arm spells its raw `Date` text.
+fn day_walk_schema(datetime_edge: bool) -> GraphSchema {
+    let edges = match datetime_edge {
+        true => {
+            "    - type: E1\n      database: db\n      table: e1\n      from_id: d1\n      \
+             to_id: d2\n      from_node: Day\n      to_node: Day\n      \
+             auto_discover_columns: true\n      property_mappings: {}\n"
+        }
+        false => "",
+    };
+    let config = GraphSchemaConfig::from_yaml_str(&format!(
+        "name: lower_day_walk\ngraph_schema:\n  nodes:\n    - label: Day\n      \
+         database: db\n      table: days\n      node_id: d\n      \
+         auto_discover_columns: true\n      property_mappings: {{}}\n  edges:\n{edges}    \
+         - type: E2\n      database: db\n      table: e2\n      from_id: d1\n      \
+         to_id: d2\n      from_node: Day\n      to_node: Day\n      \
+         auto_discover_columns: true\n      property_mappings: {{}}\n"
+    ))
+    .unwrap();
+    let mut columns = crate::graph_catalog::column_info::DiscoveredColumns::default();
+    columns.insert(
+        "db",
+        "days",
+        vec![
+            crate::graph_catalog::column_info::ColumnInfo::new("d".to_string(), "Date".to_string()),
+            crate::graph_catalog::column_info::ColumnInfo::new(
+                "nm".to_string(),
+                "String".to_string(),
+            ),
+        ],
+    );
+    let ends = |t: &str| {
+        vec![
+            crate::graph_catalog::column_info::ColumnInfo::new("d1".to_string(), t.to_string()),
+            crate::graph_catalog::column_info::ColumnInfo::new("d2".to_string(), t.to_string()),
+        ]
+    };
+    if datetime_edge {
+        columns.insert("db", "e1", ends("DateTime"));
+    }
+    columns.insert("db", "e2", ends("Date"));
+    config.to_graph_schema_with_columns(&columns).unwrap()
+}
+
+/// #1362 review: on a `Date` id met by `DateTime` ends, a variable-length
+/// arm's walk-key texts are cast (`value.rs` walk columns) where a tuple
+/// arm's are raw, so a plain UNION would key the shared list apart and
+/// silently return two rows. It is refused loud instead — in a plain UNION
+/// arm only: UNION ALL and a standalone RETURN still lower, and a
+/// homogeneous `Date` schema (no cast target) still lowers plain.
+#[test]
+fn plain_union_list_identity_refuses_walk_cast_targets_1362() {
+    let schema = day_walk_schema(true);
+    let refuse = |q: &str| match translate_bound_plan(q, &schema, &ReadOptions::default()) {
+        Err(e) => e,
+        Ok(t) => panic!("{q}: expected loud refusal, got:\n{}", t.sql),
+    };
+    let e = refuse(
+        "MATCH (a:Day)-[:E1]->(b:Day) RETURN [a, b] AS l \
+         UNION MATCH p = (a:Day)-[:E1|E2*1..2]->(b:Day) RETURN nodes(p) AS l",
+    );
+    assert!(e.contains("plain UNION"), "{e}");
+    let e = refuse(
+        "MATCH (a:Day)-[r:E1]->(b:Day) RETURN [r] AS l \
+         UNION MATCH p = (a:Day)-[:E1|E2*1..2]->(b:Day) RETURN relationships(p) AS l",
+    );
+    assert!(e.contains("plain UNION"), "{e}");
+    // UNION ALL exports no identity: unchanged, still lowered.
+    let got = squash(
+        &translate_bound_plan(
+            "MATCH (a:Day)-[:E1]->(b:Day) RETURN [a, b] AS l \
+             UNION ALL MATCH p = (a:Day)-[:E1|E2*1..2]->(b:Day) RETURN nodes(p) AS l",
+            &schema,
+            &ReadOptions::default(),
+        )
+        .unwrap()
+        .sql,
+    );
+    assert!(!got.contains("__cg_k0"), "{got}");
+    // A standalone list RETURN registers no exported identity: still lowered.
+    translate_bound_plan(
+        "MATCH (a:Day)-[:E1]->(b:Day) RETURN [a, b] AS l",
+        &schema,
+        &ReadOptions::default(),
+    )
+    .unwrap();
+    // No mixed end types (node and edge both `Date`): no cast target, plain
+    // UNION still lowers with the canonical raw texts keyed.
+    let got = squash(
+        &translate_bound_plan(
+            "MATCH (a:Day)-[:E2]->(b:Day) RETURN [a, b] AS l \
+             UNION MATCH p = (a:Day)-[:E2]->(b:Day) RETURN nodes(p) AS l",
+            &day_walk_schema(false),
+            &ReadOptions::default(),
+        )
+        .unwrap()
+        .sql,
+    );
+    assert!(
+        got.contains(
+            "dynamicType(CAST(arrayMap(__cg_e -> concat('Day', ':', \
+             toString(tupleElement(__cg_e, 1))),"
+        ),
+        "{got}"
+    );
+}
+
 /// S12d: on Spark a UNION's column of values is a VARIANT, grouped by a
 /// key of its kind and text (Spark groups no VARIANT): `1` = `1.0`, not
 /// `true` or `'1'`.

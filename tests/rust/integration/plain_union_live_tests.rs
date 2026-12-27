@@ -135,3 +135,101 @@ async fn plain_union_of_a_list_literal_and_nodes_p_dedups_on_live_clickhouse() {
     .await;
     assert_eq!(got.len(), 2, "{got:?}");
 }
+
+/// #1362 review: `Date` nodes met by `DateTime` edge ends — a `*1..2` arm's
+/// walk-key texts are cast to `DateTime64(3)` (#1360) where a tuple arm's
+/// are raw `Date` texts, so the shared list would key apart into two rows.
+/// A plain UNION of the tuple list is refused loud instead, on the live
+/// server's behalf (translation never reaches it). The homogeneous `Date`
+/// schema (no cast target) still dedups to one row live.
+fn day_schema(datetime_edge: bool) -> GraphSchema {
+    let e1 = match datetime_edge {
+        true => {
+            "    - type: E1\n      database: live_union\n      table: e1\n      \
+                  from_id: d1\n      to_id: d2\n      from_node: Day\n      to_node: Day\n      \
+                  column_types: {d1: DateTime, d2: DateTime}\n      property_mappings: {}\n"
+        }
+        false => "",
+    };
+    GraphSchemaConfig::from_yaml_str(&format!(
+        "graph_schema:\n  nodes:\n    - label: Day\n      database: live_union\n      \
+         table: days\n      node_id: d\n      property_mappings:\n        d: d\n        nm: nm\n      \
+         column_types: {{d: Date, nm: String}}\n  edges:\n{e1}    - type: E2\n      \
+         database: live_union\n      table: e2\n      from_id: d1\n      to_id: d2\n      \
+         from_node: Day\n      to_node: Day\n      column_types: {{d1: Date, d2: Date}}\n      \
+         property_mappings: {{}}\n"
+    ))
+    .unwrap()
+    .to_graph_schema()
+    .unwrap()
+}
+
+async fn day_rows(cypher: &str, datetime_edge: bool) -> Vec<Value> {
+    let sql =
+        clickgraph::clickhouse_query_generator::cypher_to_sql(cypher, &day_schema(datetime_edge))
+            .unwrap();
+    let json: Value = serde_json::from_str(&post(&sql).await).unwrap();
+    json["data"].as_array().unwrap().clone()
+}
+
+#[tokio::test]
+async fn plain_union_list_on_a_date_id_with_cast_walk_targets_refuses_on_live_clickhouse() {
+    if std::env::var("CLICKHOUSE_URL").is_err() {
+        println!("skipping: CLICKHOUSE_URL not set (offline suite)");
+        return;
+    }
+    for sql in [
+        "CREATE DATABASE IF NOT EXISTS live_union",
+        "DROP TABLE IF EXISTS live_union.days",
+        "DROP TABLE IF EXISTS live_union.e1",
+        "DROP TABLE IF EXISTS live_union.e2",
+        "CREATE TABLE live_union.days (d Date, nm String) ENGINE = MergeTree ORDER BY d",
+        "CREATE TABLE live_union.e1 (d1 DateTime, d2 DateTime) ENGINE = MergeTree ORDER BY d1",
+        "CREATE TABLE live_union.e2 (d1 Date, d2 Date) ENGINE = MergeTree ORDER BY d1",
+        "INSERT INTO live_union.days VALUES ('2024-01-01', 'a'), ('2024-01-02', 'b')",
+        "INSERT INTO live_union.e1 VALUES ('2024-01-01 00:00:00', '2024-01-02 00:00:00')",
+        "INSERT INTO live_union.e2 VALUES ('2024-01-01', '2024-01-02')",
+    ] {
+        post(sql).await;
+    }
+    // The cast row: refused at translation, never two silent rows.
+    let q = "MATCH (a:Day)-[:E1]->(b:Day) RETURN [a, b] AS l \
+             UNION MATCH p = (a:Day)-[:E1|E2*1..2]->(b:Day) RETURN nodes(p) AS l";
+    match clickgraph::clickhouse_query_generator::cypher_to_sql(q, &day_schema(true)) {
+        Err(e) => assert!(e.contains("plain UNION"), "{e}"),
+        Ok(sql) => {
+            let text = post(&sql).await;
+            panic!("expected loud refusal, got live rows: {text}");
+        }
+    }
+    // Homogeneous `Date` (node and E2 ends agree): no cast target, the
+    // shared list dedups to one row; UNION ALL keeps both.
+    let got = day_rows(
+        "MATCH (a:Day)-[:E2]->(b:Day) RETURN [a, b] AS l \
+         UNION MATCH p = (a:Day)-[:E2]->(b:Day) RETURN nodes(p) AS l",
+        false,
+    )
+    .await;
+    assert_eq!(got.len(), 1, "{got:?}");
+    let dates: Vec<Value> = got[0]["l"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["properties"]["d"].clone())
+        .collect();
+    assert_eq!(
+        dates,
+        [
+            serde_json::json!("2024-01-01"),
+            serde_json::json!("2024-01-02")
+        ],
+        "{got:?}"
+    );
+    let got = day_rows(
+        "MATCH (a:Day)-[:E2]->(b:Day) RETURN [a, b] AS l \
+         UNION ALL MATCH p = (a:Day)-[:E2]->(b:Day) RETURN nodes(p) AS l",
+        false,
+    )
+    .await;
+    assert_eq!(got.len(), 2, "{got:?}");
+}

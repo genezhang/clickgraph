@@ -368,6 +368,19 @@ impl<'s> Lowerer<'s> {
     /// `path_key` spells it (`walk_key_sql` for a node, `rel_key` for a
     /// relationship), from the tuple's `Layout` identity slots (#1362).
     pub(super) fn elem_identity_text(&self, t: &str, elem: &Elem) -> Result<String, LowerError> {
+        // #1362 review: in a plain UNION arm these texts meet a walk arm's,
+        // whose columns carry #1360 casts wherever a part's types mix
+        // (`Date` against `DateTime` ends: '2024-01-01' against
+        // '2024-01-01 00:00:00.000'). The tuple arm cannot spell under that
+        // walk's arms — it does not know them — so a text-changing fold is
+        // refused loud rather than keying the shared list apart into two
+        // rows. Outside a plain UNION the identity is never exported.
+        if self.plain_union && self.identity_text_cast_applies(elem) {
+            return unsupported(
+                "plain UNION of a list whose elements' identity texts a walk casts \
+                 (mixed id part types): the arms would key the same list apart (#1362)",
+            );
+        }
         let layout = self.layout(elem)?;
         let g = super::value::spelling()?;
         let Some(spelling) = current_function_mapper().lists() else {
@@ -382,6 +395,60 @@ impl<'s> Lowerer<'s> {
             Elem::Node(label) => super::walk_key_sql(&g, &super::value::string(label), &ids),
             Elem::Rel { rel_type, from, to } => super::value::rel_key(&g, rel_type, from, to, &ids),
         })
+    }
+
+    /// Whether a walk key over `elem`'s identity parts carries a cast that
+    /// changes their texts: some part's types fold to another spelling
+    /// (`text_spelling` not `Own`, #1360). A node's parts fold with every
+    /// relationship end at its label ([`Lowerer::id_part_sets`]); a
+    /// relationship's identity parts fold across every definition in the
+    /// schema ([`super::identity_part_types`], as a union walk's keys do).
+    /// The folds are the schema-wide ones, not a counterpart walk's arms:
+    /// a tuple arm cannot know those, so any text-changing fold refuses.
+    fn identity_text_cast_applies(&self, elem: &Elem) -> bool {
+        use crate::graph_catalog::schema_types::{text_spelling, KeyPartType, TextSpelling};
+        let cast = |set: &[KeyPartType]| text_spelling(set) != TextSpelling::Own;
+        match elem {
+            Elem::Node(label) => self
+                .id_part_sets()
+                .get(label)
+                .is_some_and(|sets| sets.iter().any(|set| cast(set))),
+            Elem::Rel { .. } => {
+                // Every definition in the schema, as a counterpart walk's
+                // arms may fold this type with any other (`[:E1|E2*…]`).
+                let arms: Vec<super::RelArm<'_>> = self
+                    .schema
+                    .get_relationships_schemas()
+                    .values()
+                    .flat_map(|schema| {
+                        [
+                            super::RelArm {
+                                rel_type: String::new(),
+                                schema,
+                                reversed: false,
+                            },
+                            super::RelArm {
+                                rel_type: String::new(),
+                                schema,
+                                reversed: true,
+                            },
+                        ]
+                    })
+                    .collect();
+                let arity = arms
+                    .iter()
+                    .map(|a| a.schema.identity_columns().len())
+                    .max()
+                    .unwrap_or(0);
+                (0..arity).any(|i| {
+                    let set: Vec<KeyPartType> = super::identity_part_types(&arms, i)
+                        .into_iter()
+                        .cloned()
+                        .collect();
+                    cast(&set)
+                })
+            }
+        }
     }
 
     /// The identity of a list of nodes or relationships lowered to `e`: the

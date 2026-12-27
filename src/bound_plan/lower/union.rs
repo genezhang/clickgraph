@@ -102,6 +102,7 @@ pub(super) fn lower(
             as_values: as_values.clone(),
             unstable: q.unstable,
             stable: q.stable,
+            plain_union: !all,
         };
         // Only the last pass's CTEs are the plan's.
         q.unstable.borrow_mut().clear();
