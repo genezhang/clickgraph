@@ -7629,12 +7629,20 @@ impl<'s> Lowerer<'s> {
     /// replaced by the tuple of its identity slots alone — an aggregate
     /// never keys a GROUP BY, and the identity is the group. `e` unchanged
     /// when it holds no registered tuple.
+    ///
+    /// The tuple may by now exist only as SQL text inside a larger `Raw`:
+    /// comprehension spellings and map literals flatten their parts with
+    /// `render_expr_to_sql_plain` (`expr.rs`), so no tuple node survives to
+    /// rewrite structurally. The replacement is therefore the tuple's exact
+    /// rendered SQL — the deterministic output of the same `elem_tuple`
+    /// call those parents embedded verbatim — replaced as a bounded exact
+    /// substring of each `Raw`, in the dialect's own tuple spelling.
     fn grouped_identity_key(&self, e: &RenderExpr) -> RenderExpr {
         let vars: Vec<VarId> = self.grouped_elements.borrow().iter().copied().collect();
         if vars.is_empty() {
             return e.clone();
         }
-        let mut replace: HashMap<String, String> = HashMap::new();
+        let mut replace: Vec<(String, String)> = Vec::new();
         for v in vars {
             let Ok(tuple) = self.elem_tuple(v) else {
                 continue;
@@ -7646,14 +7654,22 @@ impl<'s> Lowerer<'s> {
                 continue;
             };
             let fields: Vec<String> = id.iter().map(render_expr_to_sql_plain).collect();
-            replace.insert(render_expr_to_sql_plain(&tuple), (spelling.tuple)(&fields));
+            replace.push((render_expr_to_sql_plain(&tuple), (spelling.tuple)(&fields)));
         }
         if replace.is_empty() {
             return e.clone();
         }
+        replace.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
         map_render_expr(e, &mut |x| match x {
-            RenderExpr::Raw(sql) if replace.contains_key(sql) => {
-                RenderRewrite::Replace(RenderExpr::Raw(replace[sql].clone()))
+            RenderExpr::Raw(sql) => {
+                let replaced = replace
+                    .iter()
+                    .fold(sql.clone(), |s, (from, to)| s.replace(from, to));
+                if replaced == *sql {
+                    RenderRewrite::Recurse
+                } else {
+                    RenderRewrite::Replace(RenderExpr::Raw(replaced))
+                }
             }
             _ => RenderRewrite::Recurse,
         })

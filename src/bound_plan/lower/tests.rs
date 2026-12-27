@@ -9111,6 +9111,33 @@ fn a_standalone_list_of_a_grouped_node_groups_by_its_identity_1425() {
         "any_value() in GROUP BY: {group_by}\n{got}"
     );
     assert!(got.contains("any_value(v0.age, true)"), "{got}");
+    // Fix round 2: the tuple flattened into a comprehension's Raw SQL (the
+    // list it maps over) and into a map literal's Raw SQL alike: neither
+    // parent leaves a tuple node to rewrite, so the identity replacement
+    // must find the tuple's exact SQL inside the larger Raw.
+    for q in [
+        "MATCH (u:User) OPTIONAL MATCH (u)-[:FOLLOWS]->(f:User) \
+         WITH u, {a: [x IN [u] | x.user_id]} AS m, collect(f) AS fs \
+         RETURN keys(m) AS ks, size(fs) AS n",
+        "MATCH (u:User) OPTIONAL MATCH (u)-[:FOLLOWS]->(f:User) \
+         WITH u, [x IN [u] | x] AS s, collect(f) AS fs \
+         RETURN [y IN s | y.user_id] AS ids, size(fs) AS n",
+    ] {
+        let got = squash(&sql(q));
+        let group_by = group_by_of(&got);
+        assert!(
+            !group_by.contains("any("),
+            "any() in GROUP BY for {q}: {group_by}\n{got}"
+        );
+        assert!(got.contains("any(v0.age)"), "SELECT lost its slots: {got}");
+        let got = squash(&databricks_sql(q, &social()).unwrap());
+        let group_by = group_by_of(&got);
+        assert!(
+            !group_by.contains("any_value("),
+            "any_value() in GROUP BY for {q}: {group_by}\n{got}"
+        );
+        assert!(got.contains("any_value(v0.age, true)"), "{got}");
+    }
 }
 
 /// S11o6: `collect(CASE … THEN null ELSE [..] END)` collects the lists only

@@ -123,11 +123,25 @@ async fn collect_plus_a_grouped_node_on_live_clickhouse() {
          RETURN [x IN s | x.user_id] AS ids, size(fs) AS n",
     )
     .await;
-    let mut rows: Vec<(u64, u64)> = got
+    let mut pairs: Vec<(u64, u64)> = got
         .iter()
         .map(|r| (r["ids"][0].as_u64().unwrap(), r["n"].as_u64().unwrap()))
         .collect();
-    rows.sort_unstable();
-    assert_eq!(rows, [(1, 2), (2, 0), (3, 0), (4, 0)], "{got:?}");
+    pairs.sort_unstable();
+    assert_eq!(pairs, [(1, 2), (2, 0), (3, 0), (4, 0)], "{got:?}");
+    // Fix round 2: the tuple flattened into a comprehension's Raw SQL (here
+    // the list it maps over) groups by the identity just the same.
+    let got = rows(
+        "MATCH (u:User) OPTIONAL MATCH (u)-[:FOLLOWS]->(f:User) \
+         WITH u, [x IN [u] | x] AS s, collect(f) AS fs \
+         RETURN [y IN s | y.user_id] AS ids, size(fs) AS n",
+    )
+    .await;
+    let mut pairs: Vec<(u64, u64)> = got
+        .iter()
+        .map(|r| (r["ids"][0].as_u64().unwrap(), r["n"].as_u64().unwrap()))
+        .collect();
+    pairs.sort_unstable();
+    assert_eq!(pairs, [(1, 2), (2, 0), (3, 0), (4, 0)], "{got:?}");
     teardown().await;
 }
