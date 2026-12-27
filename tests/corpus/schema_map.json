@@ -91,6 +91,10 @@
     "subschema": null,
     "yaml": "schemas/test/property_expressions.yaml"
   },
+  "reduce1381": {
+    "subschema": null,
+    "yaml": "schemas/test/reduce1381.yaml"
+  },
   "social_integration": {
     "subschema": null,
     "yaml": "schemas/test/social_integration.yaml"

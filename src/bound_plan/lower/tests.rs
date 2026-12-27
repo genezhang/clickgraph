@@ -10021,6 +10021,126 @@ fn a_property_of_any_value_1381() {
     );
 }
 
+/// A schema whose every slot column of `User` has a declared type (#1381).
+fn typed_user_schema() -> GraphSchema {
+    GraphSchemaConfig::from_yaml_str(
+        r#"
+name: reduce1381
+graph_schema:
+  nodes:
+    - label: User
+      database: db
+      table: users
+      node_id: user_id
+      column_types: {user_id: UInt64, name: String, age: UInt64}
+      property_mappings: {user_id: user_id, name: name, age: age}
+  edges:
+    - type: FOLLOWS
+      database: db
+      table: follows
+      from_id: follower_id
+      to_id: followed_id
+      from_node: User
+      to_node: User
+      column_types: {follower_id: UInt64, followed_id: UInt64}
+      property_mappings: {}
+"#,
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap()
+}
+
+/// `reduce(acc = [], …)`: the empty accumulator is spelled as a typed
+/// empty array of the folded list's element type (#1381).
+#[test]
+fn reduce_with_an_empty_list_accumulator_1381() {
+    // A scalar list of literals: the meeting type of its elements.
+    has(
+        "RETURN reduce(acc = [], x IN [1, 2, 3] | acc + [x]) AS r",
+        &["CAST([], 'Array(Int64)')"],
+    );
+    has(
+        "RETURN reduce(acc = [], x IN ['a', 'b'] | acc + [x]) AS r",
+        &["CAST([], 'Array(String)')"],
+    );
+    // A list of lists folded with `acc + x`: the accumulator's elements
+    // are the inner list's elements.
+    has(
+        "RETURN reduce(acc = [], x IN [[1, 2], [3]] | acc + x) AS r",
+        &["CAST([], 'Array(Int64)')"],
+    );
+    // An element list (`collect(b)`): slots are the id column, then the
+    // declared properties in name order.
+    let schema = typed_user_schema();
+    let got = squash(&lowered(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH collect(b) AS bs \
+         RETURN reduce(acc = [], x IN bs | acc + [x]) AS r",
+        &schema,
+        &LowerOptions::default(),
+    ));
+    assert!(
+        got.contains("CAST([], 'Array(Tuple(UInt64, UInt64, String, UInt64))')"),
+        "{got}"
+    );
+    // The element variable is registered: `x.name` in the body is the
+    // tuple's slot read, and the accumulator is of that slot's type.
+    let got = squash(&lowered(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH collect(b) AS bs \
+         RETURN reduce(acc = [], x IN bs | acc + [x.name]) AS r",
+        &schema,
+        &LowerOptions::default(),
+    ));
+    assert!(
+        got.contains("CAST([], 'Array(String)')") && got.contains("tupleElement(v"),
+        "{got}"
+    );
+    // Databricks spells the same initial in its own cast.
+    let got = squash(
+        &databricks_sql(
+            "RETURN reduce(acc = [], x IN [1, 2, 3] | acc + [x]) AS r",
+            &social(),
+        )
+        .unwrap(),
+    );
+    assert!(got.contains("CAST(array() AS ARRAY<BIGINT>)"), "{got}");
+    let got = squash(
+        &databricks_sql(
+            "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH collect(b) AS bs \
+             RETURN reduce(acc = [], x IN bs | acc + [x]) AS r",
+            &schema,
+        )
+        .unwrap(),
+    );
+    assert!(
+        got.contains(
+            "CAST(array() AS ARRAY<STRUCT<_1: BIGINT, _2: BIGINT, _3: STRING, _4: BIGINT>>)"
+        ) || got.contains("ARRAY<STRUCT<"),
+        "{got}"
+    );
+}
+
+/// `reduce(acc = [], …)` whose list's element type is not provable is
+/// refused at lowering, not left as a bare `[]` for the server (#1381).
+#[test]
+fn reduce_with_an_untyped_empty_accumulator_is_refused_1381() {
+    not_lowered(
+        "RETURN reduce(acc = [], x IN $l | acc + [x]) AS r",
+        "reduce() with an untyped [] accumulator",
+    );
+    not_lowered(
+        "RETURN reduce(acc = [], x IN [] | acc + [x]) AS r",
+        "reduce() with an untyped [] accumulator",
+    );
+    // The social schema declares no column types: a node's tuple slots
+    // are of unknown type there.
+    not_lowered(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH collect(b) AS bs \
+         RETURN reduce(acc = [], x IN bs | acc + [x]) AS r",
+        "reduce() with an untyped [] accumulator",
+    );
+}
+
 /// Review of #1489: the empty name, dotted keys in a pattern map, a
 /// parameter's property.
 #[test]

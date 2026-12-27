@@ -1558,3 +1558,5 @@
 {"cypher": "RETURN -1.8e19", "name": "negated_float_band_1_8e19", "schema": "social_integration"}
 {"cypher": "UNWIND [-9.3e18] AS x RETURN x", "name": "unwind_negated_float_band", "schema": "social_integration"}
 {"cypher": "RETURN -1e19 < 0", "name": "negated_float_band_comparison", "schema": "social_integration"}
+{"cypher": "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN reduce(acc = [], x IN collect(b) | acc + [x]) AS r", "name": "reduce_collect_nodes_1381", "schema": "reduce1381"}
+{"cypher": "RETURN reduce(acc = [], x IN [[1, 2], [3]] | acc + x) AS r", "name": "reduce_list_of_lists_1381", "schema": "reduce1381"}
