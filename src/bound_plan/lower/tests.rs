@@ -225,7 +225,7 @@ fn an_fk_edge_is_read_as_a_table_of_relationships() {
     let part = "FROM db.objs AS v0 JOIN db.objs AS v1 ON v1.object_id = v0.object_id \
                 JOIN db.objs AS v2 ON v1.parent_id = v2.object_id";
     assert!(hop.contains(part), "missing `{part}` in\n{hop}");
-    // A walk over one is the generator's walk of an edge table, joining each
+    // A walk over one is flat chains over its rows (#1099), joining each
     // relationship's row and the node it enters, deduplicated on
     // relationships from a zero lower bound (not its FK-edge walk, #902).
     let walk = lowered(
@@ -234,9 +234,9 @@ fn an_fk_edge_is_read_as_a_table_of_relationships() {
         &LowerOptions::default(),
     );
     for part in [
-        "FROM vlp_v1_path vp JOIN db.objs AS rel ON vp.end_id = rel.object_id \
-         JOIN db.objs AS end_node ON rel.parent_id = end_node.object_id",
-        "NOT has(vp.path_edges, tuple(rel.object_id, rel.parent_id))",
+        "FROM db.objs AS start_node JOIN db.objs AS rel ON start_node.object_id = rel.object_id \
+         JOIN db.objs AS node_1 ON rel.parent_id = node_1.object_id",
+        "NOT (tuple(rel.object_id, rel.parent_id) = tuple(rel_2.object_id, rel_2.parent_id))",
     ] {
         assert!(walk.contains(part), "missing `{part}` in\n{walk}");
     }
@@ -508,7 +508,7 @@ fn a_walk_over_an_embedded_label_reads_its_relation_bare_whatever_the_database_v
             "{q}\n{got}"
         );
         assert!(
-            got.contains("JOIN __cg_nodes_Airport AS end_node"),
+            got.contains("JOIN __cg_nodes_Airport AS node_1"),
             "{q}\n{got}"
         );
         assert!(got.contains("db.fl AS rel"), "{q}\n{got}");
@@ -2488,23 +2488,228 @@ fn a_variable_length_relationship_is_a_relation_of_paths() {
     has(
         "MATCH (a:User {user_id: 1})-[:FOLLOWS*1..2]->(b:User) RETURN b.name",
         &[
-            "WITH RECURSIVE vlp_v1_path AS (",
+            "WITH vlp_v1_path AS (",
             "FROM test_integration.users_test AS start_node \
-             JOIN test_integration.user_follows_test AS rel ON start_node.user_id = rel.follower_id",
-            "WHERE (start_node.user_id = 1) UNION ALL",
-            "WHERE vp.hop_count < 2 AND NOT has(vp.path_edges, rel.follow_id)",
+             JOIN test_integration.user_follows_test AS rel ON start_node.user_id = rel.follower_id \
+             JOIN test_integration.users_test AS node_1 ON rel.followed_id = node_1.user_id \
+             WHERE (start_node.user_id = 1)",
+            "1 as hop_count",
+            "UNION ALL",
+            "2 as hop_count",
+            "JOIN test_integration.user_follows_test AS rel_2 ON node_1.user_id = rel_2.follower_id",
+            "NOT (rel.follow_id = rel_2.follow_id)",
             "FROM vlp_v1_path AS v1 \
              JOIN test_integration.users_test AS v0 ON v1.start_id = v0.user_id \
              JOIN test_integration.users_test AS v2 ON v1.end_id = v2.user_id \
              WHERE v0.user_id = 1",
         ],
     );
+    let got = sql("MATCH (a:User {user_id: 1})-[:FOLLOWS*1..2]->(b:User) RETURN b.name");
+    assert!(!got.contains("WITH RECURSIVE"), "{got}");
+    assert!(!got.contains("vp.hop_count"), "{got}");
     // A missing maximum is no bound of our own: the walk ends when no trail
     // extends (or at ClickHouse's recursion limit, loudly).
     has(
         "MATCH (a:User)-[:FOLLOWS*2..]->(b:User) RETURN count(*)",
         &["vp.hop_count < 2147483647", "WHERE hop_count >= 2"],
     );
+}
+
+/// #1099 (Wave 6 §3): a finite range expands to flat join chains, one arm
+/// per hop count, no recursion.
+#[test]
+fn a_finite_range_expands_to_flat_chains() {
+    let got = squash(&sql(
+        "MATCH (a:User)-[:FOLLOWS*1..3]->(b:User) RETURN count(*)",
+    ));
+    assert!(!got.contains("WITH RECURSIVE"), "{got}");
+    assert!(!got.contains("vlp_v1_path_inner"), "{got}");
+    assert!(!got.contains("vp.hop_count"), "{got}");
+    for part in [
+        "1 as hop_count",
+        "2 as hop_count",
+        "3 as hop_count",
+        "NOT (rel.follow_id = rel_2.follow_id)",
+        "NOT (rel.follow_id = rel_3.follow_id)",
+        "NOT (rel_2.follow_id = rel_3.follow_id)",
+    ] {
+        assert!(got.contains(part), "missing `{part}` in\n{got}");
+    }
+    assert_eq!(got.matches("UNION ALL").count(), 2, "{got}");
+}
+
+#[test]
+fn an_exact_length_is_one_flat_chain() {
+    let got = squash(&sql(
+        "MATCH (a:User)-[:FOLLOWS*3]->(b:User) RETURN count(*)",
+    ));
+    assert!(!got.contains("WITH RECURSIVE"), "{got}");
+    assert!(!got.contains("UNION ALL"), "{got}");
+    assert!(got.contains("3 as hop_count"), "{got}");
+    assert!(
+        got.contains("NOT (rel.follow_id = rel_3.follow_id)"),
+        "{got}"
+    );
+}
+
+#[test]
+fn a_range_beyond_the_flat_bound_stays_recursive() {
+    // The pairwise-distinctness text is O(max³) (at `*1..1000`, 18 GB for
+    // one corpus row): beyond the bound the walk stays recursive.
+    let got = squash(&sql(
+        "MATCH (a:User)-[:FOLLOWS*1..33]->(b:User) RETURN count(*)",
+    ));
+    assert!(got.contains("WITH RECURSIVE"), "{got}");
+    let got = squash(&sql(
+        "MATCH (a:User)-[:FOLLOWS*1..32]->(b:User) RETURN count(*)",
+    ));
+    assert!(!got.contains("WITH RECURSIVE"), "{got}");
+    assert!(got.contains("32 as hop_count"), "{got}");
+}
+
+#[test]
+fn an_unbounded_range_stays_recursive() {
+    let got = squash(&sql(
+        "MATCH (a:User)-[:FOLLOWS*2..]->(b:User) RETURN count(*)",
+    ));
+    assert!(got.contains("WITH RECURSIVE vlp_v1_path"), "{got}");
+    assert!(got.contains("vp.hop_count < 2147483647"), "{got}");
+}
+
+#[test]
+fn a_finite_range_carries_path_values() {
+    for (q, part) in [
+        (
+            "MATCH p=(a:User)-[:FOLLOWS*1..2]->(b:User) RETURN p",
+            "as path_node_values",
+        ),
+        (
+            "MATCH p=(a:User)-[:FOLLOWS*1..2]->(b:User) RETURN p",
+            "as path_rel_values",
+        ),
+        (
+            "MATCH p=(a:User)-[:FOLLOWS*1..2]->(b:User) RETURN [n IN nodes(p) | n.name] AS ns",
+            "as path_node_tuples",
+        ),
+        (
+            "MATCH p=(a:User)-[:FOLLOWS*0..2]->(b:User) RETURN [r IN relationships(p) | r.follow_date] AS d",
+            "as path_rel_tuples",
+        ),
+    ] {
+        let got = squash(&sql(q));
+        assert!(!got.contains("WITH RECURSIVE"), "{q}\n{got}");
+        assert!(got.contains(part), "{q}: missing `{part}` in\n{got}");
+    }
+}
+
+#[test]
+fn a_zero_based_finite_range_includes_the_zero_arm() {
+    let got = squash(&sql(
+        "MATCH (a:User)-[:FOLLOWS*0..2]->(b:User) RETURN count(*)",
+    ));
+    assert!(!got.contains("WITH RECURSIVE"), "{got}");
+    for part in [
+        "0 as hop_count",
+        "1 as hop_count",
+        "2 as hop_count",
+        "__seed_edge",
+    ] {
+        assert!(got.contains(part), "missing `{part}` in\n{got}");
+    }
+}
+
+#[test]
+fn an_undirected_finite_range_expands_flat() {
+    let got = squash(&sql(
+        "MATCH (a:User)-[:FOLLOWS*1..2]-(b:User) RETURN count(*)",
+    ));
+    assert!(!got.contains("WITH RECURSIVE"), "{got}");
+    for part in [
+        "2 as hop_count",
+        "AS rel ON start_node.user_id = rel.__cg_start_0",
+        "NOT (rel.follow_id = rel_2.follow_id)",
+    ] {
+        assert!(got.contains(part), "missing `{part}` in\n{got}");
+    }
+}
+
+#[test]
+fn a_backward_finite_range_expands_flat() {
+    let got = squash(&sql(
+        "MATCH (a:User {user_id: 1})<-[:FOLLOWS*1..3]-(b:User) RETURN count(*)",
+    ));
+    assert!(!got.contains("WITH RECURSIVE"), "{got}");
+    for part in [
+        "ON start_node.user_id = rel.followed_id",
+        "3 as hop_count",
+        "WHERE (start_node.user_id = 1)",
+    ] {
+        assert!(got.contains(part), "missing `{part}` in\n{got}");
+    }
+}
+
+/// #1099 carve-outs: every shape below keeps today's recursive walk.
+#[test]
+fn finite_range_carve_outs_stay_recursive() {
+    for q in [
+        // #603: OPTIONAL MATCH, any direction.
+        "MATCH (a:User) OPTIONAL MATCH (a)-[:FOLLOWS*1..2]->(b:User) RETURN count(*)",
+        "MATCH (a:User) OPTIONAL MATCH (a)<-[:FOLLOWS*1..2]-(b:User) RETURN count(*)",
+        // #623: adjacent to another relationship of the same part.
+        "MATCH (a:User)-[:FOLLOWS*1..2]->(b:User)-[:FOLLOWS]->(c:User) RETURN count(*)",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User)-[:FOLLOWS*1..2]->(c:User) RETURN count(*)",
+        // #605: closed, both ends one variable.
+        "MATCH (a:User)-[:FOLLOWS*1..2]->(a) RETURN count(*)",
+        // Multi-type: the union walk.
+        "MATCH (a:User)-[:FOLLOWS|AUTHORED*1..2]->(b) RETURN count(*)",
+    ] {
+        let got = squash(&sql(q));
+        assert!(got.contains("WITH RECURSIVE"), "{q}\n{got}");
+    }
+    // shortestPath is the search, unchanged.
+    let got = squash(&sql(
+        "MATCH p = shortestPath((a:User)-[:FOLLOWS*1..3]->(b:User)) RETURN length(p)",
+    ));
+    assert!(got.contains("WITH RECURSIVE"), "{got}");
+    assert!(got.contains("vlp_v1_bfs"), "{got}");
+    assert!(!got.contains("1 as hop_count"), "{got}");
+}
+
+#[test]
+fn a_constrained_finite_range_stays_recursive() {
+    let schema = GraphSchemaConfig::from_yaml_str(
+        r#"
+name: lower_constraints_flat
+graph_schema:
+  nodes:
+    - label: User
+      database: db
+      table: users
+      node_id: user_id
+      property_mappings: { user_id: user_id, age: age }
+  edges:
+    - type: FOLLOWS
+      database: db
+      table: follows
+      from_id: src
+      to_id: dst
+      from_node: User
+      to_node: User
+      property_mappings: {}
+      constraints: "from.age > to.age"
+"#,
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap();
+    let got = lowered(
+        "MATCH (a:User)-[:FOLLOWS*1..2]->(b:User) RETURN count(*)",
+        &schema,
+        &LowerOptions::default(),
+    );
+    let got = squash(&got);
+    assert!(got.contains("WITH RECURSIVE"), "{got}");
+    assert!(got.contains("vp.hop_count < 2"), "{got}");
 }
 
 #[test]
@@ -2573,7 +2778,8 @@ fn relationships_of_one_match_are_unique_with_paths() {
          (a)-[:FOLLOWS*1..2 {follow_date: '2023-01-01'}]->(c:User) RETURN count(*)",
         &[
             "AND (rel.follow_date = '2023-01-01') UNION ALL",
-            "AND NOT has(vp.path_edges, rel.follow_id) AND (rel.follow_date = '2023-01-01') )",
+            "AND (rel.follow_date = '2023-01-01') AND (rel_2.follow_date = '2023-01-01') \
+             AND NOT (rel.follow_id = rel_2.follow_id)",
             "WHERE NOT hasAny(v1.path_edges, v3.path_edges)",
         ],
     );
@@ -3123,8 +3329,8 @@ fn a_variable_length_path_carries_its_values() {
         &[
             "[map('elementId', CAST(concat('User:', toString(start_node.user_id), '-')",
             "as path_node_values",
-            "arrayConcat(vp.path_node_values, [map('elementId', CAST(concat('User:', toString(end_node.user_id)",
-            "arrayConcat(vp.path_rel_values, [map('elementId', CAST(concat('FOLLOWS:', concat(CASE WHEN rel.follow_id IS NULL",
+            "map('elementId', CAST(concat('User:', toString(node_2.user_id), '-'), 'Dynamic')",
+            "map('elementId', CAST(concat('FOLLOWS:', concat(CASE WHEN rel_2.follow_id IS NULL",
             "arrayFlatten(arrayMap((__r, __n) -> [__r, __n], v1.path_rel_values, arraySlice(v1.path_node_values, 2))))",
         ],
     );
@@ -3894,9 +4100,9 @@ fn an_undirected_variable_length_relationship_walks_both_directions() {
         &[
             "v1_both AS ( SELECT e.follow_date",
             "JOIN v1_both AS rel ON start_node.user_id = rel.__cg_start_0 \
-             JOIN test_integration.users_test AS end_node ON rel.__cg_end_0 = end_node.user_id",
+             JOIN test_integration.users_test AS node_1 ON rel.__cg_end_0 = node_1.user_id",
             // Trail uniqueness by the stored identity.
-            "NOT has(vp.path_edges, rel.follow_id)",
+            "NOT (rel.follow_id = rel_2.follow_id)",
         ],
     );
     // Walked from its restricted end: from the right one, the path is the
@@ -8891,7 +9097,7 @@ graph_schema:
 
 /// S7e2b: a walk of one definition carries its nodes / relationships as
 /// element tuples when they are read as a list's elements; the empty list
-/// a recursive CTE's first rows start from has their type.
+/// a zero arm starts from has their type.
 #[test]
 fn a_walk_carries_its_elements_as_tuples() {
     has(
@@ -8900,8 +9106,9 @@ fn a_walk_carries_its_elements_as_tuples() {
             "(SELECT groupArray(tuple(__cg_none.follower_id, __cg_none.followed_id, \
              __cg_none.follow_id, __cg_none.follow_date)) FROM test_integration.user_follows_test \
              AS __cg_none WHERE 0) as path_rel_tuples",
-            "arrayConcat(vp.path_rel_tuples, [tuple(rel.follower_id, rel.followed_id, \
-             rel.follow_id, rel.follow_date)]) as path_rel_tuples",
+            "[tuple(rel.follower_id, rel.followed_id, rel.follow_id, rel.follow_date), \
+             tuple(rel_2.follower_id, rel_2.followed_id, rel_2.follow_id, rel_2.follow_date)] \
+             as path_rel_tuples",
         ],
     );
     has(
@@ -14574,7 +14781,7 @@ graph_schema:
         got.contains("(isNotDistinctFrom(v1.start_c, v0.c) AND true)"),
         "{got}"
     );
-    assert!(got.contains("vp.end_c = rel.fc"), "{got}");
+    assert!(got.contains("node_1.c = rel_2.fc"), "{got}");
     // A subquery's correlation and a list's elements.
     let got = sql("MATCH (x:M) WHERE EXISTS { MATCH (x) WHERE x.name = 'n' } RETURN x.name");
     assert!(got.contains("isNotDistinctFrom(v0.c, s1.v0__c)"), "{got}");

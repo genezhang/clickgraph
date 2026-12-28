@@ -11,7 +11,9 @@ use crate::sql_generator::function_mapper::current_function_mapper;
 /// its columns (`toString(tuple(alias.c1, alias.c2))`), stored in
 /// `path_nodes` and used for `has()` cycle checks, which no two IDs share
 /// (`('B|1','2')` and `('B','1|2')` would share a pipe-joined text, S8d2c).
-fn emit_id_expr(table_alias: &str, id: &Identifier) -> String {
+/// Shared with the bound plan's flat finite-range arms (#1099), which spell
+/// a node's id exactly as the recursive arms do.
+pub fn emit_id_expr(table_alias: &str, id: &Identifier) -> String {
     match id {
         Identifier::Single(col) => format!(
             "{}.{}",

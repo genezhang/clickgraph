@@ -1,30 +1,33 @@
-WITH RECURSIVE vlp_v1_path_inner AS (
+WITH vlp_v1_path AS (
     SELECT 
         start_node.pid as start_id,
-        end_node.pid as end_id,
-        1 as hop_count,
+        node_2.pid as end_id,
+        2 as hop_count,
         CAST([] AS Array(String)) as path_relationships,
-        [start_node.pid, end_node.pid] as path_nodes,
-        [tuple(rel.mgr_id, rel.emp_id)] as path_edges
+        [start_node.pid, node_1.pid, node_2.pid] as path_nodes,
+        [tuple(rel.mgr_id, rel.emp_id), tuple(rel_2.mgr_id, rel_2.emp_id)] as path_edges
     FROM testdb.people AS start_node
     JOIN testdb.reports AS rel ON start_node.pid = rel.mgr_id
-    JOIN testdb.people AS end_node ON rel.emp_id = end_node.pid
+    JOIN testdb.people AS node_1 ON rel.emp_id = node_1.pid
+    JOIN testdb.reports AS rel_2 ON node_1.pid = rel_2.mgr_id
+    JOIN testdb.people AS node_2 ON rel_2.emp_id = node_2.pid
+    WHERE NOT (tuple(rel.mgr_id, rel.emp_id) = tuple(rel_2.mgr_id, rel_2.emp_id))
     UNION ALL
-    SELECT
-        vp.start_id,
-        end_node.pid as end_id,
-        vp.hop_count + 1 as hop_count,
+    SELECT 
+        start_node.pid as start_id,
+        node_3.pid as end_id,
+        3 as hop_count,
         CAST([] AS Array(String)) as path_relationships,
-        arrayConcat(vp.path_nodes, [end_node.pid]) as path_nodes,
-        arrayConcat(vp.path_edges, [tuple(rel.mgr_id, rel.emp_id)]) as path_edges
-    FROM vlp_v1_path_inner vp
-    JOIN testdb.reports AS rel ON vp.end_id = rel.mgr_id
-    JOIN testdb.people AS end_node ON rel.emp_id = end_node.pid
-    WHERE vp.hop_count < 3
-      AND NOT has(vp.path_edges, tuple(rel.mgr_id, rel.emp_id))
-),
-vlp_v1_path AS (
-    SELECT * FROM vlp_v1_path_inner WHERE hop_count >= 2
+        [start_node.pid, node_1.pid, node_2.pid, node_3.pid] as path_nodes,
+        [tuple(rel.mgr_id, rel.emp_id), tuple(rel_2.mgr_id, rel_2.emp_id), tuple(rel_3.mgr_id, rel_3.emp_id)] as path_edges
+    FROM testdb.people AS start_node
+    JOIN testdb.reports AS rel ON start_node.pid = rel.mgr_id
+    JOIN testdb.people AS node_1 ON rel.emp_id = node_1.pid
+    JOIN testdb.reports AS rel_2 ON node_1.pid = rel_2.mgr_id
+    JOIN testdb.people AS node_2 ON rel_2.emp_id = node_2.pid
+    JOIN testdb.reports AS rel_3 ON node_2.pid = rel_3.mgr_id
+    JOIN testdb.people AS node_3 ON rel_3.emp_id = node_3.pid
+    WHERE NOT (tuple(rel.mgr_id, rel.emp_id) = tuple(rel_2.mgr_id, rel_2.emp_id)) AND NOT (tuple(rel.mgr_id, rel.emp_id) = tuple(rel_3.mgr_id, rel_3.emp_id)) AND NOT (tuple(rel_2.mgr_id, rel_2.emp_id) = tuple(rel_3.mgr_id, rel_3.emp_id))
 )
 SELECT 
       v2.name AS "b.name"

@@ -1,30 +1,19 @@
-WITH RECURSIVE vlp_v1_path_inner AS (
+WITH vlp_v1_path AS (
     SELECT 
         start_node.object_id as start_id,
-        end_node.object_id as end_id,
-        1 as hop_count,
+        node_3.object_id as end_id,
+        3 as hop_count,
         CAST(array() AS ARRAY<STRING>) as path_relationships,
-        array(start_node.object_id, end_node.object_id) as path_nodes,
-        array(struct(rel.object_id, rel.parent_id)) as path_edges
+        array(start_node.object_id, node_1.object_id, node_2.object_id, node_3.object_id) as path_nodes,
+        array(struct(rel.object_id, rel.parent_id), struct(rel_2.object_id, rel_2.parent_id), struct(rel_3.object_id, rel_3.parent_id)) as path_edges
     FROM test_integration.fs_objects_single AS start_node
     JOIN test_integration.fs_objects_single AS rel ON start_node.object_id = rel.object_id
-    JOIN test_integration.fs_objects_single AS end_node ON rel.parent_id = end_node.object_id
-    UNION ALL
-    SELECT
-        vp.start_id,
-        end_node.object_id as end_id,
-        vp.hop_count + 1 as hop_count,
-        CAST(array() AS ARRAY<STRING>) as path_relationships,
-        concat(vp.path_nodes, array(end_node.object_id)) as path_nodes,
-        concat(vp.path_edges, array(struct(rel.object_id, rel.parent_id))) as path_edges
-    FROM vlp_v1_path_inner vp
-    JOIN test_integration.fs_objects_single AS rel ON vp.end_id = rel.object_id
-    JOIN test_integration.fs_objects_single AS end_node ON rel.parent_id = end_node.object_id
-    WHERE vp.hop_count < 3
-      AND NOT array_contains(vp.path_edges, struct(rel.object_id, rel.parent_id))
-),
-vlp_v1_path AS (
-    SELECT * FROM vlp_v1_path_inner WHERE hop_count >= 3
+    JOIN test_integration.fs_objects_single AS node_1 ON rel.parent_id = node_1.object_id
+    JOIN test_integration.fs_objects_single AS rel_2 ON node_1.object_id = rel_2.object_id
+    JOIN test_integration.fs_objects_single AS node_2 ON rel_2.parent_id = node_2.object_id
+    JOIN test_integration.fs_objects_single AS rel_3 ON node_2.object_id = rel_3.object_id
+    JOIN test_integration.fs_objects_single AS node_3 ON rel_3.parent_id = node_3.object_id
+    WHERE NOT (struct(rel.object_id, rel.parent_id) = struct(rel_2.object_id, rel_2.parent_id)) AND NOT (struct(rel.object_id, rel.parent_id) = struct(rel_3.object_id, rel_3.parent_id)) AND NOT (struct(rel_2.object_id, rel_2.parent_id) = struct(rel_3.object_id, rel_3.parent_id))
 )
 SELECT 
       v0.name AS `a.name`, 

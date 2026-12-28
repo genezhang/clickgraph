@@ -1,4 +1,4 @@
-WITH RECURSIVE __cg_nodes_Airport__cg_rows AS (
+WITH __cg_nodes_Airport__cg_rows AS (
 SELECT 
       e.Origin AS `code`, 
       e.OriginCityName AS `city__cg0`, 
@@ -28,32 +28,33 @@ GROUP BY e.code
 vlp_v1_path AS (
     SELECT 
         start_node.code as start_id,
-        end_node.code as end_id,
+        node_1.code as end_id,
         1 as hop_count,
         CAST(array() AS ARRAY<STRING>) as path_relationships,
-        array(start_node.code, end_node.code) as path_nodes,
-        array(to_variant_object(map('elementId', CAST(concat('Airport:', CAST(start_node.code AS STRING), '-') AS VARIANT), 'labels', CAST(array('Airport') AS VARIANT), 'properties', CAST(to_variant_object(map_filter(map('city', CAST(start_node.city AS VARIANT), 'code', CAST(start_node.code AS VARIANT), 'state', CAST(start_node.state AS VARIANT)), (__k, __v) -> __v IS NOT NULL)) AS VARIANT))), to_variant_object(map('elementId', CAST(concat('Airport:', CAST(end_node.code AS STRING), '-') AS VARIANT), 'labels', CAST(array('Airport') AS VARIANT), 'properties', CAST(to_variant_object(map_filter(map('city', CAST(end_node.city AS VARIANT), 'code', CAST(end_node.code AS VARIANT), 'state', CAST(end_node.state AS VARIANT)), (__k, __v) -> __v IS NOT NULL)) AS VARIANT)))) as path_node_values,
-        array(named_struct('_1', start_node.code, '_2', start_node.city, '_3', start_node.code, '_4', start_node.state), named_struct('_1', end_node.code, '_2', end_node.city, '_3', end_node.code, '_4', end_node.state)) as path_node_tuples,
+        array(start_node.code, node_1.code) as path_nodes,
+        array(to_variant_object(map('elementId', CAST(concat('Airport:', CAST(start_node.code AS STRING), '-') AS VARIANT), 'labels', CAST(array('Airport') AS VARIANT), 'properties', CAST(to_variant_object(map_filter(map('city', CAST(start_node.city AS VARIANT), 'code', CAST(start_node.code AS VARIANT), 'state', CAST(start_node.state AS VARIANT)), (__k, __v) -> __v IS NOT NULL)) AS VARIANT))), to_variant_object(map('elementId', CAST(concat('Airport:', CAST(node_1.code AS STRING), '-') AS VARIANT), 'labels', CAST(array('Airport') AS VARIANT), 'properties', CAST(to_variant_object(map_filter(map('city', CAST(node_1.city AS VARIANT), 'code', CAST(node_1.code AS VARIANT), 'state', CAST(node_1.state AS VARIANT)), (__k, __v) -> __v IS NOT NULL)) AS VARIANT)))) as path_node_values,
+        array(named_struct('_1', start_node.code, '_2', start_node.city, '_3', start_node.code, '_4', start_node.state), named_struct('_1', node_1.code, '_2', node_1.city, '_3', node_1.code, '_4', node_1.state)) as path_node_tuples,
         array(struct(rel.flight_id, rel.flight_number)) as path_edges
     FROM __cg_nodes_Airport AS start_node
     JOIN test_integration.flights AS rel ON start_node.code = rel.Origin
-    JOIN __cg_nodes_Airport AS end_node ON rel.Dest = end_node.code
+    JOIN __cg_nodes_Airport AS node_1 ON rel.Dest = node_1.code
     WHERE (start_node.code = 'LAX')
     UNION ALL
-    SELECT
-        vp.start_id,
-        end_node.code as end_id,
-        vp.hop_count + 1 as hop_count,
+    SELECT 
+        start_node.code as start_id,
+        node_2.code as end_id,
+        2 as hop_count,
         CAST(array() AS ARRAY<STRING>) as path_relationships,
-        concat(vp.path_nodes, array(end_node.code)) as path_nodes,
-        concat(vp.path_node_values, array(to_variant_object(map('elementId', CAST(concat('Airport:', CAST(end_node.code AS STRING), '-') AS VARIANT), 'labels', CAST(array('Airport') AS VARIANT), 'properties', CAST(to_variant_object(map_filter(map('city', CAST(end_node.city AS VARIANT), 'code', CAST(end_node.code AS VARIANT), 'state', CAST(end_node.state AS VARIANT)), (__k, __v) -> __v IS NOT NULL)) AS VARIANT))))) as path_node_values,
-        concat(vp.path_node_tuples, array(named_struct('_1', end_node.code, '_2', end_node.city, '_3', end_node.code, '_4', end_node.state))) as path_node_tuples,
-        concat(vp.path_edges, array(struct(rel.flight_id, rel.flight_number))) as path_edges
-    FROM vlp_v1_path vp
-    JOIN test_integration.flights AS rel ON vp.end_id = rel.Origin
-    JOIN __cg_nodes_Airport AS end_node ON rel.Dest = end_node.code
-    WHERE vp.hop_count < 2
-      AND NOT array_contains(vp.path_edges, struct(rel.flight_id, rel.flight_number))
+        array(start_node.code, node_1.code, node_2.code) as path_nodes,
+        array(to_variant_object(map('elementId', CAST(concat('Airport:', CAST(start_node.code AS STRING), '-') AS VARIANT), 'labels', CAST(array('Airport') AS VARIANT), 'properties', CAST(to_variant_object(map_filter(map('city', CAST(start_node.city AS VARIANT), 'code', CAST(start_node.code AS VARIANT), 'state', CAST(start_node.state AS VARIANT)), (__k, __v) -> __v IS NOT NULL)) AS VARIANT))), to_variant_object(map('elementId', CAST(concat('Airport:', CAST(node_1.code AS STRING), '-') AS VARIANT), 'labels', CAST(array('Airport') AS VARIANT), 'properties', CAST(to_variant_object(map_filter(map('city', CAST(node_1.city AS VARIANT), 'code', CAST(node_1.code AS VARIANT), 'state', CAST(node_1.state AS VARIANT)), (__k, __v) -> __v IS NOT NULL)) AS VARIANT))), to_variant_object(map('elementId', CAST(concat('Airport:', CAST(node_2.code AS STRING), '-') AS VARIANT), 'labels', CAST(array('Airport') AS VARIANT), 'properties', CAST(to_variant_object(map_filter(map('city', CAST(node_2.city AS VARIANT), 'code', CAST(node_2.code AS VARIANT), 'state', CAST(node_2.state AS VARIANT)), (__k, __v) -> __v IS NOT NULL)) AS VARIANT)))) as path_node_values,
+        array(named_struct('_1', start_node.code, '_2', start_node.city, '_3', start_node.code, '_4', start_node.state), named_struct('_1', node_1.code, '_2', node_1.city, '_3', node_1.code, '_4', node_1.state), named_struct('_1', node_2.code, '_2', node_2.city, '_3', node_2.code, '_4', node_2.state)) as path_node_tuples,
+        array(struct(rel.flight_id, rel.flight_number), struct(rel_2.flight_id, rel_2.flight_number)) as path_edges
+    FROM __cg_nodes_Airport AS start_node
+    JOIN test_integration.flights AS rel ON start_node.code = rel.Origin
+    JOIN __cg_nodes_Airport AS node_1 ON rel.Dest = node_1.code
+    JOIN test_integration.flights AS rel_2 ON node_1.code = rel_2.Origin
+    JOIN __cg_nodes_Airport AS node_2 ON rel_2.Dest = node_2.code
+    WHERE (start_node.code = 'LAX') AND NOT (struct(rel.flight_id, rel.flight_number) = struct(rel_2.flight_id, rel_2.flight_number))
 ), 
 with_w4 AS (
 SELECT 

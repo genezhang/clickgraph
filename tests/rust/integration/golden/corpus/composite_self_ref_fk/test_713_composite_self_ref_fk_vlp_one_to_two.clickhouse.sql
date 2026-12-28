@@ -1,35 +1,36 @@
-WITH RECURSIVE vlp_v1_path AS (
+WITH vlp_v1_path AS (
     SELECT 
         toString(tuple(start_node.region, start_node.object_id)) as start_id,
-        toString(tuple(end_node.region, end_node.object_id)) as end_id,
+        toString(tuple(node_1.region, node_1.object_id)) as end_id,
         1 as hop_count,
         CAST([] AS Array(String)) as path_relationships,
-        [toString(tuple(start_node.region, start_node.object_id)), toString(tuple(end_node.region, end_node.object_id))] as path_nodes,
+        [toString(tuple(start_node.region, start_node.object_id)), toString(tuple(node_1.region, node_1.object_id))] as path_nodes,
         [tuple(rel.region, rel.object_id, rel.parent_region, rel.parent_id)] as path_edges,
         start_node.region as start_region,
         start_node.object_id as start_object_id,
-        end_node.region as end_region,
-        end_node.object_id as end_object_id
+        node_1.region as end_region,
+        node_1.object_id as end_object_id
     FROM test_integration.fs_objects_composite AS start_node
     JOIN test_integration.fs_objects_composite AS rel ON start_node.region = rel.region AND start_node.object_id = rel.object_id
-    JOIN test_integration.fs_objects_composite AS end_node ON rel.parent_region = end_node.region AND rel.parent_id = end_node.object_id
+    JOIN test_integration.fs_objects_composite AS node_1 ON rel.parent_region = node_1.region AND rel.parent_id = node_1.object_id
     UNION ALL
-    SELECT
-        vp.start_id,
-        toString(tuple(end_node.region, end_node.object_id)) as end_id,
-        vp.hop_count + 1 as hop_count,
+    SELECT 
+        toString(tuple(start_node.region, start_node.object_id)) as start_id,
+        toString(tuple(node_2.region, node_2.object_id)) as end_id,
+        2 as hop_count,
         CAST([] AS Array(String)) as path_relationships,
-        arrayConcat(vp.path_nodes, [toString(tuple(end_node.region, end_node.object_id))]) as path_nodes,
-        arrayConcat(vp.path_edges, [tuple(rel.region, rel.object_id, rel.parent_region, rel.parent_id)]) as path_edges,
-        vp.start_region as start_region,
-        vp.start_object_id as start_object_id,
-        end_node.region as end_region,
-        end_node.object_id as end_object_id
-    FROM vlp_v1_path vp
-    JOIN test_integration.fs_objects_composite AS rel ON vp.end_region = rel.region AND vp.end_object_id = rel.object_id
-    JOIN test_integration.fs_objects_composite AS end_node ON rel.parent_region = end_node.region AND rel.parent_id = end_node.object_id
-    WHERE vp.hop_count < 2
-      AND NOT has(vp.path_edges, tuple(rel.region, rel.object_id, rel.parent_region, rel.parent_id))
+        [toString(tuple(start_node.region, start_node.object_id)), toString(tuple(node_1.region, node_1.object_id)), toString(tuple(node_2.region, node_2.object_id))] as path_nodes,
+        [tuple(rel.region, rel.object_id, rel.parent_region, rel.parent_id), tuple(rel_2.region, rel_2.object_id, rel_2.parent_region, rel_2.parent_id)] as path_edges,
+        start_node.region as start_region,
+        start_node.object_id as start_object_id,
+        node_2.region as end_region,
+        node_2.object_id as end_object_id
+    FROM test_integration.fs_objects_composite AS start_node
+    JOIN test_integration.fs_objects_composite AS rel ON start_node.region = rel.region AND start_node.object_id = rel.object_id
+    JOIN test_integration.fs_objects_composite AS node_1 ON rel.parent_region = node_1.region AND rel.parent_id = node_1.object_id
+    JOIN test_integration.fs_objects_composite AS rel_2 ON node_1.region = rel_2.region AND node_1.object_id = rel_2.object_id
+    JOIN test_integration.fs_objects_composite AS node_2 ON rel_2.parent_region = node_2.region AND rel_2.parent_id = node_2.object_id
+    WHERE NOT (tuple(rel.region, rel.object_id, rel.parent_region, rel.parent_id) = tuple(rel_2.region, rel_2.object_id, rel_2.parent_region, rel_2.parent_id))
 )
 SELECT 
       v0.name AS "a.name", 

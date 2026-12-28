@@ -158,6 +158,8 @@ fn the_corpus_lowers_on_databricks() {
 /// SQL (VALUE_TYPES.md §1), so no row is refused for type unknowns.
 const LOWERED_CLICKHOUSE: usize = 1570;
 const LOWERED_DATABRICKS: usize = 1569;
+/// #1099: eleven `w6_vlp_*` rows (all lower on both dialects, as their
+/// recursive spellings did; no existing row changed status).
 
 /// The census of the corpus (not of `CENSUS_CORPUS`) lowers its dialect's
 /// count above.

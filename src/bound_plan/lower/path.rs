@@ -53,7 +53,7 @@ use crate::render_plan::{CategorizedFilters, Cte, CteContent};
 use crate::sql_generator::emitters::clickhouse::qualified_column;
 use crate::sql_generator::emitters::clickhouse::to_sql_query::render_expr_to_sql_plain;
 use crate::sql_generator::emitters::clickhouse::variable_length_cte::{
-    spell_edge_identity, NodeProperty, PathValues,
+    emit_id_expr, spell_edge_identity, typed_empty_edges_seed, NodeProperty, PathValues,
 };
 use crate::sql_generator::function_mapper::current_function_mapper;
 
@@ -71,6 +71,13 @@ pub(super) const REL: &str = "rel";
 /// The bound passed for a missing maximum: beyond any recursion ClickHouse
 /// evaluates.
 const UNBOUNDED: u32 = i32::MAX as u32;
+
+/// The largest finite maximum that expands to flat chains (#1099). The
+/// pairwise trail-distinctness conjuncts cost `(max-1)·max·(max+1)/6` lines
+/// across the arms (O(max³) text): at `*1..1000` that measured 18 GB of SQL
+/// for one corpus row, so beyond this bound the walk stays recursive — the
+/// design's named revisit trigger (`PERFORMANCE_W6.md` §3).
+const FLAT_MAX_HOPS: u32 = 32;
 
 /// The columns of a walk over several labels or types (`union_path_ctes`)
 /// holding the labels of its first and last nodes.
@@ -387,6 +394,302 @@ pub(super) fn path_cte(schema: &GraphSchema, call: PathCall<'_>) -> Result<PathC
         cte: Cte::new(name, CteContent::RawSql(result.sql), true),
         // `*0..0` has no recursion and no relationship.
         edges: call.max != Some(0),
+    })
+}
+
+/// Whether `call`'s walk expands to flat join chains instead of the
+/// recursive CTE (#1099, `docs/design/PERFORMANCE_W6.md` §3): every finite
+/// range renders as a `UNION ALL` of fixed-length chains, no flag or
+/// threshold. All must hold (the caller computes `closed`/`adjacent`/
+/// `optional` where the pattern is known):
+///
+/// 1. a finite maximum within [`FLAT_MAX_HOPS`] — `max == Some(0)` stays
+///    [`path_cte`] (already non-recursive, zero churn), an unbounded range
+///    stays recursive, and a wider finite range stays recursive too (the
+///    pairwise-distinctness text is O(max³));
+/// 2. [`standard_layout`] succeeds (a FK edge converts to `Traditional`
+///    there, so FK edges expand; any other layout falls through unchanged);
+/// 3. no edge constraint (constrained walks stay recursive);
+/// 4. not closed (`left != right`, #605);
+/// 5. not adjacent to another relationship of its MATCH part (#623);
+/// 6. not in an OPTIONAL MATCH, any direction (#603).
+///
+/// A composite id with a column named `id`, and a relationship conjunct
+/// carrying raw SQL (which cannot be re-aliased per hop), also stay
+/// recursive. Gate-false always means today's [`path_cte`] (coverage
+/// invariant, §0.5).
+pub(super) fn expansion_eligible(
+    call: &PathCall<'_>,
+    closed: bool,
+    adjacent: bool,
+    optional: bool,
+) -> bool {
+    if !matches!(call.max, Some(max) if max != 0 && max <= FLAT_MAX_HOPS) {
+        return false;
+    }
+    if closed || adjacent || optional || call.edge.constraints.is_some() {
+        return false;
+    }
+    let id = call.node.id_physical_columns();
+    if id.len() > 1 && id.iter().any(|c| c == "id") {
+        return false;
+    }
+    if call.rel.iter().any(contains_raw) {
+        return false;
+    }
+    standard_layout(call).is_ok()
+}
+
+/// Whether `expr` carries raw SQL (see [`expansion_eligible`]).
+fn contains_raw(expr: &RenderExpr) -> bool {
+    let mut found = false;
+    let _ = map_render_expr(expr, &mut |e| {
+        if matches!(e, RenderExpr::Raw(_)) {
+            found = true;
+        }
+        RenderRewrite::Recurse
+    });
+    found
+}
+
+/// `expr` with its [`REL`] reads re-aliased to `alias` (one hop's edge row).
+fn at_alias(expr: &RenderExpr, alias: &str) -> RenderExpr {
+    map_render_expr(expr, &mut |e| match e {
+        RenderExpr::PropertyAccessExp(pa) if pa.table_alias.0 == REL => {
+            RenderRewrite::Replace(RenderExpr::PropertyAccessExp(PropertyAccess {
+                table_alias: TableAlias(alias.to_string()),
+                column: pa.column.clone(),
+            }))
+        }
+        _ => RenderRewrite::Recurse,
+    })
+}
+
+/// Build the relation of paths of `call` as flat join chains (#1099): one
+/// arm per hop count in `min..=max` under `UNION ALL` (an exact `*N` is the
+/// singleton range — one arm, no `UNION ALL`), the same `PathCte` contract
+/// as [`path_cte`] but not recursive. Each arm joins first node → hop edges
+/// → nodes exactly as the generator's base/step arms spell those joins,
+/// carries the start conjuncts on its first node and the relationship
+/// conjuncts on every hop, and enforces trail uniqueness pairwise on the
+/// spelled edge identities. Only called when [`expansion_eligible`] holds.
+pub(super) fn expanded_path_cte(
+    schema: &GraphSchema,
+    call: PathCall<'_>,
+) -> Result<PathCte, LowerError> {
+    // A composite id's columns are carried as `start_<col>` / `end_<col>`:
+    // one named `id` is the generator's `start_id` (S8d review), as in
+    // [`path_cte`].
+    let id = call.node.id_physical_columns();
+    if id.len() > 1 && id.iter().any(|c| c == "id") {
+        return unsupported(
+            "a variable-length relationship between composite ids with a column `id`",
+        );
+    }
+    let Some(max) = call.max else {
+        return unsupported("internal: an unbounded walk expanded to flat chains");
+    };
+    if call.min > max {
+        return unsupported("internal: a walk range whose minimum exceeds its maximum");
+    }
+    let ctx = standard_layout(&call)?;
+    let (
+        NodeAccessStrategy::OwnTable {
+            table: start_table,
+            id_column: start_id_col,
+            ..
+        },
+        NodeAccessStrategy::OwnTable {
+            table: end_table,
+            id_column: end_id_col,
+            ..
+        },
+        EdgeAccessStrategy::SeparateTable {
+            table: edge_table,
+            from_id: from_col,
+            to_id: to_col,
+            ..
+        },
+    ) = (&ctx.left_node, &ctx.right_node, &ctx.edge)
+    else {
+        return unsupported("internal: a flat walk outside the standard layout");
+    };
+    let rel_source = call.both.unwrap_or(edge_table);
+    let (start_id, end_id) = (start_id_col.clone(), end_id_col.clone());
+    let (rel_from, rel_to) = (
+        Identifier::from_comma_separated(from_col),
+        Identifier::from_comma_separated(to_col),
+    );
+    let mapper = current_function_mapper();
+    let arr = |parts: &[String]| mapper.array_literal(&parts.join(", "));
+    let empty_str_arr = mapper.empty_string_array_cast();
+    let g = match call.node_values || call.rel_values {
+        true => Some(super::value::spelling()?),
+        false => None,
+    };
+    let node_layout = match call.node_tuples {
+        true => Some(super::elements::node_layout(call.label, call.node)?),
+        false => None,
+    };
+    let rel_layout = match call.rel_tuples {
+        true => Some(super::elements::rel_layout(call.rel_type, call.edge)?),
+        false => None,
+    };
+    // The empty relationship-tuples list (the zero arm's), typed as the
+    // generator's zero-hop arm spells it.
+    let rel_tuples_empty = match &rel_layout {
+        Some(layout) => Some(
+            super::elements::walk_tuples(layout, &call.edge.full_table_name(), REL, None)?.empty,
+        ),
+        None => None,
+    };
+    let start_conj = conjunction(&call.start);
+    let mut arms = Vec::new();
+    for k in call.min..=max {
+        let node_alias = |i: u32| match i {
+            0 => START.to_string(),
+            _ => format!("node_{i}"),
+        };
+        let rel_alias = |i: u32| match i {
+            1 => REL.to_string(),
+            _ => format!("rel_{i}"),
+        };
+        let nodes: Vec<String> = (0..=k).map(node_alias).collect();
+        let rels: Vec<String> = (1..=k).map(rel_alias).collect();
+        let node_ids: Vec<String> = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, a)| emit_id_expr(a, if i == 0 { &start_id } else { &end_id }))
+            .collect();
+        let mut items = vec![
+            format!("{} as start_id", node_ids[0]),
+            format!("{} as end_id", node_ids[nodes.len() - 1]),
+            format!("{k} as hop_count"),
+            format!("{empty_str_arr} as path_relationships"),
+            format!("{} as path_nodes", arr(&node_ids)),
+        ];
+        // The demanded values / tuples, in the recursive relation's column
+        // order, accumulated over the arm's rows.
+        if let (true, Some(g)) = (call.node_values, &g) {
+            let objs = nodes
+                .iter()
+                .map(|a| super::value::table_node_object(g, schema, call.node, call.label, a))
+                .collect::<Result<Vec<_>, _>>()?;
+            items.push(format!("{} as path_node_values", arr(&objs)));
+        }
+        if let (true, Some(g)) = (call.rel_values, &g) {
+            let list = match rels.is_empty() {
+                true => (g.list)(&[]),
+                false => arr(&rels
+                    .iter()
+                    .map(|a| {
+                        super::value::table_rel_object(g, call.edge, call.rel_type, a, &call.ends)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?),
+            };
+            items.push(format!("{list} as path_rel_values"));
+        }
+        if let Some(layout) = &node_layout {
+            let tuples = nodes
+                .iter()
+                .map(|a| {
+                    super::elements::walk_tuples(layout, &call.node.full_table_name(), a, None)
+                        .map(|t| t.one)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            items.push(format!("{} as path_node_tuples", arr(&tuples)));
+        }
+        if let Some(layout) = &rel_layout {
+            let list = match rels.is_empty() {
+                true => rel_tuples_empty.clone().unwrap_or_default(),
+                false => arr(&rels
+                    .iter()
+                    .map(|a| {
+                        super::elements::walk_tuples(layout, &call.edge.full_table_name(), a, None)
+                            .map(|t| t.one)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?),
+            };
+            items.push(format!("{list} as path_rel_tuples"));
+        }
+        let edges = match rels.is_empty() {
+            // Typed empty, as the generator's zero-hop arm spells it.
+            true => {
+                typed_empty_edges_seed(rel_source, &edge_identity_sql(call.edge, "__seed_edge"))
+            }
+            false => arr(&rels
+                .iter()
+                .map(|a| edge_identity_sql(call.edge, a))
+                .collect::<Vec<_>>()),
+        };
+        items.push(format!("{edges} as path_edges"));
+        if let Identifier::Composite(cols) = &start_id {
+            for col in cols {
+                items.push(format!(
+                    "{}.{} as start_{}",
+                    START,
+                    crate::clickhouse_query_generator::quote_identifier(col),
+                    col
+                ));
+            }
+        }
+        if let Identifier::Composite(cols) = &end_id {
+            let last = &nodes[nodes.len() - 1];
+            for col in cols {
+                items.push(format!(
+                    "{}.{} as end_{}",
+                    last,
+                    crate::clickhouse_query_generator::quote_identifier(col),
+                    col
+                ));
+            }
+        }
+        let mut sql = format!(
+            "    SELECT \n        {}\n    FROM {start_table} AS {START}",
+            items.join(",\n        ")
+        );
+        for (i, ra) in rels.iter().enumerate() {
+            let (prev, prev_id) = (&nodes[i], if i == 0 { &start_id } else { &end_id });
+            let na = &nodes[i + 1];
+            sql.push_str(&format!(
+                "\n    JOIN {rel_source} AS {ra} ON {}",
+                prev_id.to_sql_equality(prev, &rel_from, ra)
+            ));
+            sql.push_str(&format!(
+                "\n    JOIN {end_table} AS {na} ON {}",
+                rel_to.to_sql_equality(ra, &end_id, na)
+            ));
+        }
+        let mut conj: Vec<String> = Vec::new();
+        if let Some(c) = &start_conj {
+            conj.push(c.clone());
+        }
+        for ra in &rels {
+            let rewritten: Vec<RenderExpr> = call.rel.iter().map(|e| at_alias(e, ra)).collect();
+            if let Some(c) = conjunction(&rewritten) {
+                conj.push(c);
+            }
+        }
+        for i in 0..rels.len() {
+            for j in i + 1..rels.len() {
+                conj.push(format!(
+                    "NOT ({} = {})",
+                    edge_identity_sql(call.edge, &rels[i]),
+                    edge_identity_sql(call.edge, &rels[j])
+                ));
+            }
+        }
+        if !conj.is_empty() {
+            sql.push_str(&format!("\n    WHERE {}", conj.join(" AND ")));
+        }
+        arms.push(sql);
+    }
+    let name = format!("vlp_{}_path", call.var);
+    let sql = format!("{name} AS (\n{}\n)", arms.join("\n    UNION ALL\n"));
+    Ok(PathCte {
+        cte: Cte::new(name, CteContent::RawSql(sql), false),
+        // A maximum is present and not zero (the gate): paths have edges.
+        edges: true,
     })
 }
 

@@ -1,4 +1,4 @@
-WITH RECURSIVE v1_both AS (
+WITH v1_both AS (
 SELECT 
       e.Person1Id AS `Person1Id`, 
       e.Person2Id AS `Person2Id`, 
@@ -20,28 +20,29 @@ WHERE e.Person1Id <> e.Person2Id
 vlp_v1_path AS (
     SELECT 
         start_node.id as start_id,
-        end_node.id as end_id,
+        node_1.id as end_id,
         1 as hop_count,
         CAST(array() AS ARRAY<STRING>) as path_relationships,
-        array(start_node.id, end_node.id) as path_nodes,
+        array(start_node.id, node_1.id) as path_nodes,
         array(struct(rel.Person1Id, rel.Person2Id)) as path_edges
     FROM ldbc.Person AS start_node
     JOIN v1_both AS rel ON start_node.id = rel.__cg_start_0
-    JOIN ldbc.Person AS end_node ON rel.__cg_end_0 = end_node.id
+    JOIN ldbc.Person AS node_1 ON rel.__cg_end_0 = node_1.id
     WHERE (start_node.id = 14)
     UNION ALL
-    SELECT
-        vp.start_id,
-        end_node.id as end_id,
-        vp.hop_count + 1 as hop_count,
+    SELECT 
+        start_node.id as start_id,
+        node_2.id as end_id,
+        2 as hop_count,
         CAST(array() AS ARRAY<STRING>) as path_relationships,
-        concat(vp.path_nodes, array(end_node.id)) as path_nodes,
-        concat(vp.path_edges, array(struct(rel.Person1Id, rel.Person2Id))) as path_edges
-    FROM vlp_v1_path vp
-    JOIN v1_both AS rel ON vp.end_id = rel.__cg_start_0
-    JOIN ldbc.Person AS end_node ON rel.__cg_end_0 = end_node.id
-    WHERE vp.hop_count < 2
-      AND NOT array_contains(vp.path_edges, struct(rel.Person1Id, rel.Person2Id))
+        array(start_node.id, node_1.id, node_2.id) as path_nodes,
+        array(struct(rel.Person1Id, rel.Person2Id), struct(rel_2.Person1Id, rel_2.Person2Id)) as path_edges
+    FROM ldbc.Person AS start_node
+    JOIN v1_both AS rel ON start_node.id = rel.__cg_start_0
+    JOIN ldbc.Person AS node_1 ON rel.__cg_end_0 = node_1.id
+    JOIN v1_both AS rel_2 ON node_1.id = rel_2.__cg_start_0
+    JOIN ldbc.Person AS node_2 ON rel_2.__cg_end_0 = node_2.id
+    WHERE (start_node.id = 14) AND NOT (struct(rel.Person1Id, rel.Person2Id) = struct(rel_2.Person1Id, rel_2.Person2Id))
 ), 
 with_w3 AS (
 SELECT 
