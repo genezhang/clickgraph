@@ -1358,6 +1358,7 @@ pub async fn replay(app_state: &super::AppState, config: &ServerConfig) {
         }
         used_bytes += row_bytes;
 
+        let row_start = std::time::Instant::now();
         let outcome = match row.format.as_str() {
             FORMAT_YAML => {
                 graph_catalog::load_schema_from_content(
@@ -1374,6 +1375,7 @@ pub async fn replay(app_state: &super::AppState, config: &ServerConfig) {
                     are never guessed at"
             )),
         };
+        let restored_ok = outcome.is_ok();
         match outcome {
             Ok(()) => restored += 1,
             Err(e) => {
@@ -1388,6 +1390,22 @@ pub async fn replay(app_state: &super::AppState, config: &ServerConfig) {
                     log_safe(&row.name)
                 );
             }
+        }
+        // Boot-replay audit event (#1561, §2.4): principal `system`.
+        if app_state.security.audit.is_some() {
+            let mut event = super::security::AuditEvent::new(
+                super::security::AuditKind::SchemaLoad,
+                "system",
+                super::security::PrincipalSource::System,
+            );
+            event.action = Some(super::security::Action::SchemaLoad);
+            event.schema = Some(row.name.clone());
+            event.schema_content_hash = super::security::schema_content_hash(&row.name).await;
+            if !restored_ok {
+                event.failed("exec");
+            }
+            event.duration_ms = row_start.elapsed().as_secs_f64() * 1000.0;
+            app_state.security.record_audit(&event);
         }
     }
 
@@ -2017,6 +2035,7 @@ mod mutation_tests {
             pool: role_pool,
             schema_store: Arc::new(store),
             schema_registry_gate: Arc::new(tokio::sync::Mutex::new(())),
+            security: std::sync::Arc::new(crate::server::security::SecurityServices::env_default()),
         })
     }
 
@@ -2031,6 +2050,7 @@ mod mutation_tests {
             pool: None,
             schema_store: Arc::new(SchemaStore::Off),
             schema_registry_gate: Arc::new(tokio::sync::Mutex::new(())),
+            security: std::sync::Arc::new(crate::server::security::SecurityServices::env_default()),
         })
     }
 

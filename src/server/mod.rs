@@ -73,6 +73,11 @@ pub struct AppState {
     /// replay takes no turn (it runs before the listener binds). `Arc`-ed
     /// only because `AppState` derives `Clone` (tokio's mutex does not).
     pub schema_registry_gate: Arc<tokio::sync::Mutex<()>>,
+    /// Security services bundle (§0.3): audit sink when configured, env
+    /// secret provider, placeholders for RBAC/TLS. Built in `run_server`
+    /// from config (the file sink opens there, before listeners bind);
+    /// `SecurityServices::env_default()` (no sink) everywhere else.
+    pub security: Arc<security::SecurityServices>,
 }
 
 // ==================================================================================
@@ -208,6 +213,7 @@ pub async fn run_with_config(config: ServerConfig) {
             // to store into: the store is `Off` however the flag is set.
             schema_store: Arc::new(schema_registry::SchemaStore::Off),
             schema_registry_gate: Arc::new(tokio::sync::Mutex::new(())),
+            security: std::sync::Arc::new(crate::server::security::SecurityServices::env_default()),
         };
 
         // Initialize query cache
@@ -303,6 +309,7 @@ pub async fn run_with_config(config: ServerConfig) {
             // however the flag is set (same as the embedded branch).
             schema_store: Arc::new(schema_registry::SchemaStore::Off),
             schema_registry_gate: Arc::new(tokio::sync::Mutex::new(())),
+            security: std::sync::Arc::new(crate::server::security::SecurityServices::env_default()),
         };
 
         let cache_config = query_cache::QueryCacheConfig::from_env();
@@ -369,6 +376,7 @@ pub async fn run_with_config(config: ServerConfig) {
             pool: Some(connection_pool.clone()),
             schema_store: schema_store.clone(),
             schema_registry_gate: Arc::new(tokio::sync::Mutex::new(())),
+            security: std::sync::Arc::new(crate::server::security::SecurityServices::env_default()),
         }
     } else {
         // For YAML-only mode, we need a placeholder client
@@ -393,6 +401,7 @@ pub async fn run_with_config(config: ServerConfig) {
             pool: Some(connection_pool.clone()),
             schema_store,
             schema_registry_gate: Arc::new(tokio::sync::Mutex::new(())),
+            security: std::sync::Arc::new(crate::server::security::SecurityServices::env_default()),
         }
     };
 
@@ -500,7 +509,20 @@ pub fn build_router(app_state: AppState, config: &ServerConfig) -> Router {
 }
 
 /// Bind and serve HTTP (and optionally Bolt) using the given `app_state`.
-async fn run_server(app_state: AppState, config: ServerConfig) {
+async fn run_server(mut app_state: AppState, config: ServerConfig) {
+    // Audit (#1561, SERVER_SECURITY §2): build the security bundle before
+    // boot replay and before any listener binds. Opening a configured
+    // audit file is fatal-if-configured — a sink that could never open
+    // must not pretend to audit. Disabled (the default) builds no sink
+    // and changes nothing.
+    app_state.security = match security::build_security_services(&config) {
+        Ok(services) => services,
+        Err(e) => {
+            log::error!("✗ FATAL: audit configuration error: {e}");
+            std::process::exit(1);
+        }
+    };
+
     // Restore runtime registrations BEFORE anything serves traffic — the
     // server must answer queries against persisted schemas from the first
     // request after boot. No-ops when persistence is off or this mode has
@@ -626,7 +648,11 @@ async fn run_server(app_state: AppState, config: ServerConfig) {
 
         // Clone the executor from app_state for Bolt server
         let bolt_executor = app_state.executor.clone();
-        let bolt_server = Arc::new(BoltServer::new(bolt_config, bolt_executor));
+        let bolt_server = Arc::new(BoltServer::new(
+            bolt_config,
+            bolt_executor,
+            app_state.security.clone(),
+        ));
         let bolt_listener = match TcpListener::bind(&bolt_bind_address).await {
             Ok(listener) => {
                 println!("Successfully bound Bolt listener to {}", bolt_bind_address);

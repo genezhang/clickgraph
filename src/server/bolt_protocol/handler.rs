@@ -737,6 +737,10 @@ pub struct BoltHandler {
     authenticated_user: Option<AuthenticatedUser>,
     /// SQL executor for query execution
     executor: Arc<dyn QueryExecutor>,
+    /// Shared security bundle (§0.3) for audit events.
+    security: Arc<crate::server::security::SecurityServices>,
+    /// Accept peer address (`mod.rs` accept site), for audit `peer`.
+    peer: Option<String>,
     /// Cached query results for streaming
     cached_results: Option<Vec<Vec<BoltValue>>>,
     /// The graph the current RUN's statement runs on, once resolved (its
@@ -750,6 +754,8 @@ impl BoltHandler {
         context: Arc<Mutex<BoltContext>>,
         config: Arc<BoltConfig>,
         executor: Arc<dyn QueryExecutor>,
+        security: Arc<crate::server::security::SecurityServices>,
+        peer_addr: String,
     ) -> Self {
         BoltHandler {
             context,
@@ -757,6 +763,8 @@ impl BoltHandler {
             authenticator: Authenticator::new(config.enable_auth, config.default_user.clone()),
             authenticated_user: None,
             executor,
+            security,
+            peer: Some(peer_addr),
             cached_results: None,
             run_graph: None,
         }
@@ -769,6 +777,28 @@ impl BoltHandler {
     /// inside a guard scope pass `context.version` directly instead.
     fn negotiated_version(&self) -> Option<u32> {
         self.context.lock().ok().and_then(|c| c.version)
+    }
+
+    /// Record one Bolt auth attempt (#1561, §2.2): the attempted
+    /// principal only — credentials never enter an audit event.
+    fn record_auth_audit(
+        &self,
+        principal: &str,
+        start: std::time::Instant,
+        ok: bool,
+        error_class: Option<String>,
+    ) {
+        use crate::server::security::{AuditEvent, AuditKind, PrincipalSource};
+        if self.security.audit.is_none() {
+            return;
+        }
+        let mut event = AuditEvent::new(AuditKind::Auth, principal, PrincipalSource::Bolt);
+        event.peer = self.peer.clone();
+        if !ok {
+            event.failed(error_class.unwrap_or_else(|| "internal".to_string()));
+        }
+        event.duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+        self.security.record_audit(&event);
     }
 
     /// Handle a Bolt message and return response messages
@@ -906,9 +936,15 @@ impl BoltHandler {
             let token = AuthToken::from_hello_fields(&auth_token)?;
 
             // Authenticate user
+            let auth_start = std::time::Instant::now();
+            let attempted_principal = token
+                .principal
+                .clone()
+                .unwrap_or_else(|| "anonymous".to_string());
             match self.authenticator.authenticate(&token) {
                 Ok(user) => {
                     self.authenticated_user = Some(user.clone());
+                    self.record_auth_audit(&user.username, auth_start, true, None);
 
                     // Update context
                     {
@@ -951,6 +987,12 @@ impl BoltHandler {
                     Ok(vec![BoltMessage::success(metadata)])
                 }
                 Err(auth_error) => {
+                    self.record_auth_audit(
+                        &attempted_principal,
+                        auth_start,
+                        false,
+                        Some(auth_error.error_code().to_string()),
+                    );
                     log::warn!("Bolt authentication failed: {}", auth_error);
 
                     // Update context to failed state
@@ -1015,9 +1057,15 @@ impl BoltHandler {
         let token = AuthToken::from_hello_fields(&auth_token)?;
 
         // Authenticate user
+        let auth_start = std::time::Instant::now();
+        let attempted_principal = token
+            .principal
+            .clone()
+            .unwrap_or_else(|| "anonymous".to_string());
         match self.authenticator.authenticate(&token) {
             Ok(user) => {
                 self.authenticated_user = Some(user.clone());
+                self.record_auth_audit(&user.username, auth_start, true, None);
 
                 // Extract database from auth_token if present (Bolt 5.1+ can include db in LOGON)
                 let mut database = auth_token
@@ -1062,6 +1110,12 @@ impl BoltHandler {
                 Ok(vec![BoltMessage::success(metadata)])
             }
             Err(auth_error) => {
+                self.record_auth_audit(
+                    &attempted_principal,
+                    auth_start,
+                    false,
+                    Some(auth_error.error_code().to_string()),
+                );
                 log::warn!("Bolt LOGON failed: {}", auth_error);
 
                 // Update context to failed state
@@ -1279,12 +1333,28 @@ impl BoltHandler {
     /// EXPLAIN), a refusal. Before, only what reached `execute_cypher_query`
     /// was recorded, every failure as `exec`.
     async fn handle_run(&mut self, message: BoltMessage) -> BoltResult<Vec<BoltMessage>> {
-        let Some(reg) = GLOBAL_SERVER_METRICS.get() else {
+        let audit_on = self.security.audit.is_some();
+        let reg = GLOBAL_SERVER_METRICS.get();
+        if reg.is_none() && !audit_on {
             return self.answer_run(message).await;
-        };
-        let _inflight = reg.in_flight_guard();
+        }
+        let _inflight = reg.map(|r| r.in_flight_guard());
         let start = std::time::Instant::now();
         let text = message.extract_query().unwrap_or_default().to_string();
+        let audit_param_keys = if audit_on {
+            match message.extract_parameters() {
+                Some(params) => crate::server::security::sorted_param_keys(params.keys().cloned()),
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        let audit_principal = self
+            .authenticated_user
+            .as_ref()
+            .map(|u| u.username.clone())
+            .or_else(|| self.context.lock().ok().and_then(|c| c.user.clone()))
+            .unwrap_or_else(|| "anonymous".to_string());
         self.run_graph = None;
         metrics::with_ch_stats_scope(async {
             let result = self.answer_run(message).await;
@@ -1311,7 +1381,7 @@ impl BoltHandler {
             // graph that does not exist, which no span attribute carries (as
             // on HTTP). Read only to label a span: a poisoned mutex degrades
             // to no schema attribute rather than a failed query.
-            let schema = match (reg.tracing_enabled(), outcome) {
+            let schema = match (reg.map(|r| r.tracing_enabled()).unwrap_or(false), outcome) {
                 (true, Outcome::Ok) => {
                     let name = self
                         .run_graph
@@ -1324,14 +1394,87 @@ impl BoltHandler {
                 }
                 _ => None,
             };
-            reg.record_query(&QuerySample {
-                metrics: &m,
-                outcome,
-                has_phase_breakdown: false,
-                query_text: Some(&text),
-                schema: schema.as_deref(),
-                ch: metrics::current_ch_stats(),
-            });
+            if let Some(reg) = reg {
+                reg.record_query(&QuerySample {
+                    metrics: &m,
+                    outcome,
+                    has_phase_breakdown: false,
+                    query_text: Some(&text),
+                    schema: schema.as_deref(),
+                    ch: metrics::current_ch_stats(),
+                });
+            }
+            // Audit terminal event, exactly once (#1561, §2.4), COPY TO and
+            // apoc.export.* included as `export` (by statement name).
+            if audit_on {
+                use crate::server::security::{
+                    Action as AuditAction, AuditEvent, AuditKind, PrincipalSource,
+                };
+                let stmt_text = crate::translate::Prelude::parse(&text)
+                    .map(|p| p.text)
+                    .unwrap_or_else(|_| text.clone());
+                let upper = stmt_text.trim().to_uppercase();
+                let is_export = upper.starts_with("COPY")
+                    || [
+                        "APOC.EXPORT.CSV.QUERY",
+                        "APOC.EXPORT.JSON.QUERY",
+                        "APOC.EXPORT.PARQUET.QUERY",
+                    ]
+                    .iter()
+                    .any(|name| upper.contains(name));
+                let is_write = crate::translate::StatementTargets::of(&stmt_text)
+                    .map(|t| t.is_write())
+                    .unwrap_or(false);
+                let mut event = AuditEvent::new(
+                    if is_export {
+                        AuditKind::Export
+                    } else {
+                        AuditKind::Query
+                    },
+                    audit_principal.as_str(),
+                    PrincipalSource::Bolt,
+                );
+                event.action = Some(if is_export {
+                    AuditAction::Export
+                } else if is_write {
+                    AuditAction::QueryWrite
+                } else {
+                    AuditAction::QueryRead
+                });
+                event.schema = match outcome {
+                    Outcome::Ok => self
+                        .run_graph
+                        .clone()
+                        .or_else(|| self.context.lock().ok().and_then(|c| c.schema_name.clone())),
+                    Outcome::Err(_) => self.run_graph.clone(),
+                };
+                event.with_query_text(&text, self.security.audit_include_query());
+                event.param_keys = audit_param_keys;
+                event.peer = self.peer.clone();
+                if let Outcome::Err(class) = outcome {
+                    let error_class = match &result {
+                        Ok(messages) => messages
+                            .first()
+                            .and_then(|m| {
+                                if m.signature == signatures::FAILURE {
+                                    let code = failure_code(m);
+                                    if code.is_empty() {
+                                        None
+                                    } else {
+                                        Some(code)
+                                    }
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or_else(|| class.as_str().to_string()),
+                        Err(_) => class.as_str().to_string(),
+                    };
+                    event.failed(error_class);
+                }
+                event.duration_ms = elapsed * 1000.0;
+                self.security.record_audit(&event);
+            }
             result
         })
         .await
@@ -3564,7 +3707,13 @@ mod tests {
         let context = Arc::new(Mutex::new(BoltContext::new()));
         let config = Arc::new(BoltConfig::default());
         let executor: Arc<dyn QueryExecutor> = Arc::new(StubExecutor);
-        BoltHandler::new(context, config, executor)
+        BoltHandler::new(
+            context,
+            config,
+            executor,
+            Arc::new(crate::server::security::SecurityServices::env_default()),
+            "127.0.0.1:0".to_string(),
+        )
     }
 
     #[tokio::test]

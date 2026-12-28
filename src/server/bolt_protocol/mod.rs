@@ -9,6 +9,7 @@
 //! <https://7687.org/bolt/bolt-protocol-message-specification-4.html>
 
 use crate::executor::QueryExecutor;
+use crate::server::security::SecurityServices;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -194,19 +195,27 @@ pub struct BoltServer {
     pub config: Arc<BoltConfig>,
     /// SQL executor for query execution
     executor: Arc<dyn QueryExecutor>,
+    /// Shared security bundle (§0.3): the same `Arc` HTTP carries on
+    /// `AppState`, threaded to every connection's handler for audit.
+    security: Arc<SecurityServices>,
 }
 
 impl BoltServer {
     /// Create a new Bolt server
-    pub fn new(config: BoltConfig, executor: Arc<dyn QueryExecutor>) -> Self {
+    pub fn new(
+        config: BoltConfig,
+        executor: Arc<dyn QueryExecutor>,
+        security: Arc<SecurityServices>,
+    ) -> Self {
         BoltServer {
             config: Arc::new(config),
             executor,
+            security,
         }
     }
 
     /// Handle a new Bolt connection
-    pub async fn handle_connection<S>(&self, stream: S, _peer_addr: String) -> Result<(), BoltError>
+    pub async fn handle_connection<S>(&self, stream: S, peer_addr: String) -> Result<(), BoltError>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -217,6 +226,8 @@ impl BoltServer {
             context.clone(),
             self.config.clone(),
             self.executor.clone(),
+            self.security.clone(),
+            peer_addr,
         );
         connection.handle().await?;
 
@@ -384,7 +395,7 @@ mod tests {
         }
         let config = BoltConfig::default();
         let executor: Arc<dyn QueryExecutor> = Arc::new(StubExec);
-        let _server = BoltServer::new(config, executor);
+        let _server = BoltServer::new(config, executor, Arc::new(SecurityServices::env_default()));
     }
 
     #[test]
