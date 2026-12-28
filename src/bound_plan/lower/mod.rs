@@ -89,8 +89,8 @@ use crate::graph_catalog::graph_schema::{
 };
 use crate::graph_catalog::schema_types::{KeyPartType, TextSpelling};
 use crate::render_plan::render_expr::{
-    visit_render_expr_mut, ColumnAlias, Literal, MutVisit, Operator, OperatorApplication,
-    PropertyAccess, RenderCase, RenderExpr, TableAlias,
+    map_render_expr, visit_render_expr_mut, ColumnAlias, Literal, MutVisit, Operator,
+    OperatorApplication, PropertyAccess, RenderCase, RenderExpr, RenderRewrite, TableAlias,
 };
 use crate::render_plan::{
     ArrayJoin, ArrayJoinItem, Cte, CteContent, CteItems, FilterItems, FromTableItem,
@@ -3557,20 +3557,97 @@ impl<'s> Lowerer<'s> {
         let Some(text) = &rs.constraints else {
             return Ok(None);
         };
-        // Read as everywhere else a constraint is (the generator, a
+        // Read as everywhere else a constraint is (a walk's steps, a
         // union's arms): of the nodes' declared column properties.
         let node = |label: &str| self.schema.node_schema_opt(label);
         let (Some(from_ns), Some(to_ns)) = (node(&rs.from_node), node(&rs.to_node)) else {
             return unsupported("an edge constraint between labels without node schemas");
         };
-        if let Err(e) = crate::graph_catalog::constraint_compiler::compile_constraint(
-            text, from_ns, to_ns, "from", "to",
-        ) {
-            return unsupported(format!("edge constraint `{text}`: {e}"));
-        }
         let bound = crate::bound_plan::expr::bind_edge_constraint(text, from, to)
             .map_err(|e| LowerError::Unsupported(e.to_string()))?;
+        constraint_columns(text, &bound, from, to, from_ns, to_ns)?;
         Ok(Some(self.expr(&bound, &HashMap::new())?))
+    }
+
+    /// Render an edge `constraints:` (#1402: bound once as Cypher, rendered
+    /// here for every mechanism) over two synthetic ends: `from`/`to` scanned
+    /// as their node schemas at `from_alias`/`to_alias` for the rendering
+    /// (restored after), so every dialect spelling comes from
+    /// [`Lowerer::expr`]. With `rec_from` (a walk's recursive step) the
+    /// `from` end's columns are the CTE's carried `end_cg_<prop>` columns:
+    /// substituted on the rendered expression's columns, never on text.
+    #[allow(clippy::too_many_arguments)]
+    fn render_edge_constraint(
+        &mut self,
+        text: &str,
+        from_ns: &'s NodeSchema,
+        to_ns: &'s NodeSchema,
+        from_label: &str,
+        to_label: &str,
+        from: VarId,
+        to: VarId,
+        from_alias: &str,
+        to_alias: &str,
+        rec_from: bool,
+    ) -> Result<RenderExpr, LowerError> {
+        debug_assert_ne!(from, to, "one variable read as both ends: substituted");
+        let bound = crate::bound_plan::expr::bind_edge_constraint(text, from, to)
+            .map_err(|e| LowerError::Unsupported(e.to_string()))?;
+        let refs = constraint_columns(text, &bound, from, to, from_ns, to_ns)?;
+        let saved_from = self.scans.insert(
+            from,
+            Scan::Node {
+                schema: from_ns,
+                label: from_label.to_string(),
+                at: At::Table(from_alias.to_string()),
+            },
+        );
+        let saved_to = self.scans.insert(
+            to,
+            Scan::Node {
+                schema: to_ns,
+                label: to_label.to_string(),
+                at: At::Table(to_alias.to_string()),
+            },
+        );
+        let rendered = self.expr(&bound, &HashMap::new());
+        match saved_from {
+            Some(scan) => {
+                self.scans.insert(from, scan);
+            }
+            None => {
+                self.scans.remove(&from);
+            }
+        }
+        match saved_to {
+            Some(scan) => {
+                self.scans.insert(to, scan);
+            }
+            None => {
+                self.scans.remove(&to);
+            }
+        }
+        let mut rendered = rendered?;
+        if rec_from {
+            let subs: Vec<(String, String)> = refs
+                .iter()
+                .filter(|(v, _, _)| *v == from)
+                .map(|(_, prop, col)| (col.clone(), format!("end_cg_{prop}")))
+                .collect();
+            rendered = map_render_expr(&rendered, &mut |e| {
+                if let RenderExpr::PropertyAccessExp(pa) = e {
+                    if pa.table_alias.0 == from_alias {
+                        if let PropertyValue::Column(col) = &pa.column {
+                            if let Some((_, carried)) = subs.iter().find(|(c, _)| c == col) {
+                                return RenderRewrite::Replace(col_at(from_alias, carried));
+                            }
+                        }
+                    }
+                }
+                RenderRewrite::Recurse
+            });
+        }
+        Ok(rendered)
     }
 
     /// The arms of a relationship of one of `types` written in `direction`
@@ -4340,7 +4417,7 @@ impl<'s> Lowerer<'s> {
     /// `constraints:` keeps (S11h): joined to its two nodes' tables, the
     /// constraint among `filters`. No joins when it has none.
     fn constrained_rows(
-        &self,
+        &mut self,
         rs: &RelationshipSchema,
         row: &str,
         filters: &mut Vec<RenderExpr>,
@@ -4387,11 +4464,46 @@ impl<'s> Lowerer<'s> {
                 .collect();
             joins.push(j);
         }
-        let sql = crate::graph_catalog::constraint_compiler::compile_constraint(
-            text, from_ns, to_ns, FROM, TO,
-        )
-        .map_err(|e| LowerError::Unsupported(format!("edge constraint `{text}`: {e}")))?;
-        filters.push(RenderExpr::Raw(format!("({sql})")));
+        // Bound once as Cypher, rendered over the synthetic ends (#1402):
+        // two node bindings of this statement scanned as the joins' aliases
+        // for the rendering (`render_edge_constraint` restores their scans).
+        let synthetic = |label: &str, skip: Option<VarId>| {
+            self.bindings
+                .iter()
+                .find(|b| {
+                    Some(b.id) != skip
+                        && matches!(&b.kind, BindingKind::Node { labels }
+                            if labels.is_empty() || labels.contains(label))
+                })
+                .or_else(|| {
+                    self.bindings.iter().find(|b| {
+                        Some(b.id) != skip
+                            && matches!(b.kind, BindingKind::Node { .. } | BindingKind::Rel { .. })
+                    })
+                })
+                .map(|b| b.id)
+        };
+        let (Some(from_v), Some(to_v)) = (
+            synthetic(&rs.from_node, None),
+            synthetic(&rs.to_node, synthetic(&rs.from_node, None)),
+        ) else {
+            return unsupported("an edge constraint without two node variables to read it of");
+        };
+        let rendered = self.render_edge_constraint(
+            text,
+            from_ns,
+            to_ns,
+            &rs.from_node,
+            &rs.to_node,
+            from_v,
+            to_v,
+            FROM,
+            TO,
+            false,
+        )?;
+        // The rendered expression's own grouping parenthesizes it among
+        // the arm's other filters.
+        filters.push(rendered);
         Ok(joins)
     }
 
@@ -4718,18 +4830,9 @@ impl<'s> Lowerer<'s> {
         }
         let range = if walks { (min, max) } else { (0, Some(0)) };
         let ns = self.schema.node_schema_opt(&fl).expect("a scanned label");
-        // The generator applies the edge constraint (S11h), compiling it as
-        // here; what it cannot compile it would drop.
-        if let Some(text) = &rs.constraints {
-            if let Err(e) = crate::graph_catalog::constraint_compiler::compile_constraint(
-                text, ns, ns, "from", "to",
-            ) {
-                return unsupported(format!(
-                    "a variable-length relationship whose edge constraint `{text}` \
-                     does not compile: {e}"
-                ));
-            }
-        }
+        // An edge constraint is bound and rendered where the walk is built
+        // (`build_path` / `path_cte`, #1402): what does not bind or render
+        // is refused there, as a single hop's is.
         let plain = |filter: bool, params: bool, fin: bool| !filter && !params && !fin;
         if !plain(
             rs.filter.is_some(),
@@ -4835,7 +4938,10 @@ impl<'s> Lowerer<'s> {
         // from every node: review), the walk of its definitions follows only
         // the relationships the constraint keeps (`Self::constrained_rows`).
         if edge.constraints.is_some()
-            && (undirected || shortest.is_some() || self.walk_first(left, right, own) != from_end)
+            && (undirected
+                || shortest.is_some()
+                || left == right
+                || self.walk_first(left, right, own) != from_end)
         {
             return self.build_union_path(
                 r,
@@ -4926,6 +5032,46 @@ impl<'s> Lowerer<'s> {
         // fold of the node and both of the edge's ends, spelled now (single-
         // column ids walk typed joins and get none).
         let key_casts = self.path_key_targets(node, edge);
+        // An edge constraint, bound once and rendered for each of the
+        // generator's steps (#1402): the base step over its start/end nodes,
+        // the recursive step over the last node's carried columns (`vp`)
+        // and the node joined. The generator only emits these predicates.
+        let (constraint_base, constraint_recursive) = match &edge.constraints {
+            None => (None, None),
+            Some(text) => {
+                let (Some(from_ns), Some(to_ns)) = (
+                    self.schema.node_schema_opt(&edge.from_node),
+                    self.schema.node_schema_opt(&edge.to_node),
+                ) else {
+                    return unsupported("an edge constraint between labels without node schemas");
+                };
+                let base = self.render_edge_constraint(
+                    text,
+                    from_ns,
+                    to_ns,
+                    &edge.from_node,
+                    &edge.to_node,
+                    from_end,
+                    last,
+                    path::START,
+                    path::END,
+                    false,
+                )?;
+                let recursive = self.render_edge_constraint(
+                    text,
+                    from_ns,
+                    to_ns,
+                    &edge.from_node,
+                    &edge.to_node,
+                    from_end,
+                    last,
+                    "vp",
+                    path::END,
+                    true,
+                )?;
+                (Some(base), Some(recursive))
+            }
+        };
         let call = path::PathCall {
             var: &var,
             rel_type: &rel_type,
@@ -4945,6 +5091,8 @@ impl<'s> Lowerer<'s> {
             rel_tuples,
             key_casts: key_casts.clone(),
             ends: self.end_spellings(edge),
+            constraint_base,
+            constraint_recursive,
         };
         let (ctes, cte, edges) = match shortest {
             None => {
@@ -4954,7 +5102,7 @@ impl<'s> Lowerer<'s> {
             }
             Some(mode) => {
                 match self.shortest_relation(
-                    path::Walk::One(call),
+                    path::Walk::One(Box::new(call)),
                     mode,
                     walked,
                     at.alias(),
@@ -10550,6 +10698,67 @@ fn pattern_parts(op: &BoundOp) -> Vec<&PatternPart> {
 }
 
 use crate::query_planner::logical_expr::LogicalExpr;
+
+/// The `(end, property, physical column)` a bound edge constraint reads of
+/// its two ends (#1402), refusing a property either end does not declare as
+/// a simple column: constraints are column-only in every mechanism, so an
+/// expression-mapped or undeclared property is `Unsupported` from the
+/// binding, never read as a same-named table column.
+fn constraint_columns(
+    text: &str,
+    bound: &LogicalExpr,
+    from: VarId,
+    to: VarId,
+    from_ns: &NodeSchema,
+    to_ns: &NodeSchema,
+) -> Result<Vec<(VarId, String, String)>, LowerError> {
+    let mut refs: Vec<(VarId, String, String)> = Vec::new();
+    let mut refusal: Option<String> = None;
+    visit(bound, &mut |e| {
+        if refusal.is_some() {
+            return;
+        }
+        let LogicalExpr::PropertyAccessExp(pa) = e else {
+            return;
+        };
+        let Some(v) = parse_var(&pa.table_alias.0).filter(|v| *v == from || *v == to) else {
+            return;
+        };
+        let ns = if v == from { from_ns } else { to_ns };
+        let PropertyValue::Column(prop) = &pa.column else {
+            refusal = Some(format!(
+                "edge constraint `{text}`: a computed property of `{}`",
+                pa.table_alias.0
+            ));
+            return;
+        };
+        match ns.property_mappings.get(prop) {
+            Some(PropertyValue::Column(col)) => {
+                let read = (v, prop.clone(), col.clone());
+                if !refs.contains(&read) {
+                    refs.push(read);
+                }
+            }
+            Some(PropertyValue::Expression(_)) => {
+                refusal = Some(format!(
+                    "edge constraint `{text}`: property '{prop}' mapped to expression, \
+                     cannot use in edge constraints. \
+                     Constraints only support simple column mappings."
+                ));
+            }
+            None => {
+                refusal = Some(format!(
+                    "edge constraint `{text}`: property '{prop}' not found in node table '{}'",
+                    ns.table_name
+                ));
+            }
+        }
+    });
+    match refusal {
+        Some(why) => unsupported(why),
+        None => Ok(refs),
+    }
+}
 
 pub(crate) fn parse_var(generated: &str) -> Option<VarId> {
     generated.strip_prefix('v')?.parse().ok().map(VarId)

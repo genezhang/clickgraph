@@ -8635,6 +8635,311 @@ graph_schema:
     }
 }
 
+/// #1402: one Cypher binding for edge constraints in every mechanism. The
+/// probe schema (spec §Problem): `P(id, age, born, name, tag)`, edge `K`
+/// carrying `constraint`, edge `L` unconstrained. Each shape renders the
+/// same predicate modulo its end aliases.
+fn constraint_schema(constraint: &str) -> GraphSchema {
+    GraphSchemaConfig::from_yaml_str(&format!(
+        r#"
+name: lower_one_constraint
+graph_schema:
+  nodes:
+    - label: P
+      database: db
+      table: p
+      node_id: id
+      property_mappings: {{ id: id, age: age, born: born, name: name, tag: tag }}
+  edges:
+    - type: K
+      database: db
+      table: k
+      from_id: src
+      to_id: dst
+      from_node: P
+      to_node: P
+      property_mappings: {{}}
+      constraints: "{constraint}"
+    - type: L
+      database: db
+      table: l
+      from_id: src
+      to_id: dst
+      from_node: P
+      to_node: P
+      property_mappings: {{}}
+"#
+    ))
+    .unwrap()
+    .to_graph_schema()
+    .unwrap()
+}
+
+/// The squashed SQL of `q` over a one-constraint schema, or its refusal.
+fn constraint_sql(constraint: &str, q: &str) -> Result<String, String> {
+    translate_bound_plan(q, &constraint_schema(constraint), &ReadOptions::default())
+        .map(|t| squash(&t.sql))
+        .map_err(|e| e.to_string())
+}
+
+/// Every shape of a `K` relationship, as `(name, query)`.
+fn shape_queries() -> [(&'static str, &'static str); 4] {
+    [
+        ("single", "MATCH (a:P)-[:K]->(b:P) RETURN count(*) AS n"),
+        (
+            "walk1..1",
+            "MATCH (a:P)-[:K*1..1]->(b:P) RETURN count(*) AS n",
+        ),
+        (
+            "walk1..2",
+            "MATCH (a:P)-[:K*1..2]->(b:P) RETURN count(*) AS n",
+        ),
+        ("union", "MATCH (a:P)-[:K|L]->(b:P) RETURN count(*) AS n"),
+    ]
+}
+
+#[test]
+fn edge_constraint_means_the_same_in_every_shape() {
+    let c = "from.age > to.age OR from.born = to.born";
+    let want: [(&str, &str); 4] = [
+        ("(v0.age > v2.age OR v0.born = v2.born)", ""),
+        (
+            "(start_node.age > end_node.age OR start_node.born = end_node.born)",
+            "",
+        ),
+        (
+            "(start_node.age > end_node.age OR start_node.born = end_node.born)",
+            "(vp.end_cg_age > end_node.age OR vp.end_cg_born = end_node.born)",
+        ),
+        (
+            "(__cg_cfrom.age > __cg_cto.age OR __cg_cfrom.born = __cg_cto.born)",
+            "",
+        ),
+    ];
+    for ((shape, q), (base, rec)) in shape_queries().iter().zip(want.iter()) {
+        let got = constraint_sql(c, q).unwrap_or_else(|e| panic!("{shape}: {e}"));
+        assert!(got.contains(base), "{shape}: missing `{base}` in\n{got}");
+        if !rec.is_empty() {
+            assert!(got.contains(rec), "{shape}: missing `{rec}` in\n{got}");
+        }
+    }
+}
+
+#[test]
+fn edge_constraint_literal_from_dot_is_not_rewritten() {
+    // A literal is data: `'from.tag'` stays verbatim in every shape.
+    let c = "from.tag = 'from.tag'";
+    for (shape, q) in shape_queries() {
+        let got = constraint_sql(c, q).unwrap_or_else(|e| panic!("{shape}: {e}"));
+        assert!(
+            got.contains("= 'from.tag'")
+                && !got.contains("'start_node.tag'")
+                && !got.contains("'vp.end_cg_tag'")
+                && !got.contains("'__cg_cfrom.tag'"),
+            "{shape}: literal rewritten in\n{got}"
+        );
+    }
+    // `'from.x'` is data too: no property `x` lookup, lowers everywhere.
+    let c = "from.tag = 'from.x'";
+    for (shape, q) in shape_queries() {
+        let got = constraint_sql(c, q).unwrap_or_else(|e| panic!("{shape}: {e}"));
+        assert!(
+            got.contains("= 'from.x'"),
+            "{shape}: missing literal in\n{got}"
+        );
+    }
+}
+
+#[test]
+fn edge_constraint_chained_comparison_is_cypher_associative_in_every_shape() {
+    let c = "from.born < to.born < 1990";
+    let want: [&str; 4] = [
+        "v0.born < v2.born AND v2.born < 1990",
+        "start_node.born < end_node.born AND end_node.born < 1990",
+        "vp.end_cg_born < end_node.born AND end_node.born < 1990",
+        "__cg_cfrom.born < __cg_cto.born AND __cg_cto.born < 1990",
+    ];
+    for ((shape, q), frag) in shape_queries().iter().zip(want.iter()) {
+        let got = constraint_sql(c, q).unwrap_or_else(|e| panic!("{shape}: {e}"));
+        assert!(got.contains(frag), "{shape}: missing `{frag}` in\n{got}");
+    }
+    // The *1..2 walk also holds the conjunction in its base step.
+    let got = constraint_sql(c, shape_queries()[2].1).unwrap();
+    assert!(
+        got.contains(want[1]),
+        "walk1..2 base: missing `{}` in\n{got}",
+        want[1]
+    );
+}
+
+#[test]
+fn edge_constraint_cypher_only_syntax_in_every_shape() {
+    // (constraint, single-hop fragment, from-alias, to-alias per shape are
+    // read off the SQL: the dialect spelling, never a raw Cypher token.)
+    let cases: [(&str, &str); 3] = [
+        ("from.name STARTS WITH 'A'", "startsWith"),
+        ("from.name =~ 'A.*'", "match"),
+        ("(from.born > 1970) XOR (to.born > 1970)", "xor"),
+    ];
+    for (c, spelling) in cases {
+        for (shape, q) in shape_queries() {
+            let got = constraint_sql(c, q).unwrap_or_else(|e| panic!("{shape} {c}: {e}"));
+            assert!(
+                got.contains(&format!("{spelling}(")),
+                "{shape} {c}: missing `{spelling}(` in\n{got}"
+            );
+            for raw in ["STARTS WITH", "=~", ") XOR ("] {
+                assert!(!got.contains(raw), "{shape} {c}: raw `{raw}` in\n{got}");
+            }
+        }
+    }
+}
+
+#[test]
+fn edge_constraint_string_plus_is_the_same_in_every_shape() {
+    let c = "from.name + to.name = 'AnnBob'";
+    let want: [&str; 4] = [
+        "v0.name + v2.name = 'AnnBob'",
+        "start_node.name + end_node.name = 'AnnBob'",
+        "vp.end_cg_name + end_node.name = 'AnnBob'",
+        "__cg_cfrom.name + __cg_cto.name = 'AnnBob'",
+    ];
+    for ((shape, q), frag) in shape_queries().iter().zip(want.iter()) {
+        let got = constraint_sql(c, q).unwrap_or_else(|e| panic!("{shape}: {e}"));
+        assert!(got.contains(frag), "{shape}: missing `{frag}` in\n{got}");
+    }
+}
+
+#[test]
+fn edge_constraint_division_spelling_agrees_in_every_shape() {
+    let c = "from.born / 10 > to.born / 10";
+    let want: [&str; 4] = [
+        "v0.born / 10 > v2.born / 10",
+        "start_node.born / 10 > end_node.born / 10",
+        "vp.end_cg_born / 10 > end_node.born / 10",
+        "__cg_cfrom.born / 10 > __cg_cto.born / 10",
+    ];
+    for ((shape, q), frag) in shape_queries().iter().zip(want.iter()) {
+        let got = constraint_sql(c, q).unwrap_or_else(|e| panic!("{shape}: {e}"));
+        assert!(got.contains(frag), "{shape}: missing `{frag}` in\n{got}");
+    }
+}
+
+#[test]
+fn edge_constraint_undeclared_property_is_refused_in_every_shape() {
+    let c = "from.age < to.nonesuch";
+    for (shape, q) in shape_queries() {
+        assert!(
+            constraint_sql(c, q).is_err(),
+            "{shape}: undeclared property lowered"
+        );
+    }
+    // An expression-mapped property is refused the same way (column-only).
+    let schema = GraphSchemaConfig::from_yaml_str(
+        r#"
+name: lower_one_constraint_expr
+graph_schema:
+  nodes:
+    - label: P
+      database: db
+      table: p
+      node_id: id
+      property_mappings: { id: id, name: "concat(first, last)", first: first, last: last }
+  edges:
+    - type: K
+      database: db
+      table: k
+      from_id: src
+      to_id: dst
+      from_node: P
+      to_node: P
+      property_mappings: {}
+      constraints: "from.name = to.name"
+"#,
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap();
+    for q in [
+        "MATCH (a:P)-[:K]->(b:P) RETURN count(*) AS n",
+        "MATCH (a:P)-[:K*1..1]->(b:P) RETURN count(*) AS n",
+        "MATCH (a:P)-[:K*1..2]->(b:P) RETURN count(*) AS n",
+    ] {
+        assert!(
+            translate_bound_plan(q, &schema, &ReadOptions::default()).is_err(),
+            "{q}: expression-mapped property lowered"
+        );
+    }
+}
+
+/// The migrated `constraint_compiler` unit tests (#1402): the bound
+/// renderings of plain comparisons are the text compiler's, byte for byte
+/// modulo aliases.
+#[test]
+fn edge_constraint_plain_comparisons_render_as_before() {
+    let schema = GraphSchemaConfig::from_yaml_str(
+        r#"
+name: lower_plain_constraints
+graph_schema:
+  nodes:
+    - label: File
+      database: db
+      table: files
+      node_id: id
+      property_mappings: { id: id, timestamp: created_at, tenant: tenant_id, status: event_status }
+  edges:
+    - type: K
+      database: db
+      table: k
+      from_id: src
+      to_id: dst
+      from_node: File
+      to_node: File
+      property_mappings: {}
+      constraints: "from.tenant = to.tenant AND from.timestamp < to.timestamp"
+    - type: L
+      database: db
+      table: l
+      from_id: src
+      to_id: dst
+      from_node: File
+      to_node: File
+      property_mappings: {}
+"#,
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap();
+    let got = squash(
+        &translate_bound_plan(
+            "MATCH (a:File)-[:K|L]->(b:File) RETURN count(*) AS n",
+            &schema,
+            &ReadOptions::default(),
+        )
+        .unwrap()
+        .sql,
+    );
+    assert!(
+        got.contains(
+            "(__cg_cfrom.tenant_id = __cg_cto.tenant_id AND __cg_cfrom.created_at < __cg_cto.created_at)"
+        ),
+        "{got}"
+    );
+    let got = squash(
+        &translate_bound_plan(
+            "MATCH (a:File)-[:K]->(b:File) RETURN count(*) AS n",
+            &schema,
+            &ReadOptions::default(),
+        )
+        .unwrap()
+        .sql,
+    );
+    assert!(
+        got.contains("(v0.tenant_id = v2.tenant_id AND v0.created_at < v2.created_at)"),
+        "{got}"
+    );
+}
+
 /// S11n: a lambda written as a higher-order function's argument (the
 /// `ch.*` passthrough) is the dialect's lambda over its local parameters,
 /// which shadow variables of the same name.

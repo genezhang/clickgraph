@@ -1,0 +1,56 @@
+# #1402: one Cypher binding for edge constraints in every mechanism.
+# Node P, one constrained edge definition per Cypher-only construct the text
+# compilers used to pass through raw, plus constraint-free L for unions.
+name: edge_constraints_unified
+graph_schema:
+  nodes:
+    - label: P
+      database: db
+      table: p
+      node_id: id
+      property_mappings: {id: id, born: born, name: name, tag: tag}
+  edges:
+    - type: KCHAIN
+      database: db
+      table: kchain
+      from_id: src
+      to_id: dst
+      from_node: P
+      to_node: P
+      property_mappings: {}
+      constraints: "from.born < to.born < 1990"
+    - type: KSTART
+      database: db
+      table: kstart
+      from_id: src
+      to_id: dst
+      from_node: P
+      to_node: P
+      property_mappings: {}
+      constraints: "from.name STARTS WITH 'A'"
+    - type: KREGEX
+      database: db
+      table: kregex
+      from_id: src
+      to_id: dst
+      from_node: P
+      to_node: P
+      property_mappings: {}
+      constraints: "from.name =~ 'A.*'"
+    - type: KXOR
+      database: db
+      table: kxor
+      from_id: src
+      to_id: dst
+      from_node: P
+      to_node: P
+      property_mappings: {}
+      constraints: "(from.born > 1970) XOR (to.born > 1970)"
+    - type: L
+      database: db
+      table: l
+      from_id: src
+      to_id: dst
+      from_node: P
+      to_node: P
+      property_mappings: {}
