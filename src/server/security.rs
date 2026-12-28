@@ -2,9 +2,10 @@
 //! under the default-off `tls` feature, TLS termination material for the
 //! HTTP/Bolt listeners (#1560, §1).
 //!
-//! Slice 1 ships [`EnvSecretProvider`] + [`FileTlsConfig`] only. Audit (§2)
-//! and RBAC (§3) add their traits and fields to [`SecurityServices`] in
-//! later slices; the file/KMS providers (§4) join this module then.
+//! Slice 1 shipped [`EnvSecretProvider`] + [`FileTlsConfig`]; audit (§2),
+//! RBAC (§3) and the file secret provider (§4, [`FileSecretProvider`])
+//! joined in their slices. KMS remains a seam only (§4.2): selecting it
+//! is a loud startup error until a future slice compiles a provider in.
 //! Failures here are startup errors ([`SecurityError`]) — misconfigured
 //! TLS/secrets must never silently fall back to plaintext or env sources.
 
@@ -14,7 +15,6 @@ use std::sync::{Arc, Mutex};
 
 use crate::config::ServerConfig;
 
-#[cfg(feature = "tls")]
 use crate::config::SecretsProviderKind;
 
 /// Security misconfiguration. Startup-only in this slice.
@@ -57,9 +57,18 @@ impl std::fmt::Debug for SecretString {
 
 /// Logical-name → value resolution (SERVER_SECURITY §0.3/§4.1). Synchronous:
 /// no in-scope implementation does network I/O (a future KMS provider
-/// prefetches at startup, §4.2).
+/// prefetches at startup, §4.2). Secrets are boot-time material in v1:
+/// rotation = restart.
 pub trait SecretProvider: Send + Sync {
     fn get(&self, name: &str) -> Result<SecretString, SecurityError>;
+
+    /// Legacy local-dev allowance (today's pool behaviour): under the env
+    /// provider an unset `CLICKHOUSE_PASSWORD` means an empty password.
+    /// Every other provider (file) treats a missing `clickhouse_password`
+    /// as a startup error — no silent cross-provider fallback (§4.2).
+    fn allows_missing_clickhouse_password(&self) -> bool {
+        false
+    }
 }
 
 /// `name` munged for an env-var suffix: uppercased, non-alphanumerics → `_`.
@@ -86,13 +95,66 @@ pub fn derived_env_var(name: &str) -> String {
     if let Some(principal) = name.strip_prefix("bolt_password:") {
         return format!("CLICKGRAPH_BOLT_PASSWORD_{}", munge(principal));
     }
+    if name == "jwt_signing_key" {
+        // Reserved name (§4.1): resolves if set, nothing consumes it in Wave 7.
+        return "CLICKGRAPH_JWT_SIGNING_KEY".to_string();
+    }
     format!("CLICKGRAPH_SECRET_{}", munge(name))
+}
+
+/// The file [`FileSecretProvider`] reads for a logical name (§4.2):
+/// `<logical-name with non-alnum→_>` (`bolt_password:alice` →
+/// `bolt_password_alice`). Case is preserved (file names, unlike env
+/// vars, are not uppercased).
+pub fn derived_secret_file_name(name: &str) -> String {
+    name.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
 }
 
 /// Logical name of the env-only warehouse PAT (SERVER_SECURITY §4.1).
 /// Split literal: the dialect-axis ratchet counts the joined token per
 /// file, and this is a refused-name check, not dialect branching.
 const WAREHOUSE_PAT_NAME: &str = concat!("data", "bricks", "_token");
+
+/// Refuse a logical name no provider may resolve (§4.1): the warehouse
+/// PAT stays env-only by direct read at its own call site.
+fn refused_provider_name(name: &str) -> Result<(), SecurityError> {
+    if name == WAREHOUSE_PAT_NAME {
+        return Err(SecurityError::Misconfigured(format!(
+            "{WAREHOUSE_PAT_NAME} is env-only and must not be resolved via a secret provider"
+        )));
+    }
+    Ok(())
+}
+
+/// Whether supplying `name` from the env provider earns the §4.3
+/// deprecation warning: any kind-2 TLS material (a generic
+/// `*_SECRET`-named cert/key) or any `bolt_password:*`. The legacy
+/// `clickhouse_password` mapping is fully supported (no warning) and
+/// the reserved `jwt_signing_key` has no warning specified.
+fn env_sourced_secret_warns(name: &str) -> bool {
+    name.starts_with("bolt_password:")
+        || (name != "clickhouse_password" && name != "jwt_signing_key")
+}
+
+/// Log the §4.3 warning once per logical name per process, naming the
+/// logical secret only — never the value.
+fn warn_env_sourced_secret(name: &str) {
+    if !env_sourced_secret_warns(name) {
+        return;
+    }
+    static WARNED: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let warned = WARNED.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    let fresh = warned
+        .lock()
+        .map(|mut set| set.insert(name.to_string()))
+        .unwrap_or(false);
+    if fresh {
+        log::warn!("env-sourced secret '{name}'; prefer file/kms provider");
+    }
+}
 
 /// Dev-grade provider (today's behaviour): mapped process env vars (§4.1).
 /// Refuses the warehouse PAT name outright — it stays env-only by direct
@@ -101,17 +163,89 @@ pub struct EnvSecretProvider;
 
 impl SecretProvider for EnvSecretProvider {
     fn get(&self, name: &str) -> Result<SecretString, SecurityError> {
-        if name == WAREHOUSE_PAT_NAME {
-            return Err(SecurityError::Misconfigured(format!(
-                "{WAREHOUSE_PAT_NAME} is env-only and must not be resolved via a secret provider"
-            )));
-        }
+        refused_provider_name(name)?;
         let var = derived_env_var(name);
-        std::env::var(&var)
-            .map(SecretString::new)
-            .map_err(|_| SecurityError::SecretNotFound {
+        let value = std::env::var(&var).map_err(|_| SecurityError::SecretNotFound {
+            name: name.to_string(),
+        })?;
+        warn_env_sourced_secret(name);
+        Ok(SecretString::new(value))
+    }
+
+    fn allows_missing_clickhouse_password(&self) -> bool {
+        true
+    }
+}
+
+/// File-backed provider (§4.2): reads `<dir>/<logical-name non-alnum→_>`
+/// (see [`derived_secret_file_name`]), trailing newline trimmed. An
+/// absent file is [`SecurityError::SecretNotFound`] even if the mapped
+/// env var is set — never a silent cross-provider fallback. Operators
+/// keep these files `0600`, owned by the service user (§4.3).
+pub struct FileSecretProvider {
+    dir: std::path::PathBuf,
+}
+
+impl FileSecretProvider {
+    pub fn new(dir: impl AsRef<std::path::Path>) -> Self {
+        Self {
+            dir: dir.as_ref().to_path_buf(),
+        }
+    }
+}
+
+impl SecretProvider for FileSecretProvider {
+    fn get(&self, name: &str) -> Result<SecretString, SecurityError> {
+        refused_provider_name(name)?;
+        let path = self.dir.join(derived_secret_file_name(name));
+        match std::fs::read_to_string(&path) {
+            Ok(content) => Ok(SecretString::new(
+                content.trim_end_matches(['\n', '\r']).to_string(),
+            )),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(SecurityError::SecretNotFound {
+                    name: name.to_string(),
+                })
+            }
+            Err(e) => Err(SecurityError::Provider {
                 name: name.to_string(),
-            })
+                source: Box::new(e),
+            }),
+        }
+    }
+}
+
+/// Build the secret provider selected by `CLICKGRAPH_SECRETS_PROVIDER`
+/// (§4.2). `file` requires `CLICKGRAPH_SECRETS_DIR`; `kms` is a seam
+/// only in v1 — selecting it is a loud startup error (an AWS/Azure SDK
+/// is a new dependency class not covered by §0.5's TLS-only exception;
+/// a future KMS provider prefetches at startup behind the same sync
+/// trait, and rotation = restart).
+pub fn build_secret_provider(
+    config: &ServerConfig,
+) -> Result<Arc<dyn SecretProvider>, SecurityError> {
+    match config.secrets_provider {
+        SecretsProviderKind::Env => Ok(Arc::new(EnvSecretProvider)),
+        SecretsProviderKind::File => {
+            let dir = config
+                .secrets_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    SecurityError::Misconfigured(
+                        "CLICKGRAPH_SECRETS_PROVIDER=file requires CLICKGRAPH_SECRETS_DIR \
+                         (directory of <logical-name> secret files, 0600)"
+                            .to_string(),
+                    )
+                })?;
+            Ok(Arc::new(FileSecretProvider::new(dir)))
+        }
+        SecretsProviderKind::Kms => Err(SecurityError::Misconfigured(
+            "kms provider not compiled in this build \
+             (CLICKGRAPH_SECRETS_PROVIDER=kms; secrets are boot-time material, rotation = restart)"
+                .to_string(),
+        )),
     }
 }
 
@@ -804,7 +938,7 @@ pub fn build_security_services(
     config: &ServerConfig,
 ) -> Result<Arc<SecurityServices>, SecurityError> {
     Ok(Arc::new(SecurityServices {
-        secrets: Arc::new(EnvSecretProvider),
+        secrets: build_secret_provider(config)?,
         audit: build_audit_sink(config)?,
         authz: build_authz_policy(config)?,
         #[cfg(feature = "tls")]
@@ -951,10 +1085,10 @@ impl TlsConfig for FileTlsConfig {
 }
 
 /// Startup glue for `run_server` (§1.1/§1.3): `None` when TLS is disabled.
-/// A kind-2 (`*_SECRET`) source under a `file`/`kms` provider selection is
-/// the loud slice-1 error — those providers are not in this binary yet, and
-/// there is never a silent env fallback. Kind-1 (`*_FILE`) paths bypass the
-/// provider entirely (§4.2), so they build under any selection.
+/// Kind-2 (`*_SECRET`) names resolve through the provider selected in
+/// config (`env` by default, `file` since the §4 slice); `kms` stays a
+/// loud startup error. Kind-1 (`*_FILE`) paths bypass the provider
+/// entirely (§4.2) — `FileTlsConfig::resolve` reads them directly.
 #[cfg(feature = "tls")]
 pub fn build_tls_server_config(
     config: &ServerConfig,
@@ -962,20 +1096,9 @@ pub fn build_tls_server_config(
     if !config.tls_enabled {
         return Ok(None);
     }
-    let uses_secret = config.tls_cert_secret.is_some() || config.tls_key_secret.is_some();
-    if uses_secret && config.secrets_provider != SecretsProviderKind::Env {
-        let selected = match config.secrets_provider {
-            SecretsProviderKind::Env => "env",
-            SecretsProviderKind::File => "file",
-            SecretsProviderKind::Kms => "kms",
-        };
-        return Err(SecurityError::Misconfigured(format!(
-            "secrets provider '{selected}' is not available in this build \
-             (only 'env' resolves kind-2 TLS secrets until the secrets slice lands)"
-        )));
-    }
+    let provider = build_secret_provider(config)?;
     let tls_config = FileTlsConfig::from_server_config(config);
-    tls_config.build(&EnvSecretProvider).map(Some)
+    tls_config.build(provider.as_ref()).map(Some)
 }
 
 /// Replays a consumed prefix (the 4 protocol-detection bytes) before
@@ -1396,27 +1519,82 @@ apGlr17NmpYLvucKsUqjKN130/UH66RGkuyyFB/ufddkYJILmEtGvdOaRAy89Uuw
 
     #[cfg(feature = "tls")]
     #[test]
-    #[serial]
-    fn tls_file_kms_provider_selection_errors_loudly_for_secret_refs() {
-        // Slice-1 providers: kind-2 material under a file/kms selection is
-        // a loud startup error, never a silent env fallback (§1.1/§4.2).
-        for (kind, selected) in [
-            (crate::config::SecretsProviderKind::File, "file"),
-            (crate::config::SecretsProviderKind::Kms, "kms"),
+    fn tls_file_provider_resolves_secret_refs_and_kms_errors_loudly() {
+        use std::io::Write as _;
+        // KMS selection stays a loud startup error (seam only, §4.2).
+        let kms_config = ServerConfig {
+            tls_enabled: true,
+            tls_cert_secret: Some("tls_cert_chain".to_string()),
+            tls_key_secret: Some("tls_private_key".to_string()),
+            secrets_provider: crate::config::SecretsProviderKind::Kms,
+            ..Default::default()
+        };
+        let err = build_tls_server_config(&kms_config).expect_err("kms must fail loudly");
+        assert!(
+            err.to_string()
+                .contains("kms provider not compiled in this build"),
+            "error names the kms seam: {err}"
+        );
+        // File selection without a secrets dir is a startup error.
+        let no_dir_config = ServerConfig {
+            tls_enabled: true,
+            tls_cert_secret: Some("tls_cert_chain".to_string()),
+            tls_key_secret: Some("tls_private_key".to_string()),
+            secrets_provider: crate::config::SecretsProviderKind::File,
+            ..Default::default()
+        };
+        let err = build_tls_server_config(&no_dir_config).expect_err("file needs a dir");
+        assert!(
+            err.to_string().contains("CLICKGRAPH_SECRETS_DIR"),
+            "error names the missing knob: {err}"
+        );
+        // File provider is real (§4 slice 4): kind-2 names resolve from
+        // <dir>/<logical-name>, never from env.
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (name, content) in [
+            ("tls_cert_chain", TEST_SERVER_CERT),
+            ("tls_private_key", TEST_SERVER_KEY),
         ] {
-            let config = ServerConfig {
-                tls_enabled: true,
-                tls_cert_secret: Some("tls_cert_chain".to_string()),
-                tls_key_secret: Some("tls_private_key".to_string()),
-                secrets_provider: kind,
-                ..Default::default()
-            };
-            let err = build_tls_server_config(&config).expect_err("must fail loudly");
-            assert!(
-                err.to_string().contains(selected),
-                "error names the selected provider: {err}"
-            );
+            let mut f = std::fs::File::create(dir.path().join(name)).expect("create secret file");
+            writeln!(f, "{content}").expect("write secret file");
         }
+        let file_config = ServerConfig {
+            tls_enabled: true,
+            tls_cert_secret: Some("tls_cert_chain".to_string()),
+            tls_key_secret: Some("tls_private_key".to_string()),
+            secrets_provider: crate::config::SecretsProviderKind::File,
+            secrets_dir: Some(dir.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        assert!(
+            build_tls_server_config(&file_config)
+                .expect("file provider builds TLS")
+                .is_some(),
+            "kind-2 material resolves through the file provider"
+        );
+        // Kind-1 *_FILE paths bypass the provider under provider=file:
+        // the (empty) secrets dir is irrelevant, files read directly.
+        let empty_dir = tempfile::tempdir().expect("tempdir");
+        let write = |name: &str, content: &str| {
+            let path = dir.path().join(name);
+            let mut f = std::fs::File::create(&path).expect("create");
+            f.write_all(content.as_bytes()).expect("write");
+            path.to_string_lossy().into_owned()
+        };
+        let kind1_config = ServerConfig {
+            tls_enabled: true,
+            tls_cert_file: Some(write("cert.pem", TEST_SERVER_CERT)),
+            tls_key_file: Some(write("key.pem", TEST_SERVER_KEY)),
+            secrets_provider: crate::config::SecretsProviderKind::File,
+            secrets_dir: Some(empty_dir.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        assert!(
+            build_tls_server_config(&kind1_config)
+                .expect("kind-1 builds under file provider")
+                .is_some(),
+            "*_FILE paths are not provider-resolved (§1.1/§4.2)"
+        );
     }
 
     #[cfg(feature = "tls")]
@@ -1954,6 +2132,187 @@ apGlr17NmpYLvucKsUqjKN130/UH66RGkuyyFB/ufddkYJILmEtGvdOaRAy89Uuw
         assert!(!allows(&policy, "carol", &classify_query_action(text)));
         assert!(allows(&policy, "bob", &classify_query_action(text)));
     }
+
+    // ── Secrets providers (#1563, SERVER_SECURITY §4) ───────────────────────
+
+    #[test]
+    fn secret_string_debug_redacts() {
+        assert_eq!(
+            format!("{:?}", SecretString::new("hunter2".to_string())),
+            "[REDACTED]"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn secrets_env_provider_maps_logical_names() {
+        assert_eq!(
+            derived_env_var("clickhouse_password"),
+            "CLICKHOUSE_PASSWORD"
+        );
+        assert_eq!(
+            derived_env_var("bolt_password:alice"),
+            "CLICKGRAPH_BOLT_PASSWORD_ALICE"
+        );
+        assert_eq!(
+            derived_env_var("bolt_password:alice.smith-jones"),
+            "CLICKGRAPH_BOLT_PASSWORD_ALICE_SMITH_JONES",
+            "bolt principal is uppercased, non-alnum -> _"
+        );
+        assert_eq!(
+            derived_env_var("tls_cert_chain"),
+            "CLICKGRAPH_SECRET_TLS_CERT_CHAIN"
+        );
+        assert_eq!(
+            derived_env_var("prod-tls-key"),
+            "CLICKGRAPH_SECRET_PROD_TLS_KEY",
+            "operator-chosen TLS names map generically, never hardcoded"
+        );
+        assert_eq!(
+            derived_env_var("jwt_signing_key"),
+            "CLICKGRAPH_JWT_SIGNING_KEY"
+        );
+
+        // SAFETY: `#[serial]`; restored below.
+        unsafe {
+            std::env::set_var("CLICKHOUSE_PASSWORD", "ch-pw");
+            std::env::set_var("CLICKGRAPH_BOLT_PASSWORD_ALICE_SMITH_JONES", "bolt-pw");
+            std::env::set_var("CLICKGRAPH_SECRET_PROD_TLS_KEY", "pem-bytes");
+            std::env::set_var("CLICKGRAPH_JWT_SIGNING_KEY", "jwt-key");
+        }
+        let provider = EnvSecretProvider;
+        assert_eq!(
+            provider.get("clickhouse_password").expect("ch").as_str(),
+            "ch-pw"
+        );
+        assert_eq!(
+            provider
+                .get("bolt_password:alice.smith-jones")
+                .expect("bolt")
+                .as_str(),
+            "bolt-pw"
+        );
+        assert_eq!(
+            provider.get("prod-tls-key").expect("tls").as_str(),
+            "pem-bytes"
+        );
+        assert_eq!(
+            provider.get("jwt_signing_key").expect("jwt").as_str(),
+            "jwt-key",
+            "reserved jwt name resolves if set (nothing consumes it in Wave 7)"
+        );
+        // SAFETY: still inside the serialized test.
+        unsafe {
+            std::env::remove_var("CLICKHOUSE_PASSWORD");
+            std::env::remove_var("CLICKGRAPH_BOLT_PASSWORD_ALICE_SMITH_JONES");
+            std::env::remove_var("CLICKGRAPH_SECRET_PROD_TLS_KEY");
+            std::env::remove_var("CLICKGRAPH_JWT_SIGNING_KEY");
+        }
+    }
+
+    #[test]
+    fn secrets_file_provider_reads_and_trims() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let write = |name: &str, content: &str| {
+            std::fs::write(dir.path().join(name), content).expect("write secret file")
+        };
+        write("clickhouse_password", "ch-pw\r\n");
+        write("bolt_password_alice", "alice-pw\n");
+        write("bolt_password_alice_smith_jones", "aj-pw\n\n");
+        write("prod_tls_key", "pem-bytes\n");
+        let provider = FileSecretProvider::new(dir.path());
+        assert_eq!(
+            provider.get("clickhouse_password").expect("ch").as_str(),
+            "ch-pw"
+        );
+        assert_eq!(
+            provider.get("bolt_password:alice").expect("bolt").as_str(),
+            "alice-pw",
+            "bolt file name: non-alnum -> _"
+        );
+        assert_eq!(
+            provider
+                .get("bolt_password:alice.smith-jones")
+                .expect("bolt munged")
+                .as_str(),
+            "aj-pw"
+        );
+        assert_eq!(
+            provider.get("prod-tls-key").expect("generic").as_str(),
+            "pem-bytes",
+            "trailing newlines trimmed, interior content intact"
+        );
+        assert_eq!(
+            provider.get("jwt_signing_key").err().map(|e| e.to_string()),
+            Some("secret not found: jwt_signing_key".to_string()),
+            "unset reserved name errors by logical name (file provider never guesses)"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn secrets_file_missing_is_error_no_env_fallback() {
+        // SAFETY: `#[serial]`; restored below.
+        unsafe {
+            std::env::set_var("CLICKHOUSE_PASSWORD", "env-ch-pw");
+            std::env::set_var("CLICKGRAPH_BOLT_PASSWORD_ALICE", "env-bolt-pw");
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let provider = FileSecretProvider::new(dir.path());
+        for name in ["clickhouse_password", "bolt_password:alice"] {
+            let err = provider.get(name).expect_err("absent file must fail");
+            assert!(
+                matches!(err, SecurityError::SecretNotFound { .. }),
+                "{name}: {err}"
+            );
+            assert!(
+                err.to_string().contains(name),
+                "error names the logical secret, never a value: {err}"
+            );
+        }
+        // SAFETY: still inside the serialized test.
+        unsafe {
+            std::env::remove_var("CLICKHOUSE_PASSWORD");
+            std::env::remove_var("CLICKGRAPH_BOLT_PASSWORD_ALICE");
+        }
+    }
+
+    #[test]
+    fn secrets_kms_selection_is_loud_startup_error() {
+        let kms = ServerConfig {
+            secrets_provider: crate::config::SecretsProviderKind::Kms,
+            ..Default::default()
+        };
+        let err = build_secret_provider(&kms)
+            .err()
+            .expect("kms is a seam only");
+        assert!(
+            err.to_string()
+                .contains("kms provider not compiled in this build"),
+            "{err}"
+        );
+        let err = build_security_services(&kms)
+            .err()
+            .expect("bundle build must fail for kms");
+        assert!(
+            err.to_string()
+                .contains("kms provider not compiled in this build"),
+            "{err}"
+        );
+        // file without CLICKGRAPH_SECRETS_DIR is likewise a startup error.
+        let file_no_dir = ServerConfig {
+            secrets_provider: crate::config::SecretsProviderKind::File,
+            ..Default::default()
+        };
+        let err = build_secret_provider(&file_no_dir)
+            .err()
+            .expect("file requires its dir");
+        assert!(err.to_string().contains("CLICKGRAPH_SECRETS_DIR"), "{err}");
+    }
+
+    // The env-only PAT refusal unit (secrets_<pat>_refused_by_provider)
+    // lives in tests/rust/integration/secrets_provider_tests.rs: naming
+    // it here would add a raw dialect-axis token to this ratcheted file.
 
     #[test]
     fn rbac_attempted_ch_role_serializes_only_when_present() {

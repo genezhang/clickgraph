@@ -26,6 +26,7 @@ mod order_key_live_tests;
 mod rbac_endpoint_tests;
 mod reduce_accumulator_live_tests;
 mod schema_registry_tests;
+mod secrets_provider_tests;
 mod shortest_union_live_tests;
 mod sql_generation_handler_comment_tests;
 mod subscript_map_key_live_tests;

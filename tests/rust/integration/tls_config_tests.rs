@@ -14,6 +14,7 @@ const TLS_ENV_VARS: &[&str] = &[
     "CLICKGRAPH_TLS_KEY_SECRET",
     "CLICKGRAPH_TLS_CLIENT_CA_FILE",
     "CLICKGRAPH_SECRETS_PROVIDER",
+    "CLICKGRAPH_SECRETS_DIR",
 ];
 
 fn clear_tls_env() {
@@ -55,6 +56,7 @@ fn tls_env_parses_in_from_cli_and_from_env() {
         std::env::set_var("CLICKGRAPH_TLS_KEY_SECRET", "prod-tls-key");
         std::env::set_var("CLICKGRAPH_TLS_CLIENT_CA_FILE", "/tmp/ca.pem");
         std::env::set_var("CLICKGRAPH_SECRETS_PROVIDER", "env");
+        std::env::set_var("CLICKGRAPH_SECRETS_DIR", "/tmp/cg-secrets");
     }
     let from_env = ServerConfig::from_env().expect("from_env parses TLS");
     let from_cli = ServerConfig::from_cli(test_cli_config()).expect("from_cli parses TLS");
@@ -66,6 +68,7 @@ fn tls_env_parses_in_from_cli_and_from_env() {
         assert_eq!(cfg.tls_key_secret.as_deref(), Some("prod-tls-key"));
         assert_eq!(cfg.tls_client_ca_file.as_deref(), Some("/tmp/ca.pem"));
         assert_eq!(cfg.secrets_provider, SecretsProviderKind::Env);
+        assert_eq!(cfg.secrets_dir.as_deref(), Some("/tmp/cg-secrets"));
     }
     // merge() carries the TLS surface.
     let mut merged = ServerConfig::default();
@@ -75,6 +78,7 @@ fn tls_env_parses_in_from_cli_and_from_env() {
     assert_eq!(merged.tls_key_secret.as_deref(), Some("prod-tls-key"));
     assert_eq!(merged.tls_client_ca_file.as_deref(), Some("/tmp/ca.pem"));
     assert_eq!(merged.secrets_provider, SecretsProviderKind::Env);
+    assert_eq!(merged.secrets_dir.as_deref(), Some("/tmp/cg-secrets"));
     // Strict provider parse: a typo fails rather than guessing.
     // SAFETY: still inside the serialized test.
     unsafe { std::env::set_var("CLICKGRAPH_SECRETS_PROVIDER", "vault") };

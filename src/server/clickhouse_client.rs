@@ -2,14 +2,33 @@ use std::env;
 
 use clickhouse::Client;
 
+use crate::server::security::{EnvSecretProvider, SecretProvider};
+
 fn read_env_var(key: &str) -> Option<String> {
     env::var(key).ok()
 }
 
+/// Today's env-only client probe: URL/user/database read directly, the
+/// password resolves through the env secret provider (§4.1 legacy
+/// mapping). An unset `CLICKHOUSE_PASSWORD` yields `None`, exactly as
+/// before the provider existed.
 pub fn try_get_client() -> Option<Client> {
+    try_get_client_with_provider(&EnvSecretProvider)
+}
+
+/// Like [`try_get_client`] but the `clickhouse_password` secret resolves
+/// through `secrets` (the provider selected in config, §4.2). Any
+/// provider error yields `None` here — the pool build that follows is
+/// the loud startup gate (a missing file-provider secret fails there
+/// naming the logical secret, never silently falling back to env).
+pub fn try_get_client_with_provider(secrets: &dyn SecretProvider) -> Option<Client> {
     let url = read_env_var("CLICKHOUSE_URL")?;
     let user = read_env_var("CLICKHOUSE_USER")?;
-    let password = read_env_var("CLICKHOUSE_PASSWORD")?;
+    let password = secrets
+        .get("clickhouse_password")
+        .ok()?
+        .as_str()
+        .to_string();
     // Database is optional - defaults to "default". All queries use fully-qualified table names anyway.
     let database = read_env_var("CLICKHOUSE_DATABASE").unwrap_or_else(|| "default".to_string());
 
