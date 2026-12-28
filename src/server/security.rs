@@ -69,6 +69,14 @@ pub trait SecretProvider: Send + Sync {
     fn allows_missing_clickhouse_password(&self) -> bool {
         false
     }
+
+    /// Whether this provider serves secrets from the process
+    /// environment (§4.3 deprecation warnings key off the call site —
+    /// TLS kind-2 material — not only the logical name, so an
+    /// operator TLS secret colliding with an exempt name still warns).
+    fn env_sourced(&self) -> bool {
+        false
+    }
 }
 
 /// `name` munged for an env-var suffix: uppercased, non-alphanumerics → `_`.
@@ -144,6 +152,19 @@ fn warn_env_sourced_secret(name: &str) {
     if !env_sourced_secret_warns(name) {
         return;
     }
+    warn_env_sourced_secret_once(name);
+}
+
+/// The §4.3 warning for a secret the call site itself knows is env-
+/// sourced TLS material (kind 2), whatever its logical name — the
+/// name-based predicate above cannot see that a TLS secret named
+/// e.g. `clickhouse_password` is not the pool's legacy mapping.
+#[cfg(feature = "tls")]
+fn warn_env_sourced_secret_tls(name: &str) {
+    warn_env_sourced_secret_once(name);
+}
+
+fn warn_env_sourced_secret_once(name: &str) {
     static WARNED: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
         std::sync::OnceLock::new();
     let warned = WARNED.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
@@ -175,6 +196,10 @@ impl SecretProvider for EnvSecretProvider {
     fn allows_missing_clickhouse_password(&self) -> bool {
         true
     }
+
+    fn env_sourced(&self) -> bool {
+        true
+    }
 }
 
 /// File-backed provider (§4.2): reads `<dir>/<logical-name non-alnum→_>`
@@ -199,9 +224,18 @@ impl SecretProvider for FileSecretProvider {
         refused_provider_name(name)?;
         let path = self.dir.join(derived_secret_file_name(name));
         match std::fs::read_to_string(&path) {
-            Ok(content) => Ok(SecretString::new(
-                content.trim_end_matches(['\n', '\r']).to_string(),
-            )),
+            Ok(content) => {
+                let value = content.trim_end_matches(['\n', '\r']);
+                // A present-but-empty file is a misconfiguration, not an
+                // empty password: the file provider has no legacy empty
+                // allowance (absent files error above; empty must too).
+                if value.is_empty() {
+                    return Err(SecurityError::Misconfigured(format!(
+                        "secret file for '{name}' is empty"
+                    )));
+                }
+                Ok(SecretString::new(value.to_string()))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 Err(SecurityError::SecretNotFound {
                     name: name.to_string(),
@@ -996,12 +1030,17 @@ impl FileTlsConfig {
         match (file, secret) {
             (Some(path), None) => std::fs::read(path)
                 .map_err(|e| SecurityError::Tls(format!("failed to read {what} file {path}: {e}"))),
-            (None, Some(name)) => secrets
-                .get(name)
-                .map(|s| s.as_str().as_bytes().to_vec())
-                .map_err(|e| {
+            (None, Some(name)) => {
+                let value = secrets.get(name).map_err(|e| {
                     SecurityError::Tls(format!("failed to resolve {what} secret '{name}': {e}"))
-                }),
+                })?;
+                // §4.3: kind-2 TLS material from the env provider warns
+                // by call site, even under a colliding logical name.
+                if secrets.env_sourced() {
+                    warn_env_sourced_secret_tls(name);
+                }
+                Ok(value.as_str().as_bytes().to_vec())
+            }
             (Some(_), Some(_)) => Err(SecurityError::Misconfigured(format!(
                 "{what}: both file and secret sources are set (exactly one required)"
             ))),
@@ -2275,6 +2314,36 @@ apGlr17NmpYLvucKsUqjKN130/UH66RGkuyyFB/ufddkYJILmEtGvdOaRAy89Uuw
             std::env::remove_var("CLICKHOUSE_PASSWORD");
             std::env::remove_var("CLICKGRAPH_BOLT_PASSWORD_ALICE");
         }
+    }
+
+    /// #1563 minor: a present-but-empty secret file is an error naming
+    /// the logical secret — never an empty password silently
+    /// provisioned (the file provider has no legacy empty allowance;
+    /// absent files already error, empty ones must not sneak past).
+    #[test]
+    fn secrets_file_empty_is_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("clickhouse_password"), "").expect("write empty");
+        std::fs::write(dir.path().join("bolt_password_alice"), "\n").expect("write newline");
+        let provider = FileSecretProvider::new(dir.path());
+        for name in ["clickhouse_password", "bolt_password:alice"] {
+            let err = provider.get(name).expect_err("empty file must fail");
+            assert!(
+                err.to_string().contains(name),
+                "error names the logical secret, never a value: {err}"
+            );
+        }
+    }
+
+    /// #1563 minor: the §4.3 warning at the TLS kind-2 site keys off the
+    /// provider being env-backed, not the logical name — a TLS secret
+    /// operator-named `clickhouse_password` still warns (the name-based
+    /// predicate in the provider exempts that name for the pool path).
+    #[test]
+    fn secrets_provider_env_sourced_flags() {
+        assert!(EnvSecretProvider.env_sourced());
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(!FileSecretProvider::new(dir.path()).env_sourced());
     }
 
     #[test]
