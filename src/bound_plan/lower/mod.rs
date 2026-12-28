@@ -2435,8 +2435,25 @@ impl<'s> Lowerer<'s> {
                     );
                     // Its identity rides typed (#1585 slice 2): a map
                     // key proof reads it where the schema declares no
-                    // column type (`key_value_at`).
-                    self.segment_types.insert(*var, ty.clone());
+                    // column type (`key_value_at`). The schema's plain
+                    // id-part type wins (a composite identity reads as
+                    // text); where the schema declares none, the type
+                    // the executor proved from the carried values stands.
+                    let id_ty = if id_cols.len() == 1 {
+                        schema
+                            .node_id
+                            .part_types
+                            .first()
+                            .and_then(|t| SegType::from_plain_column(&t.raw))
+                    } else if id_cols.len() > 1 {
+                        Some(SegType::Str)
+                    } else {
+                        None
+                    }
+                    .or_else(|| Some(ty.clone()));
+                    if let Some(t) = id_ty {
+                        self.segment_types.insert(*var, t);
+                    }
                 }
                 _ => {
                     self.values.insert(*var, col_at("__cg_in", &var.name()));

@@ -220,6 +220,28 @@ pub enum SegType {
     List(Box<SegType>),
 }
 
+impl SegType {
+    /// The segment type a plain column type (`schema_types::KeyPartType`'s
+    /// raw spelling) carries across a host segment, when it carries one
+    /// faithfully: integer/uint, float/double, string/text, bool, and
+    /// arrays of those. Anything else (dates, decimals, enums) declares
+    /// none — carrying it would guess.
+    pub fn from_plain_column(raw: &str) -> Option<SegType> {
+        let l = raw.trim().to_ascii_lowercase();
+        if let Some(inner) = l.strip_prefix("array(").and_then(|s| s.strip_suffix(')')) {
+            return SegType::from_plain_column(inner).map(|t| SegType::List(Box::new(t)));
+        }
+        let t = match l.as_str() {
+            s if s.starts_with("int") || s.starts_with("uint") => SegType::Int,
+            s if s.starts_with("float") || s == "double" => SegType::Float,
+            "string" | "text" => SegType::Str,
+            "bool" | "boolean" => SegType::Bool,
+            _ => return None,
+        };
+        Some(t)
+    }
+}
+
 /// The bound plan: a tree of operators over bindings.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BoundOp {

@@ -361,6 +361,27 @@ async fn gds_host_segment_shapes_on_live_clickhouse() {
     assert_eq!(rows[0]["person2Id"].as_u64(), Some(27), "{rows:?}");
     assert_eq!(rows[0]["totalWeight"].as_f64(), Some(2.0), "{rows:?}");
 
+    // Fix round 1 (Finding 1): carried scalars cross a segment at their
+    // own types on a real ClickHouse (1.5 stays 1.5, never 2).
+    let rows = run(
+        "MATCH (a:Person {id: 14}), (b:Person {id: 27}) \
+         WITH a, b, 1.5 AS f, true AS bo, 'x' AS s \
+         CALL gds.graph.project.cypher('g', \
+           'MATCH (p:Person) RETURN id(p) AS id', \
+           'MATCH (x:Person)-[:KNOWS]-(y:Person) RETURN id(x) AS source, id(y) AS target, 1.0 AS weight') \
+         YIELD graphName \
+         CALL gds.shortestPath.dijkstra.stream(graphName, \
+           {sourceNode: a, targetNode: b, relationshipWeightProperty: 'weight'}) \
+         YIELD totalCost \
+         RETURN f AS f, bo AS bo, s AS s, totalCost AS c",
+    )
+    .await;
+    assert_eq!(rows.len(), 1, "carried scalars: {rows:?}");
+    assert_eq!(rows[0]["f"].as_f64(), Some(1.5), "{rows:?}");
+    assert_eq!(rows[0]["bo"].as_bool(), Some(true), "{rows:?}");
+    assert_eq!(rows[0]["s"].as_str(), Some("x"), "{rows:?}");
+    assert_eq!(rows[0]["c"].as_f64(), Some(2.0), "{rows:?}");
+
     // bi-20: the two employees one hop from 66 keep the minimum weight.
     let rows = run(BI_20_SHAPE).await;
     assert_eq!(rows.len(), 2, "bi-20: {rows:?}");
