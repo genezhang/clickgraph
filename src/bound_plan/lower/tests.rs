@@ -6298,6 +6298,44 @@ fn databricks_shortest_path_search() {
     .unwrap();
 }
 
+/// #1445: a union shortest path with a length condition seeds its trails
+/// anchor from the first node's WHERE conjuncts on Spark
+/// (`nested_recursion: false`): the anchor reads the node table, never the
+/// BFS, so trail enumeration starts only at `a.user_id = 4` instead of at
+/// every first node (which ran past Spark's recursion row limit). The pick
+/// keeps reading only the materialized `vlp_v1_path` / `vlp_v1_near`.
+#[test]
+fn databricks_union_shortest_path_length_condition_seeds_trails() {
+    for q in [
+        "MATCH p = shortestPath((a:User)-[:FOLLOWS|LIKED*]-(b)) \
+         WHERE a.user_id = 4 AND length(p) > 2 RETURN count(*) AS c",
+        "MATCH p = allShortestPaths((a:User)-[:FOLLOWS|LIKED*]-(b)) \
+         WHERE a.user_id = 4 AND length(p) > 2 RETURN count(*) AS c",
+    ] {
+        let got = squash(&databricks_sql(q, &social()).unwrap());
+        let trails = got
+            .split("vlp_v1_trails AS (")
+            .nth(1)
+            .unwrap_or_else(|| panic!("no trails CTE in\n{got}"));
+        let anchor = trails.split("UNION ALL").next().unwrap();
+        assert!(
+            anchor.contains("user_id = 4"),
+            "trails anchor not seeded from a.user_id = 4: {anchor}\n{got}"
+        );
+        // Spark caps a recursive CTE's rows: with no length upper bound the
+        // trails are bounded by twice the least satisfying length (3 here).
+        assert!(
+            trails.contains("vp.hop_count < 6"),
+            "trails step unbounded on Spark: {got}"
+        );
+        assert!(!got.contains("HAVING"), "{got}");
+        assert!(!got.contains("GROUP BY vlp_v1_frontier.start_id"), "{got}");
+        // The pick reads only the materialized non-recursive relations.
+        assert!(got.contains("FROM vlp_v1_near"), "{got}");
+        assert!(got.contains("FROM vlp_v1_path AS v1"), "{got}");
+    }
+}
+
 /// #1427: a RETURN's ORDER BY reads a returned path's length (the item's
 /// elements are the path's); returned with DISTINCT or an aggregation, as
 /// any of its group's (the path, the group's key, determines it).

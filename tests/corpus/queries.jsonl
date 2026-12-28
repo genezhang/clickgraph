@@ -1558,3 +1558,4 @@
 {"cypher": "RETURN -1.8e19", "name": "negated_float_band_1_8e19", "schema": "social_integration"}
 {"cypher": "UNWIND [-9.3e18] AS x RETURN x", "name": "unwind_negated_float_band", "schema": "social_integration"}
 {"cypher": "RETURN -1e19 < 0", "name": "negated_float_band_comparison", "schema": "social_integration"}
+{"cypher": "MATCH p = shortestPath((a:User)-[:FOLLOWS|LIKED*]-(b)) WHERE a.user_id = 4 AND length(p) > 2 RETURN count(*) AS c", "name": "wave3_1445_union_shortest_length", "schema": "standard"}
