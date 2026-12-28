@@ -16700,6 +16700,59 @@ fn an_element_of_a_spread_dynamic_list_is_a_guarded_join_key_1419() {
     let q = "UNWIND [[1, 2], [3]] AS l MATCH (u:User) WHERE u.user_id = l[0] RETURN u.name";
     let got = squash(&sql(q));
     assert!(!got.contains("ifNull("), "{q}: {got}");
+/// #1585 slice 1: `apoc.path.subgraphNodes` on ClickHouse is the bounded
+/// variable-length walk from the start scan (undirected `FOLLOWS`, levels
+/// 1..=2), seeded at each row's start node.
+#[test]
+fn subgraph_nodes_lowers_to_a_bounded_walk() {
+    let got = squash(&sql("MATCH (a:User) CALL apoc.path.subgraphNodes(a, \
+         {relationshipFilter: \"FOLLOWS\", minLevel: 1, maxLevel: 2}) \
+         YIELD node RETURN count(DISTINCT node) AS c"));
+    for part in ["vlp_v1", "hop_count", "user_follows_test"] {
+        assert!(got.contains(part), "missing `{part}` in\n{got}");
+    }
+}
+
+/// #1585 slice 1: the same walk on Databricks, in native Spark spellings
+/// through the existing walk machinery (no new dialect branch).
+#[test]
+fn databricks_subgraph_nodes_walk_spellings() {
+    let got = squash(
+        &databricks_sql(
+            "MATCH (a:User) CALL apoc.path.subgraphNodes(a, \
+             {relationshipFilter: \"FOLLOWS\", minLevel: 1, maxLevel: 2}) \
+             YIELD node RETURN count(DISTINCT node) AS c",
+            &social(),
+        )
+        .unwrap(),
+    );
+    assert!(
+        got.contains("vlp_v1_path"),
+        "missing the walk CTE in\n{got}"
+    );
+    assert!(got.contains("hop_count < 2"), "the bounded step in\n{got}");
+    assert!(
+        got.contains("CAST(array() AS ARRAY<STRING>)"),
+        "Spark empty-list spelling in\n{got}"
+    );
+    assert!(
+        got.contains("array_contains("),
+        "Spark contains spelling in\n{got}"
+    );
+    assert!(
+        !got.contains("UInt64"),
+        "ClickHouse spelling leaked in\n{got}"
+    );
+}
+
+/// #1585 slice 1: `apoc.create.uuidBase64()` is a string literal in the
+/// SQL (drawn once per binding), never a function call the dialect must
+/// resolve.
+#[test]
+fn uuid_base64_lowers_to_a_literal() {
+    let got = squash(&sql("RETURN apoc.create.uuidBase64() AS id"));
+    assert!(!got.contains("uuidBase64"), "{got}");
+    assert!(got.contains("AS \"id\""), "{got}");
 }
 
 /// #1605: a `User` schema whose `user_id` is declared an integer when

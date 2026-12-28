@@ -1,1 +1,1 @@
-not supported: a procedure CALL here (the server answers a standalone CALL; one inside a query or a UNION is not supported)
+not supported: in-query procedure `gds.shortestPath.dijkstra.stream` (host segment, #1585 slice 2)

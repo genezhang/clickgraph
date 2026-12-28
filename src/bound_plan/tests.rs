@@ -1042,3 +1042,188 @@ fn a_correlated_call_refuses_an_order_by_over_several_rows() {
     ok("MATCH (u:User) WITH u ORDER BY u.name \
         CALL { WITH u RETURN u.user_id AS id } RETURN id");
 }
+
+// ------------------------------------------------ procedure CALL (#1585 slice 1)
+
+/// The variable-length relationship of the first MATCH with one (the walk a
+/// `subgraphNodes` CALL desugars to).
+fn walk_rel(s: &BoundStatement) -> PatRel {
+    for m in matches(&s.plan) {
+        if let BoundOp::Match { pattern, .. } = m {
+            for part in &pattern.parts {
+                if !part.rels.is_empty() {
+                    return part.rels[0].clone();
+                }
+            }
+        }
+    }
+    panic!("no walk in {:?}", s.plan)
+}
+
+#[test]
+fn subgraph_nodes_binds_a_bounded_walk_from_the_start_scan() {
+    let s = ok("MATCH (a:User) CALL apoc.path.subgraphNodes(a, \
+         {relationshipFilter: \"FOLLOWS\", minLevel: 1, maxLevel: 2}) \
+         YIELD node RETURN node.user_id AS id");
+    let node = named(&s, "node");
+    assert_eq!(node.len(), 2, "the walk's node and the RETURN's");
+    assert!(
+        matches!(node[0].kind, BindingKind::Node { .. }),
+        "{:?}",
+        node[0].kind
+    );
+    let rel = walk_rel(&s);
+    assert_eq!(rel.types, vec!["FOLLOWS".to_string()]);
+    assert_eq!(rel.direction, RelDirection::Either, "no arrow: undirected");
+    assert_eq!(rel.length, Some((1, Some(2))));
+}
+
+#[test]
+fn subgraph_nodes_filter_directions_and_constant_levels() {
+    let cases = [
+        ("FOLLOWS>", RelDirection::Right),
+        ("<FOLLOWS", RelDirection::Left),
+        ("<FOLLOWS>", RelDirection::Either),
+        ("FOLLOWS", RelDirection::Either),
+    ];
+    for (filter, direction) in cases {
+        let s = ok(&format!(
+            "MATCH (a:User) CALL apoc.path.subgraphNodes(a, \
+             {{relationshipFilter: \"{filter}\", minLevel: 0, maxLevel: 1 + 2}}) \
+             YIELD node RETURN count(node) AS c"
+        ));
+        let rel = walk_rel(&s);
+        assert_eq!(rel.direction, direction, "{filter}");
+        assert_eq!(
+            rel.length,
+            Some((0, Some(3))),
+            "1 + 2 folds at bind: {filter}"
+        );
+    }
+    // Several types, one direction.
+    let s = ok("MATCH (a:User) CALL apoc.path.subgraphNodes(a, \
+         {relationshipFilter: \"FOLLOWS>|LIKED>\", minLevel: 1, maxLevel: 3}) \
+         YIELD node RETURN count(node) AS c");
+    let rel = walk_rel(&s);
+    assert_eq!(rel.types, vec!["FOLLOWS".to_string(), "LIKED".to_string()]);
+    assert_eq!(rel.direction, RelDirection::Right);
+}
+
+#[test]
+fn subgraph_nodes_refuses_what_it_cannot_bind() {
+    // A parameter level cannot seed the walk's literal range (slice 1).
+    match bind(
+        "MATCH (a:User) CALL apoc.path.subgraphNodes(a, \
+         {relationshipFilter: \"FOLLOWS\", minLevel: 1, maxLevel: $n}) \
+         YIELD node RETURN node",
+    ) {
+        Err(BindError::Unsupported(m)) if m.contains("apoc.path.subgraphNodes") => {}
+        other => panic!("expected named Unsupported, got {other:?}"),
+    }
+    // Mixed directions per type have no one walk direction.
+    match bind(
+        "MATCH (a:User) CALL apoc.path.subgraphNodes(a, \
+         {relationshipFilter: \"FOLLOWS>|LIKED\", minLevel: 1, maxLevel: 2}) \
+         YIELD node RETURN node",
+    ) {
+        Err(BindError::Unsupported(m)) if m.contains("apoc.path.subgraphNodes") => {}
+        other => panic!("expected named Unsupported, got {other:?}"),
+    }
+    // An unknown config key is refused, never silently ignored.
+    match bind(
+        "MATCH (a:User) CALL apoc.path.subgraphNodes(a, \
+         {relationshipFilter: \"FOLLOWS\", minLevel: 1, maxLevel: 2, labelFilter: \"User\"}) \
+         YIELD node RETURN node",
+    ) {
+        Err(BindError::Unsupported(m))
+            if m.contains("apoc.path.subgraphNodes") && m.contains("labelFilter") => {}
+        other => panic!("expected named Unsupported, got {other:?}"),
+    }
+    // An undefined start is the binder's usual error.
+    assert_eq!(
+        bind(
+            "CALL apoc.path.subgraphNodes(nope, {minLevel: 1, maxLevel: 2}) \
+             YIELD node RETURN node"
+        ),
+        Err(BindError::UndefinedVariable("nope".to_string()))
+    );
+}
+
+#[test]
+fn gds_and_unnamed_in_query_procedures_are_refused_by_name() {
+    // The host segment (`gds.*`) is slice 2: loud refusal naming each
+    // procedure, never a silent mis-bind. Any other in-query procedure is
+    // refused the same way, narrowed to unnamed procedures.
+    for (q, name) in [
+        (
+            "MATCH (n:User) CALL gds.graph.project.cypher('g', 'x', 'y') \
+             YIELD graphName RETURN graphName",
+            "gds.graph.project.cypher",
+        ),
+        (
+            "MATCH (n:User) CALL gds.graph.drop('g', false) \
+             YIELD graphName RETURN graphName",
+            "gds.graph.drop",
+        ),
+        (
+            "MATCH (n:User) CALL gds.shortestPath.dijkstra.stream('g', \
+             {sourceNode: 1, targetNode: 2}) YIELD totalCost RETURN totalCost",
+            "gds.shortestPath.dijkstra.stream",
+        ),
+        (
+            "MATCH (n:User) CALL com.example.foo(n) YIELD x RETURN x",
+            "com.example.foo",
+        ),
+    ] {
+        match bind(q) {
+            Err(BindError::Unsupported(m)) if m.contains(name) => {}
+            other => panic!("{q}: expected Unsupported naming {name}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn subgraph_nodes_empty_range_binds_the_walk_of_none() {
+    // Levels 1..=0 (bi-10's substituted first call): no node is yielded,
+    // and the endpoint still binds as a node for the collect after it.
+    let s = ok("MATCH (a:User) CALL apoc.path.subgraphNodes(a, \
+         {relationshipFilter: \"FOLLOWS\", minLevel: 1, maxLevel: 1 - 1}) \
+         YIELD node WITH collect(DISTINCT node) AS nodes RETURN size(nodes) AS c");
+    assert_eq!(walk_rel(&s).length, Some((0, Some(0))));
+    let ms = matches(&s.plan);
+    assert!(
+        ms.iter().any(|m| matches!(
+            m,
+            BoundOp::Match {
+                predicate: Some(_),
+                ..
+            }
+        )),
+        "{:?}",
+        s.plan
+    );
+}
+
+#[test]
+fn uuid_base64_binds_as_a_string_literal() {
+    // Evaluated once when the expression binds, never per row (#1585).
+    let s = ok("RETURN apoc.create.uuidBase64() AS id");
+    let BoundOp::Project { projection, .. } = &s.plan else {
+        panic!("{:?}", s.plan)
+    };
+    match &projection.items[0].expr {
+        LogicalExpr::Literal(crate::query_planner::logical_expr::Literal::String(v)) => {
+            assert_eq!(v.len(), 24, "base64 of a UUID's 16 bytes: {v}");
+            assert!(v
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '='));
+        }
+        other => panic!("expected a string literal, got {other:?}"),
+    }
+    // A second binding draws a second value.
+    let s2 = ok("RETURN apoc.create.uuidBase64() AS id");
+    let BoundOp::Project { projection: p2, .. } = &s2.plan else {
+        panic!("{:?}", s2.plan)
+    };
+    assert_ne!(projection.items[0].expr, p2.items[0].expr);
+}
