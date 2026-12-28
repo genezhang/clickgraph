@@ -6298,6 +6298,73 @@ fn databricks_shortest_path_search() {
     .unwrap();
 }
 
+/// #1445: on a dialect whose shortest-path search cannot nest recursions
+/// (`nested_recursion: false`, Spark), a union shortest path with a pure
+/// length lower-bound condition enumerates its trails in two levels: a
+/// fast level bounded at twice the least satisfying length (6 for
+/// `length(p) > 2`), then — for the pairs that level did not satisfy
+/// (`vlp_v1_remaining`) — the unbounded trails anchored only at their
+/// first nodes. The bound is only a fast path: a pair whose shortest
+/// satisfying trail is longer (a detour past any static bound) is still
+/// answered by the unbounded level, never dropped. ClickHouse
+/// (`nested_recursion: true`) keeps its single exhaustive level.
+#[test]
+fn databricks_union_shortest_path_length_condition_terminates_per_pair() {
+    for mode in ["shortestPath", "allShortestPaths"] {
+        let q = format!(
+            "MATCH p = {mode}((a:User)-[:FOLLOWS|LIKED*]-(b)) \
+             WHERE a.user_id = 4 AND length(p) > 2 RETURN count(*) AS c"
+        );
+        let got = squash(&databricks_sql(&q, &social()).unwrap());
+        // The trails anchor stays seeded by the first node's conjuncts.
+        assert!(got.contains("user_id = 4"), "{mode}: {got}");
+        // The fast level: bounded trails, the only hop bound in the SQL.
+        assert!(got.contains("vlp_v1_a_trails"), "{mode}: {got}");
+        assert!(got.contains("vp.hop_count < 6"), "{mode}: {got}");
+        assert_eq!(
+            got.matches("hop_count <").count(),
+            1,
+            "{mode}: only the fast level may bound hops: {got}"
+        );
+        // The pairs the fast level left unsatisfied, and the unbounded
+        // fallback anchored only at their first nodes.
+        assert!(got.contains("vlp_v1_remaining"), "{mode}: {got}");
+        assert!(got.contains("vlp_v1_b_trails"), "{mode}: {got}");
+        assert!(
+            got.contains("IN (SELECT start_id FROM vlp_v1_remaining)"),
+            "{mode}: fallback anchor not restricted to remaining pairs: {got}"
+        );
+        assert!(
+            got.contains("IN (SELECT start_id, end_id FROM vlp_v1_remaining)"),
+            "{mode}: fallback rows not limited to remaining pairs: {got}"
+        );
+        // The remaining pairs are the fast trails' pairs with no
+        // satisfying fast trail, grouped and marked — over the fast
+        // trails only, never the search (Spark refuses that in an
+        // anchor).
+        assert!(got.contains("HAVING sum(sat) = 0"), "{mode}: {got}");
+        assert!(
+            !got.contains("GROUP BY vlp_v1_frontier.start_id"),
+            "{mode}: {got}"
+        );
+        // ClickHouse keeps the exhaustive single level, byte for byte the
+        // pre-#1445 shape (no ladder CTEs at all).
+        let ch = squash(&sql(&q));
+        assert!(
+            !ch.contains("_remaining"),
+            "{mode}: CH gained the ladder: {ch}"
+        );
+        assert!(
+            !ch.contains("_a_trails"),
+            "{mode}: CH gained the ladder: {ch}"
+        );
+        assert!(
+            !ch.contains("hop_count <"),
+            "{mode}: CH trails bounded: {ch}"
+        );
+    }
+}
+
 /// #1427: a RETURN's ORDER BY reads a returned path's length (the item's
 /// elements are the path's); returned with DISTINCT or an aggregation, as
 /// any of its group's (the path, the group's key, determines it).
