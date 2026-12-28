@@ -398,10 +398,12 @@ pub(super) fn path_cte(schema: &GraphSchema, call: PathCall<'_>) -> Result<PathC
 }
 
 /// Whether `call`'s walk expands to flat join chains instead of the
-/// recursive CTE (#1099, `docs/design/PERFORMANCE_W6.md` §3): every finite
-/// range renders as a `UNION ALL` of fixed-length chains, no flag or
-/// threshold. All must hold (the caller computes `closed`/`adjacent`/
-/// `optional` where the pattern is known):
+/// recursive CTE (#1099, `docs/design/PERFORMANCE_W6.md` §3): finite
+/// ranges up to [`FLAT_MAX_HOPS`] render as a `UNION ALL` of fixed-length
+/// chains, with no env flag; wider finite ranges stay recursive (the
+/// design's revisit trigger — pairwise-distinctness text is O(max³)).
+/// All must hold (the caller computes `closed`/`adjacent`/`optional`
+/// where the pattern is known):
 ///
 /// 1. a finite maximum within [`FLAT_MAX_HOPS`] — `max == Some(0)` stays
 ///    [`path_cte`] (already non-recursive, zero churn), an unbounded range
