@@ -1551,6 +1551,28 @@ fn plain_select_sql(mut plan: RenderPlan) -> String {
     } else {
         plan.order_by.clone()
     };
+    // #1416 invariant, second layer: the lowering's `sort_keys` guard is
+    // the refusal layer for every lowering entry (a non-impossible,
+    // unmatched aggregate-constant term is refused there). A plan that
+    // reaches rendering without it (direct RenderPlan construction) must
+    // still never emit the raw CASE to such a dialect — and dropping it
+    // here would be silent, so assert instead. Unmatched terms that are
+    // not aggregate-constants keep the DISTINCT raw fallback below.
+    if agg_order.render_as_projection_alias && !plan.proven_impossible {
+        for item in &order_by.0 {
+            if crate::render_plan::render_expr::is_aggregate_constant(&item.expression) {
+                assert!(
+                    plan.select
+                        .items
+                        .iter()
+                        .any(|s| s.expression == item.expression && s.col_alias.is_some()),
+                    "internal: an aggregate-constant ORDER BY term with no returned \
+                     projection reached rendering ({}) — sort_keys must refuse it (#1416)",
+                    item.expression.to_sql()
+                );
+            }
+        }
+    }
     let alias_order = agg_order.render_as_projection_alias
         && (plan.select.distinct
             || order_by
@@ -1809,7 +1831,10 @@ impl ToSql for GroupByExpressions {
 /// terms against the (aliased) DISTINCT output, so a term that matches a SELECT
 /// projection is rendered as that projection's alias (backtick-quoted) rather
 /// than the underlying `table.col`, which is no longer in scope after DISTINCT.
-/// Terms with no matching projection fall back to the raw expression.
+/// Terms with no matching projection fall back to the raw expression —
+/// except an unmatched aggregate-constant term, which `plain_select_sql`
+/// asserts away before calling this (such a dialect rejects the raw CASE,
+/// and dropping it would be silent): #1416.
 fn render_order_by_with_select_aliases(order_by: &OrderByItems, select: &SelectItems) -> String {
     if order_by.0.is_empty() {
         return String::new();

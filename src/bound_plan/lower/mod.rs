@@ -7491,7 +7491,10 @@ impl<'s> Lowerer<'s> {
             // alias must match a returned item, unless the pattern is
             // proven impossible (then rendering drops it: at most one
             // group, so the order cannot change rows). Never dropped
-            // silently, never emitted as the raw CASE there.
+            // silently, never emitted as the raw CASE there. This guard is
+            // the refusal layer for every lowering entry; the emitter
+            // asserts the same invariant for plans built without lowering
+            // (`plain_select_sql`), pinned in `lower::tests`.
             if !self.empty
                 && crate::sql_generator::function_mapper::aggregate_constant_order_by_for(
                     self.options.dialect,
