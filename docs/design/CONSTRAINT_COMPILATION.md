@@ -43,13 +43,14 @@ per shape:
 | `(from.born > 1970) XOR (to.born > 1970)` | `xor(v0.born > 1970, v2.born > 1970)` | raw `XOR` | raw | raw | ClickHouse syntax error on text paths |
 | `from.tag = 'from.x'` | **refused** (validator at `mod.rs:3566`: property `x` not found) | **refused** (`mod.rs:4724`) | — (gate refuses first) | **refused** (`mod.rs:4390` path) | literal is data; should match `tag = 'from.x'` |
 | `from.tag = 'from.tag'` | `v0.tag = 'from.tag'` (correct) | `start_node.tag = 'start_node.tag'` (**literal rewritten**) | `vp.end_cg_tag = 'vp.end_cg_tag'` (**rewritten**) | `__cg_cfrom.tag = '__cg_cfrom.tag'` (**rewritten**) | silent wrong answer on text paths |
-| `from.name + to.name = 'AnnBob'` | `v0.name + to.name = 'AnnBob'` (`plus` on strings: ClickHouse error at execution) | raw `+` | raw `+` | raw `+` | concatenation; currently a loud ClickHouse error everywhere (see Resolution) |
+| `from.name + to.name = 'AnnBob'` | `v0.name + v2.name = 'AnnBob'` (the `+` token; ClickHouse reads it as `plus` on strings and errors at execution) | raw `+` | raw `+` | raw `+` | concatenation; currently a loud ClickHouse error everywhere (see Resolution) |
 | `from.born / 10 > to.born / 10` | `v0.born / 10 > v2.born / 10` | identical text | identical | identical | shapes agree; float vs integer division is **#1605**, not this spec |
 
 Drift vs the issue body and its 2026 comment on `38fabc22`: XOR now renders
-on single hops (was refused); string `+` now emits `plus` on single hops
-(was a ClickHouse error already then — sql-only probes cannot show the
-execution error); `'from.x'` is now refused on *all* shapes because the
+on single hops (was refused); string `+` now emits the `+` operator text on
+single hops, which ClickHouse executes as `plus` on strings (a ClickHouse
+error already then — sql-only probes cannot show the execution error);
+`'from.x'` is now refused on *all* shapes because the
 validator calls (`mod.rs:3566/4724`) run `compile_constraint` before binding.
 The chained-comparison silent wrong answer and the literal rewrite are
 unchanged. Owner live counts on `38fabc22` (6-node graph, `count(*)`,
@@ -91,7 +92,7 @@ Per-caller migration:
 |---|---|
 | `Lowerer::edge_constraint` `mod.rs:3551` | Delete the `compile_constraint` validation (`:3566`); keep `bind_edge_constraint` + `expr` rendering. The `TAGGED`/`to.nonesuch` refusal in the S11h test must survive via the render path (acceptance). |
 | `constrained_rows` `mod.rs:4342` | Replace the text compile (`:4390`) with the bound expression rendered over two synthetic end variables scanned as `__cg_cfrom`/`__cg_cto` (the joins at `:4368-4388` stay). Parenthesized as today (`RenderExpr::Raw` wrapper replaced by the rendered expression's own grouping). |
-| Walk generator `variable_length_cte.rs:456/:520` | The lowering passes the already-rendered predicate per step instead of the schema text: base step over `start_node`/`end_node`, recursive step over `vp.end_cg_<prop>` (from) / `end_node.<col>` (to). Rendering is alias substitution on `RenderExpr` columns, never on text. `generate_edge_constraint_filter_recursive`'s own `replace` loop is deleted. |
+| Walk generator `variable_length_cte.rs:456/:520` | The lowering passes the already-rendered predicate per step instead of the schema text, on the `CteGenerationContext` built at the sole construction site `src/bound_plan/lower/path.rs:240` (`path_cte`): base step over `start_node`/`end_node`, recursive step over `vp.end_cg_<prop>` (from) / `end_node.<col>` (to). Rendering is alias substitution on `RenderExpr` columns, never on text. `generate_edge_constraint_filter_recursive`'s own `replace` loop is deleted. |
 | Walk gate `mod.rs:4724` | Delete the validator call; a constraint that does not bind/render refuses at path build, as today. |
 | `constraint_carried` `path.rs:296` | Derive carried properties from the bound expression's property refs (the `constraint_reads` `:9835` mechanism) instead of text `match_indices`; the prefix-collision refusal (`from.nam` vs `from.name`) goes away because refs are parsed, not scanned. |
 | `constraint_compiler.rs` | **Deleted** (`compile_constraint :50`, `replace_property_references :77`, `resolve_property_to_column :119`, module decl `src/graph_catalog/mod.rs:4`). Its five unit tests (`constraint_compiler.rs:197-296`) migrate to lower tests asserting the bound renderings. |
@@ -139,7 +140,13 @@ goes normative immediately.
   text through. Any diff beyond spelling of the same predicate is a leak.
 - Python integration `test_edge_constraints.py` asserts single-hop SQL by
   regex (`\w+\.created_timestamp <= \w+\.created_timestamp`); expected
-  unchanged.
+  unchanged. Its VLP alias asserts pin the walk spellings for a plain `<=`
+  constraint — base case `start_node.created_timestamp <=
+  end_node.created_timestamp` (`test_edge_constraints.py:430`) and recursive
+  case `vp.end_cg_timestamp <= end_node.created_timestamp` (`:437-442`,
+  accepting the old `current_node.` form too) — and are expected
+  byte-identical under alias-substituted rendering; any change there is
+  churn to justify in the slice PR, not a silent update.
 
 ## Acceptance
 
@@ -165,17 +172,34 @@ each asserts the same predicate modulo end aliases in single-hop, `*1..1`,
    expression renderer emits; see oracle note below).
 6. `edge_constraint_division_spelling_agrees_in_every_shape` — `/` spelling
    identical in every shape (typing owned by #1605).
-7. Existing refusal kept: `from.age < to.nonesuch` is `Unsupported` on the
-   single-hop shape (S11h test, `tests.rs:8633`).
+7. Existing refusal kept, in every shape: `from.age < to.nonesuch` is
+   `Unsupported` on single-hop (S11h test, `tests.rs:8633`), `*1..1` walk,
+   and `[:K|L]` union shapes alike. The old validator wording ("does not
+   compile: Property 'nonesuch' not found …", raised at `mod.rs:4724` /
+   `:4390` via `compile_constraint`) is gone with the text compiler; the
+   asserts pin refusal, not message text.
 
 Corpus rows: add the probe schema (`P`/`K`/`L`) rows for shapes 1–4 above to
 `tests/corpus/queries.jsonl` with goldens for both dialects; census recorded,
 no existing row changes.
 
-Live rows (ClickHouse 25.8 **and** 26.7, vs Neo4j; 6-node `P` graph from the
-issue: names `Ann…`, born years straddling 1970/1990, `tag = 'from.x'` on 10
-ordered pairs). For each constraint, `count(*)` on single / `*1..1` /
-union shapes must equal the Neo4j count and each other:
+Live rows (ClickHouse 25.8 **and** 26.7, vs Neo4j) on this pinned fixture
+(edge `K` = all 30 ordered pairs `a ≠ b` of the six `P` nodes; edge `L`
+empty):
+
+| node | born | name | tag |
+|---|---|---|---|
+| p1 | 1941 | Ann | `from.x` |
+| p2 | 1942 | Art | plain |
+| p3 | 1943 | Bob | plain |
+| p4 | 1971 | Cid | `from.x` |
+| p5 | 1981 | Dee | plain |
+| p6 | 1991 | Eli | plain |
+
+For each constraint, `count(*)` on single `[:K]`, walks `[:K*1..1]` and
+`[:K*1..2]` (the recursive arm executes mechanism 3b, not just the base
+step), union `[:K|L]`, and union-walk `[:K|L*1..2]` (the `constrained_rows`
+arm inside a union walk) must equal the Neo4j count and each other:
 
 | Constraint | Neo4j count |
 |---|---|
@@ -184,8 +208,8 @@ union shapes must equal the Neo4j count and each other:
 | `from.name =~ 'A.*'` | 10 |
 | `(from.born > 1970) XOR (to.born > 1970)` | 18 |
 | `from.tag = 'from.x'` | 10 |
-| `from.name + to.name = 'AnnBob'` | 1 if the general string-`+` typing renders concatenation; otherwise the **same** loud ClickHouse error in all three shapes settles #1402 for this row and the value belongs to general operator typing (exact probe: run all three shapes; pass = identical outcome class and, when it answers, count 1) |
-| `from.born / 10 > to.born / 10` | 12 once #1605's integer-division typing lands; until then the settling probe is that all three shapes return the same count (15 on the issue graph) |
+| `from.name + to.name = 'AnnBob'` | 1 if the general string-`+` typing renders concatenation; otherwise the **same** loud ClickHouse error in every listed shape settles #1402 for this row and the value belongs to general operator typing (exact probe: run every listed shape; pass = identical outcome class and, when it answers, count 1) |
+| `from.born / 10 > to.born / 10` | 12 once #1605's integer-division typing lands; until then the settling probe is that every listed shape returns the same count (15 on this fixture under float division) |
 
 Gates: `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D
 warnings`, `cargo test --lib`, `corpus_sweep` (byte-identical goldens, §Golden
