@@ -635,6 +635,24 @@ impl<'s> Lowerer<'s> {
             LogicalExpr::Case(c) => {
                 let mut kinds: Vec<Kind> = c.when_then.iter().map(|(_, t)| self.kind(t)).collect();
                 kinds.push(c.else_expr.as_ref().map_or(Kind::Null, |e| self.kind(e)));
+                // Of element lists of one kind (or NULL, S15b #1378): that
+                // kind, held where it is NULL (`lower/expr.rs` CASE).
+                let non_null: Vec<&Kind> = kinds.iter().filter(|k| **k != Kind::Null).collect();
+                fn element_list(k: &Kind) -> bool {
+                    match k {
+                        Kind::Element(_) => true,
+                        Kind::List(k) => element_list(k),
+                        _ => false,
+                    }
+                }
+                if let Some(first) = non_null.first() {
+                    if non_null.iter().all(|k| *k == *first)
+                        && matches!(*first, Kind::List(_))
+                        && element_list(first)
+                    {
+                        return (*first).clone();
+                    }
+                }
                 kinds.into_iter().reduce(Kind::either).unwrap_or(Kind::Null)
             }
             LogicalExpr::ArraySubscript { array, .. } => match self.kind(array) {

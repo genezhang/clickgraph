@@ -946,9 +946,15 @@ fn what_is_not_lowered_yet() {
         "MATCH p = (a:User)-[:FOLLOWS*1..2]->(b:User) RETURN head(nodes(p)) AS n",
         "head() of nodes or relationships of a list",
     );
+    // `min`/`max` of a list of nodes stays loud (S15b, #1378): Neo4j orders
+    // by elementId, ClickHouse tuples lexicographically by property slots.
     not_lowered(
-        "MATCH (a:User)-[r:FOLLOWS*1..2]->(b:User) RETURN r[0] AS n",
-        "an element or slice of a list of nodes or relationships",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN min(bs) AS m",
+        "min() of lists of nodes or relationships",
+    );
+    not_lowered(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN max(bs) AS m",
+        "max() of lists of nodes or relationships",
     );
     not_lowered(
         "MATCH (a:User)-[r:FOLLOWS]->(b) WHERE id(r) > 1 RETURN b.name",
@@ -2985,10 +2991,6 @@ fn what_path_values_are_not_lowered() {
     not_lowered(
         "MATCH p = (a:User)-[:FOLLOWS*1..2]->(b:User) RETURN p ORDER BY p",
         "a path other than",
-    );
-    not_lowered(
-        "MATCH p = (a:User)-[:FOLLOWS*1..2]->(b:User) WITH nodes(p) AS ns RETURN ns[0] AS n",
-        "an element or slice of a list of nodes or relationships",
     );
     not_lowered(
         // (A walk of one type carries its nodes as tuples, S7e2b, which the
@@ -6959,15 +6961,10 @@ fn a_list_of_nodes_holds_tuples_of_their_columns() {
     );
 }
 
-/// S7e2a refusals: an element out of a list's range would be a tuple of
-/// defaults; the tuples carry declared properties only; a list's elements
-/// are of one label.
+/// S7e2a refusals: the tuples carry declared properties only. (An element
+/// out of a list's range is NULL since S15b, #1378.)
 #[test]
 fn what_a_list_of_nodes_does_not_lower_yet() {
-    not_lowered(
-        "MATCH (a:User) WITH collect(a) AS l RETURN l[0] AS f",
-        "an element or slice of a list of nodes or relationships",
-    );
     not_lowered(
         "MATCH (a:User) WITH collect(a) AS l UNWIND l AS x RETURN x.nope AS n",
         "an undeclared property of a list's node or relationship",
@@ -6993,19 +6990,22 @@ fn what_a_list_of_nodes_does_not_lower_yet() {
     );
 }
 
-/// S7e2a review: a list's tuples are of one type: a list mixing labels,
-/// types or values is not lowered (the tuples would be returned raw), nor
-/// is `+` of such lists, nor ORDER BY an element.
+/// S7e2a review, updated by S15a (#1380): a list mixing labels (or types)
+/// as a RETURN/WITH item lowers as graph values (below); mixing a node
+/// with a relationship or with a value, and the loud contexts (grouping /
+/// DISTINCT key, ORDER BY, `+`, IN, a property of a mixed element), stay
+/// refused by name.
 #[test]
 fn a_list_mixing_labels_or_values_is_not_lowered() {
     for q in [
         "MATCH (a:User)-[r:FOLLOWS]->(b:User) RETURN [a, r] AS l",
-        "MATCH (a:User), (p:Post) RETURN [a, p] AS l",
         "MATCH (a:User) RETURN [a, 1] AS l",
         "MATCH (a:User) RETURN [a.name, a] AS l",
-        "MATCH (a:User), (p:Post) RETURN collect([a, p]) AS l",
-        "MATCH (a:User), (p:Post) RETURN [[a], [p]] AS l",
         "MATCH (a:User), (p:Post) RETURN size([a, p]) AS n",
+        "MATCH (a:User), (p:Post) RETURN DISTINCT [a, p] AS l",
+        "MATCH (a:User), (p:Post) RETURN [a, p] AS l, count(*) AS c",
+        "MATCH (a:User), (p:Post) RETURN [a, p] AS l ORDER BY l",
+        "MATCH (a:User), (p:Post) WITH [a, p] AS l RETURN l[0].name AS n",
     ] {
         not_lowered(
             q,
@@ -7013,12 +7013,57 @@ fn a_list_mixing_labels_or_values_is_not_lowered() {
         );
     }
     not_lowered(
+        "MATCH (a:User), (p:Post) WITH a, [a, p] AS l RETURN a IN l AS x",
+        "IN of a list of nodes or relationships of several labels",
+    );
+    not_lowered(
         "MATCH (a:User), (p:Post) RETURN size(collect(a) + collect(p)) AS n",
         "`+` of lists of nodes or relationships of different labels or types",
     );
     not_lowered(
         "MATCH (a:User) WITH collect(a) AS l UNWIND l AS x RETURN x.name AS n ORDER BY x",
         "ORDER BY a node or relationship of a list",
+    );
+}
+
+/// S15a (#1380): a list of nodes of several labels returned (or carried by
+/// a WITH) is spelled as graph values, each element by its own label's
+/// map; a list of one label's spellings is unchanged.
+#[test]
+fn a_list_of_nodes_of_several_labels_returns_their_values_1380() {
+    has(
+        "MATCH (a:User), (p:Post) RETURN [a, p] AS l",
+        &["'User:'", "'Post:'"],
+    );
+    has(
+        "MATCH (a:User)-[:LIKED]->(x:Post) RETURN [a, x] AS l",
+        &["'User:'", "'Post:'"],
+    );
+    sql("MATCH (a:User), (p:Post) WITH [a, p] AS l RETURN l");
+    sql("MATCH (a:User), (p:Post) RETURN [[a], [p]] AS l");
+    sql("MATCH (a:User), (p:Post) RETURN collect([a, p]) AS l");
+    // One label's list keeps the tuple spelling, mapped to values.
+    has(
+        "MATCH (a:User), (b:User) RETURN [a, b] AS l",
+        &["arrayMap(__cg_e ->"],
+    );
+}
+
+/// S15a (#1380): `collect(nodes(p))` of a mixed path collects the path's
+/// values (lists of maps), never tuples.
+#[test]
+fn collect_nodes_of_a_mixed_path_returns_their_values_1380() {
+    has(
+        "MATCH p = (a:User)-[:LIKED]->(x:Post) RETURN collect(nodes(p)) AS nss",
+        &["'User:'", "'Post:'"],
+    );
+    sql("MATCH p = (a:User)-[:LIKED]->(x:Post) WITH collect(nodes(p)) AS nss RETURN nss");
+    sql("MATCH p = (a:User)-[:FOLLOWS|AUTHORED*1..2]->(b) RETURN collect(nodes(p)) AS nss");
+    sql("MATCH p = (a:User)-[:LIKED]->(x:Post) RETURN collect(relationships(p)) AS rss");
+    // One label's path keeps the tuple spelling.
+    has(
+        "MATCH p = (a:User)-[:FOLLOWS]->(b:User) RETURN collect(nodes(p)) AS nss",
+        &["arrayMap(__cg_e -> arrayMap(__cg_e1 ->"],
     );
 }
 
@@ -7944,10 +7989,6 @@ fn subquery_shapes_not_lowered() {
          AS l",
         "inside a list comprehension",
     );
-    not_lowered(
-        "MATCH (a:User) RETURN [(a)-[:FOLLOWS]->(b) | b] AS l",
-        "a pattern comprehension of nodes",
-    );
     // An ORDER BY reading a projected name.
     not_lowered(
         "MATCH (a:User) RETURN a ORDER BY size((a)-[:FOLLOWS]->())",
@@ -8014,17 +8055,124 @@ fn counts_of_lists_of_nodes_and_relationships() {
         sql(q);
     }
     // A list built over a list that may be NULL (`split(NULL)` is an array
-    // here, NULL in Cypher) is not counted: it falls back (review, #1377).
-    not_lowered(
+    // here, NULL in Cypher) is counted over the rows where it is not NULL:
+    // the WITH carries its NULL condition (`__null`, #1377 review updated
+    // by S15b's present-list counting).
+    sql(
         "MATCH (a:User) WITH [x IN split(CASE WHEN a.age > 26 THEN 'x' END, ',') | a] AS l \
          RETURN count(l) AS d",
-        "count() of lists of nodes or relationships",
     );
     // Distinct by whole tuples: parallel relationships of a type without
     // `edge_id` (same ends) are told apart by their properties (review).
     has(
         "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN count(DISTINCT bs) AS c",
         &["count(DISTINCT w1.v4)"],
+    );
+    // `collect(DISTINCT bs)` already lowered (S11b); pinned here (S15b).
+    sql(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
+         RETURN collect(DISTINCT bs) AS l",
+    );
+}
+
+/// S15b (#1378): a pattern comprehension of nodes or relationships lowers
+/// collecting element tuples; `count()` of it counts its matches, and
+/// returned it maps the tuples to values.
+#[test]
+fn count_of_a_pattern_comprehension_of_nodes_1378() {
+    sql("MATCH (a:User) RETURN count([(a)-[:FOLLOWS]->(b:User) | b]) AS c");
+    sql("MATCH (a:User) RETURN count(DISTINCT [(a)-[:FOLLOWS]->(b:User) | b]) AS c");
+    sql("MATCH (a:User) RETURN count([(a)-[r:FOLLOWS]->(b:User) | r]) AS c");
+    has(
+        "MATCH (a:User) RETURN [(a)-[:FOLLOWS]->(b:User) | b] AS l",
+        &["arrayMap(__cg_e ->"],
+    );
+    sql("MATCH (a:User) WITH [(a)-[:FOLLOWS]->(b:User) | b] AS bs \
+         RETURN count(bs) AS c, size(bs) AS n");
+    sql("MATCH (a:User) RETURN [(a)-[:FOLLOWS]->(b:User) | b.name] AS l");
+}
+
+/// S15b (#1378): a CASE of element lists of one kind lowers over held
+/// lists; `count()` counts the rows where it is not NULL. Mixing element
+/// kinds stays refused.
+#[test]
+fn count_of_a_case_of_a_list_of_nodes_1378() {
+    sql(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
+         RETURN count(CASE WHEN a.age > 26 THEN bs END) AS c",
+    );
+    sql(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
+         RETURN CASE WHEN a.age > 26 THEN bs END AS l",
+    );
+    sql(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
+         RETURN count(CASE WHEN a.age > 26 THEN bs ELSE bs END) AS c",
+    );
+    sql(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
+         RETURN collect(CASE WHEN a.age > 26 THEN bs END) AS l",
+    );
+    sql(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
+         WITH CASE WHEN a.age > 26 THEN bs END AS l RETURN count(l) AS c",
+    );
+    sql(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
+         WITH a, CASE WHEN a.age > 26 THEN bs END AS l RETURN a.name, l",
+    );
+    not_lowered(
+        "MATCH (a:User)-[r:FOLLOWS]->(b:User) WITH a, collect(b) AS bs, collect(r) AS rs \
+         RETURN count(CASE WHEN a.age > 26 THEN bs ELSE rs END) AS c",
+        "CASE of nodes or relationships of a list",
+    );
+}
+
+/// S15b (#1378): an index or slice of a list of nodes lowers: the element
+/// (NULL out of range, or of a NULL bound), a list slice, a property of
+/// the element. Grouping, DISTINCT and ORDER BY by an indexed element
+/// stay loud.
+#[test]
+fn element_and_slice_of_a_list_of_nodes_1378() {
+    for q in [
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN bs[0] AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN bs[-1] AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN bs[0].name AS n",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN bs[0..1] AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN bs[null..1] AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs, collect(a.age) AS ages \
+         RETURN bs[ages[5]..] AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
+         RETURN count(bs[0]) AS c, count(bs[0..1]) AS d, count(bs[null..1]) AS e, \
+         size(bs[null..1]) AS n",
+        "MATCH p = (a:User)-[:FOLLOWS*1..2]->(b:User) WITH nodes(p) AS ns RETURN ns[0] AS n",
+        "MATCH (a:User)-[r:FOLLOWS*1..2]->(b:User) RETURN r[0] AS n",
+    ] {
+        sql(q);
+    }
+    not_lowered(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
+         RETURN bs[0] AS x, count(*) AS c",
+        "grouping by an element of a list of nodes or relationships",
+    );
+    not_lowered(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
+         RETURN DISTINCT bs[0] AS x",
+        "grouping by an element of a list of nodes or relationships",
+    );
+    not_lowered(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
+         RETURN bs[0].name AS n ORDER BY bs[0]",
+        "ORDER BY a node or relationship of a list",
+    );
+}
+
+#[test]
+fn min_of_a_list_of_nodes_is_refused_1378() {
+    // Also pinned in `what_is_not_lowered_yet`.
+    not_lowered(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN min(bs) AS m",
+        "min() of lists of nodes or relationships",
     );
 }
 
@@ -10014,10 +10162,10 @@ fn a_property_of_any_value_1381() {
         sql("MATCH (a:User) RETURN (a).name AS n"),
         sql("MATCH (a:User) RETURN a.name AS n"),
     );
-    // Of a list of nodes: not lowered (#1378), as `bs[0]` is not.
-    not_lowered(
+    // Of a list of nodes (#1378, S15b): its element's property slot.
+    has(
         "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN bs[0].name AS f",
-        "an element or slice of a list of nodes or relationships",
+        &["tupleElement(CASE WHEN (0) IS NULL THEN tuple(NULL,"],
     );
 }
 

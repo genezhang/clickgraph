@@ -7309,6 +7309,123 @@ impl<'s> Lowerer<'s> {
 
     // ------------------------------------------------------------- segments
 
+    /// `e` resolved through the items it was projected from (a WITH's or
+    /// this projection's), a few steps (owned: a projected source outlives
+    /// a caller's local expression).
+    pub(super) fn resolved_projected(&self, e: &LogicalExpr) -> LogicalExpr {
+        let mut e = e.clone();
+        for _ in 0..8 {
+            let LogicalExpr::TableAlias(crate::query_planner::logical_expr::TableAlias(n)) = &e
+            else {
+                break;
+            };
+            let Some(src) = parse_var(n).and_then(|v| self.projected.get(&v).copied()) else {
+                break;
+            };
+            e = src.clone();
+        }
+        e
+    }
+
+    /// Whether `e` is an element read by index from a list of nodes or
+    /// relationships (`bs[0]`, S15b #1378), through a WITH's item alike.
+    pub(super) fn is_indexed_element(&self, e: &LogicalExpr) -> bool {
+        let r = self.resolved_projected(e);
+        matches!(&r, LogicalExpr::ArraySubscript { array, .. } if self.holds_elements(array))
+            && matches!(self.kind(&r), unwind::Kind::Element(_))
+    }
+
+    /// Whether `e` is a list of nodes or relationships of several labels
+    /// or types (S15a #1380): a mixed literal, or `collect()` of a mixed
+    /// path's nodes / relationships, through a projected item alike.
+    /// A list literal whose leaves are all element variables of one
+    /// category (nodes, or relationships), at one nesting: syntactic,
+    /// for a segment past the one that scanned them (their scans are
+    /// gone there, so their spellings cannot be told apart).
+    fn syntactic_mixed(&self, e: &LogicalExpr) -> bool {
+        // (category, spelling keys): a leaf of one known label (type) keys
+        // by it; of several (none written) by its variable, whose label a
+        // later segment cannot tell.
+        fn cat(lowerer: &Lowerer<'_>, e: &LogicalExpr) -> Option<(bool, Vec<String>)> {
+            match e {
+                LogicalExpr::List(xs) if !xs.is_empty() => {
+                    let mut out: Option<(bool, Vec<String>)> = None;
+                    for x in xs {
+                        let (node, mut keys) = cat(lowerer, x)?;
+                        match out {
+                            None => out = Some((node, keys)),
+                            Some((first, ref mut all)) if first == node => all.append(&mut keys),
+                            _ => return None,
+                        }
+                    }
+                    out
+                }
+                LogicalExpr::TableAlias(crate::query_planner::logical_expr::TableAlias(n)) => {
+                    let v = parse_var(n)?;
+                    match &lowerer.binding(v).kind {
+                        BindingKind::Node { labels } if labels.len() == 1 => Some((
+                            true,
+                            vec![format!("node:{}", labels.iter().next().unwrap())],
+                        )),
+                        BindingKind::Node { .. } => Some((true, vec![format!("node:?{v}")])),
+                        BindingKind::Rel {
+                            types,
+                            length: None,
+                        } if types.len() == 1 => {
+                            Some((false, vec![format!("rel:{}", types.iter().next().unwrap())]))
+                        }
+                        BindingKind::Rel { length: None, .. } => {
+                            Some((false, vec![format!("rel:?{v}")]))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+        match cat(self, e) {
+            Some((_, keys)) => keys.iter().any(|k| k != &keys[0]),
+            None => false,
+        }
+    }
+
+    pub(super) fn is_mixed_element_list(&self, e: &LogicalExpr) -> bool {
+        let r = self.resolved_projected(e);
+        if matches!(&r, LogicalExpr::List(_)) {
+            return matches!(self.mixed_elements_value(&r, &HashMap::new()), Ok(Some(_)))
+                || self.syntactic_mixed(&r);
+        }
+        if let LogicalExpr::AggregateFnCall(f) = r {
+            if f.name.eq_ignore_ascii_case("collect") {
+                if let Some(arg) = f.args.first() {
+                    let inner = match arg {
+                        LogicalExpr::OperatorApplicationExp(op) | LogicalExpr::Operator(op)
+                            if op.operator
+                                == crate::query_planner::logical_expr::Operator::Distinct
+                                && op.operands.len() == 1 =>
+                        {
+                            Some(&op.operands[0])
+                        }
+                        other => Some(other),
+                    };
+                    if let Some(LogicalExpr::ScalarFnCall(g)) = inner {
+                        return self.path_elem(g).is_none() && self.graph_ref(arg).is_some();
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether `e` is an index into a mixed-label list (S15a, #1380):
+    /// a property of such an element stays loud.
+    pub(super) fn is_mixed_indexed(&self, e: &LogicalExpr) -> bool {
+        match self.resolved_projected(e) {
+            LogicalExpr::ArraySubscript { array, .. } => self.is_mixed_element_list(&array),
+            _ => false,
+        }
+    }
+
     /// `ORDER BY` keys over the current relation (and a projection's items).
     /// `of_group`: of a DISTINCT that is no aggregation, the items it groups
     /// by a key (lists, maps: `items` holds them as they are); a sort key
@@ -7322,6 +7439,11 @@ impl<'s> Lowerer<'s> {
         if keys.iter().any(|k| self.holds_elements(&k.expr)) {
             // A tuple would sort by its columns.
             return unsupported("ORDER BY a node or relationship of a list");
+        }
+        if keys.iter().any(|k| self.is_mixed_element_list(&k.expr)) {
+            return unsupported(
+                "ORDER BY a list of nodes or relationships of several labels or types",
+            );
         }
         if keys.iter().any(|k| self.holds_maps(&k.expr)) {
             // A map's values are of any type: they have no order.
@@ -7848,6 +7970,18 @@ impl<'s> Lowerer<'s> {
                 },
                 _ => None,
             };
+            // Grouping or DISTINCT by an indexed element, or by a list of
+            // nodes or relationships that may be NULL (its held `[]` would
+            // merge with the empty list): loud (S15b, #1378).
+            let grouping = (aggregating || body.distinct) && !it.aggregate;
+            if grouping && self.is_indexed_element(&it.expr) {
+                return unsupported("grouping by an element of a list of nodes or relationships");
+            }
+            if grouping && self.holds_elements(&it.expr) && matches!(list_null, Some(Some(_))) {
+                return unsupported(
+                    "grouping by a list of nodes or relationships that may be NULL",
+                );
+            }
             // The list held (its NULL as `[]`, `Lowerer::held_list`): what a
             // WITH carries beside it, and grouping / DISTINCT key on; anything
             // else reads the list as it is lowered.
@@ -7855,7 +7989,40 @@ impl<'s> Lowerer<'s> {
                 Some(Some(_)) => Some(self.held_list(&it.expr, &HashMap::new())?),
                 _ => None,
             };
-            let e = self.expr(&it.expr, &HashMap::new())?;
+            // A mixed-label list as a RETURN/WITH item (S15a, #1380): graph
+            // values, each element by its own label's map. Loud in a
+            // grouping or DISTINCT key above? No: there, refused here.
+            let mixed = self.mixed_elements_value(&it.expr, &HashMap::new())?;
+            let e = match mixed {
+                Some((ty, value)) if cte.is_none() => {
+                    if grouping {
+                        return unsupported(
+                            "a list of nodes or relationships of several labels or types \
+                             in a grouping or DISTINCT key",
+                        );
+                    }
+                    let column = body.column(RenderExpr::Raw(value.clone()), &it.name);
+                    body.determined.push(column.clone());
+                    self.identities
+                        .push((it.name.clone(), vec![RenderExpr::Raw(value)]));
+                    shape.push(ResultColumn {
+                        name: it.name.clone(),
+                        kind: ResultKind::Graph(ty),
+                        columns: vec![(it.name.clone(), column)],
+                    });
+                    continue;
+                }
+                Some((_, value)) => {
+                    if grouping {
+                        return unsupported(
+                            "a list of nodes or relationships of several labels or types \
+                             in a grouping or DISTINCT key",
+                        );
+                    }
+                    RenderExpr::Raw(value)
+                }
+                None => self.expr(&it.expr, &HashMap::new())?,
+            };
             // A map or a list of maps (of `Dynamic` values) is grouped, and
             // made distinct, by its key (`CypherUnion::distinct_key`, as a
             // UNION's): ClickHouse groups no `Dynamic`, and compares `1` and
@@ -7938,7 +8105,17 @@ impl<'s> Lowerer<'s> {
                     if body.distinct && it.aggregate {
                         return unsupported("DISTINCT of an aggregated list of nodes");
                     }
-                    let column = body.column(RenderExpr::Raw(value), &it.name);
+                    // NULL where the list is (held as `[]` in `e`): the
+                    // mapped values would read `[]` there (S15b, #1378).
+                    let value = match &list_null {
+                        Some(Some(c)) => RenderExpr::Case(RenderCase {
+                            expr: None,
+                            when_then: vec![(c.clone(), RenderExpr::Literal(Literal::Null))],
+                            else_expr: Some(Box::new(RenderExpr::Raw(value))),
+                        }),
+                        _ => RenderExpr::Raw(value),
+                    };
+                    let column = body.column(value, &it.name);
                     if !it.aggregate {
                         // Grouped (above) or made distinct by its tuples.
                         body.determined.push(column.clone());
@@ -9985,10 +10162,27 @@ fn demand(stmt: &BoundStatement, extra: &[LogicalExpr]) -> HashMap<VarId, BTreeS
     all.extend(extra);
     // What a subquery reads of the variables it is correlated with is read
     // where it is applied.
+    // A pattern comprehension projecting a whole node or relationship
+    // (S15b, #1378): its elements' tuples read every declared property.
+    let mut subquery_elements: Vec<VarId> = Vec::new();
     for sq in &stmt.subqueries {
         op_exprs(&sq.plan, &mut all);
         match &sq.kind {
-            SubqueryKind::Collect(p) => all.push(p),
+            SubqueryKind::Collect(p) => {
+                all.push(p);
+                if let LogicalExpr::TableAlias(crate::query_planner::logical_expr::TableAlias(n)) =
+                    p
+                {
+                    if let Some(v) = parse_var(n).filter(|v| {
+                        matches!(
+                            stmt.bindings[v.0 as usize].kind,
+                            BindingKind::Node { .. } | BindingKind::Rel { length: None, .. }
+                        )
+                    }) {
+                        subquery_elements.push(v);
+                    }
+                }
+            }
             // Its list, read where it is applied (`subquery.rs`).
             SubqueryKind::Members { of: Some(of), .. } => all.push(of),
             _ => {}
@@ -10064,6 +10258,9 @@ fn demand(stmt: &BoundStatement, extra: &[LogicalExpr]) -> HashMap<VarId, BTreeS
     let mut add = |v: VarId, prop: &str| {
         demand.entry(v).or_default().insert(prop.to_string());
     };
+    for v in &subquery_elements {
+        add(*v, ALL_PROPERTIES);
+    }
     // A node or relationship a final RETURN (the statement's, or a UNION
     // arm's, including a `CALL { }` body's) returns whole: every property
     // (`v.*` is a property ref).
@@ -10508,6 +10705,28 @@ fn graph_demand(
                 }
                 Some(GraphRef::Carried(_)) => return,
                 None => {}
+            }
+        }
+        // `collect(nodes(p))` / `collect(relationships(p))`: their values
+        // as well as their tuples (S15a, #1380: a mixed path's are read
+        // as values; the recursion below still asks for its tuples).
+        if f.name.eq_ignore_ascii_case("collect") {
+            if let Some(arg) = f.args.first() {
+                let arg = match arg {
+                    LogicalExpr::OperatorApplicationExp(op) | LogicalExpr::Operator(op)
+                        if op.operator
+                            == crate::query_planner::logical_expr::Operator::Distinct
+                            && op.operands.len() == 1 =>
+                    {
+                        &op.operands[0]
+                    }
+                    other => other,
+                };
+                match value::graph_ref(arg, bindings) {
+                    Some(GraphRef::Nodes(p)) => out.push((p, NODE_VALUES)),
+                    Some(GraphRef::Rels(p)) => out.push((p, REL_VALUES)),
+                    _ => {}
+                }
             }
         }
     }

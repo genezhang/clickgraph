@@ -475,9 +475,36 @@ impl Lowerer<'_> {
                         .as_deref()
                         .is_some_and(|e| self.holds_elements(e))
                 {
-                    return unsupported("CASE of nodes or relationships of a list");
+                    // Of element lists of one kind (or NULL, S15b #1378):
+                    // the held form (NULL as `[]`, its condition told by
+                    // `list_null`). Mixed kinds stay refused.
+                    let mut kinds: Vec<Kind> =
+                        c.when_then.iter().map(|(_, t)| self.kind(t)).collect();
+                    if let Some(e) = &c.else_expr {
+                        kinds.push(self.kind(e));
+                    }
+                    let non_null: Vec<&Kind> = kinds.iter().filter(|k| **k != Kind::Null).collect();
+                    let one_kind = match non_null.first() {
+                        Some(first) => {
+                            non_null.iter().all(|k| *k == *first)
+                                && matches!(*first, Kind::List(_))
+                                && one_shape(first)
+                        }
+                        None => false,
+                    };
+                    if !one_kind {
+                        return unsupported("CASE of nodes or relationships of a list");
+                    }
+                    // Held where a NULL list is `[]` (ClickHouse); a
+                    // dialect with NULL lists reads the CASE as it is.
+                    if null_list::null_as_empty() {
+                        self.case_held(c, true, items)?
+                    } else {
+                        self.case(c, items)?
+                    }
+                } else {
+                    self.case(c, items)?
                 }
-                self.case(c, items)?
             }
             LogicalExpr::ReduceExpr(r) => {
                 let reduce = RenderExpr::ReduceExpr(ReduceExpr {
@@ -497,11 +524,44 @@ impl Lowerer<'_> {
                     _ => reduce,
                 }
             }
-            LogicalExpr::ArraySubscript { array, .. } | LogicalExpr::ArraySlicing { array, .. }
-                if self.holds_elements(array) =>
+            // A slice of a list of nodes or relationships (S15b, #1378):
+            // a list of tuples; a NULL bound makes it NULL, held as `[]`
+            // (`element_slice`).
+            LogicalExpr::ArraySlicing { array, from, to } if self.holds_elements(array) => {
+                self.element_slice(array, from.as_deref(), to.as_deref(), items)?
+            }
+            // A property of an indexed element (`bs[0].name`, spelled
+            // `bs[0]['name']`): its tuple slot. Any other index of an
+            // element list is the element itself (`arrayElementOrNull`
+            // there: NULL out of range, below).
+            LogicalExpr::ArraySubscript { array, index }
+                if matches!(self.kind(array), Kind::Element(_)) =>
             {
-                // An element out of range would be a tuple of defaults.
-                return unsupported("an element or slice of a list of nodes or relationships");
+                match index.as_ref() {
+                    LogicalExpr::Literal(lx::Literal::String(k)) => {
+                        let Kind::Element(elem) = self.kind(array) else {
+                            unreachable!("guarded by kind")
+                        };
+                        let t = self.expr(array, items)?;
+                        let prop = crate::utils::sql_literal::cypher_string_value(k);
+                        self.elem_property(&t, &elem, &prop)?
+                    }
+                    _ => RenderExpr::ArraySubscript {
+                        array: Box::new(self.held_list(array, items)?),
+                        index: Box::new(self.expr(index, items)?),
+                    },
+                }
+            }
+            // A property of an element of a mixed-label list (S15a,
+            // #1380): loud, as it was.
+            LogicalExpr::ArraySubscript { array, index }
+                if matches!(index.as_ref(), LogicalExpr::Literal(lx::Literal::String(_)))
+                    && self.is_mixed_indexed(array) =>
+            {
+                return unsupported(
+                    "a property of an element of a list of nodes or relationships \
+                     of several labels or types",
+                );
             }
             // `m['k']` of a map: as `m.k` (S11m), for a literal key.
             LogicalExpr::ArraySubscript { array, index }
@@ -522,6 +582,42 @@ impl Lowerer<'_> {
                     Some(e) => e,
                     None => return unsupported("a key of a map (its value's type is not known)"),
                 }
+            }
+            // An element of a list of nodes or relationships by index
+            // (S15b, #1378): bounds-checked. Out of range (or a NULL
+            // index) the tuple of NULLs, whose slots read NULL at every
+            // consumer (`arrayElementOrNull` of a NULL tuple reads slot
+            // defaults instead). The branches' common tuple type makes
+            // the NULL tuple's slots nullable.
+            LogicalExpr::ArraySubscript { array, index }
+                if matches!(self.kind(array), Kind::List(inner) if matches!(*inner, Kind::Element(_)))
+                    && !matches!(index.as_ref(), LogicalExpr::Literal(lx::Literal::String(_))) =>
+            {
+                let Kind::List(inner) = self.kind(array) else {
+                    unreachable!("guarded by kind")
+                };
+                let Kind::Element(elem) = *inner else {
+                    unreachable!("guarded by kind")
+                };
+                let layout = self.layout(&elem)?;
+                let Some(spelling) = current_function_mapper().lists() else {
+                    return unsupported("a list of nodes or relationships in this SQL dialect");
+                };
+                let list = render_expr_to_sql_plain(&self.held_list(array, items)?);
+                let idx = render_expr_to_sql_plain(&self.expr(index, items)?);
+                let elem_sql = render_expr_to_sql_plain(&RenderExpr::ArraySubscript {
+                    array: Box::new(self.held_list(array, items)?),
+                    index: Box::new(self.expr(index, items)?),
+                });
+                let nulls = (spelling.tuple)(&vec!["NULL".to_string(); layout.count()]);
+                let len = current_function_mapper().list_size(&list);
+                let in_bounds = format!(
+                    "(({idx}) >= 0 AND ({idx}) < {len}) OR (({idx}) < 0 AND -({idx}) <= {len})"
+                );
+                RenderExpr::Raw(format!(
+                    "CASE WHEN ({idx}) IS NULL THEN {nulls} \
+                     WHEN {in_bounds} THEN {elem_sql} ELSE {nulls} END"
+                ))
             }
             // (Of a NULL list held as `[]`: NULL, as `[][i]`.)
             LogicalExpr::ArraySubscript { array, index } => RenderExpr::ArraySubscript {
@@ -574,6 +670,55 @@ impl Lowerer<'_> {
                 return unsupported("a graph pattern inside an expression")
             }
         })
+    }
+
+    /// A slice of a list of nodes or relationships (S15b, #1378): a list
+    /// of tuples, held (`[]`) where a bound is NULL (`list_null` tells
+    /// its consumers when), as a NULL list is.
+    pub(super) fn element_slice(
+        &self,
+        array: &LogicalExpr,
+        from: Option<&LogicalExpr>,
+        to: Option<&LogicalExpr>,
+        items: &Items,
+    ) -> Result<RenderExpr, LowerError> {
+        let list = self.held_list(array, items)?;
+        let slice = RenderExpr::ArraySlicing {
+            array: Box::new(list),
+            from: from
+                .as_ref()
+                .map(|f| self.expr(f, items).map(Box::new))
+                .transpose()?,
+            to: to
+                .as_ref()
+                .map(|t| self.expr(t, items).map(Box::new))
+                .transpose()?,
+        };
+        let mut conds = Vec::new();
+        for b in [from, to].into_iter().flatten() {
+            match self.scalar_null(b, items)? {
+                null_list::ListNull::Never => {}
+                null_list::ListNull::When(c) => conds.push(c),
+                null_list::ListNull::Unknown => {
+                    conds.push(RenderExpr::Raw(format!(
+                        "{} IS NULL",
+                        render_expr_to_sql_plain(&self.expr(b, items)?)
+                    )));
+                }
+            }
+        }
+        if conds.is_empty() {
+            return Ok(slice);
+        }
+        let empty = match null_list::null_as_empty() {
+            true => null_list::empty_like(&slice),
+            false => RenderExpr::Literal(Literal::Null),
+        };
+        Ok(RenderExpr::Case(RenderCase {
+            expr: None,
+            when_then: vec![(super::or_all(conds), empty)],
+            else_expr: Some(Box::new(slice)),
+        }))
     }
 
     /// A list's element: a boolean one is cast to a boolean, as ClickHouse
@@ -906,6 +1051,10 @@ impl Lowerer<'_> {
             let element = |e: &LogicalExpr| {
                 self.entity(e).is_some() || matches!(self.kind(e), Kind::Element(_))
             };
+            // IN of a mixed-label list (S15a, #1380): loud, as it was.
+            if element(x) && self.is_mixed_element_list(list) {
+                return unsupported("IN of a list of nodes or relationships of several labels");
+            }
             match list {
                 LogicalExpr::List(xs) if element(x) || xs.iter().any(element) => {
                     return self.in_listed(x, xs, negated, items);
@@ -2341,9 +2490,39 @@ impl Lowerer<'_> {
                         .is_some_and(|x| self.never_null_element_list(x)),
                 }
             }
-            LogicalExpr::ScalarFnCall(f) => self.path_part(f).is_some(),
+            LogicalExpr::ScalarFnCall(f) => {
+                self.path_part(f).is_some()
+                    || subquery_var(e).is_some_and(|v| {
+                        self.subqueries
+                            .iter()
+                            .any(|s| s.var == v && matches!(s.kind, SubqueryKind::Collect(_)))
+                    })
+            }
             LogicalExpr::AggregateFnCall(f) => f.name.eq_ignore_ascii_case("collect"),
             LogicalExpr::List(_) => true,
+            // A CASE of them: never NULL only where every branch is (a
+            // NULL or missing branch makes it NULL).
+            LogicalExpr::Case(c) => {
+                c.when_then
+                    .iter()
+                    .all(|(_, t)| self.never_null_element_list(t))
+                    && c.else_expr
+                        .as_deref()
+                        .is_some_and(|x| self.never_null_element_list(x))
+            }
+            // A slice of one: never NULL where its list and bounds are.
+            LogicalExpr::ArraySlicing { array, from, to } => {
+                self.never_null_element_list(array)
+                    && [from.as_deref(), to.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .all(|b| {
+                            matches!(
+                                self.scalar_null(b, &HashMap::new()),
+                                Ok(null_list::ListNull::Never)
+                            )
+                        })
+            }
             LogicalExpr::OperatorApplicationExp(op) | LogicalExpr::Operator(op)
                 if op.operator == lx::Operator::Addition =>
             {
@@ -2655,6 +2834,48 @@ impl Lowerer<'_> {
         if let (Some(g), "count") = (arg.and_then(|a| self.graph_ref(a)), name.as_str()) {
             return self.count_graph_value(g, distinct);
         }
+        // collect() of a mixed path's nodes or relationships, or of a
+        // mixed-label list literal (S15a, #1380): the values, never
+        // tuples. DISTINCT of them stays loud.
+        if let (Some(arg), "collect") = (arg, name.as_str()) {
+            if let LogicalExpr::ScalarFnCall(g) = arg {
+                if self.path_elem(g).is_none() {
+                    if let Some(p) = self.path_part(g) {
+                        if distinct {
+                            return unsupported(
+                                "collect(DISTINCT nodes(p)) or collect(DISTINCT \
+                                 relationships(p)) of nodes or relationships of several \
+                                 labels or types",
+                            );
+                        }
+                        if !self.binding(p.0).nullable {
+                            let g = self
+                                .graph_ref(arg)
+                                .expect("a path's nodes or relationships");
+                            let v = self.graph_value(g)?;
+                            return Ok(RenderExpr::AggregateFnCall(AggregateFnCall {
+                                name: f.name.clone(),
+                                args: vec![v.value],
+                            }));
+                        }
+                    }
+                }
+            }
+            if matches!(arg, LogicalExpr::List(_)) {
+                if let Some((_, value)) = self.mixed_elements_value(arg, items)? {
+                    if distinct {
+                        return unsupported(
+                            "collect(DISTINCT ...) of a list of nodes or relationships \
+                             of several labels or types",
+                        );
+                    }
+                    return Ok(RenderExpr::AggregateFnCall(AggregateFnCall {
+                        name: f.name.clone(),
+                        args: vec![RenderExpr::Raw(value)],
+                    }));
+                }
+            }
+        }
         // count(a) / count(DISTINCT a) count identities.
         if let (Some(v), "count") = (arg.and_then(|a| self.entity(a)), name.as_str()) {
             let id = match self.identity(v)? {
@@ -2704,6 +2925,7 @@ impl Lowerer<'_> {
         }
         // (`count(a)` of a node or relationship of the relation counts its
         // identity, below.)
+        let mut dialect_count = false;
         if let Some(arg) = arg.filter(|a| name == "collect" || self.entity(a).is_none()) {
             if let Kind::Element(elem) = self.kind(arg) {
                 return self.element_aggregate(&name, arg, &elem, distinct, items);
@@ -2715,20 +2937,40 @@ impl Lowerer<'_> {
             // (Identities alone would merge parallel relationships of a
             // type without `edge_id`, which Neo4j tells apart: review.)
             if let (Kind::List(inner), "count") = (self.kind(arg), name.as_str()) {
-                if matches!(*inner, Kind::Element(_)) && self.never_null_element_list(arg) {
-                    let list = self.expr(arg, items)?;
-                    let value = if distinct {
-                        RenderExpr::OperatorApplicationExp(OperatorApplication {
-                            operator: lx::Operator::Distinct,
-                            operands: vec![list],
-                        })
-                    } else {
-                        list
-                    };
-                    return Ok(RenderExpr::AggregateFnCall(AggregateFnCall {
-                        name: f.name.clone(),
-                        args: vec![value],
-                    }));
+                if matches!(*inner, Kind::Element(_)) {
+                    // Never NULL (a literal, `collect()`, a pattern
+                    // comprehension, a CASE or slice of them): its rows.
+                    // NULL where known (a CASE's or slice's NULL branch):
+                    // the rows where it is not (S15b, #1378).
+                    let null = self.list_null(arg, items)?;
+                    // A dialect with NULL lists tells no list's NULL here
+                    // (`Unknown`): a list built never NULL counts as one.
+                    let never = matches!(null, null_list::ListNull::Never)
+                        || (matches!(null, null_list::ListNull::Unknown)
+                            && self.never_null_element_list(arg));
+                    if never {
+                        let list = self.expr(arg, items)?;
+                        let value = if distinct {
+                            RenderExpr::OperatorApplicationExp(OperatorApplication {
+                                operator: lx::Operator::Distinct,
+                                operands: vec![list],
+                            })
+                        } else {
+                            list
+                        };
+                        return Ok(RenderExpr::AggregateFnCall(AggregateFnCall {
+                            name: f.name.clone(),
+                            args: vec![value],
+                        }));
+                    }
+                    if let null_list::ListNull::When(c) = null {
+                        return self.aggregate_present_list(&name, arg, &c, distinct, items);
+                    }
+                    // A dialect with NULL lists: counted as any other
+                    // value below, NULL rows not counted.
+                    if !null_list::null_as_empty() {
+                        dialect_count = true;
+                    }
                 }
             }
             // collect() of a list of nodes or relationships that is never
@@ -2737,7 +2979,12 @@ impl Lowerer<'_> {
             let collected_list = name == "collect"
                 && matches!(self.kind(arg), Kind::List(inner) if matches!(*inner, Kind::Element(_)))
                 && self.never_null_element_list(arg);
-            if self.holds_elements(arg) && !collected_list {
+            // `collect()` of a CASE of element lists or NULL (S15b): the
+            // rows where it is a list, as `collect_list_case` below.
+            let collected_case = name == "collect"
+                && matches!(self.kind(arg), Kind::List(inner) if matches!(*inner, Kind::Element(_)))
+                && list_or_null_case(self, arg).is_some();
+            if self.holds_elements(arg) && !collected_list && !collected_case && !dialect_count {
                 return unsupported(format!("{}() of lists of nodes or relationships", f.name));
             }
         }
