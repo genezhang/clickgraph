@@ -1358,6 +1358,7 @@ impl BoltHandler {
         } else {
             None
         };
+        let deny_start = std::time::Instant::now();
         let classified_action = if rbac_on {
             Some(crate::server::security::classify_query_action(
                 message.extract_query().unwrap_or_default(),
@@ -1394,7 +1395,7 @@ impl BoltHandler {
                         event.set_param_keys(params.keys().cloned());
                     }
                     event.failed(err.error_code().to_string());
-                    event.duration_ms = 0.0;
+                    event.duration_ms = deny_start.elapsed().as_secs_f64() * 1000.0;
                     self.security.record_audit(&event);
                 }
                 return Ok(vec![BoltMessage::failure(
@@ -3546,6 +3547,15 @@ mod tests {
         }
     }
 
+    /// Capturing audit sink for the RBAC deny-event assertions.
+    struct CaptureAuditSink(Arc<Mutex<Vec<crate::server::security::AuditEvent>>>);
+
+    impl crate::server::security::AuditSink for CaptureAuditSink {
+        fn record(&self, event: &crate::server::security::AuditEvent) {
+            self.0.lock().unwrap().push(event.clone());
+        }
+    }
+
     #[test]
     fn browser_count_union_pattern_matcher() {
         // Browser 5.x bundled form — should match
@@ -3808,13 +3818,19 @@ mod tests {
         use crate::server::bolt_protocol::auth::AuthScheme;
         use crate::server::security::{SecurityServices, StaticRolePolicy};
 
-        fn rbac_handler(user: &str) -> BoltHandler {
+        fn rbac_handler(
+            user: &str,
+            events: Arc<Mutex<Vec<crate::server::security::AuditEvent>>>,
+        ) -> BoltHandler {
             let context = Arc::new(Mutex::new(BoltContext::new()));
             {
                 let mut ctx = context.lock().unwrap();
                 ctx.set_user(user.to_string());
             }
             let mut security = SecurityServices::env_default();
+            security.audit =
+                Some(Arc::new(CaptureAuditSink(events))
+                    as Arc<dyn crate::server::security::AuditSink>);
             security.authz = Some(Arc::new(
                 StaticRolePolicy::parse("bob=write,carol=read").unwrap(),
             ));
@@ -3850,7 +3866,8 @@ mod tests {
         }
 
         const FORBIDDEN: &str = "Neo.ClientError.Security.Forbidden";
-        let mut carol = rbac_handler("carol");
+        let carol_events = Arc::new(Mutex::new(Vec::new()));
+        let mut carol = rbac_handler("carol", carol_events.clone());
         assert_eq!(
             run_code(&mut carol, "CREATE (u:User {name: 'x'})")
                 .await
@@ -3887,7 +3904,23 @@ mod tests {
              without a loaded schema)"
         );
 
-        let mut bob = rbac_handler("bob");
+        // The CREATE denial carries a measured duration, not a
+        // hardcoded zero (#1562 minor).
+        {
+            let events = carol_events.lock().unwrap();
+            let deny = events
+                .iter()
+                .find(|e| e.decision == Some(crate::server::security::AuditDecision::Deny))
+                .expect("deny event recorded");
+            assert!(
+                deny.duration_ms > 0.0,
+                "deny duration: {}",
+                deny.duration_ms
+            );
+        }
+
+        let bob_events = Arc::new(Mutex::new(Vec::new()));
+        let mut bob = rbac_handler("bob", bob_events.clone());
         assert_ne!(
             run_code(&mut bob, "CREATE (u:User {name: 'x'})")
                 .await

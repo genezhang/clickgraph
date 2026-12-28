@@ -227,7 +227,12 @@ impl Authenticator {
     /// Authenticate a user with the given token
     pub fn authenticate(&self, token: &AuthToken) -> BoltResult<AuthenticatedUser> {
         if !self.enabled {
-            // Authentication disabled - allow all connections
+            // Authentication disabled - allow all connections. The
+            // presented principal wins over `default_user` (LOGON
+            // clients present one; this matches the pre-existing HELLO
+            // parsing and is access-neutral while disabled, since any
+            // principal is accepted). The enabled branch below never
+            // takes this path.
             let username = token
                 .principal
                 .clone()
