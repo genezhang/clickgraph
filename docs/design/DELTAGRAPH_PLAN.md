@@ -384,15 +384,24 @@ Seams (verified at `1d1c4557`):
 worker error capture to preserve the full Java cause chain — walk
 `java_exception` / `getCause()` recursively, cap the stored text at 16,000
 chars — and record the captured cause for the repro in the slice PR.
-Picked reshaping, applied after step 0 confirms the shape: seed the union
-trails anchor with every start-node-only conjunct (pattern-own and WHERE
-conjuncts over the first node; these read the node table, never the BFS
-CTE), and keep the pick reading only the two materialized non-recursive
-relations (`vlp_{var}_path` from `union_path_ctes`, `vlp_{var}_near`).
-No recursive CTE reads the BFS or the trails. On the `standard` dataset
-the seeded anchor bounds trail enumeration to `user_id = 4`; larger
-graphs may still hit Spark's documented recursion row/depth limits
-loudly (existing class, `EXPLICIT_SCOPE.md` S12e) — never silently wrong.
+Gate (picked, binding): the seeded-trails reshaping below applies **iff**
+the captured cause text contains either exact signature:
+(a) `INVALID_RECURSIVE_REFERENCE` (the Spark analysis error class, e.g.
+`[INVALID_RECURSIVE_REFERENCE.PLACE]`), or
+(b) a recursion-limit signature naming `cteRecursionRowLimit` or
+`cteRecursionLevelLimit` with the trails CTE (`vlp_<var>_trails`) in the
+captured plan fragment.
+If neither signature is present, the slice stops: no lowering change
+lands, and this spec is amended first with the captured cause recorded.
+Under the gate: seed the union trails anchor with every start-node-only
+conjunct (pattern-own and WHERE conjuncts over the first node; these read
+the node table, never the BFS CTE), and keep the pick reading only the
+two materialized non-recursive relations (`vlp_{var}_path` from
+`union_path_ctes`, `vlp_{var}_near`). No recursive CTE reads the BFS or
+the trails. On the `standard` dataset the seeded anchor bounds trail
+enumeration to `user_id = 4`; larger graphs may still hit Spark's
+documented recursion row/depth limits loudly (existing class,
+`EXPLICIT_SCOPE.md` S12e) — never silently wrong.
 
 Rejected alternative: seeding trails from the BFS failing pairs — that is
 the recursive-reads-recursive edge Spark refuses.
@@ -414,8 +423,11 @@ the recursive-reads-recursive edge Spark refuses.
   (`INT` depth, parenthesized recursive term); LOWERED census does not drop.
 - Live: ClickHouse 25.8 and 26.7 return `c = 28`; Spark oracle row via
   `scripts/oracle/spark/` (worker with the step-0 capture) and
-  `CLICKGRAPH_SPARK_TESTS=1 pytest tests/spark_smoke/` asserting `c = 28`.
-  Live Databricks warehouse confirmation is owner-credentialed
+  `CLICKGRAPH_SPARK_TESTS=1 pytest tests/spark_smoke/` asserting `c = 28`
+  — claimed only when the Resolution gate fires (signature (a) or (b) in
+  the captured cause); if the gate does not fire, the slice outcome is an
+  amended spec, not a `c = 28` claim. Live Databricks warehouse
+  confirmation is owner-credentialed
   (`src/executor/databricks_sql.rs:604`); the Spark-oracle row is the local bar.
 
 ### #1443 — a shortest path together with another recursive relation fails on Spark
@@ -515,8 +527,20 @@ is provably impossible (the seam chain above). The implementation slice
 carries the proven-impossible flag from lowering to the render plan and
 drops the aggregate-constant order term on Databricks only under that
 flag; otherwise it restores typed order by rendering the term as its
-projection alias (the alias path already exists for DISTINCT at
-`to_sql_query.rs:1794`). ClickHouse SQL for the repro is unchanged (it
+projection alias. Alias coverage, stated exactly: the existing alias
+rendering (`render_order_by_with_select_aliases`, `to_sql_query.rs:1794`)
+is gated to Databricks DISTINCT at the caller (`to_sql_query.rs:1542`),
+but its mechanism — expression-equality find over the SELECT items,
+rendering the matched projection's quoted alias (:1801) — is
+dialect-shape-independent and covers non-DISTINCT aggregate terms
+mechanically once the gate is generalized to aggregate-constant terms on
+Databricks (mapper hook, ratchet canon `sql_generator/`); the DISTINCT
+path keeps today's behavior. No-alias-match fallback (picked): when a
+non-impossible aggregate-constant order term matches no projection
+expression/alias, lowering refuses loudly at `sort_keys`
+(`src/bound_plan/lower/mod.rs:7316`) with `unsupported(...)` naming the
+unreturned aggregate-constant order term — never dropped, never emitted
+as a raw `CASE` to Spark. ClickHouse SQL for the repro is unchanged (it
 accepts the expression). Under proven impossibility the result has at
 most one group, so dropping the order term cannot change rows.
 
@@ -528,10 +552,18 @@ ordering for non-impossible aggregate-constant terms and any user
 
 - Unit (new, `src/bound_plan/lower/tests.rs`):
   `databricks_impossible_pattern_drops_aggregate_order_by` pins the repro
-  lowering: `WHERE false`, no `ORDER BY CASE`; a non-impossible
-  aggregate-constant order (`MATCH (u:User) RETURN 1 AS one, count(*) AS c
-  ORDER BY one`) pins alias rendering on Databricks and the unchanged
-  ClickHouse spelling.
+  lowering: `WHERE false`, no `ORDER BY CASE`.
+  `databricks_nonimpossible_aggregate_constant_order_renders_alias` pins
+  the discriminating query
+  `MATCH (a:User) OPTIONAL MATCH (a)-[:LIKED]->(b:User) RETURN a.name AS name, count(b) AS c ORDER BY c DESC`:
+  the pattern is non-impossible and `count(b)` is an aggregate-constant
+  `CASE` term (the shape already pinned at `tests.rs:2062`), so under the
+  rejected shape-only drop Databricks would emit no `ORDER BY` at all,
+  while the picked decision renders ``ORDER BY `c` DESC`` via the
+  projection alias; ClickHouse spelling unchanged. Companion pin: the
+  same term ordered without being returned (`… RETURN a.name AS name
+  ORDER BY count(b)`) is loud `Unsupported` on Databricks (no-alias
+  fallback above), not dropped.
 - Corpus: the existing corpus row's ClickHouse golden is byte-identical;
   its `.databricks.sql` golden regenerates with the drop and the diff is
   ORDER-BY-only, reviewed line-by-line.
@@ -621,27 +653,39 @@ enumeration plus a `min` pick — exponential trails, and Spark forbids
 aggregation in a recursive term (`grouped_steps: false`,
 `databricks.rs:288`), so it fails exactly where it is needed.
 
-**Acceptance.**
+**Acceptance.** (Per-procedure: the SQL-native subset has SQL to golden
+and to run on Spark; the host-evaluated segment executes in Rust over the
+`QueryExecutor` trait (`src/executor/mod.rs:35`) and generates no SQL, so
+it has no corpus golden and no Spark-oracle row — `worker.py` runs `.sql`
+jobs and `tests/spark_smoke/` translates Cypher→Spark SQL via `cg sql`
+(`tests/spark_smoke/test_smoke.py:66`); neither can execute a host segment.)
 
 - Unit: binder tests (`src/bound_plan/tests.rs`) pin in-query
   `CALL … YIELD` binding for the five named procedures and loud refusal
-  for an unnamed one; lower tests (`src/bound_plan/lower/tests.rs`) pin
-  the subgraphNodes walk lowering on both dialects (native Spark
-  spellings via `databricks_sql`, :5938), the dijkstra segment's typed
-  output columns, and project/drop one-row shapes; mapper pin in
-  `databricks_spellings` (`databricks.rs:632`) for the walk spellings.
-- Corpus: rows for bi-10/15/19/20 and complex-14 shapes (official files
-  above, header params) in `tests/corpus/queries.jsonl`; LOWERED on both
-  dialects, goldens native; census recorded, never silently dropping.
-  The bi-4/bi-16 `CALL { }` rows stay green as the regression pin for
-  the landed slices.
-- Live: ClickHouse 25.8 and 26.7 execute bi-10/15/19/20 and complex-14
-  against Neo4j oracle rows (`scripts/oracle/run_corpus.py` goldens;
-  totalCost exact, path ids exact where the shortest path is unique);
-  Spark oracle (`scripts/oracle/spark/`, `tests/spark_smoke/`) returns
-  the same rows for the SQL-native subset and the host segment over
-  Delta-fetched projection edges. Live Databricks warehouse confirmation
-  is owner-credentialed (`databricks_sql.rs:604`); the Spark-oracle rows
-  are the local bar and the warehouse row is named owner-run in the
-  slice PR.
+  for an unnamed one. Lower tests (`src/bound_plan/lower/tests.rs`) pin,
+  for the SQL-native subset only, the subgraphNodes walk lowering on both
+  dialects (native Spark spellings via `databricks_sql`, :5938; mapper pin
+  in `databricks_spellings`, `databricks.rs:632`). For the host segment
+  (`project.cypher`/`drop`/`dijkstra.stream`/`uuidBase64`) the unit pins
+  are binding, segment shape, declared typed outputs, and loud refusals —
+  explicitly no SQL-text golden, because no SQL is generated for them.
+- Corpus: bi-10 only (SQL-native `subgraphNodes`) gets a
+  `tests/corpus/queries.jsonl` row (official file above, header params)
+  with both-dialect goldens and census recorded. bi-15/bi-19/bi-20 and
+  complex-14 host-procedure shapes are **not** corpus LOWERED rows and
+  carry no `.databricks.sql`/`.clickhouse.sql` golden; the census records
+  them as procedure-segment shapes, never silently as SQL. The bi-4/bi-16
+  `CALL { }` rows stay green as the regression pin for the landed slices.
+- Live (named per procedure): bi-10 — ClickHouse 25.8 and 26.7 plus Spark
+  oracle (`scripts/oracle/spark/`, `tests/spark_smoke/`) against Neo4j
+  oracle rows. Host segment (bi-15/19/20, complex-14) — new Rust
+  integration live tests `tests/rust/integration/procedure_call_live_tests.rs`
+  (house pattern of `*_live_tests.rs` there, gated on `CLICKHOUSE_URL`)
+  driving the executor path end-to-end (projection fetch via
+  `QueryExecutor`, `src/executor/mod.rs:35`) on ClickHouse 25.8 and 26.7,
+  asserting Neo4j oracle rows (`scripts/oracle/run_corpus.py` goldens;
+  `totalCost` exact, path ids exact where the shortest path is unique);
+  plus one owner-run live Databricks row through `DatabricksSqlExecutor`
+  (`src/executor/databricks_sql.rs:604`, credentials owner-held, named in
+  the slice PR). No Spark-oracle row is claimed for the host segment.
 
