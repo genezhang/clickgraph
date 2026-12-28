@@ -526,7 +526,7 @@ async fn run_server(mut app_state: AppState, config: ServerConfig) {
     app_state.security = match security::build_security_services(&config) {
         Ok(services) => services,
         Err(e) => {
-            log::error!("✗ FATAL: audit configuration error: {e}");
+            log::error!("✗ FATAL: server security configuration error: {e}");
             std::process::exit(1);
         }
     };
