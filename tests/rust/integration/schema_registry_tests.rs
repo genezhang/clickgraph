@@ -91,6 +91,7 @@ fn test_state(config: ServerConfig) -> AppState {
         // config flag is set (same rule `run_server` applies).
         schema_store: Arc::new(SchemaStore::Off),
         schema_registry_gate: Arc::new(tokio::sync::Mutex::new(())),
+        security: std::sync::Arc::new(clickgraph::server::security::SecurityServices::env_default()),
     }
 }
 
@@ -738,6 +739,7 @@ async fn delete_retires_a_store_only_row() {
             ClickhouseSchemaStore::new(client.clone()),
         ))),
         schema_registry_gate: Arc::new(tokio::sync::Mutex::new(())),
+        security: std::sync::Arc::new(clickgraph::server::security::SecurityServices::env_default()),
     };
     let router = build_router(app_state, &config);
 
@@ -863,6 +865,7 @@ async fn boot_replay_restores_persisted_rows_and_shadows_registered_ones() {
         pool: None,
         schema_store: store.clone(),
         schema_registry_gate: Arc::new(tokio::sync::Mutex::new(())),
+        security: std::sync::Arc::new(clickgraph::server::security::SecurityServices::env_default()),
     };
     clickgraph::server::schema_registry::replay(&app_state, &config).await;
 

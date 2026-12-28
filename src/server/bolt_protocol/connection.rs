@@ -48,12 +48,14 @@ where
         context: Arc<Mutex<BoltContext>>,
         config: Arc<BoltConfig>,
         executor: Arc<dyn QueryExecutor>,
+        security: Arc<crate::server::security::SecurityServices>,
+        peer_addr: String,
     ) -> Self {
         BoltConnection {
             stream,
             context: context.clone(),
             config: config.clone(),
-            handler: BoltHandler::new(context, config, executor),
+            handler: BoltHandler::new(context, config, executor, security, peer_addr),
         }
     }
 
@@ -658,7 +660,14 @@ mod tests {
         let config = Arc::new(BoltConfig::default());
         let executor: Arc<dyn QueryExecutor> = Arc::new(StubExecutor);
 
-        let _connection = BoltConnection::new(stream, context, config, executor);
+        let _connection = BoltConnection::new(
+            stream,
+            context,
+            config,
+            executor,
+            Arc::new(crate::server::security::SecurityServices::env_default()),
+            "127.0.0.1:0".to_string(),
+        );
         // Verify the connection is created without panics
     }
 
@@ -694,6 +703,8 @@ mod tests {
             Arc::new(Mutex::new(BoltContext::new())),
             Arc::new(BoltConfig::default()),
             Arc::new(NoExecutor) as Arc<dyn QueryExecutor>,
+            Arc::new(crate::server::security::SecurityServices::env_default()),
+            "127.0.0.1:0".to_string(),
         );
         let encoded = |value: Value| {
             connection

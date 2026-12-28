@@ -239,6 +239,24 @@ pub struct ServerConfig {
     /// `*_FILE` paths bypass the provider under every setting.
     #[serde(default)]
     pub secrets_provider: SecretsProviderKind,
+
+    /// Audit logging of queries, schema changes and auth events
+    /// (`CLICKGRAPH_AUDIT_ENABLED`, #1561, SERVER_SECURITY §2.1). Default
+    /// off: no sink is built and behaviour is byte-identical.
+    #[serde(default)]
+    pub audit_enabled: bool,
+
+    /// Append audit events as JSON-lines here (`CLICKGRAPH_AUDIT_FILE`).
+    /// Unset while audit is enabled = structured log sink. Ignored while
+    /// audit is disabled (no file is created).
+    #[serde(default)]
+    pub audit_file: Option<String>,
+
+    /// Include the sanitized query text in audit events
+    /// (`CLICKGRAPH_AUDIT_INCLUDE_QUERY`). Default off: events carry no
+    /// query text at all. Parameter values are never recorded either way.
+    #[serde(default)]
+    pub audit_include_query: bool,
 }
 
 impl Default for ServerConfig {
@@ -281,6 +299,9 @@ impl Default for ServerConfig {
             tls_key_secret: None,
             tls_client_ca_file: None,
             secrets_provider: SecretsProviderKind::Env,
+            audit_enabled: false,
+            audit_file: None,
+            audit_include_query: false,
         }
     }
 }
@@ -334,6 +355,10 @@ impl ServerConfig {
             tls_key_secret: parse_env_opt("CLICKGRAPH_TLS_KEY_SECRET"),
             tls_client_ca_file: parse_env_opt("CLICKGRAPH_TLS_CLIENT_CA_FILE"),
             secrets_provider: parse_env_var("CLICKGRAPH_SECRETS_PROVIDER", "env")?,
+            // Audit knobs are operational and env-only, like the metrics knobs.
+            audit_enabled: parse_env_flag("CLICKGRAPH_AUDIT_ENABLED", false)?,
+            audit_file: parse_env_opt("CLICKGRAPH_AUDIT_FILE"),
+            audit_include_query: parse_env_flag("CLICKGRAPH_AUDIT_INCLUDE_QUERY", false)?,
         };
 
         config.validate()?;
@@ -395,6 +420,10 @@ impl ServerConfig {
             tls_key_secret: parse_env_opt("CLICKGRAPH_TLS_KEY_SECRET"),
             tls_client_ca_file: parse_env_opt("CLICKGRAPH_TLS_CLIENT_CA_FILE"),
             secrets_provider: parse_env_var("CLICKGRAPH_SECRETS_PROVIDER", "env")?,
+            // Audit knobs are operational and env-only, like the metrics knobs.
+            audit_enabled: parse_env_flag("CLICKGRAPH_AUDIT_ENABLED", false)?,
+            audit_file: parse_env_opt("CLICKGRAPH_AUDIT_FILE"),
+            audit_include_query: parse_env_flag("CLICKGRAPH_AUDIT_INCLUDE_QUERY", false)?,
         };
 
         config.validate()?;
@@ -457,6 +486,9 @@ impl ServerConfig {
         self.tls_key_secret = other.tls_key_secret;
         self.tls_client_ca_file = other.tls_client_ca_file;
         self.secrets_provider = other.secrets_provider;
+        self.audit_enabled = other.audit_enabled;
+        self.audit_file = other.audit_file;
+        self.audit_include_query = other.audit_include_query;
     }
 
     /// TLS material-source rules (SERVER_SECURITY §1.1): a client CA
@@ -664,6 +696,9 @@ mod tests {
         assert_eq!(config.http_port, 7475);
         assert_eq!(config.bolt_port, 7687);
         assert!(config.bolt_enabled);
+        assert!(!config.audit_enabled);
+        assert_eq!(config.audit_file, None);
+        assert!(!config.audit_include_query);
     }
 
     #[test]
