@@ -49,13 +49,21 @@ where
         config: Arc<BoltConfig>,
         executor: Arc<dyn QueryExecutor>,
         security: Arc<crate::server::security::SecurityServices>,
+        authenticator: Arc<super::auth::Authenticator>,
         peer_addr: String,
     ) -> Self {
         BoltConnection {
             stream,
             context: context.clone(),
             config: config.clone(),
-            handler: BoltHandler::new(context, config, executor, security, peer_addr),
+            handler: BoltHandler::new(
+                context,
+                config,
+                executor,
+                security,
+                authenticator,
+                peer_addr,
+            ),
         }
     }
 
@@ -447,6 +455,32 @@ where
                 }
             }
 
+            signatures::LOGON => {
+                // LOGON (Bolt 5.1+) has 1 field: the auth dictionary
+                // (`scheme`/`principal`/`credentials`). It previously
+                // fell through to the empty-field default arm, so the
+                // credentials the driver sent were dropped and
+                // `handle_logon` read an auth-less token — masked while
+                // auth was disabled (the default-user fallback), fatal
+                // the moment RBAC forces Bolt auth on (#1562). An
+                // auth-less LOGON (0 fields) stays the empty message.
+                if field_count >= 1 {
+                    let field_bytes = Bytes::from(cursor[2..].to_vec());
+                    let metadata: HashMap<String, Value> = packstream::from_bytes(field_bytes)
+                        .map_err(|e| {
+                            BoltError::invalid_message(format!("Failed to parse LOGON auth: {}", e))
+                        })?;
+                    Ok(BoltMessage::new(
+                        signature,
+                        vec![BoltValue::Json(Value::Object(serde_json::Map::from_iter(
+                            metadata,
+                        )))],
+                    ))
+                } else {
+                    Ok(BoltMessage::new(signature, vec![]))
+                }
+            }
+
             _ => {
                 // For other messages, create empty field list for now
                 Ok(BoltMessage::new(signature, vec![]))
@@ -666,9 +700,73 @@ mod tests {
             config,
             executor,
             Arc::new(crate::server::security::SecurityServices::env_default()),
+            // The old per-connection construction for the default config.
+            Arc::new(super::super::auth::Authenticator::new(
+                false,
+                Some("brahmand".to_string()),
+            )),
             "127.0.0.1:0".to_string(),
         );
         // Verify the connection is created without panics
+    }
+
+    /// #1562: a LOGON message's auth dictionary must survive parsing —
+    /// it previously fell through `parse_message`'s default arm and was
+    /// dropped, so `handle_logon` always read an auth-less token (the
+    /// RBAC-forced Bolt auth this slice adds cannot work without it).
+    #[test]
+    fn logon_auth_dictionary_survives_parsing() {
+        use crate::executor::{ExecutorError, QueryExecutor};
+        use async_trait::async_trait;
+        use serde_json::json;
+
+        struct NoopExecutor;
+        #[async_trait]
+        impl QueryExecutor for NoopExecutor {
+            async fn execute_json(
+                &self,
+                _sql: &str,
+                _role: Option<&str>,
+            ) -> Result<Vec<Value>, ExecutorError> {
+                Ok(vec![])
+            }
+            async fn execute_text(
+                &self,
+                _sql: &str,
+                _format: &str,
+                _role: Option<&str>,
+            ) -> Result<String, ExecutorError> {
+                Ok(String::new())
+            }
+        }
+
+        let connection = BoltConnection::new(
+            MockStream::new(vec![]),
+            Arc::new(Mutex::new(BoltContext::new())),
+            Arc::new(BoltConfig::default()),
+            Arc::new(NoopExecutor) as Arc<dyn QueryExecutor>,
+            Arc::new(crate::server::security::SecurityServices::env_default()),
+            Arc::new(super::super::auth::Authenticator::new(
+                false,
+                Some("brahmand".to_string()),
+            )),
+            "127.0.0.1:0".to_string(),
+        );
+        let wire = connection
+            .serialize_message(BoltMessage::new(
+                signatures::LOGON,
+                vec![BoltValue::Json(json!({
+                    "scheme": "basic",
+                    "principal": "carol",
+                    "credentials": "carol-pw",
+                }))],
+            ))
+            .expect("LOGON serializes");
+        let parsed = connection.parse_message(wire).expect("LOGON parses");
+        assert_eq!(parsed.signature, signatures::LOGON);
+        let auth = parsed.extract_logon_auth().expect("auth dictionary parsed");
+        assert_eq!(auth["principal"], json!("carol"));
+        assert_eq!(auth["scheme"], json!("basic"));
     }
 
     /// #1516: a `UInt64` above `i64::MAX` is sent as the string of its
@@ -704,6 +802,10 @@ mod tests {
             Arc::new(BoltConfig::default()),
             Arc::new(NoExecutor) as Arc<dyn QueryExecutor>,
             Arc::new(crate::server::security::SecurityServices::env_default()),
+            Arc::new(super::super::auth::Authenticator::new(
+                false,
+                Some("brahmand".to_string()),
+            )),
             "127.0.0.1:0".to_string(),
         );
         let encoded = |value: Value| {

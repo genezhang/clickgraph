@@ -1,6 +1,10 @@
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
-use axum::{extract::State, http::StatusCode, response::Json};
+use axum::{
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Json, Response},
+};
 
 use crate::{
     open_cypher_parser,
@@ -24,12 +28,43 @@ use super::{
 /// Handler for POST /query/sql - Generate SQL without execution (production API)
 pub async fn sql_generation_handler(
     State(app_state): State<Arc<AppState>>,
-    Json(payload): Json<SqlGenerationRequest>,
-) -> Result<Json<SqlGenerationResponse>, (StatusCode, Json<SqlGenerationError>)> {
+    Json(mut payload): Json<SqlGenerationRequest>,
+) -> Result<Response, (StatusCode, Json<SqlGenerationError>)> {
+    let principal = super::handlers::current_http_principal();
     // Audit capture before the payload moves (#1561): names only, plus
     // the raw text only when the sink includes sanitized query text.
     let audit_on = app_state.security.audit.is_some();
     let start = Instant::now();
+    // RBAC (#1562, §3.3): SQL generation is read-tier. Deny before any
+    // generation, audited first (§2.4); the payload CH `role` is
+    // attempted-and-ignored (§3.5) — never emitted as SET ROLE or echoed.
+    let rbac_on = app_state.security.rbac_on();
+    let attempted_ch_role = if rbac_on { payload.role.clone() } else { None };
+    if rbac_on {
+        use crate::server::security::{Action, Authorization};
+        if let Authorization::Deny { reason } = app_state
+            .security
+            .authorize(&principal, &Action::SqlGeneration)
+        {
+            if audit_on {
+                let mut event = super::handlers::rbac_deny_event(
+                    &principal,
+                    crate::server::security::AuditKind::SqlGeneration,
+                    Action::SqlGeneration,
+                    attempted_ch_role,
+                    "forbidden",
+                );
+                event.duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+                app_state.security.record_audit(&event);
+            }
+            return Ok((
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "forbidden", "reason": reason })),
+            )
+                .into_response());
+        }
+        payload.role = None;
+    }
     let audit_schema = if audit_on {
         // The resolved graph (the inner handler applies the same rule).
         payload.schema_name.clone().or_else(|| {
@@ -81,6 +116,7 @@ pub async fn sql_generation_handler(
         }
         event.with_query_text(&audit_raw, app_state.security.audit_include_query());
         event.param_keys = audit_param_keys;
+        event.stamp_rbac(&principal, rbac_on, attempted_ch_role);
         if let Err((status, _)) = &result {
             event.failed(
                 crate::server::metrics::ErrorClass::from_status(status.as_u16())
@@ -91,7 +127,7 @@ pub async fn sql_generation_handler(
         event.duration_ms = start.elapsed().as_secs_f64() * 1000.0;
         app_state.security.record_audit(&event);
     }
-    result
+    result.map(|json| json.into_response())
 }
 
 async fn sql_generation_handler_inner(
