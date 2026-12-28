@@ -223,17 +223,6 @@ impl TlsConfig for FileTlsConfig {
                 SecurityError::Tls("no private key found in key material".to_string())
             })?;
 
-        // Workspace feature unification can enable both ring (ours) and
-        // aws-lc-rs (via reqwest), leaving rustls's process-level default
-        // ambiguous — `WebPkiClientVerifier::builder` below panics then.
-        // Pinning the ring default once keeps the builder call as spec'd.
-        static INSTALL_PROVIDER: std::sync::Once = std::sync::Once::new();
-        INSTALL_PROVIDER.call_once(|| {
-            let _ = rustls::crypto::CryptoProvider::install_default(
-                rustls::crypto::ring::default_provider(),
-            );
-        });
-
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let builder = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
