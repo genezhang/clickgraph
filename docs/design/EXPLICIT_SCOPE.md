@@ -5349,6 +5349,85 @@ slice that will handle it.
       - Kept: the recursive arm's pipe-joined join for an edge `from_id`
         of another arity than the node's id, which the lowering refuses
         first (`standard_edge`), unreachable.
+- [ ] **S16: coupled OPTIONAL MATCH over an array-valued end (#504, Wave 5).**
+  Spec: this entry (2026-12-28, verified at upstream `1d1c4557` by grep and
+  sql-only probes on `tests/integration/fixtures/schemas/zeek_merged_test.yaml`).
+  - **Problem.** The structural half of #504 is fixed (drift from the issue
+    body: the legacy `CoupledSameRow` scan is deleted with S14c8; the
+    OPTIONAL MATCH now renders as a LEFT JOIN). The counts are still wrong.
+    The schema's own model is one `RESOLVED_TO` edge per element of
+    `dns_log.answers` (`edge_id: [uid, answers]`, `ResolvedIP`'s identity is
+    the `answers` `Array(String)` column), but the lowering reads that
+    column as one scalar identity, so every coupled row yields exactly one
+    edge whatever the array's length:
+    - `MATCH (a:IP)-[:REQUESTED]->(d) OPTIONAL MATCH (d)-[:RESOLVED_TO]->(rip)
+      RETURN a.ip, d.name, count(rip)` lowers (probe, `1d1c4557`) to
+      `WITH optional_o1 AS (SELECT v3.query AS "v2__name", v3.answers AS
+      "v4__ip" FROM zeek.dns_log AS v3 WHERE v3.answers IS NOT NULL) SELECT
+      …, count(o1.v4__ip) FROM zeek.dns_log AS v1 LEFT JOIN optional_o1 AS o1
+      ON v1.query = o1.v2__name … GROUP BY …` — `count` over coupled rows
+      1:1; empty `answers` counts 1, two answers count 1 (Neo4j: 0 and 2).
+    - The non-OPTIONAL form is the same: `count(v1.answers)` per `dns_log`
+      row, and `collect(rip.ip)` is `groupArray(v1.answers)` — an array of
+      arrays, not the flattened IPs.
+  - **Resolution (picked): expand the array-valued end at its scan, so the
+    coupled row becomes one row per element.** Precisely:
+    - Semantics: `count(rip)` over a group is the number of array elements
+      across the group's coupled rows (`length(answers)` summed per row);
+      an empty array contributes 0 (in a plain MATCH it produces no edge
+      row; under OPTIONAL MATCH the LEFT JOIN in `optional_match`
+      (`src/bound_plan/lower/mod.rs:2494`, subquery built by
+      `optional_inner` `:3124`) NULL-extends it, contributing 0); a
+      NULL/absent array contributes 0. `rip.ip` then reads the element,
+      `collect(rip.ip)` flattens by construction, and `RETURN rip` is one
+      node per answer, as the schema's `edge_id` intends.
+    - Seam: when the column a node's identity (or an edge's end id) is read
+      from is declared/discovered `Array(…)` — `NodeSchema.column_types`
+      (`src/graph_catalog/graph_schema.rs:114`), element type via
+      `KeyPartType::array_element` (`src/graph_catalog/schema_types.rs:486`),
+      declared in YAML `column_types` (`src/graph_catalog/config.rs:1017`,
+      applied `:2600`) or discovered (`:2585`) — the scan supplying that
+      identity ARRAY JOINs the column (`FunctionMapper::array_join_clause`,
+      `src/sql_generator/function_mapper/mod.rs:83`, the spelling UNWIND
+      already uses, `src/bound_plan/lower/unwind.rs:50`) and reads the
+      element column thereafter. For the OPTIONAL shape that expansion
+      sits inside `optional_inner`'s subquery scan (decided with the
+      coupled edge at `decide_rel`, `mod.rs:3637`); `count(rip)` then falls
+      out of the entity count in `aggregate_value`
+      (`src/bound_plan/lower/expr.rs:2659`) over element rows, no aggregate
+      special case. The zeek fixture gains the `answers` column-type
+      declaration.
+    - Unknown array-ness refuses loudly: an identity/end column whose type
+      is neither declared/discovered nor known scalar is `Unsupported`
+      ("an array-valued end whose type is not declared"), never a silent
+      1:1 count. (Until this slice, that refusal is also the interim guard
+      the #504 re-assessment asked for, once the declaration exists it
+      lifts.)
+  - **Rejected.** Group-by-everything splitting (compute `length(answers)`
+    only inside `count`/`collect`): fixes this one query's count but leaves
+    `rip.ip`, `collect(rip)` and `RETURN rip` array-valued and wrong, and
+    splits one semantics across aggregates. Document-as-limitation:
+    rejected — the impossibility proof it would require does not exist,
+    because the ARRAY JOIN machinery (`array_join_clause`, UNWIND) is
+    already in the lowering; what was missing is only the schema's
+    array-valued column declaration, which `column_types` already carries.
+  - **Acceptance.**
+    - Units (`src/bound_plan/lower/tests.rs`, zeek-shaped schema with
+      declared `column_types`): `coupled_optional_count_counts_array_elements`
+      — OPTIONAL shape contains the subquery `ARRAY JOIN … AS v4__ip` (or
+      the element alias) under `LEFT JOIN optional_o1` and counts the
+      element column; `coupled_match_count_counts_array_elements` — the
+      non-OPTIONAL shape likewise; undeclared-type shape is `Unsupported`.
+    - Corpus rows: the two queries above on `zeek_merged_test`
+      (`tests/corpus/queries.jsonl`, goldens both dialects; census note in
+      the slice PR).
+    - Live (ClickHouse 25.8 **and** 26.7, zeek fixture data as in
+      `tests/integration/test_zeek_merged.py` plus the issue's empty row
+      `query='nx.example', answers=[]`): OPTIONAL query returns
+      `cdn.example.com → 2`, `example.com → 1`, `nx.example → 0`, and a
+      requested domain with no answering row → 0 (Neo4j values from #504);
+      the non-OPTIONAL `count(rip)` agrees per `d.name`. Python live tier
+      (`test_zeek_merged.py` patterns) green on both versions.
 
 ## Appendix A — post-assembly repair passes (48, plus CTE flattening, at `e1241a9c`)
 
