@@ -150,9 +150,10 @@ impl SqlDialect {
 /// ClickHouse 26 does by default and 25.8 does not: without it every such list
 /// fails with Code 386 (#1491). Where a common type exists nothing changes.
 ///
-/// The server connection pool, the chdb executor and [`portable_sql`] apply
-/// these through [`session_settings`], which adds the opt-in
-/// [`WIDE_NUMBERS_SETTING`] and [`DATETIME_ISO8601_SETTING`] when they are on.
+/// The server connection pool and [`portable_sql`] apply these through
+/// [`session_settings`], which adds the opt-in [`WIDE_NUMBERS_SETTING`] and
+/// [`DATETIME_ISO8601_SETTING`] when they are on; the chdb executor applies
+/// [`chdb_session_settings`] (the same list plus #1436's setting).
 pub const SEMANTIC_SESSION_SETTINGS: &[(&str, &str)] =
     &[("join_use_nulls", "1"), ("use_variant_as_common_type", "1")];
 
@@ -193,6 +194,23 @@ pub fn session_settings() -> Vec<(&'static str, &'static str)> {
         crate::server::query_context::datetime_iso8601(),
         crate::server::query_context::wide_numbers_as_text(),
     )
+}
+
+/// chdb-only (#1436): chdb's JSON output quotes 64-bit integers by default
+/// (`"26"`), and the embedded executor parses that text, so a written
+/// integer reads back as a string. `0` makes it a JSON number. A
+/// serialization setting of the embedded text path, so it stays out of
+/// [`SEMANTIC_SESSION_SETTINGS`] (and out of [`portable_sql`], so SQL-only
+/// output and the goldens are unchanged); only the chdb session applies it.
+pub const CHDB_QUOTE_64BIT_INTEGERS_SETTING: (&str, &str) =
+    ("output_format_json_quote_64bit_integers", "0");
+
+/// The settings the embedded chdb session carries: [`session_settings`]
+/// plus [`CHDB_QUOTE_64BIT_INTEGERS_SETTING`] (#1436).
+pub fn chdb_session_settings() -> Vec<(&'static str, &'static str)> {
+    let mut settings = session_settings();
+    settings.push(CHDB_QUOTE_64BIT_INTEGERS_SETTING);
+    settings
 }
 
 /// A setting's value spelled for a SQL `SETTINGS`/`SET` clause: string values
@@ -339,6 +357,21 @@ mod portable_sql_tests {
         crate::server::query_context::with_wide_numbers_as_text(false, || {
             assert_eq!(session_settings().len(), SEMANTIC_SESSION_SETTINGS.len());
         });
+    }
+
+    /// #1436: the chdb session must not quote 64-bit integers
+    /// (`output_format_json_quote_64bit_integers = 0`), or an embedded
+    /// read-back of a written integer is the string `"26"`. It is a
+    /// chdb-only serialization setting: the semantic list and
+    /// `portable_sql` output (the goldens) must not carry it.
+    #[test]
+    fn chdb_session_does_not_quote_64bit_integers_1436() {
+        assert!(chdb_session_settings().contains(&("output_format_json_quote_64bit_integers", "0")));
+        assert!(!session_settings_with(false, false)
+            .iter()
+            .any(|(k, _)| *k == "output_format_json_quote_64bit_integers"));
+        assert!(!portable_sql("SELECT 1", SqlDialect::ClickHouse)
+            .contains("output_format_json_quote_64bit_integers"));
     }
 
     #[test]

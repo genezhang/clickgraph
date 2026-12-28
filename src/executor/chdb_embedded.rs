@@ -161,8 +161,10 @@ impl ChdbExecutor {
 
         // Apply ClickHouse settings required by ClickGraph's SQL.
         // `join_use_nulls = 1` makes LEFT JOINs return NULL for missing rows
-        // (required by OPTIONAL MATCH semantics).
-        for (name, value) in crate::sql_generator::session_settings() {
+        // (required by OPTIONAL MATCH semantics). The chdb list also sets
+        // `output_format_json_quote_64bit_integers = 0` (#1436), so a
+        // 64-bit integer in JSONEachRow output is a number, not `"26"`.
+        for (name, value) in crate::sql_generator::chdb_session_settings() {
             session
                 .execute(
                     &format!("SET {}", crate::sql_generator::setting_sql(name, value)),

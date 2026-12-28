@@ -2849,6 +2849,33 @@ graph_schema:
         assert!(captured.lock().unwrap().is_empty(), "nothing must run");
     }
 
+    /// #1447: a `COUNT { … }` subquery in a `SET` reaches the write
+    /// pipeline (planned, or refused by the write planner) — never the
+    /// legacy parse / read path ("ClickGraph is read-only").
+    #[test]
+    fn count_subquery_in_set_reaches_the_write_pipeline_1447() {
+        let (db, _captured) = make_capturing_db(build_writable_test_schema());
+        let conn = Connection::new(&db).unwrap();
+        let result = conn.query(
+            "MATCH (a:Person) WHERE a.person_id = 'p1' \
+             SET a.age = COUNT { MATCH (a)-[:KNOWS]->(b:Person) }",
+        );
+        match result {
+            Ok(_) => {} // planned by the write planner, ran on the stub
+            Err(e) => {
+                let msg = e.to_string();
+                assert!(
+                    !msg.contains("read-only"),
+                    "must not fall through to the read path, got: {msg}"
+                );
+                assert!(
+                    msg.contains("a SET value that reads a pattern"),
+                    "expected the write planner's refusal, got: {msg}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_cypher_prelude_is_read_and_dropped() {
         // #1371: `CYPHER ..` options before the statement (a parse error
