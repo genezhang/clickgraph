@@ -118,7 +118,8 @@ fn the_corpus_lowers_on_databricks() {
 /// #1606: four negated band-float corpus rows.
 /// #504: the two coupled array-end count rows on `zeek_merged_test`
 /// (existing rows lower differently post-expansion; none flips).
-const LOWERED: usize = 1485;
+/// #504 fix round 1: two whole-node coupled rows on `zeek_merged_test`.
+const LOWERED: usize = 1487;
 
 /// The census of the corpus (not of `CENSUS_CORPUS`) lowers [`LOWERED`].
 fn locked(lowered: usize) {

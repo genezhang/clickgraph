@@ -189,5 +189,95 @@ async fn an_array_valued_coupled_end_counts_elements_on_live_clickhouse() {
     assert_eq!(cdn, ["93.184.216.34", "93.184.216.35"], "{got:?}");
     assert_eq!(by_name["example.com"], ["93.184.216.34"], "{got:?}");
     assert!(!by_name.contains_key("nx.example"), "{got:?}");
+    // Fix round 1: whole-node reads are one node per answer. RETURN rip
+    // (OPTIONAL): the two cdn answers, the example answer, and a NULL
+    // rip for each of the two answer-less domains.
+    let got = rows(
+        "MATCH (a:IP)-[:REQUESTED]->(d:Domain) OPTIONAL MATCH (d)-[:RESOLVED_TO]->(rip) \
+         RETURN rip",
+    )
+    .await;
+    let mut ips: Vec<String> = got
+        .iter()
+        .filter_map(|r| r["rip.ip"].as_str().map(str::to_string))
+        .collect();
+    ips.sort();
+    assert_eq!(
+        ips,
+        ["93.184.216.34", "93.184.216.34", "93.184.216.35"],
+        "{got:?}"
+    );
+    assert_eq!(
+        got.iter().filter(|r| r["rip.ip"].is_null()).count(),
+        2,
+        "{got:?}"
+    );
+    // Plain RETURN rip: no NULL rows, one per answer.
+    let got =
+        rows("MATCH (a:IP)-[:REQUESTED]->(d:Domain)-[:RESOLVED_TO]->(rip:ResolvedIP) RETURN rip")
+            .await;
+    let mut ips: Vec<String> = got
+        .iter()
+        .map(|r| r["rip.ip"].as_str().unwrap().to_string())
+        .collect();
+    ips.sort();
+    assert_eq!(
+        ips,
+        ["93.184.216.34", "93.184.216.34", "93.184.216.35"],
+        "{got:?}"
+    );
+    // collect(rip): one node per answer, none for an empty array.
+    let got = rows(
+        "MATCH (a:IP)-[:REQUESTED]->(d:Domain) OPTIONAL MATCH (d)-[:RESOLVED_TO]->(rip) \
+         RETURN d.name, collect(rip) AS rips ORDER BY d.name",
+    )
+    .await;
+    let by_name: std::collections::HashMap<String, Value> = got
+        .iter()
+        .map(|r| (r["d.name"].as_str().unwrap().to_string(), r["rips"].clone()))
+        .collect();
+    let texts = |name: &str| -> Vec<String> {
+        by_name[name]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.to_string())
+            .collect()
+    };
+    let mut cdn = texts("cdn.example.com");
+    cdn.sort();
+    assert_eq!(cdn.len(), 2, "{got:?}");
+    assert!(
+        cdn[0].contains("93.184.216.34") && cdn[1].contains("93.184.216.35"),
+        "{got:?}"
+    );
+    assert_eq!(texts("example.com").len(), 1, "{got:?}");
+    assert_eq!(texts("nx.example").len(), 0, "{got:?}");
+    // Mixed RETURN rip, count(rip): grouped by the element node; the
+    // NULL group counts 0, the shared answer counts both its rows.
+    let got = rows(
+        "MATCH (a:IP)-[:REQUESTED]->(d:Domain) OPTIONAL MATCH (d)-[:RESOLVED_TO]->(rip) \
+         RETURN rip, count(rip) AS cnt",
+    )
+    .await;
+    let mut by_ip: Vec<(Option<String>, i64)> = got
+        .iter()
+        .map(|r| {
+            (
+                r["rip.ip"].as_str().map(str::to_string),
+                r["cnt"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    by_ip.sort();
+    assert_eq!(
+        by_ip,
+        [
+            (None, 0),
+            (Some("93.184.216.34".to_string()), 2),
+            (Some("93.184.216.35".to_string()), 1),
+        ],
+        "{got:?}"
+    );
     post("DROP TABLE IF EXISTS live504.dns").await;
 }

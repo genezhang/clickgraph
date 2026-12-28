@@ -14,13 +14,15 @@ use crate::render_plan::render_expr::{
     Literal, Operator, OperatorApplication, RenderExpr, TableAlias,
 };
 use crate::render_plan::{
-    ArrayJoin, Cte, CteContent, FilterItems, FromTableItem, GroupByExpressions, RenderPlan,
-    SelectItems, Union, UnionItems, UnionType, ViewTableRef,
+    ArrayJoin, ArrayJoinItem, Cte, CteContent, FilterItems, FromTableItem, GroupByExpressions,
+    RenderPlan, SelectItems, Union, UnionItems, UnionType, ViewTableRef,
 };
 use crate::sql_generator::emitters::clickhouse::to_sql_query::render_expr_to_sql_plain;
 use crate::sql_generator::function_mapper::current_function_mapper;
 
-use super::{col_at, empty_plan, select, unsupported, At, LowerError, Lowerer, Scan};
+use super::{
+    col_at, empty_plan, select, unsupported, At, LowerError, Lowerer, Scan, ALL_PROPERTIES,
+};
 use crate::bound_plan::types::VarId;
 
 /// The relation's rows, one per row of each source, before grouping.
@@ -43,8 +45,10 @@ impl<'s> Lowerer<'s> {
     ///   columns, no `filter:` or view parameters, `r`'s FINAL. Its row then
     ///   holds a node there is, whose properties (a node's, the schema says)
     ///   are its columns;
-    /// * `v` is read for properties that source holds only (not as a whole
-    ///   node or a list's element: those read the relation).
+    /// * `v` is read for properties that source holds only; a whole node
+    ///   whose identity is scalar, or whose properties another source
+    ///   holds, reads the relation (expanded, #504 below, when its
+    ///   identity is an array).
     ///
     /// A row whose end is NULL is no relationship (and holds no node): such
     /// rows are filtered out, as the join to the relation would drop them.
@@ -106,9 +110,6 @@ impl<'s> Lowerer<'s> {
         };
         let held = |p: &str| source.columns.iter().find(|(q, _)| q == p).map(|(_, c)| c);
         let read = self.demand.get(&v).cloned().unwrap_or_default();
-        if read.iter().any(|p| held(p).is_none()) {
-            return Ok(()); // a whole node, a list's element, or another source's property
-        }
         let r_alias = r_alias.clone();
         let end: Vec<String> = end.iter().map(|c| c.to_string()).collect();
         // #504: decide over the identity (end-id) columns only, from the
@@ -120,6 +121,12 @@ impl<'s> Lowerer<'s> {
         // is genuinely unknown, never a silent 1:1. An `Array(…)` identity
         // column expands at this scan (an ARRAY JOIN), and the element is
         // read thereafter (`Lowerer::physical`).
+        //
+        // The decision comes before the elision bail below (fix round 1):
+        // a whole-node demand (`*`: `RETURN rip`, `collect(rip)`, a list's
+        // element) or a property another source holds must not bypass it —
+        // those reads join the node relation on this identity, grouped by
+        // the whole array if it is one.
         let type_of = |p: &str, c: &str| {
             relation
                 .column_types
@@ -138,45 +145,75 @@ impl<'s> Lowerer<'s> {
                 }
             }
         }
-        let sanitize = |s: &str| -> String {
-            s.chars()
-                .map(|ch| {
-                    if ch.is_ascii_alphanumeric() || ch == '_' {
-                        ch
-                    } else {
-                        '_'
-                    }
-                })
-                .collect()
+        let array_ids: Vec<(
+            String,
+            String,
+            crate::graph_catalog::schema_types::KeyPartType,
+        )> = relation
+            .id
+            .iter()
+            .zip(&end)
+            .filter_map(|(p, c)| {
+                type_of(p, c)
+                    .and_then(|t| t.array_element())
+                    .map(|e| (p.clone(), c.clone(), e))
+            })
+            .collect();
+        // Elide (read the node from this row) when the row holds what is
+        // read: the demanded properties, or — whole-node reads of an
+        // array-valued end — every property of the relation. Otherwise
+        // the node reads its (expanded, `node_relation_ctes`) relation and
+        // this scan still expands, so the tie reads the element.
+        let whole = read.contains(ALL_PROPERTIES);
+        let elide = if whole {
+            !array_ids.is_empty() && relation.properties.iter().all(|p| held(p).is_some())
+        } else {
+            !read.iter().any(|p| held(p).is_none())
         };
-        for (p, c) in relation.id.iter().zip(&end) {
-            let Some(element) = type_of(p, c).and_then(|t| t.array_element()) else {
-                continue;
+        // Record the expansions (inline: `ns` borrows `self.scans`).
+        {
+            let sanitize = |s: &str| -> String {
+                s.chars()
+                    .map(|ch| {
+                        if ch.is_ascii_alphanumeric() || ch == '_' {
+                            ch
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect()
             };
-            if current_function_mapper().unwind().is_none() {
-                return unsupported("expanding an array-valued embedded end in this SQL dialect");
+            for (p, c, element) in &array_ids {
+                if current_function_mapper().unwind().is_none() {
+                    return unsupported(
+                        "expanding an array-valued embedded end in this SQL dialect",
+                    );
+                }
+                let key = (r_alias.clone(), c.clone());
+                let alias = self
+                    .expanded
+                    .entry(key)
+                    .or_insert_with(|| format!("__cg_{}_{}", sanitize(&r_alias), sanitize(c)))
+                    .clone();
+                if !self
+                    .array_joins
+                    .iter()
+                    .any(|a: &ArrayJoin| a.alias == alias)
+                {
+                    self.array_joins.push(ArrayJoin {
+                        expression: col_at(&r_alias, c),
+                        alias: alias.clone(),
+                        position: None,
+                    });
+                }
+                self.expanded_types
+                    .entry(v)
+                    .or_default()
+                    .insert(p.clone(), element.clone());
             }
-            let key = (r_alias.clone(), c.clone());
-            let alias = self
-                .expanded
-                .entry(key)
-                .or_insert_with(|| format!("__cg_{}_{}", sanitize(&r_alias), sanitize(c)))
-                .clone();
-            if !self
-                .array_joins
-                .iter()
-                .any(|a: &ArrayJoin| a.alias == alias)
-            {
-                self.array_joins.push(ArrayJoin {
-                    expression: col_at(&r_alias, c),
-                    alias: alias.clone(),
-                    position: None,
-                });
-            }
-            self.expanded_types
-                .entry(v)
-                .or_default()
-                .insert(p.clone(), element);
+        }
+        if !elide {
+            return Ok(()); // a whole node read from the relation, or another source's property
         }
         let element_of = |c: &str| {
             self.expanded
@@ -189,18 +226,32 @@ impl<'s> Lowerer<'s> {
             .zip(&end)
             .map(|(p, c)| (p.clone(), c.clone()))
             .collect();
-        let props = read
-            .iter()
-            .filter_map(|p| {
-                held(p).map(|c| {
+        let props = if whole {
+            // Every property this source holds, as a whole node's value reads them.
+            source
+                .columns
+                .iter()
+                .map(|(p, c)| {
                     let e = match element_of(c) {
                         Some(alias) => RenderExpr::TableAlias(TableAlias(alias)),
                         None => col_at(&r_alias, c),
                     };
                     (p.clone(), e)
                 })
-            })
-            .collect();
+                .collect()
+        } else {
+            read.iter()
+                .filter_map(|p| {
+                    held(p).map(|c| {
+                        let e = match element_of(c) {
+                            Some(alias) => RenderExpr::TableAlias(TableAlias(alias)),
+                            None => col_at(&r_alias, c),
+                        };
+                        (p.clone(), e)
+                    })
+                })
+                .collect()
+        };
         let scan = Scan::Node {
             schema: ns,
             label: label.clone(),
@@ -254,6 +305,9 @@ impl<'s> Lowerer<'s> {
     ///   `FunctionMapper::one_type_guard` when several sources hold it (on
     ///   each row, before the aggregate): an error unless their types
     ///   differ only in what changes no value.
+    ///
+    /// An identity column known to be an `Array` (#504) expands in its
+    /// source arm: one row per element, and the grouping is by element.
     fn node_relation_ctes(
         &mut self,
         name: &str,
@@ -284,12 +338,70 @@ impl<'s> Lowerer<'s> {
                     .find(|(q, _)| q == p)
                     .map(|(_, c)| col_at(ROW, c))
             };
+            let physical_of = |p: &str| {
+                source
+                    .columns
+                    .iter()
+                    .find(|(q, _)| q == p)
+                    .map(|(_, c)| c.clone())
+            };
+            // #504 (fix round 1): an identity column whose type is known
+            // to be an array expands in this arm (one row per element, so
+            // the relation groups by the element, not the whole array);
+            // types known but not covering it refuse, as at `embed_end`.
+            let mut arm_joins: Vec<ArrayJoin> = Vec::new();
+            let mut element_of: std::collections::HashMap<String, String> = Default::default();
+            for p in &relation.id {
+                let Some(c) = physical_of(p) else {
+                    return unsupported(format!("internal: a source of {name} without its id"));
+                };
+                let ty = relation.column_types.get(&c);
+                if relation.column_types.is_empty() {
+                    continue;
+                }
+                let Some(ty) = ty else {
+                    return unsupported(format!(
+                        "an array-valued end whose type is not declared: column {c} of :{} \
+                         is an identity column with no declared column type",
+                        relation.label
+                    ));
+                };
+                if ty.array_element().is_some() {
+                    if current_function_mapper().unwind().is_none() {
+                        return unsupported(
+                            "expanding an array-valued embedded end in this SQL dialect",
+                        );
+                    }
+                    let sanitize = |s: &str| -> String {
+                        s.chars()
+                            .map(|ch| {
+                                if ch.is_ascii_alphanumeric() || ch == '_' {
+                                    ch
+                                } else {
+                                    '_'
+                                }
+                            })
+                            .collect()
+                    };
+                    let alias = format!("__cg_id_{}", sanitize(p));
+                    arm_joins.push(ArrayJoin {
+                        expression: col_at(ROW, &c),
+                        alias: alias.clone(),
+                        position: None,
+                    });
+                    element_of.insert(p.clone(), alias);
+                }
+            }
             let mut items = Vec::new();
             // Each source's id as the label's ids are compared (I1): the
             // sources' columns meet in this union.
             for (i, p) in relation.id.iter().enumerate() {
                 let Some(c) = column(p) else {
                     return unsupported(format!("internal: a source of {name} without its id"));
+                };
+                let c = match element_of.get(p) {
+                    Some(alias) => RenderExpr::TableAlias(TableAlias(alias.clone())),
+                    None => c,
                 };
                 items.push(select(self.comparable(&relation.label, i, c), p));
             }
@@ -314,7 +426,7 @@ impl<'s> Lowerer<'s> {
                 source.view_parameters.as_deref(),
                 self.options.view_parameter_values.as_ref(),
             );
-            input.push(RenderPlan {
+            let mut arm = RenderPlan {
                 select: SelectItems {
                     items,
                     distinct: false,
@@ -326,7 +438,9 @@ impl<'s> Lowerer<'s> {
                 })),
                 filters: FilterItems(filters),
                 ..empty_plan()
-            });
+            };
+            arm.array_join = ArrayJoinItem(arm_joins);
+            input.push(arm);
         }
         if self.ctes.iter().any(|c| c.cte_name == rows) {
             return unsupported(format!("internal: {rows} without {name}"));
