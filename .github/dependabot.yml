@@ -19,4 +19,18 @@ updates:
     ignore:
       # Ignore major version updates for now
       - dependency-name: "*"
-        update-types: ["version-update:semver-major"]
+        update-types: ["version-update:semver-major"]  # CI actions and the Docker runtime base: weekly update PRs so the
+  # SHA pins in the privileged workflows (docker-publish, release,
+  # auto-approve) and the Dockerfile digest stay current. No automerge
+  # here - pinned-action bumps run with secrets/write tokens and get a
+  # human read (the cargo block above keeps its existing settings).
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3

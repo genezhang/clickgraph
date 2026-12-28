@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use axum::{
     extract::DefaultBodyLimit,
-    http::StatusCode,
+    http::{header, HeaderValue, StatusCode},
+    middleware,
+    response::Response,
     routing::{delete, get, post},
     Router,
 };
@@ -466,6 +468,19 @@ fn make_query_semaphore(config: &ServerConfig) -> Option<Arc<Semaphore>> {
 ///
 /// Extracted from `run_server` so it can be exercised directly in tests via
 /// `tower::ServiceExt::oneshot` without binding a real listener.
+/// Baseline response hardening for every HTTP response: never sniff the
+/// body as another content type, and never let a shared cache store
+/// query results or metrics between client and server. Handlers that
+/// set these themselves keep their values (`or_insert`).
+async fn security_headers(mut resp: Response) -> Response {
+    let h = resp.headers_mut();
+    h.entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    h.entry(header::CACHE_CONTROL)
+        .or_insert_with(|| HeaderValue::from_static("no-store"));
+    resp
+}
+
 pub fn build_router(app_state: AppState, config: &ServerConfig) -> Router {
     let mut app = Router::new()
         .route("/health", get(health_check))
@@ -486,7 +501,9 @@ pub fn build_router(app_state: AppState, config: &ServerConfig) -> Router {
         // Body size limit (default 1 MB, configurable via CLICKGRAPH_MAX_REQUEST_BODY_BYTES)
         .layer(DefaultBodyLimit::max(config.max_request_body_bytes))
         // Catch panics in handlers — return 500 instead of dropping the connection
-        .layer(CatchPanicLayer::new());
+        .layer(CatchPanicLayer::new())
+        // Baseline security headers on every response (see above).
+        .layer(middleware::map_response(security_headers));
 
     // Per-request timeout (covers parsing + planning + execution)
     if config.query_timeout_secs > 0 {

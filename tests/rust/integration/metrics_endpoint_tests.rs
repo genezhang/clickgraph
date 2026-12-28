@@ -179,3 +179,31 @@ async fn stats_queries_endpoint_serves_ring() {
     assert!(json["recent"].is_array());
     assert!(json["slowest"].is_array());
 }
+
+/// Every API response carries the baseline security headers: bodies are
+/// never sniffed as another content type, and query results/metrics are
+/// never stored by shared caches between the client and this server.
+#[tokio::test]
+async fn security_headers_on_all_responses() {
+    let _ = ensure_metrics();
+    for uri in ["/health", "/metrics"] {
+        let app = build_router(test_state(), &ServerConfig::default());
+        let resp = app
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let headers = resp.headers();
+        assert_eq!(
+            headers
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff"),
+            "{uri} x-content-type-options"
+        );
+        assert_eq!(
+            headers.get("cache-control").and_then(|v| v.to_str().ok()),
+            Some("no-store"),
+            "{uri} cache-control"
+        );
+    }
+}
