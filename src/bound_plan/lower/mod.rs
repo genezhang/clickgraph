@@ -446,6 +446,9 @@ impl Query<'_> {
             empty: false,
             order: RowOrder::Unordered,
             elided: HashMap::new(),
+            array_joins: Vec::new(),
+            expanded: HashMap::new(),
+            expanded_types: HashMap::new(),
             paths: HashMap::new(),
             key_targets: HashMap::new(),
             key_targets_by_label: HashMap::new(),
@@ -1487,6 +1490,11 @@ struct Segment<'s> {
     joins: Vec<Join>,
     pending: Vec<Tie>,
     filters: Vec<RenderExpr>,
+    /// ARRAY JOINs this segment's scans supply (#504: an array-valued
+    /// embedded end, `embedded.rs`), merged into its rendered plan.
+    array_joins: Vec<ArrayJoin>,
+    /// `(alias, column) -> element alias` of those joins, for this segment.
+    expanded: HashMap<(String, String), String>,
     empty: bool,
     order: RowOrder,
     elided: HashMap<VarId, VarId>,
@@ -1541,6 +1549,14 @@ struct Lowerer<'s> {
     /// Nodes read from a relationship's endpoint columns instead of their
     /// own table (an OPTIONAL MATCH's shared node, `anchor_correlation`).
     elided: HashMap<VarId, VarId>,
+    /// ARRAY JOINs this segment supplies (#504), taken by [`Self::render`].
+    array_joins: Vec<ArrayJoin>,
+    /// `(alias, column) -> element alias` of this segment's joins.
+    expanded: HashMap<(String, String), String>,
+    /// The element type of each expanded identity property, by variable
+    /// (#504): kept across segments, where the element is a plain column
+    /// of the segment's CTE.
+    expanded_types: HashMap<VarId, HashMap<String, KeyPartType>>,
     /// Path variables (`p = …`) and their elements, of every clause.
     paths: HashMap<VarId, PathElements>,
     /// #1360: the CAST target of each key part of a walked node's identity,
@@ -3162,6 +3178,8 @@ impl<'s> Lowerer<'s> {
         std::mem::swap(&mut self.empty, &mut s.empty);
         std::mem::swap(&mut self.order, &mut s.order);
         std::mem::swap(&mut self.elided, &mut s.elided);
+        std::mem::swap(&mut self.array_joins, &mut s.array_joins);
+        std::mem::swap(&mut self.expanded, &mut s.expanded);
         std::mem::swap(&mut self.graph_values, &mut s.graph_values);
         std::mem::swap(&mut self.map_keys, &mut s.map_keys);
         std::mem::swap(&mut self.list_nulls, &mut s.list_nulls);
@@ -3468,7 +3486,7 @@ impl<'s> Lowerer<'s> {
             };
             let (ll, rl) = (self.labels_of(left)?, self.labels_of(right)?);
             let arms = self.rel_arms(types, r.direction, &ll, &rl)?;
-            let ends = self.decide_rel(r.var, arms, left, right)?;
+            let mut ends = self.decide_rel(r.var, arms, left, right)?;
             // Ends embedded in its rows are read there (S8b): before the
             // ties, which read the ends' identities.
             if let [(from, ..), (to, ..)] = ends.as_slice() {
@@ -3477,6 +3495,13 @@ impl<'s> Lowerer<'s> {
                     if embeddable.contains(&(end, r.var)) {
                         self.embed_end(r.var, end, is_from)?;
                     }
+                }
+                // #504: `decide_rel` spelled the end columns before an
+                // array-valued end's expansion was recorded; spell them
+                // again so its tie reads the element (and drops, as a
+                // tie to its own row).
+                if matches!(self.scans.get(&r.var), Some(Scan::Rel { both: None, .. })) {
+                    ends = self.stored_ends(r.var, from, to)?;
                 }
             }
             if let Some(c) = self.rel_constraint(r.var, left, right, &ends)? {
@@ -6682,12 +6707,24 @@ impl<'s> Lowerer<'s> {
 
     /// A physical column of an element's table, wherever the element is read.
     fn physical(&self, v: VarId, column: &str) -> Result<RenderExpr, LowerError> {
+        // An array-valued embedded end's column (#504) is read as the
+        // element its scan's ARRAY JOIN produces, bare (a table alias
+        // cannot qualify it).
+        let expanded = |alias: &str, column: &str| {
+            self.expanded
+                .get(&(alias.to_string(), column.to_string()))
+                .map(|element| RenderExpr::TableAlias(TableAlias(element.clone())))
+        };
         match self.scans.get(&v).and_then(Scan::at) {
-            Some(At::Table(alias)) => Ok(col_at(alias, column)),
+            Some(At::Table(alias)) => {
+                Ok(expanded(alias, column).unwrap_or_else(|| col_at(alias, column)))
+            }
             Some(At::Exported {
                 alias, physical, ..
             }) => match physical.get(column) {
-                Some(exported) => Ok(col_at(alias, exported)),
+                Some(exported) => {
+                    Ok(expanded(alias, exported).unwrap_or_else(|| col_at(alias, exported)))
+                }
                 None => unsupported(format!("internal: column {column} of {v} is not exported")),
             },
             None => unsupported(format!("internal: {v} has no columns")),
@@ -7271,13 +7308,28 @@ impl<'s> Lowerer<'s> {
             .position(t.a)
             .max(self.position(t.b))
             .expect("both emitted");
-        let eqs = t
+        let eqs: Vec<OperatorApplication> = t
             .eqs
             .into_iter()
-            .map(|(x, y, null_safe)| tie_condition(x, y, null_safe));
-        if later == 0 {
+            .map(|(x, y, null_safe)| tie_condition(x, y, null_safe))
+            .collect();
+        // A tie reading an ARRAY JOIN element (#504) is a WHERE: the JOIN's
+        // ON is evaluated before the ARRAY JOIN produces the element.
+        let reads_element = eqs.iter().any(|e| {
+            let mut e = RenderExpr::OperatorApplicationExp(e.clone());
+            let mut found = false;
+            visit_render_expr_mut(&mut e, &mut |x| match x {
+                RenderExpr::TableAlias(a) if self.expanded.values().any(|el| el == &a.0) => {
+                    found = true;
+                    MutVisit::Stop
+                }
+                _ => MutVisit::Recurse,
+            });
+            found
+        });
+        if later == 0 || reads_element {
             self.filters
-                .extend(eqs.map(RenderExpr::OperatorApplicationExp));
+                .extend(eqs.into_iter().map(RenderExpr::OperatorApplicationExp));
             return;
         }
         let alias = self.emitted[later].clone();
@@ -7290,7 +7342,7 @@ impl<'s> Lowerer<'s> {
             // An OPTIONAL MATCH's matches: in its ON the tie would keep the
             // row with NULLs instead of dropping it.
             self.filters
-                .extend(eqs.map(RenderExpr::OperatorApplicationExp));
+                .extend(eqs.into_iter().map(RenderExpr::OperatorApplicationExp));
             return;
         }
         join.joining_on.extend(eqs);
@@ -9156,6 +9208,8 @@ impl<'s> Lowerer<'s> {
         self.joins = Vec::new();
         self.pending = Vec::new();
         self.filters = exports.keep.into_iter().collect();
+        self.array_joins.clear();
+        self.expanded.clear();
         self.empty = false;
         self.order = order;
         Ok(())
@@ -9310,7 +9364,13 @@ impl<'s> Lowerer<'s> {
     }
 
     /// The current relation under `body`'s SELECT.
-    fn render(&mut self, body: Body) -> RenderPlan {
+    fn render(&mut self, mut body: Body) -> RenderPlan {
+        // This segment's array-valued embedded ends (#504) ARRAY JOIN in
+        // the same SELECT, before any of the body's own (an UNWIND's list
+        // may read an element).
+        let mut array_join = std::mem::take(&mut self.array_joins);
+        array_join.append(&mut body.array_join);
+        self.expanded.clear();
         self.path_first();
         // A relation that matches nothing keeps its scans (expressions may
         // read them) and filters every row out. With no scan at all (every
@@ -9401,7 +9461,7 @@ impl<'s> Lowerer<'s> {
             order_by: OrderByItems(body.order_by),
             skip: SkipItem(body.skip),
             limit: LimitItem(body.limit),
-            array_join: ArrayJoinItem(body.array_join),
+            array_join: ArrayJoinItem(array_join),
             ..empty_plan()
         }
     }

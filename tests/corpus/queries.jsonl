@@ -1558,3 +1558,5 @@
 {"cypher": "RETURN -1.8e19", "name": "negated_float_band_1_8e19", "schema": "social_integration"}
 {"cypher": "UNWIND [-9.3e18] AS x RETURN x", "name": "unwind_negated_float_band", "schema": "social_integration"}
 {"cypher": "RETURN -1e19 < 0", "name": "negated_float_band_comparison", "schema": "social_integration"}
+{"cypher": "MATCH (a:IP)-[:REQUESTED]->(d:Domain) OPTIONAL MATCH (d)-[:RESOLVED_TO]->(rip) RETURN a.ip, d.name, count(rip)", "name": "test_zeek_merged__TestCoupledArrayEnd_test_optional_count_504", "schema": "zeek_merged_test"}
+{"cypher": "MATCH (a:IP)-[:REQUESTED]->(d:Domain)-[:RESOLVED_TO]->(rip:ResolvedIP) RETURN a.ip, d.name, count(rip)", "name": "test_zeek_merged__TestCoupledArrayEnd_test_plain_count_504", "schema": "zeek_merged_test"}

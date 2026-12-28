@@ -10,10 +10,12 @@
 //! node of the label is first read ([`Lowerer::node_table`]).
 
 use crate::graph_catalog::graph_schema::{NodeRelation, NodeSchema};
-use crate::render_plan::render_expr::{Literal, Operator, OperatorApplication, RenderExpr};
+use crate::render_plan::render_expr::{
+    Literal, Operator, OperatorApplication, RenderExpr, TableAlias,
+};
 use crate::render_plan::{
-    Cte, CteContent, FilterItems, FromTableItem, GroupByExpressions, RenderPlan, SelectItems,
-    Union, UnionItems, UnionType, ViewTableRef,
+    ArrayJoin, Cte, CteContent, FilterItems, FromTableItem, GroupByExpressions, RenderPlan,
+    SelectItems, Union, UnionItems, UnionType, ViewTableRef,
 };
 use crate::sql_generator::emitters::clickhouse::to_sql_query::render_expr_to_sql_plain;
 use crate::sql_generator::function_mapper::current_function_mapper;
@@ -46,6 +48,14 @@ impl<'s> Lowerer<'s> {
     ///
     /// A row whose end is NULL is no relationship (and holds no node): such
     /// rows are filtered out, as the join to the relation would drop them.
+    ///
+    /// #504: an identity column declared/discovered `Array(…)` (the
+    /// relation's `column_types`) instead expands at this scan: the scan
+    /// ARRAY JOINs it (one row per element; none for an empty or NULL
+    /// array) and the element is read thereafter, so a count over the end
+    /// sums array lengths and `collect` flattens by construction. Types
+    /// known but not covering an identity column refuse (see below); no
+    /// types at all keep the scalar embed.
     pub(super) fn embed_end(
         &mut self,
         r: VarId,
@@ -101,6 +111,78 @@ impl<'s> Lowerer<'s> {
         }
         let r_alias = r_alias.clone();
         let end: Vec<String> = end.iter().map(|c| c.to_string()).collect();
+        // #504: decide over the identity (end-id) columns only, from the
+        // end node's declared/discovered column types (the relation's,
+        // merged over its definitions by physical column; `ns` is the
+        // relation's synthesized schema, whose are empty). No types at
+        // all (a YAML-only schema): scalar embed, exactly as before.
+        // Types known but not covering an identity column: scalar-vs-array
+        // is genuinely unknown, never a silent 1:1. An `Array(…)` identity
+        // column expands at this scan (an ARRAY JOIN), and the element is
+        // read thereafter (`Lowerer::physical`).
+        let type_of = |p: &str, c: &str| {
+            relation
+                .column_types
+                .get(c)
+                .or_else(|| ns.column_types.get(c))
+                .or_else(|| ns.column_types.get(p))
+        };
+        if !relation.column_types.is_empty() || !ns.column_types.is_empty() {
+            for (p, c) in relation.id.iter().zip(&end) {
+                if type_of(p, c).is_none() {
+                    return unsupported(format!(
+                        "an array-valued end whose type is not declared: column {c} of :{} \
+                         is an identity column with no declared column type",
+                        relation.label
+                    ));
+                }
+            }
+        }
+        let sanitize = |s: &str| -> String {
+            s.chars()
+                .map(|ch| {
+                    if ch.is_ascii_alphanumeric() || ch == '_' {
+                        ch
+                    } else {
+                        '_'
+                    }
+                })
+                .collect()
+        };
+        for (p, c) in relation.id.iter().zip(&end) {
+            let Some(element) = type_of(p, c).and_then(|t| t.array_element()) else {
+                continue;
+            };
+            if current_function_mapper().unwind().is_none() {
+                return unsupported("expanding an array-valued embedded end in this SQL dialect");
+            }
+            let key = (r_alias.clone(), c.clone());
+            let alias = self
+                .expanded
+                .entry(key)
+                .or_insert_with(|| format!("__cg_{}_{}", sanitize(&r_alias), sanitize(c)))
+                .clone();
+            if !self
+                .array_joins
+                .iter()
+                .any(|a: &ArrayJoin| a.alias == alias)
+            {
+                self.array_joins.push(ArrayJoin {
+                    expression: col_at(&r_alias, c),
+                    alias: alias.clone(),
+                    position: None,
+                });
+            }
+            self.expanded_types
+                .entry(v)
+                .or_default()
+                .insert(p.clone(), element);
+        }
+        let element_of = |c: &str| {
+            self.expanded
+                .get(&(r_alias.clone(), c.to_string()))
+                .cloned()
+        };
         let physical = relation
             .id
             .iter()
@@ -109,7 +191,15 @@ impl<'s> Lowerer<'s> {
             .collect();
         let props = read
             .iter()
-            .filter_map(|p| held(p).map(|c| (p.clone(), col_at(&r_alias, c))))
+            .filter_map(|p| {
+                held(p).map(|c| {
+                    let e = match element_of(c) {
+                        Some(alias) => RenderExpr::TableAlias(TableAlias(alias)),
+                        None => col_at(&r_alias, c),
+                    };
+                    (p.clone(), e)
+                })
+            })
             .collect();
         let scan = Scan::Node {
             schema: ns,
@@ -121,10 +211,16 @@ impl<'s> Lowerer<'s> {
             },
         };
         for c in &end {
+            // An expanded column's element must not be NULL (no node);
+            // the ARRAY JOIN itself drops an empty array (#504).
+            let column = match element_of(c) {
+                Some(alias) => RenderExpr::TableAlias(TableAlias(alias)),
+                None => col_at(&r_alias, c),
+            };
             self.filters
                 .push(RenderExpr::OperatorApplicationExp(OperatorApplication {
                     operator: Operator::IsNotNull,
-                    operands: vec![col_at(&r_alias, c)],
+                    operands: vec![column],
                 }));
         }
         self.scans.insert(v, scan);

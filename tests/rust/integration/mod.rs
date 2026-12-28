@@ -6,6 +6,7 @@ mod binder_corpus;
 mod bolt_statement_front_end_tests;
 mod clause_list_parity;
 mod corpus_sweep;
+mod coupled_array_end_live_tests;
 #[cfg(feature = "databricks")]
 mod databricks_introspect_tests;
 mod distinct_key_live_tests;

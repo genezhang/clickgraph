@@ -747,14 +747,20 @@ impl<'s> Lowerer<'s> {
     /// `NodeSchema::property_column_type`).
     pub(super) fn property_columns(&self, v: VarId, p: &str) -> Vec<Option<&KeyPartType>> {
         match &self.binding(v).kind {
-            BindingKind::Node { labels } => labels
-                .iter()
-                .map(|l| {
-                    self.schema
-                        .node_schema_opt(l)
-                        .and_then(|s| s.property_column_type(p))
-                })
-                .collect(),
+            BindingKind::Node { labels } => {
+                match self.expanded_types.get(&v).and_then(|m| m.get(p)) {
+                    // #504: an expanded array-valued end reads its element type.
+                    Some(element) => labels.iter().map(|_| Some(element)).collect(),
+                    None => labels
+                        .iter()
+                        .map(|l| {
+                            self.schema
+                                .node_schema_opt(l)
+                                .and_then(|s| s.property_column_type(p))
+                        })
+                        .collect(),
+                }
+            }
             BindingKind::Rel {
                 types,
                 length: None,

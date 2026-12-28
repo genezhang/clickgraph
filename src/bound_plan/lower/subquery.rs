@@ -604,6 +604,10 @@ impl<'s> Lowerer<'s> {
             self.joins.clone(),
             self.filters.clone(),
             self.emitted.clone(),
+            // #504: the snapshot's SELECT carries this segment's ARRAY
+            // JOINs, but the segment keeps its own (the drive is a copy).
+            self.array_joins.clone(),
+            self.expanded.clone(),
         );
         let applied: Vec<String> = self
             .joins
@@ -616,7 +620,14 @@ impl<'s> Lowerer<'s> {
         self.filters
             .retain(|f| !table_aliases(f).iter().any(|a| applied.contains(a)));
         let plan = self.render(body);
-        (self.from, self.joins, self.filters, self.emitted) = saved;
+        (
+            self.from,
+            self.joins,
+            self.filters,
+            self.emitted,
+            self.array_joins,
+            self.expanded,
+        ) = saved;
         plan
     }
 
