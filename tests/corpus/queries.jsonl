@@ -1558,3 +1558,6 @@
 {"cypher": "RETURN -1.8e19", "name": "negated_float_band_1_8e19", "schema": "social_integration"}
 {"cypher": "UNWIND [-9.3e18] AS x RETURN x", "name": "unwind_negated_float_band", "schema": "social_integration"}
 {"cypher": "RETURN -1e19 < 0", "name": "negated_float_band_comparison", "schema": "social_integration"}
+{"cypher": "MATCH (n:User) UNWIND [1, 2] AS x RETURN collect(x) AS c", "name": "w6_collect_after_unwind", "schema": "social_integration"}
+{"cypher": "MATCH (n:User) UNWIND [1, 2] AS x WITH n.country AS g, collect(x) AS c RETURN g, c", "name": "w6_collect_after_unwind_grouped", "schema": "social_integration"}
+{"cypher": "MATCH (n:User) UNWIND [1, 2] AS x RETURN size(collect(x)) AS s", "name": "w6_size_collect_after_unwind", "schema": "social_integration"}

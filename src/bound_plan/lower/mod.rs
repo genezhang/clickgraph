@@ -429,7 +429,7 @@ impl Query<'_> {
 
     /// A lowerer of this query, continuing the CTEs `ctes` (taken).
     fn lowerer(&self, op: &BoundOp, ctes: &mut Vec<Cte>) -> Lowerer<'_> {
-        let demands = order_demands(op);
+        let demands = order_demands(op, &self.stmt.subqueries);
         Lowerer {
             schema: self.schema,
             bindings: &self.stmt.bindings,
@@ -464,6 +464,11 @@ impl Query<'_> {
             local_map_keys: RefCell::new(HashMap::new()),
             local_lists: RefCell::new(HashMap::new()),
             collect_order: None,
+            collect_per_row: None,
+            per_row_var: None,
+            unwind_count: 0,
+            unwind_row_numbers: HashSet::new(),
+            unwind_positions: HashSet::new(),
             one_row: true,
             identities: Vec::new(),
             wide_columns: BTreeSet::new(),
@@ -474,6 +479,7 @@ impl Query<'_> {
             unwound_lists: unwound_lists(&self.stmt.plan),
             as_values: self.as_values.clone(),
             ordered_unwinds: demands.unwinds,
+            unread_collects: demands.unread_collects,
             first_seen_projections: demands.first_seen,
             numbers: HashSet::new(),
             id_values: HashMap::new(),
@@ -1617,6 +1623,25 @@ struct Lowerer<'s> {
     /// While a projection over rows in an order is lowered: the rows'
     /// number in that order, which `collect()` lists its values in.
     collect_order: Option<RenderExpr>,
+    /// #1397: while an eligible projection (one UNWIND, rows numbered for
+    /// it, direct `collect()`s of its variable, ClickHouse) is lowered:
+    /// the per-row collect-then-flatten plan. Set by `order_collect`,
+    /// completed by `per_row_inner` (the row and list columns the inner
+    /// segment exports).
+    collect_per_row: Option<PerRowCollect>,
+    /// The UNWIND variable whose rows were last numbered for an UNWIND
+    /// (#1397 provenance; cleared when rows are numbered otherwise or a
+    /// MATCH leaves them in no order).
+    per_row_var: Option<VarId>,
+    /// UNWINDs lowered since that numbering (or the last MATCH): per-row
+    /// collect requires exactly one.
+    unwind_count: usize,
+    /// Row-number columns (as SQL) numbered for an UNWIND (`unwind.rs`),
+    /// propagated through segment exports like `numbers`: their
+    /// provenance, which `numbers` alone does not track (#1397).
+    unwind_row_numbers: HashSet<String>,
+    /// Position columns (as SQL) of those UNWINDs, likewise propagated.
+    unwind_positions: HashSet<String>,
     /// The rows so far are at most one (no MATCH yet, or an aggregation with
     /// no grouping item since).
     one_row: bool,
@@ -1643,6 +1668,9 @@ struct Lowerer<'s> {
     /// The UNWINDs (by variable) whose elements a later clause takes in
     /// order ([`order_demands`]).
     ordered_unwinds: HashSet<VarId>,
+    /// Direct `collect()` items whose order nothing reads
+    /// ([`order_demands`], #1397 §1a).
+    unread_collects: HashSet<VarId>,
     /// The DISTINCT / aggregating projections (by their first item's
     /// variable) whose first-seen order a later clause relies on
     /// ([`order_demands`]).
@@ -1946,6 +1974,20 @@ fn min_of(e: &RenderExpr) -> RenderExpr {
     })
 }
 
+/// #1397: an eligible per-row collect: `collect(var)` over the elements
+/// of one UNWIND whose source rows were numbered for it. `row` /
+/// `position` are the order keys as the projection's input segment
+/// spells them; `outer_row` / `outer_list` are the columns the inner
+/// per-row segment exports (set by `per_row_inner`).
+#[derive(Clone)]
+struct PerRowCollect {
+    var: VarId,
+    row: RenderExpr,
+    position: Option<RenderExpr>,
+    outer_row: Option<RenderExpr>,
+    outer_list: Option<RenderExpr>,
+}
+
 /// What a projection or a SKIP / LIMIT puts in its SELECT.
 #[derive(Default)]
 struct Body {
@@ -2022,6 +2064,8 @@ impl<'s> Lowerer<'s> {
                 }
                 // Joining other rows to them leaves the rows in no order.
                 self.order = RowOrder::Unordered;
+                self.per_row_var = None;
+                self.unwind_count = 0;
                 self.one_row = false;
                 Ok(())
             }
@@ -8800,6 +8844,7 @@ impl<'s> Lowerer<'s> {
     /// (`collect_order`).
     fn order_collect(&mut self, p: &Projection) -> Result<(), LowerError> {
         self.collect_order = None;
+        self.collect_per_row = None;
         self.collect_by_any = false;
         if !p.aggregates() || !p.items.iter().any(|i| calls_aggregate(&i.expr, "collect")) {
             return Ok(());
@@ -8821,14 +8866,34 @@ impl<'s> Lowerer<'s> {
                         },
                     )),
                 };
+                // #1397: eligible shapes collect per source row and
+                // flatten once, instead of carrying the key per element.
+                self.collect_per_row = self.per_row_candidate(p, keys);
                 Ok(())
             }
             RowOrder::Keys(_) => {
-                self.number_rows()?;
+                self.number_rows(false)?;
                 let RowOrder::Keys(keys) = &self.order else {
                     return unsupported("internal: numbered rows in no order");
                 };
                 self.collect_order = keys.first().map(|k| k.expression.clone());
+                Ok(())
+            }
+            // Over a lost order a `collect()` whose order nothing reads
+            // (inside `size()` here, or a direct collect item `order_demands`
+            // proved unread) lists its values in any order (#1397 §1a).
+            RowOrder::Lost
+                if p.items.iter().all(|i| {
+                    !collect_outside_unread(&i.expr)
+                        || (i.aggregate
+                            && matches!(
+                                &i.expr,
+                                LogicalExpr::AggregateFnCall(f)
+                                    if f.name.eq_ignore_ascii_case("collect")
+                            )
+                            && self.unread_collects.contains(&i.var))
+                }) =>
+            {
                 Ok(())
             }
             RowOrder::Lost => unsupported("collect() over rows in an order the SQL does not keep"),
@@ -8847,6 +8912,117 @@ impl<'s> Lowerer<'s> {
     pub(super) fn is_unordered_number(&self, k: &OrderByItem) -> bool {
         self.unordered_numbers
             .contains(&render_expr_to_sql_plain(&k.expression))
+    }
+
+    /// `k` is a row number numbered for an UNWIND ([`Lowerer::unwind_row_numbers`]).
+    pub(super) fn is_unwind_row_number(&self, k: &OrderByItem) -> bool {
+        self.unwind_row_numbers
+            .contains(&render_expr_to_sql_plain(&k.expression))
+    }
+
+    /// `k` is an element position of that UNWIND ([`Lowerer::unwind_positions`]).
+    pub(super) fn is_unwind_position(&self, k: &OrderByItem) -> bool {
+        self.unwind_positions
+            .contains(&render_expr_to_sql_plain(&k.expression))
+    }
+
+    /// #1397 eligibility, decided here (`order_collect`): a per-row
+    /// collect-then-flatten plan for projection `p` over ordering `keys`,
+    /// or `None` (today's per-element spelling). Every condition of
+    /// PERFORMANCE_W6 §1b; failing any one falls back, never refuses.
+    fn per_row_candidate(&self, p: &Projection, keys: &[OrderByItem]) -> Option<PerRowCollect> {
+        // ClickHouse only; not over the one initial row (no numbering).
+        if !self.options.dialect.is_clickhouse() || self.one_row {
+            return None;
+        }
+        let var = self.per_row_var?;
+        // Exactly one UNWIND since the rows were numbered for it, and no
+        // filter pending between it and this projection (a filtered
+        // element is not in its source row's list; a pending filter the
+        // inner segment could not apply).
+        if self.unwind_count != 1 || !self.filters.is_empty() || p.filter.is_some() {
+            return None;
+        }
+        // Keys exactly [row] or [row, position of that UNWIND]: an
+        // ORDER BY numbering (or any other number) keeps today's spelling.
+        let (row, position) = match keys {
+            [row] if self.is_unwind_row_number(row) => (row.expression.clone(), None),
+            [row, pos] if self.is_unwind_row_number(row) && self.is_unwind_position(pos) => {
+                (row.expression.clone(), Some(pos.expression.clone()))
+            }
+            _ => return None,
+        };
+        // A demanded first-seen order renumbers for it (see
+        // `first_seen_row_number`): keep today's spelling.
+        if p.items
+            .first()
+            .is_some_and(|i| self.first_seen_projections.contains(&i.var))
+        {
+            return None;
+        }
+        let name = var.name();
+        let is_var = |e: &LogicalExpr| matches!(e, LogicalExpr::TableAlias(crate::query_planner::logical_expr::TableAlias(n)) if n == &name);
+        for item in &p.items {
+            if item.aggregate {
+                // A direct `collect(x)` / `collect(DISTINCT x)` of the
+                // UNWIND variable (the generic or the element site), and
+                // no other aggregate anywhere.
+                let LogicalExpr::AggregateFnCall(f) = &item.expr else {
+                    return None;
+                };
+                if !f.name.eq_ignore_ascii_case("collect") || f.args.len() != 1 {
+                    return None;
+                }
+                let arg = &f.args[0];
+                let arg = match arg {
+                    LogicalExpr::OperatorApplicationExp(op) | LogicalExpr::Operator(op)
+                        if op.operator
+                            == crate::query_planner::logical_expr::Operator::Distinct
+                            && op.operands.len() == 1 =>
+                    {
+                        &op.operands[0]
+                    }
+                    other => other,
+                };
+                if !is_var(arg) {
+                    return None;
+                }
+                // Of the variable itself, not of a list it holds.
+                if matches!(
+                    self.kind(arg),
+                    unwind::Kind::List(_) | unwind::Kind::Map(_) | unwind::Kind::Null
+                ) {
+                    return None;
+                }
+            } else {
+                // A grouping item: reads no UNWIND variable, collects
+                // nothing, and is a plain value (a graph value, list or
+                // map item is lowered by machinery the inner segment
+                // does not reproduce).
+                if referenced_names(&item.expr, false)
+                    .iter()
+                    .any(|n| n == &name)
+                    || calls_aggregate(&item.expr, "collect")
+                    || self.graph_ref(&item.expr).is_some()
+                    || crate::bound_plan::expr::subquery_var(&item.expr).is_some()
+                {
+                    return None;
+                }
+                if matches!(
+                    self.kind(&item.expr),
+                    unwind::Kind::List(_) | unwind::Kind::Map(_) | unwind::Kind::Element(_)
+                ) {
+                    return None;
+                }
+            }
+        }
+        Some(PerRowCollect {
+            var,
+            row,
+            position,
+            outer_row: None,
+            outer_list: None,
+        })
     }
 
     /// A DISTINCT / aggregating projection whose first-seen order a later
@@ -8870,7 +9046,7 @@ impl<'s> Lowerer<'s> {
                 return Ok(Some(one.expression.clone()));
             }
         }
-        self.number_rows()?;
+        self.number_rows(false)?;
         // A `collect()` ordered by the old numbers reads columns of the CTE
         // before this one: order it by the new number.
         self.order_collect(p)?;
@@ -8890,6 +9066,82 @@ impl<'s> Lowerer<'s> {
         Ok(Some(number))
     }
 
+    /// #1397: the inner segment of an eligible per-row collect (`order_collect`
+    /// set `collect_per_row`): close the input rows into a CTE grouped by
+    /// the grouping items and the row number, each source row's list
+    /// selected position-sorted (`__cg_list`), and return the projection
+    /// to lower over it (grouping items read their exported columns).
+    /// A failure to build it falls back to today's spelling (`None`):
+    /// the projection then re-lowers as before, surfacing any refusal
+    /// there. Coverage invariant (PERFORMANCE_W6 §0.5).
+    fn per_row_inner(&mut self, p: &Projection) -> Result<Option<Projection>, LowerError> {
+        let Some(plan) = self.collect_per_row.clone() else {
+            return Ok(None);
+        };
+        for it in &p.items {
+            let kind = self.kind(&it.expr);
+            self.record_kind(it.var, &it.expr, kind);
+            if self.never_boolean(&it.expr) {
+                self.never_boolean.insert(it.var);
+            }
+        }
+        let groups: Result<Vec<RenderExpr>, LowerError> = p
+            .items
+            .iter()
+            .filter(|i| !i.aggregate)
+            .map(|i| self.expr(&i.expr, &HashMap::new()))
+            .collect();
+        let (groups, value_present) = match (groups, self.per_row_value_present(plan.var)) {
+            (Ok(groups), vp) => (groups, vp),
+            (Err(_), _) => return Ok(None),
+        };
+        let (value, present) = match value_present {
+            Ok(vp) => vp,
+            Err(_) => return Ok(None),
+        };
+        let Some(spelling) = current_function_mapper().lists() else {
+            return Ok(None);
+        };
+        let list_sql = match &plan.position {
+            Some(pos) => {
+                (spelling.ordered_collect)(&value, &render_expr_to_sql_plain(pos), &present)
+            }
+            None => (spelling.collect_if)(&value, &present),
+        };
+        let alias = self.next_cte_alias();
+        let mut body = Body {
+            grouped: true,
+            ..Body::default()
+        };
+        let mut exports = Exports::default();
+        for (item, e) in p.items.iter().filter(|i| !i.aggregate).zip(groups.iter()) {
+            body.select.push(select(e.clone(), &item.var.name()));
+            body.group_by.push(e.clone());
+            exports
+                .values
+                .push((item.var, col_at(&alias, &item.var.name())));
+        }
+        body.select
+            .push(select(RenderExpr::Raw(list_sql), "__cg_list"));
+        body.select.push(select(plan.row.clone(), "__cg_row"));
+        body.group_by.push(plan.row.clone());
+        self.collect_per_row = Some(PerRowCollect {
+            outer_row: Some(col_at(&alias, "__cg_row")),
+            outer_list: Some(col_at(&alias, "__cg_list")),
+            ..plan
+        });
+        self.close_segment(body, exports, alias)?;
+        let mut outer = p.clone();
+        for item in outer.items.iter_mut() {
+            if !item.aggregate {
+                item.expr = LogicalExpr::TableAlias(
+                    crate::query_planner::logical_expr::TableAlias(item.var.name()),
+                );
+            }
+        }
+        Ok(Some(outer))
+    }
+
     /// A WITH: the rows so far become a CTE whose columns are the WITH's
     /// output scope, and a new segment reads from it.
     fn with(&mut self, p: &Projection) -> Result<(), LowerError> {
@@ -8898,8 +9150,10 @@ impl<'s> Lowerer<'s> {
         // After the rows are numbered for `collect` (a CTE).
         self.projection_subqueries(p)?;
         let first_seen = self.first_seen_row_number(p)?;
+        let outer = self.per_row_inner(p)?;
         let alias = self.next_cte_alias();
-        let (body, exports, _) = self.projection_body(p, Some(&alias), first_seen)?;
+        let (body, exports, _) =
+            self.projection_body(outer.as_ref().unwrap_or(p), Some(&alias), first_seen)?;
         if collects_by_any {
             self.unstable.insert(format!("with_{alias}"));
         }
@@ -9114,7 +9368,13 @@ impl<'s> Lowerer<'s> {
                 self.unordered_numbers.insert(column.clone());
             }
             if self.is_number(k) {
-                self.numbers.insert(column);
+                self.numbers.insert(column.clone());
+            }
+            if self.is_unwind_row_number(k) {
+                self.unwind_row_numbers.insert(column.clone());
+            }
+            if self.is_unwind_position(k) {
+                self.unwind_positions.insert(column);
             }
             keys.push(OrderByItem {
                 expression: col_at(&alias, &name),
@@ -9194,9 +9454,10 @@ impl<'s> Lowerer<'s> {
         self.order_collect(p)?;
         self.projection_subqueries(p)?;
         let first_seen = self.first_seen_row_number(p)?;
+        let outer = self.per_row_inner(p)?;
         // The final SELECT is read once: its lists keep their order.
         self.final_items = true;
-        let projected = self.projection_body(p, None, first_seen);
+        let projected = self.projection_body(outer.as_ref().unwrap_or(p), None, first_seen);
         self.final_items = false;
         let (body, _, shape) = projected?;
         Ok((self.render(body), shape))
@@ -10397,27 +10658,105 @@ fn unwound_lists(op: &BoundOp) -> HashMap<VarId, &LogicalExpr> {
 struct OrderDemands {
     unwinds: HashSet<VarId>,
     first_seen: HashSet<VarId>,
+    /// Direct `collect()` items (by variable) whose order nothing reads
+    /// (#1397 §1a): `order_collect` accepts them over a lost order.
+    unread_collects: HashSet<VarId>,
 }
 
-fn order_demands(op: &BoundOp) -> OrderDemands {
-    fn walk(op: &BoundOp, relied: bool, out: &mut OrderDemands) {
+/// Is every occurrence of `name` in `e` inside a `size(...)` argument or
+/// a `count(...)` argument, where a list's order is unread (#1397 §1a)?
+fn only_under_unread(e: &LogicalExpr, name: &str) -> bool {
+    fn go(e: &LogicalExpr, name: &str, unread: bool) -> bool {
+        match e {
+            LogicalExpr::TableAlias(crate::query_planner::logical_expr::TableAlias(n)) => {
+                n != name || unread
+            }
+            LogicalExpr::PropertyAccessExp(pa) => pa.table_alias.0 != name || unread,
+            LogicalExpr::LabelExpression { variable, .. } => variable != name || unread,
+            LogicalExpr::ScalarFnCall(f) if f.name.eq_ignore_ascii_case("size") => {
+                f.args.iter().all(|a| go(a, name, true))
+            }
+            LogicalExpr::AggregateFnCall(f) if f.name.eq_ignore_ascii_case("count") => {
+                f.args.iter().all(|a| go(a, name, true))
+            }
+            _ => crate::bound_plan::expr::children(e)
+                .iter()
+                .all(|c| go(c, name, unread)),
+        }
+    }
+    go(e, name, false)
+}
+
+/// Does `e` call `collect()` outside a `size(...)` / `count(...)` argument?
+fn collect_outside_unread(e: &LogicalExpr) -> bool {
+    fn go(e: &LogicalExpr, unread: bool) -> bool {
+        match e {
+            LogicalExpr::AggregateFnCall(f) if f.name.eq_ignore_ascii_case("collect") => {
+                !unread || f.args.iter().any(|a| go(a, unread))
+            }
+            LogicalExpr::ScalarFnCall(f) if f.name.eq_ignore_ascii_case("size") => {
+                f.args.iter().any(|a| go(a, true))
+            }
+            LogicalExpr::AggregateFnCall(f) if f.name.eq_ignore_ascii_case("count") => {
+                f.args.iter().any(|a| go(a, true))
+            }
+            _ => crate::bound_plan::expr::children(e)
+                .iter()
+                .any(|c| go(c, unread)),
+        }
+    }
+    go(e, false)
+}
+
+fn order_demands(op: &BoundOp, subqueries: &[Subquery]) -> OrderDemands {
+    fn walk(
+        op: &BoundOp,
+        relied: bool,
+        out: &mut OrderDemands,
+        all: &[&LogicalExpr],
+        subqueries: &[Subquery],
+    ) {
         match op {
             BoundOp::Unit => {}
             BoundOp::Unwind { input, var, .. } => {
                 if relied {
                     out.unwinds.insert(*var);
                 }
-                walk(input, relied, out);
+                walk(input, relied, out, all, subqueries);
             }
             BoundOp::Project { input, projection } => {
                 // A `collect()` reads its input's order; otherwise, without
                 // an ORDER BY of its own, a projection passes its input's
                 // order on (DISTINCT and aggregation as first seen), and a
                 // SKIP / LIMIT takes it.
-                let collects = projection
-                    .items
-                    .iter()
-                    .any(|i| calls_aggregate(&i.expr, "collect"));
+                // (#1397 §1a: a `collect()` whose order nothing reads does
+                // not rely on it: inside `size()` in the same item, or a
+                // direct collect item used later only inside
+                // `size()` / `count()` arguments.)
+                let collects = projection.items.iter().any(|i| {
+                    if !collect_outside_unread(&i.expr) {
+                        return false;
+                    }
+                    let direct = i.aggregate
+                        && matches!(
+                            &i.expr,
+                            LogicalExpr::AggregateFnCall(f)
+                                if f.name.eq_ignore_ascii_case("collect")
+                        );
+                    let name = i.var.name();
+                    // A subquery body reading the variable is a later use
+                    // the scan of `op` cannot see: its correlation set is.
+                    let used_unread = direct
+                        && !subqueries.iter().any(|s| s.correlation.contains(&i.var))
+                        && all
+                            .iter()
+                            .any(|e| referenced_names(e, false).contains(&name))
+                        && all.iter().all(|e| only_under_unread(e, &name));
+                    if used_unread {
+                        out.unread_collects.insert(i.var);
+                    }
+                    !used_unread
+                });
                 let paged = projection.skip.is_some() || projection.limit.is_some();
                 let relies = collects || (projection.order_by.is_empty() && (relied || paged));
                 // This projection's own first-seen order is read by a later
@@ -10432,23 +10771,29 @@ fn order_demands(op: &BoundOp) -> OrderDemands {
                         out.first_seen.insert(first.var);
                     }
                 }
-                walk(input, relies, out);
+                walk(input, relies, out, all, subqueries);
             }
-            BoundOp::Sort { input, .. } => walk(input, false, out),
-            BoundOp::Skip { input, .. } | BoundOp::Limit { input, .. } => walk(input, true, out),
+            BoundOp::Sort { input, .. } => walk(input, false, out, all, subqueries),
+            BoundOp::Skip { input, .. } | BoundOp::Limit { input, .. } => {
+                walk(input, true, out, all, subqueries)
+            }
             // A MATCH leaves its rows in no order (`Lowerer::relation`).
-            BoundOp::Match { input, .. } => walk(input, false, out),
-            BoundOp::Filter { input, .. } => walk(input, relied, out),
+            BoundOp::Match { input, .. } => walk(input, false, out, all, subqueries),
+            BoundOp::Filter { input, .. } => walk(input, relied, out, all, subqueries),
             // Its body is evaluated once per input row; its rows are joined.
             BoundOp::Call { input, plan, .. } => {
-                walk(input, false, out);
-                walk(plan, false, out);
+                walk(input, false, out, all, subqueries);
+                walk(plan, false, out, all, subqueries);
             }
-            BoundOp::Union { arms, .. } => arms.iter().for_each(|a| walk(a, false, out)),
+            BoundOp::Union { arms, .. } => arms
+                .iter()
+                .for_each(|a| walk(a, false, out, all, subqueries)),
         }
     }
+    let mut all = Vec::new();
+    op_exprs(op, &mut all);
     let mut out = OrderDemands::default();
-    walk(op, false, &mut out);
+    walk(op, false, &mut out, &all, subqueries);
     out
 }
 

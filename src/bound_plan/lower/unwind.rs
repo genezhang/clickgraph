@@ -1218,8 +1218,11 @@ impl<'s> Lowerer<'s> {
             RowOrder::Lost => false,
         };
         if ordered && !self.one_row {
-            self.number_rows()?;
+            self.number_rows(true)?;
+            // #1397 provenance: this UNWIND's rows are numbered for it.
+            self.per_row_var = Some(var);
         }
+        self.unwind_count += 1;
         let e = self.held_list(expr, &HashMap::new())?;
         // (A NULL `split()` whose NULL `null_list.rs` does not know: no rows.)
         let e = match self.list_null(expr, &HashMap::new())? {
@@ -1285,6 +1288,8 @@ impl<'s> Lowerer<'s> {
             Some(mut keys) => {
                 let position = RenderExpr::TableAlias(TableAlias(POSITION.to_string()));
                 self.numbers.insert(render_expr_to_sql_plain(&position));
+                self.unwind_positions
+                    .insert(render_expr_to_sql_plain(&position));
                 keys.push(OrderByItem {
                     expression: position,
                     order: OrderByOrder::Asc,
@@ -1357,7 +1362,10 @@ impl<'s> Lowerer<'s> {
     /// The rows so far, in their order (rows in no order: in any, fixed by
     /// the numbers), become a CTE exporting the scope and each row's number
     /// in that order; the rows are then in the order of that number.
-    pub(super) fn number_rows(&mut self) -> Result<(), LowerError> {
+    /// `for_unwind`: numbered for an UNWIND (`Super::unwind`), whose
+    /// provenance a per-row collect (#1397) reads; any other numbering
+    /// clears it.
+    pub(super) fn number_rows(&mut self, for_unwind: bool) -> Result<(), LowerError> {
         let Some(spelling) = current_function_mapper().unwind() else {
             return unsupported("UNWIND in this SQL dialect");
         };
@@ -1392,6 +1400,12 @@ impl<'s> Lowerer<'s> {
         let column = render_expr_to_sql_plain(&col_at(&alias, ROW_NUMBER));
         if unordered {
             self.unordered_numbers.insert(column.clone());
+        }
+        if for_unwind {
+            self.unwind_row_numbers.insert(column.clone());
+        } else {
+            self.per_row_var = None;
+            self.unwind_count = 0;
         }
         self.numbers.insert(column);
         self.order = RowOrder::Keys(vec![OrderByItem {

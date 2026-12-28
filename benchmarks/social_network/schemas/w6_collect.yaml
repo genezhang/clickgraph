@@ -1,0 +1,13 @@
+name: w6_collect
+
+graph_schema:
+  nodes:
+    - label: User
+      database: w6bench
+      table: users
+      node_id: user_id
+      property_mappings:
+        user_id: user_id
+        grp: grp
+
+  edges: []

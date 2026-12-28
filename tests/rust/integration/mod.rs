@@ -5,6 +5,7 @@
 mod binder_corpus;
 mod bolt_statement_front_end_tests;
 mod clause_list_parity;
+mod collect_per_row_live_tests;
 mod corpus_sweep;
 #[cfg(feature = "databricks")]
 mod databricks_introspect_tests;
