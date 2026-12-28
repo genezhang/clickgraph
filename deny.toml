@@ -8,6 +8,11 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 # RUSTSEC-2025-0134: rustls-pemfile is unmaintained, but this is a transitive
 # dependency of reqwest v0.11 which we cannot upgrade without a larger refactor.
 # Not a security vulnerability — the crate still functions correctly.
+# The same advisory covers rustls-pemfile 2.x, now also a direct dependency
+# under the default-off `tls` feature (#1560): it is the server TLS startup
+# parser only — PEM decoding of the operator-supplied cert chain / private
+# key / client-CA bundle once at startup, never network-facing parsing —
+# so the suppression is extended to that role explicitly, not blanket-added.
 # (rand's RUSTSEC-2026-0097 is fixed rather than suppressed: the lockfile pin
 # moved to 0.8.6, the patched release.)
 # RUSTSEC-2026-0173: proc-macro-error2 is unmaintained. Compile-time-only
