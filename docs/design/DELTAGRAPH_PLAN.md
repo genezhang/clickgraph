@@ -377,31 +377,45 @@ Seams (verified at `1d1c4557`):
 - `src/bound_plan/lower/mod.rs:5128` `build_union_path` start restriction
   (pattern-own conjuncts only — WHERE conjuncts over the first node, such
   as `a.user_id = 4`, do not seed the trails anchor today).
-- `scripts/oracle/spark/worker.py:73` keeps only the first error line:
-  `text.splitlines()[0][:600]`. The Java cause is therefore still unknown.
+- Step 0 landed (PR #1644): `scripts/oracle/spark/worker.py` now captures
+  the full Java cause chain (16,000-char cap, cycle-safe). Captured cause
+  for the repro (local Spark 4.1), verbatim head:
+  `[RECURSION_ROW_LIMIT_EXCEEDED] … limit 1000000 … SQLSTATE 42836` —
+  no `INVALID_RECURSIVE_REFERENCE`, no `cteRecursion*` tokens, no
+  `vlp_*_trails` naming in the capture.
 
-**Resolution.** Step 0 (first slice, before any lowering change): fix the
-worker error capture to preserve the full Java cause chain — walk
-`java_exception` / `getCause()` recursively, cap the stored text at 16,000
-chars — and record the captured cause for the repro in the slice PR.
-Gate (picked, binding): the seeded-trails reshaping below applies **iff**
-the captured cause text contains either exact signature:
+**Resolution.** Step 0 landed (PR #1644, capture seams above).
+Gate (picked, binding): a reshaping slice applies **iff** the captured
+cause text contains either exact signature:
 (a) `INVALID_RECURSIVE_REFERENCE` (the Spark analysis error class, e.g.
-`[INVALID_RECURSIVE_REFERENCE.PLACE]`), or
-(b) a recursion-limit signature naming `cteRecursionRowLimit` or
-`cteRecursionLevelLimit` with the trails CTE (`vlp_<var>_trails`) in the
-captured plan fragment.
+`[INVALID_RECURSIVE_REFERENCE.PLACE]`), unchanged; or
+(b) the recursion-limit class in any Spark-lineage wording —
+`RECURSION_ROW_LIMIT_EXCEEDED`, `cteRecursionRowLimit`, or
+`cteRecursionLevelLimit` (row/level limit exceeded on recursive CTE
+execution) — with or without trails-CTE naming in the fragment.
+Basis: the PR #1644 capture above fires (b) in substance (unseeded trails
+enumeration past the recursion row limit; limit 1000000, SQLSTATE 42836).
 If neither signature is present, the slice stops: no lowering change
 lands, and this spec is amended first with the captured cause recorded.
-Under the gate: seed the union trails anchor with every start-node-only
-conjunct (pattern-own and WHERE conjuncts over the first node; these read
-the node table, never the BFS CTE), and keep the pick reading only the
-two materialized non-recursive relations (`vlp_{var}_path` from
-`union_path_ctes`, `vlp_{var}_near`). No recursive CTE reads the BFS or
-the trails. On the `standard` dataset the seeded anchor bounds trail
-enumeration to `user_id = 4`; larger graphs may still hit Spark's
-documented recursion row/depth limits loudly (existing class,
-`EXPLICIT_SCOPE.md` S12e) — never silently wrong.
+Rejected bound (recorded, do not reintroduce): bounding trails at a
+static multiple of the least satisfying length (first attempt: twice) —
+it silently drops pairs whose only satisfying trail is a longer detour,
+a wrong-answer class, violating never-silent-wrong. Net lowering diff
+from that slice is empty; Spark still fails loudly (below).
+Correct follow-up direction: BFS-level termination per pair — stop
+expanding a pair's trails once a satisfying length is reached, via the
+search/BFS machinery, so enumeration is bounded by need, not by a guessed
+cap. Seam candidates (grep-verified): `search_cte`
+(`src/bound_plan/lower/path.rs:635`; its early-stop step at `path.rs:691`
+is gated on `stops_early`, `false` on Spark at
+`src/sql_generator/function_mapper/databricks.rs:287` because a recursive
+reference in an aggregate is refused there), `pick_cte`
+(`path.rs:1285`), and their composition with `union_path_ctes`
+(`path.rs:1507`) inside `shortest_relation`
+(`src/bound_plan/lower/mod.rs:5892`). Start-node-only seeding of the
+trails anchor (pattern-own and WHERE conjuncts over the first node,
+reading the node table, never the BFS CTE) remains part of the direction;
+no recursive CTE reads the BFS or the trails.
 
 Rejected alternative: seeding trails from the BFS failing pairs — that is
 the recursive-reads-recursive edge Spark refuses.
@@ -410,9 +424,13 @@ the recursive-reads-recursive edge Spark refuses.
 
 - Unit (new, `src/bound_plan/lower/tests.rs`, beside
   `databricks_shortest_path_search` at :6228):
-  `databricks_union_shortest_path_length_condition_seeds_trails` pins the
-  Databricks SQL seeding `start_node.user_id = 4` in the trails anchor,
-  no `GROUP BY` step, no `HAVING`; the same pin for `allShortestPaths`.
+  `databricks_union_shortest_path_length_condition_terminates_per_pair`
+  pins the follow-up composition: trails seeded by start-node-only
+  conjuncts (`start_node.user_id = 4`), per-pair termination at the first
+  satisfying length via the search/pick composition, **no static hop
+  bound** anywhere in the SQL (a bound pin is a review failure per the
+  rejected-bound record above), no `GROUP BY` step, no `HAVING`; the same
+  pin for `allShortestPaths`.
 - Mapper pin (existing `databricks_spellings`,
   `src/sql_generator/function_mapper/databricks.rs:632`): Spark
   `ShortestPathSearch` flags unchanged (`nested_recursion: false`,
@@ -421,14 +439,18 @@ the recursive-reads-recursive edge Spark refuses.
   `tests/corpus/queries.jsonl` (schema `standard`); both-dialect goldens
   via `corpus_sweep`, Databricks golden asserting native Spark spellings
   (`INT` depth, parenthesized recursive term); LOWERED census does not drop.
-- Live: ClickHouse 25.8 and 26.7 return `c = 28`; Spark oracle row via
-  `scripts/oracle/spark/` (worker with the step-0 capture) and
+- Live (status honesty, 2026-12-28): step 0 landed (PR #1644) and gate (b)
+  fired on its capture; the Spark repro **still loud-fails**
+  `RECURSION_ROW_LIMIT_EXCEEDED` — no lowering fix has landed (net diff
+  empty after the rejected bound was withdrawn), and #1445 remains open.
+  ClickHouse `c = 28` is an owner/CI-run row (ClickHouse 25.8 and 26.7;
+  local execution OOM disposition recorded in the slice report). Future
+  acceptance, unchanged in substance: Spark oracle row via
+  `scripts/oracle/spark/` (post-#1644 capture) and
   `CLICKGRAPH_SPARK_TESTS=1 pytest tests/spark_smoke/` asserting `c = 28`
-  — claimed only when the Resolution gate fires (signature (a) or (b) in
-  the captured cause); if the gate does not fire, the slice outcome is an
-  amended spec, not a `c = 28` claim. Live Databricks warehouse
+  once the BFS-termination follow-up lands; live Databricks warehouse
   confirmation is owner-credentialed
-  (`src/executor/databricks_sql.rs:604`); the Spark-oracle row is the local bar.
+  (`src/executor/databricks_sql.rs:604`).
 
 ### #1443 — a shortest path together with another recursive relation fails on Spark
 
