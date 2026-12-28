@@ -336,10 +336,13 @@ pub trait AuditSink: Send + Sync {
 }
 
 /// Structured-log sink: one `log::info!` per event under target
-/// `clickgraph::audit`, JSON payload (§2.3).
+/// `clickgraph::audit`, JSON payload (§2.3). `seq` is assigned under
+/// `lock`, immediately before the log line, so emission order is seq
+/// order (#1561 fix round 1).
 pub struct LogAuditSink {
     seq: AtomicU64,
     include_query: bool,
+    lock: Mutex<()>,
 }
 
 impl LogAuditSink {
@@ -347,18 +350,29 @@ impl LogAuditSink {
         Self {
             seq: AtomicU64::new(0),
             include_query,
+            lock: Mutex::new(()),
         }
     }
 }
 
 impl AuditSink for LogAuditSink {
     fn record(&self, event: &AuditEvent) {
-        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
-        log::info!(
-            target: "clickgraph::audit",
-            "{}",
-            serialize_event(event, seq, self.include_query)
-        );
+        match self.lock.lock() {
+            Ok(_guard) => {
+                let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+                log::info!(
+                    target: "clickgraph::audit",
+                    "{}",
+                    serialize_event(event, seq, self.include_query)
+                );
+            }
+            Err(e) => {
+                // Dropped event still consumes its seq, leaving the
+                // intended gap (§2.3).
+                let _ = self.seq.fetch_add(1, Ordering::SeqCst);
+                log::error!("audit sink write failed: lock poisoned: {e}");
+            }
+        }
     }
 
     fn include_query(&self) -> bool {
@@ -406,18 +420,24 @@ impl FileAuditSink {
 
 impl AuditSink for FileAuditSink {
     fn record(&self, event: &AuditEvent) {
-        // Assign first: a dropped event leaves a gap, which is the point.
-        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let line = serialize_event(event, seq, self.include_query);
         match self.file.lock() {
             Ok(mut file) => {
+                // Assign seq under the lock, immediately before the
+                // write, so file order is seq order even under
+                // contention (#1561 fix round 1). A failed write still
+                // consumed it: the gap is the dropped-event evidence.
+                let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+                let line = serialize_event(event, seq, self.include_query);
                 use std::io::Write as _;
                 let result = writeln!(file, "{line}").and_then(|()| file.flush());
                 if let Err(e) = result {
                     log::error!("audit sink write failed: {e}");
                 }
             }
-            Err(e) => log::error!("audit sink write failed: lock poisoned: {e}"),
+            Err(e) => {
+                let _ = self.seq.fetch_add(1, Ordering::SeqCst);
+                log::error!("audit sink write failed: lock poisoned: {e}");
+            }
         }
     }
 
@@ -1396,6 +1416,44 @@ apGlr17NmpYLvucKsUqjKN130/UH66RGkuyyFB/ufddkYJILmEtGvdOaRAy89Uuw
                 .permissions()
                 .mode();
             assert_eq!(mode & 0o777, 0o600, "audit file must be 0600: {mode:o}");
+        }
+    }
+
+    /// Concurrency pin (#1561 fix round 1): `seq` must be assigned under
+    /// the sink lock, so file lines are strictly monotonic 1..=n in file
+    /// order even when threads contend. Assigning before the lock lets a
+    /// thread holding seq 5 be overtaken by the holder of seq 6.
+    #[test]
+    fn audit_file_sink_writes_monotonic_seq_under_concurrency() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("audit.jsonl");
+        let sink = Arc::new(FileAuditSink::open(&path, false).expect("sink opens"));
+        const THREADS: usize = 8;
+        const PER_THREAD: usize = 125;
+        let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                let sink = sink.clone();
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..PER_THREAD {
+                        sink.record(&sample_query_event());
+                    }
+                });
+            }
+        });
+        let content = std::fs::read_to_string(&path).expect("audit file readable");
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), THREADS * PER_THREAD, "every record lands");
+        for (i, line) in lines.iter().enumerate() {
+            let value: serde_json::Value = serde_json::from_str(line).expect("line parses");
+            assert_eq!(
+                value["seq"],
+                (i + 1) as u64,
+                "seq must be monotonic in file order at line {}: {line}",
+                i + 1
+            );
         }
     }
 
