@@ -475,6 +475,30 @@ CTE for ranges (the plan shape this issue exists to remove);
 exact-only expansion (`*N` flat, ranges recursive — the range is
 the common case and the same code).
 
+**Amendment (2026-12-28, controller ruling after implementation
+review).** Two recorded deviations from the paragraph above, both
+evidence-driven and both coverage-safe (gate-false is always today's
+recursive `path_cte`):
+1. **A bound exists: `FLAT_MAX_HOPS = 32`.** The design's own revisit
+   trigger fired during implementation: the corpus `*1..1000` row's
+   flat golden measured **18 GB** of SQL (pairwise distinctness text
+   is O(max³)) and stalled the corpus sweep (killed twice at that
+   entry). Finite ranges wider than 32 hops stay recursive.
+   Raising the bound needs the linear-text uniqueness spelling
+   (`length(arrayDistinct(path_edges)) = k`, O(max²) text) as a
+   follow-up — do not reintroduce a static bound beyond it without
+   that spelling.
+2. **The restricted-start timing criterion is waived, recorded as
+   missed.** At restricted-start rows on single-node ClickHouse the
+   flat shape measured slower with higher peaks (25.8: 50→123 ms,
+   peaks 2.7–5× at 131k paths; 26.7: 65→86 ms; ~even time at 1.9M
+   paths, 164→150 ms on 25.8). Row identity (hash-equal pre/post on
+   both versions) is met and is the acceptance core; the issue's
+   scale-out rationale (parallelisable plan on distributed engines)
+   is retained as the reason to keep unconditional expansion.
+   Follow-ups named: a cost model / first-hop probing from the
+   restricted start set (the recursive frontier's advantage).
+
 **Gate (named function + call site at HEAD).** New
 `expansion_eligible` + `expanded_path_cte` in
 `src/bound_plan/lower/path.rs`, siblings of `path_cte` (`:228`),
@@ -498,11 +522,14 @@ path" (coverage invariant, §0.5) — including when
 Eligibility (all must hold; the booleans are computed at the
 `build_path` call site, which has `left`/`right`/`r`):
 
-1. `call.max.is_some()` (finite). `max == Some(0)` (`*0..0`, and the
+1. `call.max.is_some()` (finite) and `max <= FLAT_MAX_HOPS` (32, per
+   the amendment above). `max == Some(0)` (`*0..0`, and the
    label-mismatch zero-only range forced at `mod.rs:4719`) stays
    `path_cte` — already non-recursive, zero churn.
 2. `standard_layout(&call)` is `Ok` — standard single-type layout
-   only; denormalised/FK/non-standard layouts keep today's verdict
+   only (FK-edge converts to Traditional inside `standard_layout`,
+   so FK edges expand — pinned by the `fk_edge` corpus row);
+   denormalised/other non-standard layouts keep today's verdict
    (recursive where lowered, `Unsupported` where refused).
 3. `edge.constraints.is_none()` (remaining forward-directed
    constrained walks, which the generator serves via
