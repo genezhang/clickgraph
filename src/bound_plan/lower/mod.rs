@@ -9753,7 +9753,7 @@ fn length_lower_bound(c: &RenderExpr, alias: &str) -> Option<i64> {
         _ => return None,
     };
     match (op.operator, length_left) {
-        (Operator::GreaterThan, true) | (Operator::LessThan, false) => Some(k + 1),
+        (Operator::GreaterThan, true) | (Operator::LessThan, false) => k.checked_add(1),
         (Operator::GreaterThanEqual, true) | (Operator::LessThanEqual, false) => Some(k),
         _ => None,
     }

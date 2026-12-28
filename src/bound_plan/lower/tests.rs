@@ -6365,6 +6365,20 @@ fn databricks_union_shortest_path_length_condition_terminates_per_pair() {
     }
 }
 
+/// #1445 minor: a length lower bound at `i64::MAX` must not overflow the
+/// `k + 1` step in `length_lower_bound` — the condition simply yields no
+/// usable bound, the ladder gate stays closed, and lowering keeps the
+/// single exhaustive trails enumeration (loud on Spark, never a panic).
+#[test]
+fn databricks_union_shortest_path_huge_length_bound_does_not_overflow() {
+    let q = "MATCH p = shortestPath((a:User)-[:FOLLOWS|LIKED*]-(b)) \
+             WHERE a.user_id = 4 AND length(p) > 9223372036854775807 \
+             RETURN count(*) AS c";
+    let got = squash(&databricks_sql(q, &social()).unwrap());
+    assert!(!got.contains("vlp_v1_remaining"), "ladder opened: {got}");
+    assert!(!got.contains("hop_count <"), "trails bounded: {got}");
+}
+
 /// #1427: a RETURN's ORDER BY reads a returned path's length (the item's
 /// elements are the path's); returned with DISTINCT or an aggregation, as
 /// any of its group's (the path, the group's key, determines it).

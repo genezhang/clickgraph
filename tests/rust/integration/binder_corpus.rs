@@ -116,6 +116,8 @@ fn the_corpus_lowers_on_databricks() {
 /// `ldbc_official/bi_bi_4` (a `UNION` body) and
 /// `social_integration/correlated_call_union_all`.
 /// #1606: four negated band-float corpus rows.
+/// #1445: `wave3_1445_union_shortest_length` (the row did not exist at
+/// its base, so the count rises by the row itself).
 const LOWERED: usize = 1484;
 
 /// The census of the corpus (not of `CENSUS_CORPUS`) lowers [`LOWERED`].
