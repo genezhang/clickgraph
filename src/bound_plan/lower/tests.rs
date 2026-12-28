@@ -2881,18 +2881,104 @@ fn a_path_walked_against_its_order_is_reversed() {
     assert!(!closed.contains("arrayReverse"), "{closed}");
 }
 
-/// DISTINCT and grouping by a value go by its elements' identities (a list
-/// of relationships by its relationships only: empty lists are equal), the
-/// value is `any()` of the group.
+/// DISTINCT of a path value is a `LIMIT 1 BY` of its key (#1335): the
+/// first row of each key is kept whole, so the determined value column
+/// is read off it un-`any()`ed (no `GROUP BY` aggregation state).
 #[test]
-fn distinct_and_grouping_by_a_value_use_its_identities() {
+fn distinct_path_value_limits_by_its_key() {
     has(
         "MATCH (a:User)-[r:FOLLOWS*0..2]->(b:User) RETURN DISTINCT r",
+        &["LIMIT 1 BY v1.path_edges", "v1.path_rel_values AS \"r\""],
+    );
+    let got = squash(&sql(
+        "MATCH (a:User)-[r:FOLLOWS*0..2]->(b:User) RETURN DISTINCT r",
+    ));
+    assert!(!got.contains("GROUP BY"), "{got}");
+    assert!(!got.contains("any(v1.path_rel_values)"), "{got}");
+    has(
+        "MATCH p = (a:User)-[:FOLLOWS]->(b:User) RETURN DISTINCT p",
+        &["LIMIT 1 BY [concat('User', ':', toString(v0.user_id)), \
+           concat('FOLLOWS:User:User:', toString(v1.follow_id))]"],
+    );
+    has(
+        "MATCH p = (a:User)-[:FOLLOWS*1..2]->(b:User) RETURN DISTINCT p",
         &[
-            "SELECT any(v1.path_rel_values) AS \"r\"",
-            "GROUP BY v1.path_edges",
+            "LIMIT 1 BY arrayConcat([concat('User', ':', toString(v0.user_id))], \
+           arrayMap(__x -> concat('FOLLOWS:User:User:', toString(__x)), v1.path_edges))",
         ],
     );
+    has(
+        "MATCH p = (a:User)-[:FOLLOWS*1..2]->(b:User) RETURN DISTINCT nodes(p)",
+        &[
+            "LIMIT 1 BY arrayConcat([concat('User', ':', toString(v0.user_id))], \
+           arrayMap(__x -> concat('User:', toString(__x)), arraySlice(v1.path_nodes, 2)))",
+        ],
+    );
+    has(
+        "MATCH p = (a:User)-[:FOLLOWS*1..2]->(b:User) RETURN DISTINCT relationships(p)",
+        &[
+            "LIMIT 1 BY arrayMap(__x -> concat('FOLLOWS:User:User:', toString(__x)), \
+             v1.path_edges)",
+            "v1.path_rel_values AS \"relationships(p)\"",
+        ],
+    );
+    let got = squash(&sql(
+        "MATCH p = (a:User)-[:FOLLOWS*1..2]->(b:User) RETURN DISTINCT nodes(p)",
+    ));
+    assert!(!got.contains("any(arrayConcat"), "{got}");
+    assert!(!got.contains("GROUP BY arrayConcat"), "{got}");
+}
+
+/// A WITH-segment DISTINCT of a path value limits by its key too (#1335).
+#[test]
+fn with_distinct_path_limits_by_its_key() {
+    has(
+        "MATCH p = (a:User)-[:FOLLOWS*1..2]->(b:User) WITH DISTINCT p RETURN p",
+        &[
+            "LIMIT 1 BY arrayConcat([concat('User', ':', toString(v0.user_id))], \
+           arrayMap(__x -> concat('FOLLOWS:User:User:', toString(__x)), v1.path_edges))",
+        ],
+    );
+    let got = squash(&sql(
+        "MATCH p = (a:User)-[:FOLLOWS*1..2]->(b:User) WITH DISTINCT p RETURN p",
+    ));
+    assert!(!got.contains("GROUP BY arrayConcat"), "{got}");
+}
+
+/// The DISTINCT shapes `LIMIT 1 BY` does not take keep today's
+/// `GROUP BY <key>` + `any(<value>)` (#1335 carve-outs): an `ORDER BY`,
+/// a user `LIMIT`, a first-seen-read DISTINCT, and the dialect with no
+/// `LIMIT BY` spelling.
+#[test]
+fn distinct_path_carve_outs_keep_group_by() {
+    let key = "GROUP BY arrayConcat([concat('User', ':', toString(v0.user_id))], \
+               arrayMap(__x -> concat('FOLLOWS:User:User:', toString(__x)), v1.path_edges))";
+    for q in [
+        "MATCH p = (a:User)-[:FOLLOWS*1..2]->(b:User) RETURN DISTINCT p ORDER BY length(p)",
+        "MATCH p = (a:User)-[:FOLLOWS*1..2]->(b:User) RETURN DISTINCT p LIMIT 5",
+        "MATCH p = (a:User)-[:FOLLOWS*1..2]->(b:User) WITH DISTINCT p LIMIT 1 RETURN p",
+    ] {
+        has(q, &[key]);
+        let got = squash(&sql(q));
+        assert!(!got.contains("LIMIT 1 BY"), "{q}\n{got}");
+    }
+    let db = squash(
+        &databricks_sql(
+            "MATCH p = (a:User)-[:FOLLOWS*1..2]->(b:User) RETURN DISTINCT p",
+            &social(),
+        )
+        .unwrap(),
+    );
+    assert!(db.contains("any_value("), "{db}");
+    assert!(db.contains("GROUP BY concat(array("), "{db}");
+    assert!(!db.contains("LIMIT 1 BY"), "{db}");
+}
+
+/// Grouping by a value (an aggregating projection) goes by its elements'
+/// identities (a list of relationships by its relationships only: empty
+/// lists are equal), the value is `any()` of the group.
+#[test]
+fn distinct_and_grouping_by_a_value_use_its_identities() {
     has(
         "MATCH p = (a:User)-[:FOLLOWS*1..2]->(b:User) RETURN nodes(p) AS ns, count(*) AS c",
         &[
@@ -2900,11 +2986,6 @@ fn distinct_and_grouping_by_a_value_use_its_identities() {
             "GROUP BY arrayConcat([concat('User', ':', toString(v0.user_id))], \
              arrayMap(__x -> concat('User:', toString(__x)), arraySlice(v1.path_nodes, 2)))",
         ],
-    );
-    has(
-        "MATCH p = (a:User)-[:FOLLOWS]->(b:User) RETURN DISTINCT p",
-        &["GROUP BY [concat('User', ':', toString(v0.user_id)), \
-           concat('FOLLOWS:User:User:', toString(v1.follow_id))]"],
     );
     // A WITH groups a carried list by its relationships; its other columns
     // are any() of the group.
@@ -3045,20 +3126,20 @@ fn a_path_is_grouped_by_one_list_of_its_elements() {
     let got = squash(&sql(
         "MATCH p = (a:User)-[:FOLLOWS*0..1]->(b:User)-[:FOLLOWS*0..1]->(c:User) RETURN DISTINCT p",
     ));
-    let group_by = got.split("GROUP BY ").nth(1).unwrap_or_default();
+    let limit_by = got.split("LIMIT 1 BY ").nth(1).unwrap_or_default();
     assert!(
-        group_by.starts_with("arrayConcat([concat('User', ':'"),
+        limit_by.starts_with("arrayConcat([concat('User', ':'"),
         "{got}"
     );
     for part in [
         "arrayMap(__x -> concat('FOLLOWS:User:User:', toString(__x)), v1.path_edges)",
         "arrayMap(__x -> concat('FOLLOWS:User:User:', toString(__x)), v3.path_edges)",
     ] {
-        assert!(group_by.contains(part), "{part} in {group_by}");
+        assert!(limit_by.contains(part), "{part} in {limit_by}");
     }
-    // One key: the GROUP BY ends where its one expression does.
+    // One key: the LIMIT BY ends where its one expression does.
     let mut depth = 0;
-    let end = group_by
+    let end = limit_by
         .char_indices()
         .find(|(_, c)| {
             match c {
@@ -3070,10 +3151,10 @@ fn a_path_is_grouped_by_one_list_of_its_elements() {
         })
         .map(|(i, _)| i + 1)
         .unwrap_or(0);
-    assert!(end > 0 && group_by[end..].trim().is_empty(), "{group_by}");
+    assert!(end > 0 && limit_by[end..].trim().is_empty(), "{limit_by}");
     // A path's nodes follow from its first node and relationships, and how
     // its parts split them does not: not in the key.
-    assert!(!group_by.contains("path_nodes"), "{group_by}");
+    assert!(!limit_by.contains("path_nodes"), "{limit_by}");
     has(
         "MATCH p = (a:User)-[:FOLLOWS*1..2]->(b:User) WITH p, count(*) AS c RETURN p, c",
         &[
@@ -3086,7 +3167,10 @@ fn a_path_is_grouped_by_one_list_of_its_elements() {
          WITH DISTINCT p RETURN count(*) AS n",
     ));
     assert!(
-        with.contains("__k0\"") && with.contains("any(v1.path_edges)"),
+        with.contains("__k0\"")
+            && with.contains("LIMIT 1 BY arrayConcat(")
+            && with.contains("v1.path_edges AS \"v1__path_edges\"")
+            && !with.contains("any(v1.path_edges)"),
         "{with}"
     );
 }
@@ -3096,7 +3180,7 @@ fn an_unmatched_optional_path_is_one_null() {
     has(
         "MATCH (u:User) OPTIONAL MATCH p = (u)-[:FOLLOWS]->(v:User {user_id: 99}) RETURN DISTINCT p",
         &[
-            "GROUP BY (o1.v2__user_id IS NULL OR o1.v1__follow_id IS NULL), \
+            "LIMIT 1 BY (o1.v2__user_id IS NULL OR o1.v1__follow_id IS NULL), \
              if((o1.v2__user_id IS NULL OR o1.v1__follow_id IS NULL), [], [concat('User', ':'",
         ],
     );
@@ -3105,7 +3189,7 @@ fn an_unmatched_optional_path_is_one_null() {
          WITH DISTINCT r RETURN r",
         &[
             "AS \"v3__unmatched\"",
-            "GROUP BY o3.v1__path_edges, o3.v1__start_id IS NULL",
+            "LIMIT 1 BY o3.v1__path_edges, o3.v1__start_id IS NULL",
         ],
     );
 }
@@ -3661,7 +3745,7 @@ fn a_node_of_several_labels_returned_whole_is_a_node_value() {
     // DISTINCT by its identity (ClickHouse groups no `Dynamic`).
     let (sql, _) = shaped("MATCH (n) RETURN DISTINCT n", &social());
     assert!(
-        sql.contains("GROUP BY v0.__cg_label, v0.__cg_id_0"),
+        sql.contains("LIMIT 1 BY v0.__cg_label, v0.__cg_id_0"),
         "{sql}"
     );
     // ... and by its properties, which an ORDER BY can read (review finding:
@@ -3937,8 +4021,8 @@ fn a_relationship_of_several_types_returned_whole_is_a_relationship_value() {
         r#"map('elementId', CAST(concat(v1.__cg_type, ':', CASE WHEN (v1.__cg_type = 'LIKES' AND v1.__cg_from_label = 'Person' AND v1.__cg_to_label = 'Post') THEN concat(concat(CASE WHEN v1.__cg_rid_0 IS NULL THEN '\\N' ELSE replaceAll(replaceAll(replaceAll(toString(v1.__cg_rid_0), '\\', '\\\\'), ':', '\\:'), '|', '\\|') END), ':') ELSE '' END, toString(v1.__cg_from_0), '->', toString(v1.__cg_to_0), '-'), 'Dynamic')"#,
         "'startNodeElementId', CAST(concat(v1.__cg_from_label, ':', toString(v1.__cg_from_0), '-'), 'Dynamic')",
         "'type', CAST(v1.__cg_type, 'Dynamic')",
-        // Grouped by its definition, identity and properties.
-        "GROUP BY v1.__cg_type, v1.__cg_from_label, v1.__cg_to_label, v1.__cg_rid_0, v1.__cg_rid_1,",
+        // Limited by its definition, identity and properties.
+        "LIMIT 1 BY v1.__cg_type, v1.__cg_from_label, v1.__cg_to_label, v1.__cg_rid_0, v1.__cg_rid_1,",
     ] {
         assert!(sql.contains(part), "missing `{part}` in\n{sql}");
     }
@@ -11972,7 +12056,7 @@ fn a_map_keys_dynamic_value_is_grouped_by_its_key() {
     has(
         "MATCH (u:User) WITH collect({a: u.user_id}) AS ms \
          RETURN DISTINCT ms[0].a AS a",
-        &["GROUP BY multiIf("],
+        &["LIMIT 1 BY multiIf("],
     );
     // Through later WITHs too: the segment that read the key has closed.
     has(
@@ -12192,7 +12276,7 @@ fn a_comprehension_falls_back_to_an_untyped_maps_key() {
     has(
         "WITH [{k: 2}, {k: 'a'}, {k: 2}] AS ms UNWIND [r IN ms | r.k] AS v \
          RETURN DISTINCT v",
-        &["arrayMap(v1 -> v1['k'],", "GROUP BY multiIf("],
+        &["arrayMap(v1 -> v1['k'],", "LIMIT 1 BY multiIf("],
     );
 }
 

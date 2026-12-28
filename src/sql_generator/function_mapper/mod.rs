@@ -495,6 +495,10 @@ pub(crate) struct CypherUnion {
     pub any: fn(&str) -> String,
     /// The number of a row in the order of the keys `{0}` (`ORDER BY` text).
     pub row_number: fn(&str) -> String,
+    /// The `LIMIT 1 BY {0}` clause keeping the first row of each key
+    /// (`{0}` joined key SQL), where the dialect spells it; `None`
+    /// elsewhere, and the lowering then keeps `GROUP BY` + `any` (#1335).
+    pub limit_by: Option<fn(&str) -> String>,
 }
 
 /// The dialect's parts of lists ([`FunctionMapper::lists`]). Every argument

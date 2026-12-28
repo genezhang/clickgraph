@@ -36,6 +36,10 @@ pub struct RenderPlan {
     pub order_by: OrderByItems,
     pub skip: SkipItem,
     pub limit: LimitItem,
+    /// `LIMIT 1 BY <keys>` (#1335): keep the first row of each key,
+    /// whole. Empty unless the lowering chose it over `GROUP BY`.
+    #[serde(default)]
+    pub limit_by: LimitByItems,
     pub union: UnionItems,
 }
 
@@ -148,6 +152,9 @@ pub enum UnionType {
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
 pub struct LimitItem(pub Option<i64>);
 
+#[derive(Debug, PartialEq, Clone, Serialize, Deserialize, Default)]
+pub struct LimitByItems(pub Vec<RenderExpr>);
+
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
 pub struct SkipItem(pub Option<i64>);
 
@@ -179,6 +186,7 @@ impl fmt::Display for RenderPlan {
         writeln!(f, "\nHAVING: {:?}", self.having_clause)?;
         writeln!(f, "\nORDER BY: {:?}", self.order_by)?;
         writeln!(f, "\nLIMIT: {:?}", self.limit)?;
+        writeln!(f, "\nLIMIT BY: {:?}", self.limit_by)?;
         writeln!(f, "\nSKIP: {:?}", self.skip)?;
         writeln!(f, "-------------------")
     }

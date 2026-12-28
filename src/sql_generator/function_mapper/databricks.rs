@@ -330,6 +330,7 @@ impl FunctionMapper for DatabricksFunctionMapper {
             order_key,
             any: |v| format!("any_value({v})"),
             row_number: |keys| format!("row_number() OVER (ORDER BY {keys})"),
+            limit_by: None,
         })
     }
 
