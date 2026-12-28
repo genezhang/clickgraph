@@ -1531,20 +1531,39 @@ fn plain_select_sql(mut plan: RenderPlan) -> String {
         sql.push_str(&having.to_sql());
         sql.push('\n');
     }
-    // As in `render_plan_to_sql`: Databricks resolves a DISTINCT query's
-    // ORDER BY against the SELECT aliases.
-    let distinct_spark_order = plan.select.distinct
-        && matches!(
-            crate::server::query_context::get_current_dialect(),
-            crate::sql_generator::SqlDialect::Databricks
-        );
-    if distinct_spark_order {
+    // #1416: a dialect that rejects ordering by an aggregate-constant
+    // term (`CASE WHEN count(*) >= 0 …`, Spark) drops it only under a
+    // proven-impossible pattern (`plan.proven_impossible`, carried from
+    // lowering); otherwise it renders the term as its projection alias.
+    // As in `render_plan_to_sql`: such a dialect also resolves a
+    // DISTINCT query's ORDER BY against the SELECT aliases (unchanged).
+    let agg_order = crate::sql_generator::function_mapper::current_function_mapper()
+        .aggregate_constant_order_by();
+    let order_by = if agg_order.drop_when_proven_impossible && plan.proven_impossible {
+        OrderByItems(
+            plan.order_by
+                .0
+                .iter()
+                .filter(|i| !crate::render_plan::render_expr::is_aggregate_constant(&i.expression))
+                .cloned()
+                .collect(),
+        )
+    } else {
+        plan.order_by.clone()
+    };
+    let alias_order = agg_order.render_as_projection_alias
+        && (plan.select.distinct
+            || order_by
+                .0
+                .iter()
+                .any(|i| crate::render_plan::render_expr::is_aggregate_constant(&i.expression)));
+    if alias_order {
         sql.push_str(&render_order_by_with_select_aliases(
-            &plan.order_by,
+            &order_by,
             &plan.select,
         ));
     } else {
-        sql.push_str(&plan.order_by.to_sql());
+        sql.push_str(&order_by.to_sql());
     }
     sql.push_str(&limit_offset_clause(plan.skip.0, plan.limit.0));
     sql
@@ -1821,31 +1840,11 @@ fn render_order_by_with_select_aliases(order_by: &OrderByItems, select: &SelectI
 impl ToSql for OrderByItems {
     fn to_sql(&self) -> String {
         let mut sql: String = String::new();
-        // Databricks: ORDER BY an aggregate expression such as the
-        // `aggregate_constant`'s `CASE WHEN count(*) >= 0 THEN c ELSE c END`
-        // is rejected (UNSUPPORTED_EXPR_FOR_OPERATOR). The case is a constant
-        // on every group, so ordering by it is a no-op and can be dropped.
-        // ClickHouse keeps it (it accepts the expression). (#1416)
-        let is_databricks = matches!(
-            crate::server::query_context::get_current_dialect(),
-            crate::sql_generator::SqlDialect::Databricks
-        );
-        let items: Vec<&OrderByItem> = self
-            .0
-            .iter()
-            .filter(|item| {
-                if !is_databricks {
-                    return true;
-                }
-                !matches!(
-                    &item.expression,
-                    RenderExpr::Case(rc)
-                        if rc.when_then.len() == 1
-                            && rc.else_expr.as_ref().map(|e| e.as_ref())
-                                == Some(&rc.when_then[0].1)
-                )
-            })
-            .collect();
+        // #1416: no shape-based drop here (it dropped ordering for
+        // non-impossible terms and user CASEs alike). The proven-
+        // impossible drop and the projection-alias rendering happen in
+        // `plain_select_sql`, which holds the plan's flag and SELECT.
+        let items: Vec<&OrderByItem> = self.0.iter().collect();
         if items.is_empty() {
             return sql;
         }
@@ -3806,6 +3805,7 @@ mod tests {
                 group_by: GroupByExpressions(vec![]),
                 having_clause: None,
                 order_by: OrderByItems(vec![]),
+                proven_impossible: false,
                 skip: SkipItem(None),
                 limit: LimitItem(None),
                 union: UnionItems(None),

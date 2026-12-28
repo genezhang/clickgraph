@@ -5947,6 +5947,72 @@ fn databricks_sql(q: &str, schema: &GraphSchema) -> Result<String, String> {
     })
 }
 
+/// #1416: an impossible pattern's aggregate-constant ORDER BY term is
+/// dropped on Databricks (Spark rejects `ORDER BY CASE WHEN count(*)…`).
+#[test]
+fn databricks_impossible_pattern_drops_aggregate_order_by() {
+    let got = squash(
+        &databricks_sql(
+            "MATCH (u1:User {user_id: 1})-[:FOLLOWS*1..2]-(u2:User), \
+                  (u2)-[:AUTHORED]->(p:Post), \
+                  (u2)<-[:LIKED]-(like:Post) \
+             RETURN u2.user_id AS userId, COUNT(DISTINCT p) AS postCount, \
+                    COUNT(DISTINCT like) AS likeCount \
+             ORDER BY postCount DESC LIMIT 5",
+            &social(),
+        )
+        .unwrap(),
+    );
+    assert!(got.contains("WHERE false"), "{got}");
+    assert!(!got.contains("ORDER BY CASE"), "{got}");
+    assert!(!got.contains("ORDER BY"), "{got}");
+}
+
+/// #1416: a non-impossible aggregate-constant term is not dropped: it
+/// renders as its projection alias on Databricks; ClickHouse keeps the
+/// expression (the rejected shape-only drop emitted no ORDER BY here).
+#[test]
+fn databricks_nonimpossible_aggregate_constant_order_renders_alias() {
+    let q = "MATCH (a:User) OPTIONAL MATCH (a)-[:LIKED]->(b:User) \
+             RETURN a.name AS name, count(b) AS c ORDER BY c DESC";
+    let got = squash(&databricks_sql(q, &social()).unwrap());
+    assert!(got.contains("ORDER BY `c` DESC"), "{got}");
+    let got = squash(&sql(q));
+    assert!(
+        got.contains("ORDER BY CASE WHEN count(*) >= 0 THEN 0 ELSE 0 END DESC"),
+        "{got}"
+    );
+}
+
+/// #1416 companion: the same aggregate-constant term ordered without
+/// being returned is refused loudly — the binder refuses an aggregate
+/// in ORDER BY that equals no projected item, on both dialects, before
+/// lowering (sort_keys carries the same refusal for any lowering path
+/// that reaches it). Ordered *by its own expression* (returned as `c`,
+/// binder-rewritten to the item), the term reaches rendering: ClickHouse
+/// accepts the expression and keeps it, Databricks renders the alias.
+#[test]
+fn databricks_unreturned_aggregate_constant_order_by_is_unsupported() {
+    let q = "MATCH (a:User) OPTIONAL MATCH (a)-[:LIKED]->(b:User) \
+             RETURN a.name AS name ORDER BY count(b)";
+    let err = databricks_sql(q, &social()).unwrap_err();
+    assert!(err.contains("no aggregate expressions"), "{err}");
+    // Explicit ClickHouse pin for the same shape: refused at the binder
+    // too (dialect-independent), never emitted as a raw CASE.
+    let err = translate_bound_plan(q, &social(), &ReadOptions::default()).unwrap_err();
+    assert!(err.contains("no aggregate expressions"), "{err}");
+    // Returned by its own expression: CH keeps the CASE term.
+    let q = "MATCH (a:User) OPTIONAL MATCH (a)-[:LIKED]->(b:User) \
+             RETURN a.name AS name, count(b) AS c ORDER BY count(b) DESC";
+    let got = squash(&sql(q));
+    assert!(
+        got.contains("ORDER BY CASE WHEN count(*) >= 0 THEN 0 ELSE 0 END DESC"),
+        "{got}"
+    );
+    let got = squash(&databricks_sql(q, &social()).unwrap());
+    assert!(got.contains("ORDER BY `c` DESC"), "{got}");
+}
+
 /// S12a: Spark has no ARRAY JOIN: an UNWIND is a `LATERAL VIEW`, its
 /// positions from `posexplode` (the list read once: review), from one row
 /// `(SELECT 1)`; a scalar is a list of itself or none.
