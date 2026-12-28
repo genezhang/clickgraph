@@ -6298,6 +6298,125 @@ fn databricks_shortest_path_search() {
     .unwrap();
 }
 
+/// #1443: on a dialect whose recursive steps cannot read a predecessor
+/// recursive relation (`nested_recursion: false`, Spark), a later walk's
+/// anchor is not seeded from the first shortest path's result: it
+/// enumerates from every start-label node and the seed identity tie joins
+/// after the recursion. ClickHouse (`nested_recursion: true`) keeps the
+/// seeded anchor.
+#[test]
+fn databricks_shortest_path_then_vlp_deseeds_second_walk() {
+    let q = "MATCH p = shortestPath((a:User)-[:FOLLOWS*]-(b:User)) WHERE a.user_id = 4 \
+             MATCH (b)-[:FOLLOWS*1..2]->(c:User) RETURN count(*) AS c";
+    let got = squash(&databricks_sql(q, &social()).unwrap());
+    let anchor = got
+        .split("vlp_v4_path AS (")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no vlp_v4_path in\n{got}"))
+        .split("UNION ALL SELECT vp.start_id")
+        .next()
+        .unwrap();
+    assert!(
+        anchor.contains("FROM test_integration.users_test AS start_node"),
+        "anchor not reading only the node table in\n{got}"
+    );
+    assert!(
+        !anchor.contains("vlp_v1"),
+        "anchor still seeded from the predecessor search in\n{got}"
+    );
+    // The seed identity tie is applied after the recursion, in the
+    // consuming segment.
+    assert!(
+        got.contains("JOIN vlp_v4_path AS v4 ON v4.start_id = v2.user_id"),
+        "no post-recursion tie in\n{got}"
+    );
+    // `allShortestPaths` in first position de-seeds the same way (#1442).
+    let got = squash(
+        &databricks_sql(
+            "MATCH p = allShortestPaths((a:User)-[:FOLLOWS*]-(b:User)) WHERE a.user_id = 4 \
+             MATCH (b)-[:FOLLOWS*1..2]->(c:User) RETURN count(*) AS c",
+            &social(),
+        )
+        .unwrap(),
+    );
+    let anchor = got
+        .split("vlp_v4_path AS (")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no vlp_v4_path in\n{got}"))
+        .split("UNION ALL SELECT vp.start_id")
+        .next()
+        .unwrap();
+    assert!(
+        !anchor.contains("vlp_v1"),
+        "anchor still seeded from the predecessor search in\n{got}"
+    );
+    assert!(
+        got.contains("JOIN vlp_v4_path AS v4 ON v4.start_id = v2.user_id"),
+        "no post-recursion tie in\n{got}"
+    );
+    // ClickHouse keeps the seeded anchor, byte for byte in the seed.
+    let got = squash(&sql(q));
+    assert!(
+        got.contains(
+            "start_node.user_id IN (SELECT DISTINCT v2.user_id AS \"id\" \
+             FROM test_integration.users_test AS v0 JOIN vlp_v1_path AS v1"
+        ),
+        "ClickHouse anchor lost its seed in\n{got}"
+    );
+}
+
+#[test]
+fn databricks_two_shortest_paths_deseed_second_search() {
+    let q = "MATCH p = shortestPath((a:User)-[:FOLLOWS*]-(b:User)) WHERE a.user_id = 4 \
+             MATCH q = shortestPath((b)-[:FOLLOWS*]->(c:User)) RETURN count(*) AS c";
+    let got = squash(&databricks_sql(q, &social()).unwrap());
+    let anchor = got
+        .split("vlp_v4_bfs AS (")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no vlp_v4_bfs in\n{got}"));
+    let anchor = anchor
+        .split("UNION ALL (SELECT DISTINCT vlp_v4_frontier")
+        .next()
+        .unwrap();
+    assert!(
+        !anchor.contains("vlp_v1"),
+        "second search still seeded from the first in\n{got}"
+    );
+    assert!(
+        got.contains("JOIN vlp_v4_path AS v4 ON v4.start_id = v2.user_id"),
+        "no post-recursion tie in\n{got}"
+    );
+    // A second `allShortestPaths` search de-seeds the same way.
+    let got = squash(
+        &databricks_sql(
+            "MATCH p = shortestPath((a:User)-[:FOLLOWS*]-(b:User)) WHERE a.user_id = 4 \
+             MATCH q = allShortestPaths((b)-[:FOLLOWS*]->(c:User)) RETURN count(*) AS c",
+            &social(),
+        )
+        .unwrap(),
+    );
+    let anchor = got
+        .split("vlp_v4_bfs AS (")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no vlp_v4_bfs in\n{got}"))
+        .split("UNION ALL (SELECT vlp_v4_frontier")
+        .next()
+        .unwrap();
+    assert!(
+        !anchor.contains("vlp_v1"),
+        "second search still seeded from the first in\n{got}"
+    );
+    // ClickHouse keeps the seeded anchor.
+    let got = squash(&sql(q));
+    assert!(
+        got.contains(
+            "start_node.user_id IN (SELECT DISTINCT v2.user_id AS \"id\" \
+             FROM test_integration.users_test AS v0 JOIN vlp_v1_path AS v1"
+        ),
+        "ClickHouse anchor lost its seed in\n{got}"
+    );
+}
+
 /// #1427: a RETURN's ORDER BY reads a returned path's length (the item's
 /// elements are the path's); returned with DISTINCT or an aggregation, as
 /// any of its group's (the path, the group's key, determines it).

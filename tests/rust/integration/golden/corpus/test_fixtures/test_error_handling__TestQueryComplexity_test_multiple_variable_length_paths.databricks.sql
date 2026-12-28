@@ -35,12 +35,6 @@ vlp_v3_path AS (
     FROM test_integration.users AS start_node
     JOIN test_integration.follows AS rel ON start_node.user_id = rel.follower_id
     JOIN test_integration.users AS end_node ON rel.followed_id = end_node.user_id
-    WHERE (start_node.user_id IN (SELECT DISTINCT 
-      v2.user_id AS `id`
-FROM test_integration.users AS v0
-JOIN vlp_v1_path AS v1 ON v1.start_id = v0.user_id
-JOIN test_integration.users AS v2 ON v1.end_id = v2.user_id
-WHERE v0.name = 'Alice'))
     UNION ALL
     SELECT
         vp.start_id,

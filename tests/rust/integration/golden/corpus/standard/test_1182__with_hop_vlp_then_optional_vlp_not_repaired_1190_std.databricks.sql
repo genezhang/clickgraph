@@ -65,9 +65,6 @@ vlp_v8_path AS (
     FROM test_integration.users_test AS start_node
     JOIN test_integration.user_follows_test AS rel ON start_node.user_id = rel.follower_id
     JOIN test_integration.users_test AS end_node ON rel.followed_id = end_node.user_id
-    WHERE (start_node.user_id IN (SELECT DISTINCT 
-      d4.v7__user_id AS `id`
-FROM optional_d4 AS d4))
     UNION ALL
     SELECT
         vp.start_id,

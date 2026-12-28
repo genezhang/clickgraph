@@ -91,9 +91,6 @@ vlp_v8_path AS (
     FROM __cg_nodes_Airport AS start_node
     JOIN test_integration.flights AS rel ON start_node.code = rel.Origin
     JOIN __cg_nodes_Airport AS end_node ON rel.Dest = end_node.code
-    WHERE (start_node.code IN (SELECT DISTINCT 
-      d6.v7__code AS `id`
-FROM optional_d6 AS d6))
     UNION ALL
     SELECT
         vp.start_id,
