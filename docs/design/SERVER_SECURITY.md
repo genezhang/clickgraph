@@ -83,8 +83,8 @@ pub enum SecurityError {
 /// (that would be a new dependency — see §0.5).
 pub struct SecretString(String);
 
-/// Logical-name → value resolution. In-scope impls: EnvSecretProvider,
-/// FileSecretProvider. KmsSecretProvider is a named seam (§4), not built in v1.
+/// Logical-name → value resolution. In-scope impls: EnvSecretProvider (slice 1),
+/// FileSecretProvider (slice 4). KmsSecretProvider is a named seam (§4), not built in v1.
 pub trait SecretProvider: Send + Sync {
     fn get(&self, name: &str) -> Result<SecretString, SecurityError>;
 }
@@ -99,7 +99,10 @@ pub trait AuditSink: Send + Sync {
 pub enum Authorization { Allow, Deny { reason: String } }
 
 /// The RBAC decision (§3). In-scope impl: StaticRolePolicy from env config.
+/// `role_for` is the name→role lookup (§0.3 resolution rule); `authorize`
+/// compares the *resolved* `Principal.role` against the action's tier.
 pub trait AuthzPolicy: Send + Sync {
+    fn role_for(&self, principal_id: &str) -> Option<ServerRole> { None }
     fn authorize(&self, principal: &Principal, action: &Action) -> Authorization;
 }
 
@@ -121,7 +124,7 @@ pub enum PrincipalSource { Bolt, HttpGatewayHeader, System }
 pub struct Principal {
     pub id: String,                       // "anonymous" when unauthenticated
     pub source: PrincipalSource,
-    pub role: Option<ServerRole>,         // resolved server-side in §3; None = unmapped
+    pub role: Option<ServerRole>,         // resolved at auth time (rule below); None = unmapped
 }
 
 /// This spec's RBAC roles. Hierarchy: Admin ⊇ Write ⊇ Read.
@@ -132,6 +135,15 @@ pub enum Action {
     SchemaRead, SchemaLoad, SchemaDelete, MetricsRead, StatsRead,
 }
 ```
+
+**Principal role resolution (no circularity):** a `Principal` is constructed with only
+`id` + `source` (from Bolt auth or the HTTP header, §3.2). Resolution is a separate step
+performed once at auth time by a `security.rs` helper: when an `AuthzPolicy` is present it
+calls `policy.role_for(&principal.id)` — for `StaticRolePolicy`, the
+`CLICKGRAPH_RBAC_PRINCIPALS` map lookup — and stores the result in `Principal.role`
+(`None` = unmapped). `authorize` then only compares that already-resolved role to the
+action tier; it never re-derives identity. With RBAC off no policy exists and `role`
+stays `None` (the field is simply unused).
 
 `security.rs` exposes one plain bundle struct (not a trait) stored on `AppState`:
 
@@ -144,6 +156,12 @@ pub struct SecurityServices {
     pub tls: Option<Arc<dyn TlsConfig>>,        // TLS acceptor built once at startup
 }
 ```
+
+HTTP reaches the bundle via `AppState`. Bolt has no `AppState`, so the same
+`Arc<SecurityServices>` is threaded explicitly: `BoltServer::new`
+(`src/server/bolt_protocol/mod.rs:201-206`) stores it, `BoltServer::handle_connection`
+passes it into `BoltConnection::new` (`src/server/bolt_protocol/connection.rs:46-57`),
+which forwards it to `BoltHandler::new` (`src/server/bolt_protocol/handler.rs:749-763`).
 
 ### 0.4 Three different things called "role" — not conflated
 
@@ -197,15 +215,26 @@ verified: it is not; there is no TLS code in `src/server/`.)
 | Env var | Default | Meaning |
 |---|---|---|
 | `CLICKGRAPH_TLS_ENABLED` | `false` (lenient flag parse, `src/config.rs:432-447` style) | Terminate TLS on both listeners |
-| `CLICKGRAPH_TLS_CERT_FILE` | unset | Path to PEM cert chain file |
-| `CLICKGRAPH_TLS_KEY_FILE` | unset | Path to PEM private key file |
-| `CLICKGRAPH_TLS_CERT_SECRET` | unset | Logical secret name for the cert chain, resolved via `SecretProvider` (§4) |
-| `CLICKGRAPH_TLS_KEY_SECRET` | unset | Logical secret name for the private key |
-| `CLICKGRAPH_TLS_CLIENT_CA_FILE` | unset | Path to PEM client-CA bundle; when set, client certs are *required* (mTLS posture) |
+| `CLICKGRAPH_TLS_CERT_FILE` | unset | Source kind 1 for the cert chain: path to a PEM cert chain file, read directly |
+| `CLICKGRAPH_TLS_KEY_FILE` | unset | Source kind 1 for the private key: path to a PEM private key file, read directly |
+| `CLICKGRAPH_TLS_CERT_SECRET` | unset | Source kind 2 for the cert chain: operator-chosen logical secret name, resolved via `SecretProvider` (§4) |
+| `CLICKGRAPH_TLS_KEY_SECRET` | unset | Source kind 2 for the private key: operator-chosen logical secret name |
+| `CLICKGRAPH_TLS_CLIENT_CA_FILE` | unset | Path to PEM client-CA bundle (path is its *only* source in v1); when set, client certs are *required* (mTLS posture, §1.3) |
 
-Rules (all startup errors, §0.2): `TLS_ENABLED` requires exactly one source per item
-(file XOR secret; both set = error, neither set = error); key file must parse as a
-private key matching the chain; `CLIENT_CA_FILE` without `TLS_ENABLED` is an error.
+Material-source rule (the single precedence, per item — cert and key independently):
+exactly one source must be set, counted over **both** kinds — (1) the `*_FILE` path, or
+(2) the `*_SECRET` logical name. Both set = startup error; neither set = startup error.
+There is **no** `*_PEM` inline-env source and **no hardcoded logical name** in code:
+`tls_cert_chain` / `tls_private_key` (§4.1) are *recommended conventional names* an
+operator may choose for kind 2, never literals `FileTlsConfig` requires. All rules are
+startup errors (§0.2): the key material must parse as a private key matching the chain;
+`CLIENT_CA_FILE` without `TLS_ENABLED` is an error.
+
+Slice-1 availability (TLS ships before §4's file provider): kind 1 (`*_FILE`) works in
+the TLS slice with no provider dependency (direct `std::fs` read at startup). Kind 2
+works in slice 1 through `EnvSecretProvider` only (derived env name, §4.1). Selecting
+`CLICKGRAPH_SECRETS_PROVIDER=file|kms` in a slice-1 binary is a loud startup error until
+the §4 slice makes the file provider real (§4.2) — never a silent env fallback.
 All six are added to `ServerConfig` (`src/config.rs:25-204` fields, `:206-241` defaults,
 both `from_env` `:245` and `from_cli` `:290` paths — operational/env-only with no CLI
 flags, following the metrics/stats/OTLP precedent at `src/config.rs:306-334`), and to
@@ -250,9 +279,14 @@ approach above keeps today's `axum::serve` call as the plain branch, byte-identi
   changes. The startup banner lines (`src/server/mod.rs:724-731`) print `https://` /
   `bolt+tls://` accordingly.
 - **HTTP:** in `run_server` (`src/server/mod.rs:502`), after `build_router`
-  (`src/server/mod.rs:469-499`, unchanged), the TLS branch serves the same `Router` over
-  TLS-wrapped accepted streams; the plain branch keeps today's
-  `axum::serve(http_listener, app)` (`src/server/mod.rs:565`) untouched.
+  (`src/server/mod.rs:469-499`, unchanged), the TLS branch serves the same `Router` via
+  axum's `serve::Listener` seam (chosen over hand-rolled hyper connection serving):
+  a small `TlsListener` type wraps the bound `TcpListener` (`src/server/mod.rs:540`) and
+  implements `axum::serve::Listener` with `Io = tokio_rustls::server::TlsStream<TcpStream>`
+  — each `accept()` runs `TlsAcceptor::accept` and, on handshake error, logs and loops
+  (a failed handshake never yields a plaintext stream, and never reaches the router).
+  `axum::serve(tls_listener, app)` then has the same shape as today's plain-branch call
+  `axum::serve(http_listener, app)` (`src/server/mod.rs:565`), which stays byte-identical.
 - **Bolt:** the acceptor wraps each accepted stream **before** the 4-byte peek
   (`src/server/mod.rs:617-618`) — a TLS ClientHello is neither `GET ` nor raw Bolt and
   must never reach the peek logic. Handshake failure drops the connection and logs a
@@ -265,15 +299,30 @@ approach above keeps today's `axum::serve` call as the plain branch, byte-identi
   (`src/server/handlers.rs:272-315`, still 404 when metrics are disabled, `:277-279`),
   `/stats*` (`:318`, `:338`). Probes/scrapers must use the TLS scheme; there is no
   unencrypted probe backdoor. RBAC (§3) still applies to metrics/stats, not to health.
-- **Material loading:** `FileTlsConfig` (the §0.3 `TlsConfig` impl) obtains cert/key
-  bytes through `SecretProvider` names `tls_cert_chain` / `tls_private_key`; the
-  `*_FILE` env vars are sugar resolved by the file provider (§4.2). Key material is
-  never logged; load failures surface as `SecurityError::Tls` at startup only.
+- **Client CA (mTLS):** when `CLICKGRAPH_TLS_CLIENT_CA_FILE` is set, `FileTlsConfig`
+  parses its PEM certs into a `rustls::RootCertStore` (`add_parsable_certificates`) and
+  builds `rustls::server::WebPkiClientVerifier::builder(roots.into()).build()` —
+  **without** `allow_unauthenticated()`, so a valid client cert is required — attached to
+  the `ServerConfig` builder via `with_client_cert_verifier(...)`. Verified against
+  rustls 0.23.46 (the lockfile version, §1.2): the verifier builder examples are gated
+  `cfg(any(feature = "ring", feature = "aws_lc_rs"))`, so the ring-only feature list in
+  §1.2 suffices — no `aws-lc-rs` feature is needed. An empty/unparseable CA bundle is a
+  `SecurityError::Tls` at startup (the builder's `NoRootAnchors` case, mapped).
+- **Material loading:** `FileTlsConfig` (the §0.3 `TlsConfig` impl) resolves each item
+  by the §1.1 rule and nothing else: kind 1 reads the `*_FILE` path directly; kind 2
+  calls `secrets.get(<operator-chosen name from *_SECRET>)` on the active
+  `SecretProvider`. No other name is ever consulted. Key material is never logged;
+  load failures surface as `SecurityError::Tls` at startup only.
 
 **Acceptance.**
 - Config-parse unit tests (named): `tls_defaults_off`, `tls_enabled_without_material_fails`,
-  `tls_file_and_secret_both_set_fails`, `tls_client_ca_without_enabled_fails`,
-  `tls_env_parses_in_from_cli_and_from_env`.
+  `tls_file_and_secret_both_set_fails` (the §1.1 XOR over both kinds, per item),
+  `tls_client_ca_without_enabled_fails`,
+  `tls_env_parses_in_from_cli_and_from_env`,
+  `tls_secret_ref_resolves_through_env_provider` (kind 2 via the §4.1 derived env name;
+  a `file`/`kms` provider selected in the slice-1 binary errors loudly),
+  `tls_client_ca_builds_required_cert_verifier` (ring-only build; no-CA and empty-CA
+  bundles error at startup).
 - Unit: `tls_config_builds_rustls_server_config_from_provider_bytes` (in-memory
   PEM fixtures via a stub provider; wrong-key and empty-chain fixtures error).
 - Rustls acceptor seam test: a TLS-wrapped in-memory duplex pair carries Bolt HELLO
@@ -380,7 +429,8 @@ credentials (the handler already redacts sensitive values in its debug logging,
   emits `sql_generation`.
 - Bolt: HELLO/LOGON sites above for `auth`; RUN path (`handle_run`,
   `src/server/bolt_protocol/handler.rs:1281`, `execute_cypher_query :2312`) emits the
-  terminal event including its COPY branch (`:2385`).
+  terminal event including its COPY branch (`:2385`) and its `apoc.export.*` procedure
+  branch (`:2657-2658`, §3.3) as `kind:"export"`.
 - **Audit before RBAC (programme order):** §3 is implemented *after* this slice, and its
   deny path is: classify → `authorize` → on `Deny`, `audit.record(allow/deny=deny)` then
   return 403 — the denial is in the trail before the response exists. Allows record
@@ -445,6 +495,25 @@ principal is denied everything except `Health`. `StaticRolePolicy` is the only v
   (`src/server/bolt_protocol/auth.rs:242-246`) cannot mint an identity when RBAC is on,
   and passwords are provisioned from `SecretProvider` (§4) into `add_user`
   (`src/server/bolt_protocol/auth.rs:222`) to replace the dev-seeded users.
+  **Provisioning home (picked by construction evidence): a single shared
+  `Arc<Authenticator>` owned by `BoltServer`, not BoltConfig-carried users.**
+  Today `BoltHandler::new` constructs a fresh `Authenticator::new(config.enable_auth,
+  config.default_user.clone())` per connection (`src/server/bolt_protocol/handler.rs:757`,
+  reached per connection via `BoltConnection::new` at
+  `src/server/bolt_protocol/connection.rs:46-57` ← `BoltServer::handle_connection` at
+  `src/server/bolt_protocol/mod.rs:215-220`), so there is nowhere to provision users
+  once. This slice changes exactly that seam: `BoltServer::new`
+  (`src/server/bolt_protocol/mod.rs:201-206`) builds the authenticator once
+  (`Authenticator::new(enable_auth, default_user)`, then `add_user` per provisioned
+  principal) and stores `Arc<Authenticator>`; `BoltConnection::new` →
+  `BoltHandler::new` receive that `Arc` (replacing the owned field at
+  `handler.rs:735` and the `:757` construction) alongside the explicit
+  `Arc<SecurityServices>` (§0.3). `BoltConfig` carries **no** user/password material
+  (it derives `Debug`, `src/server/bolt_protocol/mod.rs:158-159` — secrets must never
+  be one `{:?}` away from a log line). RBAC-off is unchanged: the same construction
+  path with `enable_auth: false` still seeds the same dev users
+  (`src/server/bolt_protocol/auth.rs:212-216`) and the disabled `authenticate` branch
+  (`:229-237`) behaves identically.
 - **HTTP (added by this spec):** the gateway-asserted header **`X-ClickGraph-Principal`**,
   read by a new extractor used only when RBAC is on. The *role* is never taken from the
   client: it is resolved server-side from `CLICKGRAPH_RBAC_PRINCIPALS` by principal name
@@ -463,17 +532,26 @@ principal is denied everything except `Health`. `StaticRolePolicy` is the only v
 | `GET /health` — `health_check` `handlers.rs:223` | ✅ | ✅ | ✅ | ✅ |
 | Read-classified query: HTTP `POST /query` (`handlers.rs:366`) executing a read; Bolt RUN (`handler.rs:1281`) executing a read | ❌ | ✅ | ✅ | ✅ |
 | Write-classified query (§3.4): HTTP `POST /query`, Bolt RUN | ❌ | ❌ | ✅ | ✅ |
-| `COPY (<cypher>) TO …` HTTP (`handlers.rs:598-623`) + Bolt (`handler.rs:2385-2434`); `apoc.export.*` procedures (`handlers.rs:814-817`) | ❌ | ❌ | ✅ | ✅ |
+| `COPY (<cypher>) TO …` HTTP (`handlers.rs:598-623`) + Bolt (`handler.rs:2385-2434`); `apoc.export.{csv|json|parquet}.query()` HTTP (`handlers.rs:814-817`) + Bolt (`bolt_protocol/handler.rs:2657-2658`, inside `execute_cypher_query`'s procedure routing at `:2649-2658`) | ❌ | ❌ | ✅ | ✅ |
 | `POST /query/sql` — `sql_generation_handler.rs:25` (no execution, but reveals generated SQL) | ❌ | ✅ | ✅ | ✅ |
 | `GET /schemas`, `GET /schemas/{name}`, `POST /schemas/introspect|discover-prompt|draft` (`handlers.rs:2258`, `:2465`, `:2863-2950`) | ❌ | ✅ | ✅ | ✅ |
 | `POST /schemas/load` (`handlers.rs:2323`), `DELETE /schemas/{name}` (`handlers.rs:2556`) | ❌ | ❌ | ❌ | ✅ |
 | `GET /metrics` (`handlers.rs:273`), `GET /stats`, `GET /stats/queries` (`:318`, `:338`) — leak pool CH-role names (`:262-263`) and slow-query previews | ❌ | ❌ | ❌ | ✅ |
 
-Export is classified Write-tier by decision (data egress), *not* by its inner query:
-`StatementTargets::of` deliberately reports COPY TO as the inner query's targets with
-`is_write: false` (`src/translate/prepared.rs:314-317`), so RBAC intercepts COPY/export
-*before* inner classification, exactly where the handlers already intercept them
-(`src/server/handlers.rs:598-601`, `src/server/bolt_protocol/handler.rs:2385`).
+Export is classified Write-tier by decision (data egress), *not* by its inner query,
+on **both transports regardless of `StatementTargets`**: `StatementTargets::of`
+deliberately reports COPY TO as the inner query's targets with `is_write: false`
+(`src/translate/prepared.rs:314-317`) and a standalone procedure call as
+`StatementTargets::default()` — also `is_write: false` (`:318`). Deriving the RBAC tier
+from that flag alone would let a read-tier Bolt principal run
+`CALL apoc.export.csv.query(...)` over RUN unchecked. RBAC therefore intercepts, in
+this order and *before* generic write/read classification: (1) COPY TO, exactly where
+the transports already intercept it (`src/server/handlers.rs:598-601` HTTP;
+`src/server/bolt_protocol/handler.rs:2385-2434` Bolt); (2) export procedures via
+`apoc_export::is_export_procedure` (`src/server/handlers.rs:814-817` HTTP;
+`src/server/bolt_protocol/handler.rs:2657-2658` Bolt). Both intercepts classify as
+`Action::Export` (Write tier) by procedure/statement *name*, never by inner-query
+classification.
 
 Denials: HTTP → `403` JSON `{"error":"forbidden","reason":"principal '<id>' may not <action>"}`;
 Bolt → the existing `BoltError::AuthorizationFailed { user, action }`
@@ -494,11 +572,18 @@ path, not a routed endpoint; `build_router` has no DDL route, `src/server/mod.rs
 RBAC classifies with `StatementTargets::of` at handler entry (after the same prelude
 handling the handlers already do) and decides *before* the DDL 400: an unauthorized
 write gets 403, an authorized write gets today's 400 — no behaviour leak either way.
+The §3.3 intercepts run **before** this generic classification: COPY TO and
+`is_export_procedure` names are `Action::Export` on both transports even though
+`StatementTargets` reports COPY TO by its inner query (`src/translate/prepared.rs:314-317`)
+and a standalone procedure call as `StatementTargets::default()` with `is_write: false`
+(`:318`) — that default is *not* a read-tier allowance for export procedures.
 Text neither parser reads defaults `is_write: false` in `StatementTargets`
 (`src/translate/prepared.rs:322-325`); under RBAC that case is treated as **Write-tier
 (fail-closed: requires `write`)**, since an unparseable statement must not inherit
 read permissions. Classification failure (`PrepareError`) likewise denies at Write tier
-rather than erroring into an allow.
+rather than erroring into an allow. Full RBAC classification order: (1) COPY intercept,
+(2) export-procedure intercept, (3) `StatementTargets::of` write/read, (4) unparseable
+or unclassifiable → Write tier.
 
 ### 3.5 Coexistence rules
 
@@ -512,9 +597,10 @@ rather than erroring into an allow.
   `attempted_ch_role`. The wire fields stay accepted (no client breakage). (b) Bolt
   wiring per §3.2 (`enable_auth`/`default_user`/password provisioning) applies only
   when RBAC on **and** Bolt on (`CLICKGRAPH_BOLT_ENABLED`, `src/config.rs:251`);
-  a mapped principal without a resolvable `bolt_password:<name>` secret (§4) is a
-  startup error naming the principal (never the value). HTTP-only deployments disable
-  Bolt and owe no Bolt passwords.
+  passwords are provisioned into the shared `Arc<Authenticator>` owned by `BoltServer`
+  (§3.2 — never into `BoltConfig`, never per-connection); a mapped principal without a
+  resolvable `bolt_password:<name>` secret (§4) is a startup error naming the principal
+  (never the value). HTTP-only deployments disable Bolt and owe no Bolt passwords.
 
 **Acceptance.**
 - Named unit tests: `rbac_decision_matrix` (every cell of §3.3 against `StaticRolePolicy`),
@@ -522,6 +608,9 @@ rather than erroring into an allow.
   `rbac_unmapped_and_anonymous_deny_except_health`,
   `rbac_unclassifiable_statement_requires_write`,
   `rbac_copy_and_export_require_write_regardless_of_inner_query`,
+  `rbac_bolt_export_procedure_requires_write_despite_statement_default`
+  (`apoc.export.*` over Bolt RUN classifies `Export` although `StatementTargets`
+  reports the procedure call `is_write: false`, `src/translate/prepared.rs:318`),
   `rbac_on_ignores_payload_ch_role_and_audits_attempt`.
 - HTTP integration rows (router-level, `ServiceExt::oneshot` precedent at
   `src/server/mod.rs:467-469`): read principal POSTs a read query → not 403; read
@@ -531,6 +620,13 @@ rather than erroring into an allow.
 - Bolt live row: `bolt_password`-provisioned user authenticates (HELLO), read user RUNs
   a read query OK and a `CREATE` → `Neo.ClientError.Security.Forbidden`; unknown user →
   auth failure, audited (§2).
+- COPY/export rows, **both transports** (the §3.3 intercepts): HTTP — read principal
+  `COPY (<cypher>) TO …` → 403 and `CALL apoc.export.csv.query(…)` → 403, write/admin
+  principals → not 403. Bolt — read principal RUNs `COPY … TO` → `Forbidden` and
+  `CALL apoc.export.csv.query(…)` → `Forbidden` (despite `StatementTargets` default,
+  `src/translate/prepared.rs:318`), write/admin principals → not forbidden. Every
+  denied attempt above produces an audit event (`kind:"export"`, `decision:"deny"`)
+  recorded before the 403/FORBIDDEN response (§2.4).
 
 ---
 
@@ -554,8 +650,18 @@ surface to fix is therefore env/`.env`, not a YAML field to remove.
 |---|---|---|
 | `clickhouse_password` | pool `ConnectionConfig` (`connection_pool.rs:228-230`), `try_get_client` (`clickhouse_client.rs:12`) | `CLICKHOUSE_PASSWORD` (existing var, unchanged) |
 | `bolt_password:<principal>` | Bolt `Authenticator.add_user` provisioning (§3.5) | `CLICKGRAPH_BOLT_PASSWORD_<PRINCIPAL>` (uppercased, non-alnum → `_`) |
-| `tls_cert_chain` / `tls_private_key` | `TlsConfig::build` (§1.3) | `CLICKGRAPH_TLS_CERT_PEM` / `CLICKGRAPH_TLS_KEY_PEM` env values, or the `*_FILE` paths (§1.1) |
+| `tls_cert_chain` / `tls_private_key` *(recommended conventional names — not hardcoded, §1.1)* | `TlsConfig::build` (§1.3), named by the operator in `CLICKGRAPH_TLS_CERT_SECRET` / `CLICKGRAPH_TLS_KEY_SECRET` | Resolved generically by logical name (rule below); the `*_FILE` paths bypass the provider entirely (§1.1 kind 1) |
 | `jwt_signing_key` | *reserved name only* — no JWT exists today; provider may resolve it if a future feature adds JWT, nothing consumes it in Wave 7 | `CLICKGRAPH_JWT_SIGNING_KEY` |
+
+**Generic env-provider mapping for operator-chosen TLS names (kind 2, §1.1):** logical
+name `<name>` → env var `CLICKGRAPH_SECRET_<NAME>` (`<NAME>` = `<name>` uppercased,
+non-alphanumeric → `_`). With the recommended conventional names that is
+`CLICKGRAPH_SECRET_TLS_CERT_CHAIN` / `CLICKGRAPH_SECRET_TLS_PRIVATE_KEY`; an operator
+who sets `CLICKGRAPH_TLS_KEY_SECRET=prod-tls-key` owes `CLICKGRAPH_SECRET_PROD_TLS_KEY`.
+This derived-name rule is the *only* env source for kind-2 TLS material — there is no
+inline-PEM env variable anywhere in this spec. The two legacy mappings above
+(`CLICKHOUSE_PASSWORD`, `CLICKGRAPH_BOLT_PASSWORD_*`) are preserved special cases of
+the env provider, unchanged from today.
 
 Explicitly **excluded**: `DATABRICKS_TOKEN`. The env-only PAT rule is preserved and
 strengthened — `SecretProvider` must refuse the name `databricks_token`
@@ -579,7 +685,10 @@ Resolution per logical name, **no silent cross-provider fallback**:
    `bolt_password:alice` → `bolt_password_alice`), trailing newline trimmed. Absent
    file = startup error (`SecretNotFound`), *even if* the env var is set — guessing
    which credential source won is how wrong-credential incidents happen. The TLS
-   `*_FILE` vars (§1.1) are file paths resolved under this same provider.
+   `*_FILE` paths (§1.1 kind 1) are **not** provider-resolved under any setting:
+   `FileTlsConfig` reads them directly, so `provider=file` never changes `*_FILE`
+   behaviour; only `*_SECRET` names (§1.1 kind 2) go through the provider. Until the
+   §4 slice lands, selecting `file` here is the loud slice-1 error of §1.1.
 3. `kms`: **seam only in v1.** Selecting it is a loud startup error
    ("kms provider not compiled in this build") until a future slice ships a
    `KmsSecretProvider` behind its own feature + deny review (an AWS/Azure SDK is a new
@@ -607,7 +716,8 @@ used at provider boundaries and in logs (Debug = `[REDACTED]`).
    `CLICKGRAPH_SECRETS_DIR` files (`0600`, owned by the service user) and set
    `CLICKGRAPH_SECRETS_PROVIDER=file`; KMS-backed deployments wait for the §4.2(3) seam
    rather than inventing per-deployment glue.
-3. **Warnings, not breakage:** when the env provider supplies `tls_private_key` or any
+3. **Warnings, not breakage:** when the env provider supplies any kind-2 TLS material
+   (a `*_SECRET`-named cert/key, §4.1 generic mapping) or any
    `bolt_password:*`, startup logs one `WARN` ("env-sourced secret; prefer file/kms
    provider") naming the logical secret, never the value. `CLICKHOUSE_PASSWORD` via env
    remains fully supported without warning (existing deployments) — deprecation pressure
@@ -632,9 +742,9 @@ used at provider boundaries and in logs (Debug = `[REDACTED]`).
 | Var | § | Default |
 |---|---|---|
 | `CLICKGRAPH_TLS_ENABLED` | 1.1 | `false` |
-| `CLICKGRAPH_TLS_CERT_FILE` / `CLICKGRAPH_TLS_KEY_FILE` | 1.1 | unset |
-| `CLICKGRAPH_TLS_CERT_SECRET` / `CLICKGRAPH_TLS_KEY_SECRET` | 1.1 | unset |
-| `CLICKGRAPH_TLS_CLIENT_CA_FILE` | 1.1 | unset |
+| `CLICKGRAPH_TLS_CERT_FILE` / `CLICKGRAPH_TLS_KEY_FILE` | 1.1 | unset (source kind 1: direct path read; XOR with kind 2 per item) |
+| `CLICKGRAPH_TLS_CERT_SECRET` / `CLICKGRAPH_TLS_KEY_SECRET` | 1.1 | unset (source kind 2: operator-chosen logical name via provider, §4.1) |
+| `CLICKGRAPH_TLS_CLIENT_CA_FILE` | 1.1 | unset (path-only source, mTLS, §1.3) |
 | `CLICKGRAPH_AUDIT_ENABLED` | 2.1 | `false` |
 | `CLICKGRAPH_AUDIT_FILE` | 2.1 | unset (= log sink) |
 | `CLICKGRAPH_AUDIT_INCLUDE_QUERY` | 2.1 | `false` |
@@ -686,8 +796,20 @@ h2 v0.4.16
     ├── hyper-rustls v0.27.7
     │   └── reqwest v0.12.24
     │       └── clickgraph v0.6.8-dev (/Users/haris/cg/.worktrees/wave7)
-    └── … (hyper-util / wiremock / reqwest 0.12.24)
+    ├── hyper-util v0.1.19
+    │   ├── axum v0.8.7 (*)
+    │   ├── clickhouse v0.13.3 (*)
+    │   ├── hyper-rustls v0.27.7 (*)
+    │   ├── reqwest v0.12.24 (*)
+    │   └── wiremock v0.6.5
+    │       [dev-dependencies]
+    │       └── clickgraph v0.6.8-dev (/Users/haris/cg/.worktrees/wave7)
+    ├── reqwest v0.12.24 (*)
+    └── wiremock v0.6.5 (*)
 ```
+
+(The same verbatim tree output is preserved in
+`task-37-report.md` §“#1098 recheck evidence”, `/Users/haris/cg/.superpowers/sdd/2026-12-24-clickgraph-open-issues-37/`.)
 
 Pins at HEAD: `Cargo.toml:55` `chdb-rust = { version = "1.3.1", optional = true }`
 (Cargo.lock: `chdb-rust 1.3.1`); direct `reqwest 0.12` (`Cargo.toml:63`) resolves to
@@ -710,7 +832,9 @@ travels the same chain, `deny.toml:8-10` — recheck it on the same trigger.)
 ## 7. Implementation slices
 
 1. **TLS (#1560, §1):** `security.rs` skeleton (`SecurityError`, `SecretString`,
-   `SecretProvider` + Env/File impls as needed for `*_FILE`/PEM env, `TlsConfig` +
+   `SecretProvider` + `EnvSecretProvider` only — kind-1 `*_FILE` paths are read
+   directly, kind-2 `*_SECRET` names resolve via env; `provider=file|kms` selected in
+   this slice is a loud startup error until slice 4, §1.1 — `TlsConfig` +
    `FileTlsConfig`, `tls` feature, `CLICKGRAPH_TLS_*` in `ServerConfig`), acceptor
    wiring in both accept paths of `run_server`. Acceptance: §1 rows. Gate: §0.5 deny/audit.
 2. **Audit (#1561, §2):** `AuditSink` + `LogAuditSink`/`FileAuditSink`, `AuditEvent`,
