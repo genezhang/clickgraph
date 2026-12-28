@@ -23,18 +23,75 @@ use super::{
 
 /// Handler for POST /query/sql - Generate SQL without execution (production API)
 pub async fn sql_generation_handler(
-    State(_app_state): State<Arc<AppState>>,
+    State(app_state): State<Arc<AppState>>,
     Json(payload): Json<SqlGenerationRequest>,
 ) -> Result<Json<SqlGenerationResponse>, (StatusCode, Json<SqlGenerationError>)> {
+    // Audit capture before the payload moves (#1561): names only, plus
+    // the raw text only when the sink includes sanitized query text.
+    let audit_on = app_state.security.audit.is_some();
+    let start = Instant::now();
+    let audit_schema = if audit_on {
+        // The resolved graph (the inner handler applies the same rule).
+        payload.schema_name.clone().or_else(|| {
+            crate::translate::PreparedStatement::parse(&payload.query)
+                .ok()
+                .and_then(|prepared| prepared.targets.graph(None).ok())
+                .map(|graph| graph.as_str().to_string())
+        })
+    } else {
+        None
+    };
+    let audit_raw = if audit_on && app_state.security.audit_include_query() {
+        payload.query.clone()
+    } else {
+        String::new()
+    };
+    let audit_param_keys = if audit_on {
+        let mut keys: Vec<String> = Vec::new();
+        if let Some(params) = &payload.parameters {
+            keys.extend(params.keys().cloned());
+        }
+        if let Some(params) = &payload.view_parameters {
+            keys.extend(params.keys().cloned());
+        }
+        crate::server::security::sorted_param_keys(keys)
+    } else {
+        Vec::new()
+    };
     // Like `/query`: the whole request runs in its own task-local query
     // context (schema, dialect, table stats, per-query alias counters).
     // Without it, translation fell back to process-global state, and
     // concurrent requests rewound each other's generated aliases.
-    with_query_context(
+    let result = with_query_context(
         QueryContext::new(None),
         sql_generation_handler_inner(payload),
     )
-    .await
+    .await;
+    if audit_on {
+        use crate::server::security::{Action, AuditEvent, AuditKind, PrincipalSource};
+        let mut event = AuditEvent::new(
+            AuditKind::SqlGeneration,
+            "anonymous",
+            PrincipalSource::HttpGateway,
+        );
+        event.action = Some(Action::SqlGeneration);
+        event.schema = audit_schema;
+        if let Ok(response) = &result {
+            event.query_type = Some(response.0.metadata.query_type.clone());
+        }
+        event.with_query_text(&audit_raw, app_state.security.audit_include_query());
+        event.param_keys = audit_param_keys;
+        if let Err((status, _)) = &result {
+            event.failed(
+                crate::server::metrics::ErrorClass::from_status(status.as_u16())
+                    .as_str()
+                    .to_string(),
+            );
+        }
+        event.duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+        app_state.security.record_audit(&event);
+    }
+    result
 }
 
 async fn sql_generation_handler_inner(

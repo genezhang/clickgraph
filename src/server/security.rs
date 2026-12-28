@@ -8,10 +8,13 @@
 //! Failures here are startup errors ([`SecurityError`]) — misconfigured
 //! TLS/secrets must never silently fall back to plaintext or env sources.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::config::ServerConfig;
 
 #[cfg(feature = "tls")]
-use crate::config::{SecretsProviderKind, ServerConfig};
+use crate::config::SecretsProviderKind;
 
 /// Security misconfiguration. Startup-only in this slice.
 #[derive(Debug, thiserror::Error)]
@@ -111,24 +114,402 @@ impl SecretProvider for EnvSecretProvider {
     }
 }
 
-/// The security bundle carried on `AppState`/the Bolt server (§0.3). Audit
-/// and authz fields arrive with their slices; `None` there will mean the
-/// feature does not exist for a request.
+/// Where a principal was established (§0.3). Serialized as
+/// `bolt`/`http_gateway`/`system` in audit events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrincipalSource {
+    Bolt,
+    HttpGateway,
+    System,
+}
+
+/// This spec's RBAC roles (§0.3). Audit-only in this slice: always `None`
+/// (RBAC off) until the §3 slice resolves them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ServerRole {
+    Read,
+    Write,
+    Admin,
+}
+
+impl ServerRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ServerRole::Read => "read",
+            ServerRole::Write => "write",
+            ServerRole::Admin => "admin",
+        }
+    }
+}
+
+/// An auditable operation (§0.3 Action spelling).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    Health,
+    QueryRead,
+    QueryWrite,
+    Export,
+    SqlGeneration,
+    SchemaRead,
+    SchemaLoad,
+    SchemaDelete,
+    MetricsRead,
+    StatsRead,
+}
+
+/// An established identity (§0.3). Role resolution happens once at auth
+/// time in the RBAC slice; this slice only carries id + source.
+#[derive(Clone, Debug)]
+pub struct Principal {
+    pub id: String,
+    pub source: PrincipalSource,
+    pub role: Option<ServerRole>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Authorization {
+    Allow,
+    Deny { reason: String },
+}
+
+/// The RBAC decision (§0.3). No implementation in this slice: the bundle
+/// field stays `None` until §3 ships `StaticRolePolicy`.
+pub trait AuthzPolicy: Send + Sync {
+    fn role_for(&self, principal_id: &str) -> Option<ServerRole> {
+        let _ = principal_id;
+        None
+    }
+    fn authorize(&self, principal: &Principal, action: &Action) -> Authorization;
+}
+
+/// Audit event kinds (§2.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditKind {
+    Query,
+    Export,
+    SqlGeneration,
+    SchemaLoad,
+    SchemaDelete,
+    SchemaRead,
+    Auth,
+    AuthzDeny,
+}
+
+/// The RBAC decision on an event; `null` while RBAC is off (§2.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuditDecision {
+    Allow,
+    Deny,
+}
+
+/// Terminal outcome of the audited operation (§2.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuditOutcome {
+    Ok,
+    Err,
+}
+
+/// One audit event (§2.2). `seq` is assigned by the sink at `record` time
+/// (0 until then); `query_sanitized` is present only when query inclusion
+/// was on, and `schema_content_hash` only on schema events. Parameter
+/// *values* never enter this struct — only sorted names (`param_keys`).
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct AuditEvent {
+    pub ts: String,
+    pub seq: u64,
+    pub kind: AuditKind,
+    pub principal: String,
+    pub principal_source: PrincipalSource,
+    pub server_role: Option<ServerRole>,
+    pub action: Option<Action>,
+    pub schema: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema_content_hash: Option<u64>,
+    pub query_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query_sanitized: Option<String>,
+    pub param_keys: Vec<String>,
+    pub decision: Option<AuditDecision>,
+    pub outcome: AuditOutcome,
+    pub error_class: Option<String>,
+    pub duration_ms: f64,
+    pub peer: Option<String>,
+}
+
+/// Sorted, deduplicated parameter names — the only parameter data an
+/// audit event may carry (§2.3).
+pub fn sorted_param_keys<I, S>(keys: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut names: Vec<String> = keys.into_iter().map(|k| k.as_ref().to_string()).collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The sanitized query text for an event, when inclusion is on: the one
+/// redaction path (`otel::sanitize_query`, §2.3), never raw text.
+pub fn audit_query_text(text: &str, include_query: bool) -> Option<String> {
+    include_query.then(|| crate::server::otel::sanitize_query(text))
+}
+
+impl AuditEvent {
+    pub fn new(
+        kind: AuditKind,
+        principal: impl Into<String>,
+        principal_source: PrincipalSource,
+    ) -> Self {
+        Self {
+            ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            seq: 0,
+            kind,
+            principal: principal.into(),
+            principal_source,
+            server_role: None,
+            action: None,
+            schema: None,
+            schema_content_hash: None,
+            query_type: None,
+            query_sanitized: None,
+            param_keys: Vec::new(),
+            decision: None,
+            outcome: AuditOutcome::Ok,
+            error_class: None,
+            duration_ms: 0.0,
+            peer: None,
+        }
+    }
+
+    /// Set the sanitized query text (only when `include_query`).
+    pub fn with_query_text(&mut self, text: &str, include_query: bool) -> &mut Self {
+        self.query_sanitized = audit_query_text(text, include_query);
+        self
+    }
+
+    /// Set `param_keys` from parameter *names* only, sorted (§2.3).
+    pub fn set_param_keys<I, S>(&mut self, keys: I) -> &mut Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.param_keys = sorted_param_keys(keys);
+        self
+    }
+
+    /// Mark the event failed with an error class (HTTP status class or
+    /// Bolt error code, §2.2).
+    pub fn failed(&mut self, error_class: impl Into<String>) -> &mut Self {
+        self.outcome = AuditOutcome::Err;
+        self.error_class = Some(error_class.into());
+        self
+    }
+}
+
+/// Serialize one event for a sink: the sink's `seq`, and its inclusion
+/// flag re-applied so a sink built with inclusion off can never emit
+/// sanitized text (defense in depth over the call-site helper).
+fn serialize_event(event: &AuditEvent, seq: u64, include_query: bool) -> String {
+    let mut copy = event.clone();
+    copy.seq = seq;
+    if !include_query {
+        copy.query_sanitized = None;
+    }
+    serde_json::to_string(&copy).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// Audit sink (§0.3/§2.3). `record` is infallible by signature: a sink
+/// that cannot write logs its own failure and drops the event — audit
+/// must never fail the audited operation.
+pub trait AuditSink: Send + Sync {
+    fn record(&self, event: &AuditEvent);
+    fn include_query(&self) -> bool {
+        false
+    }
+}
+
+/// Structured-log sink: one `log::info!` per event under target
+/// `clickgraph::audit`, JSON payload (§2.3).
+pub struct LogAuditSink {
+    seq: AtomicU64,
+    include_query: bool,
+}
+
+impl LogAuditSink {
+    pub fn new(include_query: bool) -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            include_query,
+        }
+    }
+}
+
+impl AuditSink for LogAuditSink {
+    fn record(&self, event: &AuditEvent) {
+        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        log::info!(
+            target: "clickgraph::audit",
+            "{}",
+            serialize_event(event, seq, self.include_query)
+        );
+    }
+
+    fn include_query(&self) -> bool {
+        self.include_query
+    }
+}
+
+/// Append-only JSON-lines file sink (§2.3): created `0600` on Unix,
+/// flushed per record, mutex-guarded; `seq` is a per-sink monotonic
+/// counter so missing numbers reveal dropped/tampered ranges.
+pub struct FileAuditSink {
+    file: Mutex<std::fs::File>,
+    seq: AtomicU64,
+    include_query: bool,
+}
+
+impl FileAuditSink {
+    /// Open (creating if needed) the audit file in append mode. Opening
+    /// at startup is fatal-if-configured (§2.1): a sink that could never
+    /// open must not pretend to audit.
+    pub fn open(
+        path: impl AsRef<std::path::Path>,
+        include_query: bool,
+    ) -> Result<Self, SecurityError> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let file = options.open(path.as_ref()).map_err(|e| {
+            SecurityError::Audit(format!(
+                "failed to open audit file {}: {e}",
+                path.as_ref().display()
+            ))
+        })?;
+        Ok(Self {
+            file: Mutex::new(file),
+            seq: AtomicU64::new(0),
+            include_query,
+        })
+    }
+}
+
+impl AuditSink for FileAuditSink {
+    fn record(&self, event: &AuditEvent) {
+        // Assign first: a dropped event leaves a gap, which is the point.
+        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let line = serialize_event(event, seq, self.include_query);
+        match self.file.lock() {
+            Ok(mut file) => {
+                use std::io::Write as _;
+                let result = writeln!(file, "{line}").and_then(|()| file.flush());
+                if let Err(e) = result {
+                    log::error!("audit sink write failed: {e}");
+                }
+            }
+            Err(e) => log::error!("audit sink write failed: lock poisoned: {e}"),
+        }
+    }
+
+    fn include_query(&self) -> bool {
+        self.include_query
+    }
+}
+
+/// Build the audit sink from config (§2.1): `None` unless audit is
+/// enabled; a file path selects the file sink, unset selects the log sink.
+pub fn build_audit_sink(
+    config: &ServerConfig,
+) -> Result<Option<Arc<dyn AuditSink>>, SecurityError> {
+    if !config.audit_enabled {
+        return Ok(None);
+    }
+    if let Some(path) = &config.audit_file {
+        Ok(Some(Arc::new(FileAuditSink::open(
+            path,
+            config.audit_include_query,
+        )?)))
+    } else {
+        Ok(Some(Arc::new(LogAuditSink::new(
+            config.audit_include_query,
+        ))))
+    }
+}
+
+/// The registry content hash for `name`, when one is recorded (§2.2
+/// schema events carry this in place of any query/YAML text).
+pub async fn schema_content_hash(name: &str) -> Option<u64> {
+    let hashes = crate::server::GLOBAL_SCHEMA_CONTENT_HASHES.get()?;
+    hashes.read().await.get(name).copied()
+}
+
+/// The security bundle carried on `AppState`/the Bolt server (§0.3).
+/// `None` fields mean the feature does not exist for a request: no audit
+/// call, no policy call.
 pub struct SecurityServices {
     pub secrets: Arc<dyn SecretProvider>,
+    pub audit: Option<Arc<dyn AuditSink>>,
+    /// Always `None` in this slice; RBAC (§3) fills it.
+    pub authz: Option<Arc<dyn AuthzPolicy>>,
     #[cfg(feature = "tls")]
     pub tls: Option<Arc<dyn TlsConfig>>,
 }
 
 impl SecurityServices {
-    /// Today's wiring: env provider, no TLS config built yet.
+    /// Today's wiring: env provider, no audit sink, no TLS config built.
     pub fn env_default() -> Self {
         Self {
             secrets: Arc::new(EnvSecretProvider),
+            audit: None,
+            authz: None,
             #[cfg(feature = "tls")]
             tls: None,
         }
     }
+
+    /// Record one audit event; a no-op when no sink is configured (§0.2).
+    pub fn record_audit(&self, event: &AuditEvent) {
+        if let Some(sink) = &self.audit {
+            sink.record(event);
+        }
+    }
+
+    /// Whether the configured sink includes sanitized query text.
+    pub fn audit_include_query(&self) -> bool {
+        self.audit
+            .as_ref()
+            .map(|sink| sink.include_query())
+            .unwrap_or(false)
+    }
+}
+
+/// Build the bundle from server config (§2.1). Opening a configured
+/// audit file happens here, so startup fails before any listener binds
+/// when the path cannot be opened.
+pub fn build_security_services(
+    config: &ServerConfig,
+) -> Result<Arc<SecurityServices>, SecurityError> {
+    Ok(Arc::new(SecurityServices {
+        secrets: Arc::new(EnvSecretProvider),
+        audit: build_audit_sink(config)?,
+        authz: None,
+        #[cfg(feature = "tls")]
+        tls: if config.tls_enabled {
+            Some(Arc::new(FileTlsConfig::from_server_config(config)) as Arc<dyn TlsConfig>)
+        } else {
+            None
+        },
+    }))
 }
 
 /// Builds the rustls server config from provider-resolved material (§1.3).
@@ -893,5 +1274,180 @@ apGlr17NmpYLvucKsUqjKN130/UH66RGkuyyFB/ufddkYJILmEtGvdOaRAy89Uuw
         }
 
         server_task.abort();
+    }
+
+    fn sample_query_event() -> AuditEvent {
+        let mut event = AuditEvent::new(AuditKind::Query, "alice", PrincipalSource::Bolt);
+        event.action = Some(Action::QueryWrite);
+        event.schema = Some("default".to_string());
+        event.query_type = Some("read".to_string());
+        event.duration_ms = 12.4;
+        event.peer = Some("203.0.113.7:51234".to_string());
+        event
+    }
+
+    #[test]
+    fn audit_event_serializes_redacted_shape() {
+        let mut event = sample_query_event();
+        event.seq = 1042;
+        event.with_query_text(
+            "MATCH (u) WHERE u.name = 'AliceSecret' // hunter2\n AND u.age > 30 RETURN u",
+            true,
+        );
+        event.set_param_keys(["minAge", "email"]);
+        event.duration_ms = 12.4;
+        let value: serde_json::Value =
+            serde_json::to_value(&event).expect("audit event serializes");
+        assert!(value["ts"].as_str().expect("ts").ends_with('Z'));
+        assert_eq!(value["seq"], 1042);
+        assert_eq!(value["kind"], "query");
+        assert_eq!(value["principal"], "alice");
+        assert_eq!(value["principal_source"], "bolt");
+        assert!(value["server_role"].is_null(), "RBAC off: role is null");
+        assert_eq!(value["action"], "query_write");
+        assert_eq!(value["schema"], "default");
+        assert_eq!(value["query_type"], "read");
+        let sanitized = value["query_sanitized"]
+            .as_str()
+            .expect("sanitized present");
+        assert!(!sanitized.contains("AliceSecret"), "{sanitized}");
+        assert!(!sanitized.contains("hunter2"), "{sanitized}");
+        assert!(!sanitized.contains("30"), "{sanitized}");
+        assert_eq!(value["param_keys"], serde_json::json!(["email", "minAge"]));
+        assert!(value["decision"].is_null(), "RBAC off: decision is null");
+        assert_eq!(value["outcome"], "ok");
+        assert!(value["error_class"].is_null());
+        assert_eq!(value["duration_ms"], 12.4);
+        assert_eq!(value["peer"], "203.0.113.7:51234");
+    }
+
+    #[test]
+    fn audit_query_text_uses_sanitize_query() {
+        use crate::server::otel::sanitize_query;
+        let raw =
+            "MATCH (u:User) WHERE u.name = 'Alice' AND u.age > 30 RETURN u // password hunter2";
+        let mut event = sample_query_event();
+        event.with_query_text(raw, true);
+        assert_eq!(
+            event.query_sanitized.as_deref(),
+            Some(sanitize_query(raw).as_str())
+        );
+        assert!(!event
+            .query_sanitized
+            .as_deref()
+            .unwrap()
+            .contains("hunter2"));
+        // Inclusion off: the field is absent from the serialized event.
+        let mut omitted = sample_query_event();
+        omitted.with_query_text(raw, false);
+        assert_eq!(omitted.query_sanitized, None);
+        let value = serde_json::to_value(&omitted).expect("serializes");
+        assert!(value.get("query_sanitized").is_none(), "{value}");
+    }
+
+    #[test]
+    fn audit_param_values_never_emitted() {
+        let params: std::collections::HashMap<String, serde_json::Value> = [
+            ("minAge".to_string(), serde_json::json!(987654321)),
+            (
+                "secretNote".to_string(),
+                serde_json::json!("hunter2-secret-value"),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let mut event = sample_query_event();
+        event.set_param_keys(params.keys().cloned());
+        event.with_query_text("MATCH (u) WHERE u.age > $minAge RETURN u", true);
+        let text = serde_json::to_string(&event).expect("serializes");
+        assert!(!text.contains("hunter2-secret-value"), "{text}");
+        assert!(!text.contains("987654321"), "{text}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text).expect("parses")["param_keys"],
+            serde_json::json!(["minAge", "secretNote"])
+        );
+    }
+
+    #[test]
+    fn audit_file_sink_assigns_monotonic_seq_and_creates_0600() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("audit.jsonl");
+        let sink = FileAuditSink::open(&path, false).expect("sink opens");
+        let mut first = sample_query_event();
+        first.with_query_text("MATCH (u) WHERE u.name = 'AliceSecret' RETURN u", true);
+        sink.record(&first);
+        sink.record(&sample_query_event());
+        let content = std::fs::read_to_string(&path).expect("audit file readable");
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 2, "{content}");
+        for (i, line) in lines.iter().enumerate() {
+            let value: serde_json::Value = serde_json::from_str(line).expect("line parses");
+            assert_eq!(value["seq"], (i + 1) as u64, "gapless seq: {line}");
+            assert!(
+                value.get("query_sanitized").is_none(),
+                "sink with include off omits sanitized text: {line}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path)
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "audit file must be 0600: {mode:o}");
+        }
+    }
+
+    #[test]
+    fn audit_sink_failure_drops_event_without_failing_caller() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Mutex;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("readonly.jsonl");
+        std::fs::write(&path, "").expect("seed file");
+        // A read-only handle: every write fails, like a wedged/full log file.
+        let broken = std::fs::File::open(&path).expect("open read-only");
+        let sink = FileAuditSink {
+            file: Mutex::new(broken),
+            seq: AtomicU64::new(0),
+            include_query: false,
+        };
+        let caller_proceeds = |sink: &FileAuditSink| -> bool {
+            sink.record(&sample_query_event());
+            true
+        };
+        assert!(
+            caller_proceeds(&sink),
+            "record failure must not fail caller"
+        );
+        assert!(caller_proceeds(&sink));
+        assert_eq!(
+            sink.seq.load(Ordering::SeqCst),
+            2,
+            "dropped events consume seq"
+        );
+    }
+
+    #[test]
+    fn audit_disabled_is_noop() {
+        let config = ServerConfig::default();
+        assert!(!config.audit_enabled);
+        let services = build_security_services(&config).expect("default bundle builds");
+        assert!(
+            services.audit.is_none(),
+            "no sink built from default config"
+        );
+        services.record_audit(&sample_query_event());
+        // A file path alone does not enable auditing or create the file.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("audit.jsonl");
+        let config = ServerConfig {
+            audit_file: Some(path.to_string_lossy().into_owned()),
+            ..ServerConfig::default()
+        };
+        let services = build_security_services(&config).expect("disabled bundle builds");
+        assert!(services.audit.is_none());
+        assert!(!path.exists(), "disabled audit must not create the file");
     }
 }
