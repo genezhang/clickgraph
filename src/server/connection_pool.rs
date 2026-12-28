@@ -260,10 +260,11 @@ impl ConnectionConfig {
             .with_password(&self.password)
             .with_database(&self.database);
 
-        // Use '' for ClickHouse string literal escaping (not backslash)
+        // The cluster name is a raw config value: dialect-correct
+        // literal spelling (backslash- and quote-safe), not ''-doubling.
         let query = format!(
-            "SELECT DISTINCT host_address FROM system.clusters WHERE cluster = '{}' ORDER BY host_address",
-            cluster_name.replace('\'', "''")
+            "SELECT DISTINCT host_address FROM system.clusters WHERE cluster = {} ORDER BY host_address",
+            crate::utils::sql_literal::string_value_to_sql_literal(&cluster_name)
         );
 
         // Wrap discovery in a timeout so startup doesn't stall on unreachable seeds
@@ -340,6 +341,12 @@ impl ConnectionConfig {
             ("max_query_size".to_string(), "10485760".to_string()), // 10MB
             // Large VLP SQL also creates large ASTs; default 50000 is too small.
             ("max_ast_elements".to_string(), "1000000".to_string()), // 1M
+            // Bound the buffered result exactly like the admin client
+            // (clickhouse_client): 1M rows / 1GiB, throw on overflow —
+            // one LIMIT-less query must not OOM this process.
+            ("max_result_rows".to_string(), "1000000".to_string()),
+            ("max_result_bytes".to_string(), "1073741824".to_string()),
+            ("result_overflow_mode".to_string(), "throw".to_string()),
         ]);
         if let Some(role_name) = role {
             opts.push(("role".to_string(), role_name.to_string()));
@@ -401,6 +408,18 @@ fn build_cluster_urls(seed_url: &str, hosts: &[String]) -> Vec<String> {
 mod tests {
     use super::*;
     use serial_test::serial;
+
+    /// The execution pool bounds result size exactly like the admin
+    /// client (1M rows / 1GiB, throw on overflow), so one LIMIT-less
+    /// query cannot buffer an unbounded result in this process.
+    #[test]
+    fn standard_options_bound_result_size() {
+        let opts = ConnectionConfig::standard_options(100, None);
+        let has = |k: &str, v: &str| opts.iter().any(|(ok, ov)| ok == k && ov == v);
+        assert!(has("max_result_rows", "1000000"), "{opts:?}");
+        assert!(has("max_result_bytes", "1073741824"), "{opts:?}");
+        assert!(has("result_overflow_mode", "throw"), "{opts:?}");
+    }
 
     #[tokio::test]
     #[serial]

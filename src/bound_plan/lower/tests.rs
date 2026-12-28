@@ -12108,6 +12108,33 @@ fn escaped_names_are_quoted_in_the_sql_1489() {
     );
 }
 
+/// Security: reduce/lambda binder names written with SQL syntax in
+/// backticks must never reach the SQL text: the binder renames them
+/// to generated names (`v0`, `v1`), and the lowering additionally
+/// refuses any non-plain name a future path might feed it unrenamed.
+#[test]
+fn exotic_binder_names_are_renamed_never_emitted() {
+    let reduce = translate_bound_plan(
+        "RETURN reduce(`a + (SELECT 1) --` = 0, x IN [1, 2] | `a + (SELECT 1) --` + x) AS v",
+        &social(),
+        &ReadOptions::default(),
+    )
+    .expect("renamed reduce lowers");
+    let flat = squash(&reduce.sql);
+    assert!(flat.contains("arrayFold(v0, v1 -> v0 + v1"), "{flat}");
+    assert!(!flat.contains("SELECT 1"), "payload text emitted: {flat}");
+
+    let lambda = translate_bound_plan(
+        "RETURN ch.arrayMap(`x y` -> `x y` + 1, [1, 2]) AS v",
+        &social(),
+        &ReadOptions::default(),
+    )
+    .expect("renamed lambda lowers");
+    let flat = squash(&lambda.sql);
+    assert!(flat.contains("arrayMap(v0 -> v0 + 1"), "{flat}");
+    assert!(!flat.contains("x y"), "written name emitted: {flat}");
+}
+
 /// What an escaped name can name that ClickGraph cannot carry is refused,
 /// never read as another name (#1489).
 #[test]

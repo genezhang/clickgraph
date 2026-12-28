@@ -345,7 +345,16 @@ impl QueryCache {
             return;
         }
 
-        let entry = CacheEntry::new(sql_template, query_type);
+        let mut entry = CacheEntry::new(sql_template, query_type);
+        // The stored key is retained memory too (the request text is
+        // mostly key): count it, or max_size_bytes bounds nothing.
+        entry.size_bytes += key.normalized_query.len()
+            + key.schema_name.len()
+            + key.view_scope.len()
+            + key.route.len();
+        if entry.size_bytes > self.config.max_size_bytes {
+            return; // larger than the whole budget: retain nothing
+        }
 
         let mut cache = lock_cache!(self.cache, "insert", void);
 
@@ -523,6 +532,32 @@ mod tests {
         // Cache hit
         assert_eq!(cache.get(&key), Some("SELECT * FROM nodes".to_string()));
         assert_eq!(cache.metrics().hits, 1);
+    }
+
+    /// Memory accounting includes the stored key (a ~1MiB request body
+    /// is mostly key text), and an entry larger than the whole cache
+    /// budget is not retained at all.
+    #[test]
+    fn test_cache_entry_size_includes_key_and_oversized_skips() {
+        let config = QueryCacheConfig {
+            enabled: true,
+            max_entries: 1000,
+            max_size_bytes: 2048,
+        };
+        let cache = QueryCache::new(config);
+        // Oversized alone (key 4096B > the 2048B budget): never retained.
+        let big_key = QueryCacheKey::new(&"x".repeat(4096), "default");
+        cache.insert(big_key.clone(), "SELECT 1".to_string());
+        assert_eq!(cache.get(&big_key), None, "oversized entry retained");
+
+        // Two ~1.2KB-key entries cannot both fit a 2048B budget once
+        // keys are counted: inserting the second evicts the first.
+        let k1 = QueryCacheKey::new(&"a".repeat(1200), "default");
+        let k2 = QueryCacheKey::new(&"b".repeat(1200), "default");
+        cache.insert(k1.clone(), "SELECT 1".to_string());
+        cache.insert(k2.clone(), "SELECT 2".to_string());
+        assert_eq!(cache.get(&k1), None, "first entry not evicted by size");
+        assert_eq!(cache.get(&k2), Some("SELECT 2".to_string()));
     }
 
     #[test]

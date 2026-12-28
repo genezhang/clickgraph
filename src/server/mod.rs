@@ -501,9 +501,7 @@ pub fn build_router(app_state: AppState, config: &ServerConfig) -> Router {
         // Body size limit (default 1 MB, configurable via CLICKGRAPH_MAX_REQUEST_BODY_BYTES)
         .layer(DefaultBodyLimit::max(config.max_request_body_bytes))
         // Catch panics in handlers — return 500 instead of dropping the connection
-        .layer(CatchPanicLayer::new())
-        // Baseline security headers on every response (see above).
-        .layer(middleware::map_response(security_headers));
+        .layer(CatchPanicLayer::new());
 
     // Per-request timeout (covers parsing + planning + execution)
     if config.query_timeout_secs > 0 {
@@ -512,6 +510,10 @@ pub fn build_router(app_state: AppState, config: &ServerConfig) -> Router {
             Duration::from_secs(config.query_timeout_secs),
         ));
     }
+    // Baseline security headers OUTERMOST (applied last): a
+    // TimeoutLayer-generated 408 never reaches inner layers, so the
+    // header pass must wrap the timeout to cover those responses too.
+    app = app.layer(middleware::map_response(security_headers));
     app
 }
 
@@ -618,6 +620,12 @@ async fn run_server(app_state: AppState, config: ServerConfig) {
             }
         };
 
+        // Bolt connection cap: the same numeric bound as
+        // max_concurrent_queries, held for each connection's lifetime
+        // (one RUN at a time per Bolt connection), so idle pre-handshake
+        // sockets and parallel Bolt execution cannot exceed it. `None`
+        // only when the operator set the bound to 0 (documented opt-out).
+        let bolt_conn_sem = make_query_semaphore(&config);
         // Spawn Bolt server task
         tokio::spawn(async move {
             println!("Bolt server loop starting, listening for connections...");
@@ -627,13 +635,34 @@ async fn run_server(app_state: AppState, config: ServerConfig) {
                         println!("Accepted connection from: {}", addr);
                         let addr_str = addr.to_string();
                         let server = bolt_server.clone();
+                        let _conn_permit = match &bolt_conn_sem {
+                            Some(sem) => match sem.clone().try_acquire_owned() {
+                                Ok(permit) => Some(permit),
+                                Err(_) => {
+                                    log::warn!(
+                                        "Bolt connection from {} rejected: connection cap reached",
+                                        addr_str
+                                    );
+                                    continue;
+                                }
+                            },
+                            None => None,
+                        };
 
                         // Spawn individual connection handler
                         tokio::spawn(async move {
-                            // Peek at first 4 bytes to detect protocol type
+                            let _conn_permit = _conn_permit;
+                            // Peek at first 4 bytes to detect protocol type.
+                            // Timed: an idle socket that never sends parks
+                            // the task forever without a bound.
                             let mut peek_buf = [0u8; 4];
-                            match stream.peek(&mut peek_buf).await {
-                                Ok(n) if n >= 4 => {
+                            match tokio::time::timeout(
+                                Duration::from_secs(30),
+                                stream.peek(&mut peek_buf),
+                            )
+                            .await
+                            {
+                                Ok(Ok(n)) if n >= 4 => {
                                     // Check if this is an HTTP request (WebSocket upgrade or probe)
                                     let is_http = peek_buf.starts_with(b"GET ")
                                         || peek_buf.starts_with(b"POST")
@@ -652,15 +681,29 @@ async fn run_server(app_state: AppState, config: ServerConfig) {
                                                 addr_str
                                             );
 
-                                            // Attempt WebSocket upgrade
-                                            match bolt_protocol::websocket::WebSocketBoltAdapter::new(
-                                                stream,
+                                            // Attempt WebSocket upgrade (timed:
+                                            // a silent socket must not park the
+                                            // upgrade forever)
+                                            match tokio::time::timeout(
+                                                Duration::from_secs(30),
+                                                bolt_protocol::websocket::WebSocketBoltAdapter::new(
+                                                    stream,
+                                                ),
                                             )
                                             .await
                                             {
-                                                Ok(ws_adapter) => {
+                                                Err(_) => {
+                                                    log::warn!(
+                                                        "WebSocket upgrade from {} timed out",
+                                                        addr_str
+                                                    );
+                                                }
+                                                Ok(Ok(ws_adapter)) => {
                                                     match server
-                                                        .handle_connection(ws_adapter, addr_str.clone())
+                                                        .handle_connection(
+                                                            ws_adapter,
+                                                            addr_str.clone(),
+                                                        )
                                                         .await
                                                     {
                                                         Ok(_) => {
@@ -671,7 +714,7 @@ async fn run_server(app_state: AppState, config: ServerConfig) {
                                                         }
                                                     }
                                                 }
-                                                Err(_) => {
+                                                Ok(Err(_)) => {
                                                     // Browser probe without WS upgrade — expected, ignore
                                                     log::debug!(
                                                         "HTTP probe (no WS upgrade) from {} — ignored",
@@ -713,25 +756,34 @@ async fn run_server(app_state: AppState, config: ServerConfig) {
                                         }
                                     }
                                 }
-                                Ok(_) => {
+                                Ok(Ok(_)) => {
                                     log::warn!(
                                         "Connection from {} closed before protocol detection",
                                         addr_str
                                     );
                                 }
-                                Err(e) => {
+                                Ok(Err(e)) => {
                                     log::error!(
                                         "Failed to peek connection from {}: {}",
                                         addr_str,
                                         e
                                     );
                                 }
+                                Err(_) => {
+                                    log::warn!(
+                                        "Connection from {} timed out before protocol detection",
+                                        addr_str
+                                    );
+                                }
                             }
                         });
                     }
                     Err(e) => {
+                        // Transient accept errors (e.g. EMFILE under a
+                        // connection flood) must not kill the listener
+                        // permanently: log, brief backoff, keep serving.
                         log::error!("Failed to accept Bolt connection: {:?}", e);
-                        break;
+                        tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                 }
             }

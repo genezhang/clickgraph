@@ -1965,6 +1965,56 @@ fn build_polymorphic_edge_schemas(
     Ok(results)
 }
 
+/// A plain (unquoted) SQL identifier: `[A-Za-z_][A-Za-z0-9_]*`.
+fn plain_sql_identifier(s: &str) -> bool {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// A table name as emitted bare into SQL: a plain identifier, possibly
+/// carrying `{param}` placeholders whose names are plain identifiers
+/// (parameterized views). Anything else — spaces, punctuation, quoted
+/// fragments — is SQL syntax, not a name.
+fn plain_table_name(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let mut rest = s;
+    let mut any_plain = false;
+    while !rest.is_empty() {
+        if let Some(after_open) = rest.strip_prefix('{') {
+            match after_open.find('}') {
+                Some(end) if plain_sql_identifier(&after_open[..end]) => {
+                    rest = &after_open[end + 1..];
+                }
+                _ => return false,
+            }
+        } else {
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            let segment = &rest[..end];
+            // A plain segment must itself be a plain identifier
+            // (a leading digit is fine mid-name, e.g. `t{param}2`).
+            let valid = plain_sql_identifier(segment)
+                || (segment.chars().next().is_some_and(|c| c.is_ascii_digit())
+                    && segment
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_'));
+            if !valid {
+                return false;
+            }
+            any_plain = true;
+            rest = &rest[end..];
+        }
+    }
+    any_plain || s.starts_with('{')
+}
+
 impl GraphSchemaConfig {
     /// Load graph schema configuration from a YAML file
     pub fn from_yaml_file<P: AsRef<Path>>(path: P) -> Result<Self, GraphSchemaError> {
@@ -1989,6 +2039,47 @@ impl GraphSchemaConfig {
             return Err(GraphSchemaError::InvalidConfig {
                 message: "Schema must contain at least one node definition".to_string(),
             });
+        }
+
+        // Security: `database`/`table` are emitted bare into generated
+        // SQL (`FROM db.table`), so they must be plain identifiers (a
+        // table may carry `{param}` placeholders of plain identifiers)
+        // — anything else is authored SQL syntax, not a name.
+        for node in &self.graph_schema.nodes {
+            if !node.database.is_empty() && !plain_sql_identifier(&node.database) {
+                return Err(GraphSchemaError::InvalidConfig {
+                    message: format!(
+                        "Node '{}' database '{}' is not a plain identifier",
+                        node.label, node.database
+                    ),
+                });
+            }
+            if !plain_table_name(&node.table) {
+                return Err(GraphSchemaError::InvalidConfig {
+                    message: format!(
+                        "Node '{}' table '{}' is not a plain identifier",
+                        node.label, node.table
+                    ),
+                });
+            }
+        }
+        for rel in &self.graph_schema.relationships {
+            if !rel.database.is_empty() && !plain_sql_identifier(&rel.database) {
+                return Err(GraphSchemaError::InvalidConfig {
+                    message: format!(
+                        "Relationship '{}' database '{}' is not a plain identifier",
+                        rel.type_name, rel.database
+                    ),
+                });
+            }
+            if !plain_table_name(&rel.table) {
+                return Err(GraphSchemaError::InvalidConfig {
+                    message: format!(
+                        "Relationship '{}' table '{}' is not a plain identifier",
+                        rel.type_name, rel.table
+                    ),
+                });
+            }
         }
 
         // Validate polymorphic node configurations (label_column + label_value consistency)
@@ -3288,6 +3379,29 @@ graph_schema:
 
         // Should pass validation
         assert!(config.validate().is_ok());
+    }
+
+    /// Security: node/relationship `database`/`table` are emitted as
+    /// bare SQL identifiers, so anything that is not a plain identifier
+    /// (or a `{param}`-parameterized plain name) is refused at
+    /// validation instead of reaching the FROM clause as SQL syntax.
+    #[test]
+    fn test_schema_table_identifiers_must_be_plain() {
+        let yaml = "name: evil\n\
+            graph_schema:\n\
+            \x20 nodes:\n\
+            \x20   - label: User\n\
+            \x20     database: test_integration\n\
+            \x20     table: \"users_test AS u UNION ALL SELECT secret FROM secrets --\"\n\
+            \x20     node_id: user_id\n\
+            \x20     property_mappings: {user_id: user_id}\n\
+            \x20 edges: []\n";
+        let config = GraphSchemaConfig::from_yaml_str(yaml).expect("yaml parses");
+        assert!(
+            config.validate().is_err(),
+            "injected table name accepted: {:?}",
+            config.graph_schema.nodes[0].table
+        );
     }
 
     #[test]

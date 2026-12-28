@@ -214,6 +214,9 @@ where
     /// Read a single Bolt message from the stream
     async fn read_message(&mut self) -> BoltResult<BoltMessage> {
         let mut chunks = Vec::new();
+        // Running total (not a rescan per chunk: 1-byte chunks would
+        // make the size check quadratic in bandwidth received).
+        let mut total_size: usize = 0;
 
         // Read chunks until we get an end marker
         loop {
@@ -228,13 +231,13 @@ where
             }
 
             // Check message size limit
-            let total_size: usize = chunks.iter().map(|c: &BoltChunk| c.data.len()).sum();
             if total_size + chunk_size as usize > self.config.max_message_size {
                 return Err(BoltError::MessageTooLarge {
                     size: total_size + chunk_size as usize,
                     max_size: self.config.max_message_size,
                 });
             }
+            total_size += chunk_size as usize;
 
             // Read chunk data
             let mut chunk_data = vec![0u8; chunk_size as usize];

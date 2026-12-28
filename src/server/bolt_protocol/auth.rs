@@ -301,13 +301,15 @@ impl Authenticator {
     /// unknown username takes the same path as a wrong password.
     fn verify_password(&self, username: &str, password: &str) -> bool {
         let password_hash = self.hash_password(password);
-        match self.users.get(username) {
-            Some(stored_hash) => constant_time_eq(stored_hash.as_bytes(), password_hash.as_bytes()),
-            None => {
-                let _ = constant_time_eq(password_hash.as_bytes(), password_hash.as_bytes());
-                false
-            }
-        }
+        // Unknown users compare against a fixed dummy hash and the
+        // conjunction is data-dependent, so the comparison cannot be
+        // optimized away and the work is the same either way.
+        const DUMMY_HASH: &str = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; // SHA-256("")
+        let (expected, present) = match self.users.get(username) {
+            Some(stored_hash) => (stored_hash.as_str(), true),
+            None => (DUMMY_HASH, false),
+        };
+        present & constant_time_eq(expected.as_bytes(), password_hash.as_bytes())
     }
 
     /// Hash a password using SHA-256 (in-memory provisioned map only;
