@@ -325,3 +325,323 @@ This is **not** required for DeltaGraph v1 and would add 2–3 weeks. List it as
 2. **Schema YAML** — extend the existing format with optional `catalog:` and `engine: delta` fields, or define a sibling `*.deltagraph.yaml` that imports from the ClickGraph one? Recommendation: extend; one format, dialect-neutral by default.
 3. **LDBC benchmark on Databricks** — do you have or want access to a Databricks workspace for the benchmark suite? The numbers will matter for positioning. Worth doing in Phase 2.
 4. **Photon-compatible fast path** — for queries that *don't* use recursive CTEs (most non-VLP Cypher), DeltaGraph could be quite competitive. Worth measuring early to inform messaging.
+
+## 8. Wave 3 additions (2026-12-28)
+
+Programme: `docs/superpowers/specs/2026-12-24-clickgraph-open-issues-37-design.md`
+(W3 row: Databricks/Spark parity + procedures, #1445 #1443 #1416 #1585).
+This section is append-only; the plan above is unchanged history. Each issue
+below is Problem / Resolution / Acceptance. Decisions are picked, per the
+Wave 1 maintainer rulings: typed/proved where provable, today's behavior
+elsewhere, loud only where specced; dialect spellings through
+`FunctionMapper`/dialect helpers (canon homes: `sql_generator/` + `executor/`);
+no handler or query-text special-casing. Implementation follows in per-slice
+PRs; nothing here changes code yet.
+
+Shared Spark fact (in-repo, `docs/design/EXPLICIT_SCOPE.md` S12e/S12f):
+a recursive CTE that reads — directly or through a non-recursive CTE —
+another recursive CTE whose steps anti-join itself (`NOT IN (SELECT …
+FROM <self>)`) fails Spark analysis with `INVALID_RECURSIVE_REFERENCE`,
+even in the anchor alone. A *non-recursive* CTE reading a recursive CTE is
+fine. The mapper already encodes the Spark limits
+(`src/sql_generator/function_mapper/databricks.rs:273`
+`shortest_path_search`: one parenthesized recursive term at :286,
+`stops_early: false` :287, `grouped_steps: false` :288,
+`nested_recursion: false` :290; struct at
+`src/sql_generator/function_mapper/mod.rs:587`, ClickHouse contrast at
+`src/sql_generator/function_mapper/clickhouse.rs:475`).
+
+### #1445 — shortestPath over several relationship types with a length condition fails on Spark
+
+**Problem.** On Databricks/Spark this fails at runtime (Py4J
+`collectToPython`); ClickHouse returns 28 (schema `standard`):
+
+```cypher
+MATCH p = shortestPath((a:User)-[:FOLLOWS|LIKED*]-(b))
+WHERE a.user_id = 4 AND length(p) > 2
+RETURN count(*) AS c
+```
+
+Also fails with `allShortestPaths` after #1442. Wave 0 verdict: NEEDS-LIVE.
+
+Seams (verified at `1d1c4557`):
+
+- `src/bound_plan/lower/mod.rs:5892` `shortest_relation` composes
+  search → near → trails → pick; the Spark trails-seeding gate is at
+  `mod.rs:6081` (`nested_recursion`).
+- `src/bound_plan/lower/path.rs:1507` `union_path_ctes` (the union-walk
+  trails, recursive `vlp_{var}_trails` + non-recursive `vlp_{var}_path`);
+  anchor filters at `path.rs:1591`.
+- `src/bound_plan/lower/path.rs:635` `search_cte`, anti-join step at
+  `path.rs:689`; `src/bound_plan/lower/path.rs:1285` `pick_cte`.
+- `src/bound_plan/lower/mod.rs:5128` `build_union_path` start restriction
+  (pattern-own conjuncts only — WHERE conjuncts over the first node, such
+  as `a.user_id = 4`, do not seed the trails anchor today).
+- `scripts/oracle/spark/worker.py:73` keeps only the first error line:
+  `text.splitlines()[0][:600]`. The Java cause is therefore still unknown.
+
+**Resolution.** Step 0 (first slice, before any lowering change): fix the
+worker error capture to preserve the full Java cause chain — walk
+`java_exception` / `getCause()` recursively, cap the stored text at 16,000
+chars — and record the captured cause for the repro in the slice PR.
+Picked reshaping, applied after step 0 confirms the shape: seed the union
+trails anchor with every start-node-only conjunct (pattern-own and WHERE
+conjuncts over the first node; these read the node table, never the BFS
+CTE), and keep the pick reading only the two materialized non-recursive
+relations (`vlp_{var}_path` from `union_path_ctes`, `vlp_{var}_near`).
+No recursive CTE reads the BFS or the trails. On the `standard` dataset
+the seeded anchor bounds trail enumeration to `user_id = 4`; larger
+graphs may still hit Spark's documented recursion row/depth limits
+loudly (existing class, `EXPLICIT_SCOPE.md` S12e) — never silently wrong.
+
+Rejected alternative: seeding trails from the BFS failing pairs — that is
+the recursive-reads-recursive edge Spark refuses.
+
+**Acceptance.**
+
+- Unit (new, `src/bound_plan/lower/tests.rs`, beside
+  `databricks_shortest_path_search` at :6228):
+  `databricks_union_shortest_path_length_condition_seeds_trails` pins the
+  Databricks SQL seeding `start_node.user_id = 4` in the trails anchor,
+  no `GROUP BY` step, no `HAVING`; the same pin for `allShortestPaths`.
+- Mapper pin (existing `databricks_spellings`,
+  `src/sql_generator/function_mapper/databricks.rs:632`): Spark
+  `ShortestPathSearch` flags unchanged (`nested_recursion: false`,
+  `grouped_steps: false`).
+- Corpus: row `wave3_1445_union_shortest_length` in
+  `tests/corpus/queries.jsonl` (schema `standard`); both-dialect goldens
+  via `corpus_sweep`, Databricks golden asserting native Spark spellings
+  (`INT` depth, parenthesized recursive term); LOWERED census does not drop.
+- Live: ClickHouse 25.8 and 26.7 return `c = 28`; Spark oracle row via
+  `scripts/oracle/spark/` (worker with the step-0 capture) and
+  `CLICKGRAPH_SPARK_TESTS=1 pytest tests/spark_smoke/` asserting `c = 28`.
+  Live Databricks warehouse confirmation is owner-credentialed
+  (`src/executor/databricks_sql.rs:604`); the Spark-oracle row is the local bar.
+
+### #1443 — a shortest path together with another recursive relation fails on Spark
+
+**Problem.** A shortest-path search plus a second recursive relation
+fails Spark analysis with `INVALID_RECURSIVE_REFERENCE.PLACE`;
+ClickHouse returns 49 (schema `standard`):
+
+```cypher
+MATCH p = shortestPath((a:User)-[:FOLLOWS*]-(b:User)) WHERE a.user_id = 4
+MATCH (b)-[:FOLLOWS*1..2]->(c:User) RETURN count(*) AS c
+```
+
+The second relation can be a variable-length hop or a second shortest
+path; `allShortestPaths` fails the same way after #1442. Wave 0 verdict:
+NEEDS-LIVE. Cause (in-repo rule above): the second walk's anchor is
+seeded from the first shortest path's result, which reads the BFS whose
+steps anti-join itself (`path.rs:689`, grouped form at `path.rs:635`).
+
+**Resolution.** Picked reshaping: de-seed the later recursive relation on
+Spark, generalizing the existing `nested_recursion: false` precedent
+(`mod.rs:6081`, where trails already start at every first node and the
+pick keeps the pairs). When the mapper reports `nested_recursion: false`,
+anchor seed conjuncts that read a predecessor recursive relation are
+deferred: the walk enumerates from all start-label nodes (start-node-only
+conjuncts stay in the anchor), and the seed identity tie is applied as a
+post-recursion join in the consuming segment. This applies to a later
+variable-length hop and to a second `shortestPath` search alike.
+ClickHouse keeps its seeded shape (`nested_recursion: true`,
+`clickhouse.rs:485`); the gate is the mapper flag, never a dialect `if`
+in lowering. Cost is stated honestly: de-seeded enumeration is wider and
+may hit Spark recursion limits loudly on large graphs where seeded
+ClickHouse answers (today it fails analysis outright, so this is strictly
+better, never a silent wrong answer).
+
+Rejected alternative: rewriting the BFS anti-join-free (carried visited
+array) — it changes termination for every shortest-path search to fix a
+composition edge that de-seeding already removes.
+
+**Acceptance.**
+
+- Unit (new, `src/bound_plan/lower/tests.rs`):
+  `databricks_shortest_path_then_vlp_deseeds_second_walk` pins the second
+  walk's anchor reading only the node table, with the identity tie as a
+  post-recursion join; `databricks_two_shortest_paths_deseed_second_search`
+  pins the second-search variant; `allShortestPaths` first-position variant
+  pinned the same way. ClickHouse pins assert the seeded shape is unchanged.
+- Corpus: rows `wave3_1443_shortest_then_vlp` and
+  `wave3_1443_two_shortest_paths` (`standard`); both-dialect goldens,
+  Databricks golden native spellings; census holds.
+- Live: ClickHouse 25.8 and 26.7 return `c = 49` for the repro; Spark
+  oracle (`scripts/oracle/spark/`, `tests/spark_smoke/` under
+  `CLICKGRAPH_SPARK_TESTS=1`) returns 49, and the two-shortest-paths
+  variant returns the ClickHouse count recorded in its golden. Live
+  Databricks warehouse row is owner-credentialed as in #1445.
+
+### #1416 — ORDER BY an aggregate of an impossible pattern fails on Spark
+
+**Problem.** A pattern that can match nothing lowers FROM-less with
+`WHERE false … ORDER BY CASE WHEN count(*) >= 0 THEN 0 ELSE 0 END DESC`;
+Spark refuses ordering by that aggregate expression
+(`UNSUPPORTED_EXPR_FOR_OPERATOR`), while ClickHouse returns no rows.
+Repro (corpus row `test_vlp_aggregation__TestVLPAggregation_test_vlp_with_multiple_additional_relationships`):
+
+```cypher
+MATCH (u1:User {user_id: 1})-[:FOLLOWS*1..2]-(u2:User),
+      (u2)-[:AUTHORED]->(p:Post),
+      (u2)<-[:LIKED]-(like:Post)
+RETURN u2.user_id AS userId,
+       COUNT(DISTINCT p) AS postCount,
+       COUNT(DISTINCT like) AS likeCount
+ORDER BY postCount DESC
+LIMIT 5
+```
+
+(`LIKED` runs User → Post, so `(u2)<-[:LIKED]-(like:Post)` is impossible.)
+Wave 0 verdict: FIXED-STALE, sql-only — a Databricks drop of the
+aggregate-constant ORDER BY term landed at
+`src/sql_generator/emitters/clickhouse/to_sql_query.rs:1821`, but the
+ordering semantics are live-unproven and the drop today is shape-based
+(single-when `CASE` with equal branches), not proof-based.
+
+Seams (verified at `1d1c4557`):
+
+- Impossibility proof chain: `decide_rel` empty arms →
+  `Scan::Impossible` (`src/bound_plan/lower/mod.rs:3647`) → `self.empty`
+  (`mod.rs:7180`) → FROM-less `WHERE false` in `render`
+  (`mod.rs:9319`).
+- `aggregate_constant` (`src/bound_plan/lower/expr.rs:3073`) spells the
+  constant as `CASE WHEN count(*) >= 0 THEN c ELSE c END`.
+- Current drop: `to_sql_query.rs:1821` (`OrderByItems::to_sql`), gated on
+  `get_current_dialect()` at :1829 — guide the slice to the mapper hook
+  instead (ratchet canon: `sql_generator/`).
+
+**Resolution.** Picked: a dropped ORDER BY is acceptable iff the pattern
+is provably impossible (the seam chain above). The implementation slice
+carries the proven-impossible flag from lowering to the render plan and
+drops the aggregate-constant order term on Databricks only under that
+flag; otherwise it restores typed order by rendering the term as its
+projection alias (the alias path already exists for DISTINCT at
+`to_sql_query.rs:1794`). ClickHouse SQL for the repro is unchanged (it
+accepts the expression). Under proven impossibility the result has at
+most one group, so dropping the order term cannot change rows.
+
+Rejected alternative: keep the shape-only drop — it silently drops
+ordering for non-impossible aggregate-constant terms and any user
+`CASE` of the same shape, with no proof in hand.
+
+**Acceptance.**
+
+- Unit (new, `src/bound_plan/lower/tests.rs`):
+  `databricks_impossible_pattern_drops_aggregate_order_by` pins the repro
+  lowering: `WHERE false`, no `ORDER BY CASE`; a non-impossible
+  aggregate-constant order (`MATCH (u:User) RETURN 1 AS one, count(*) AS c
+  ORDER BY one`) pins alias rendering on Databricks and the unchanged
+  ClickHouse spelling.
+- Corpus: the existing corpus row's ClickHouse golden is byte-identical;
+  its `.databricks.sql` golden regenerates with the drop and the diff is
+  ORDER-BY-only, reviewed line-by-line.
+- Live (owner-run, Spark oracle — live Databricks needs owner
+  credentials; local bar is the pins above plus these named oracle rows
+  via `scripts/oracle/spark/worker.py` jobs and `tests/spark_smoke/`):
+  (1) minimal probe `SELECT 0 AS c WHERE false HAVING count(*) > 0
+  ORDER BY CASE WHEN count(*) >= 0 THEN 0 ELSE 0 END DESC` →
+  `UNSUPPORTED_EXPR_FOR_OPERATOR` (proves the drop is necessary);
+  (2) the fixed emitted Databricks SQL for the repro → rows `[]`.
+  ClickHouse 25.8 and 26.7 both return no rows for the repro.
+
+### #1585 — in-query procedure CALL, GDS/APOC procedures (remainder)
+
+**Problem.** From the #1576 reproducible runner: `bi-10`, `bi-15`,
+`bi-19`, `bi-20`, `complex-14` fail on in-query procedure `CALL`
+(`benchmarks/ldbc_snb/queries/official/bi/bi-{10,15,19,20}.cypher`,
+`benchmarks/ldbc_snb/queries/official/interactive/complex-14.cypher`;
+params in each file header). Wave 0 verdict: PARTLY-FIXED. Verified
+landed: `CALL { }` subqueries (#1594/#1595 — parser
+`src/open_cypher_parser/clause_list.rs:252`, binder
+`src/bound_plan/binder.rs:523`) and typed map keys through
+`collect`→`UNWIND` (below). Still refused/absent: in-query procedure
+`CALL` (binder `Clause::Call` → `NotARead` at `binder.rs:522`; the
+handler pre-route catches only procedure-only statements —
+`src/server/handlers.rs:718`, `src/server/bolt_protocol/handler.rs:2521`,
+`src/procedures/executor.rs:621`), and every GDS/APOC procedure named
+below. The registry cannot take row arguments today:
+`ProcedureFn = Fn(&GraphSchema)` (`src/procedures/mod.rs:74`), registry
+at `mod.rs:89`; standalone dispatch at
+`src/procedures/executor.rs:70`.
+
+**Resolution — execution model (picked).** In-query `CALL` becomes a
+bound-plan segment (bound from `Clause::Call`, `binder.rs:522`), never
+handler text routing. Two kinds:
+
+- *SQL-native subset* — procedures that are exactly a walk the lowering
+  already emits. `apoc.path.subgraphNodes(start, {relationshipFilter,
+  minLevel, maxLevel}) YIELD node` lowers to the bounded variable-length
+  walk (`src/bound_plan/lower/path.rs:1507` union form / one-definition
+  form, undirected when the filter carries no direction arrow), DISTINCT
+  `node` rows, range `[minLevel, maxLevel]`; the per-row start node is
+  the bound start scan's seed, as walks already seed. Both bi-10 calls
+  compose with the existing `collect(DISTINCT node)` and list-difference
+  lowering unchanged.
+- *Host-evaluated segment* — procedures whose result is not a SQL
+  rewrite. `gds.graph.project.cypher(name, nodeQuery, relQuery)` parses
+  its two Cypher string arguments through the clause-list parser and
+  binds them against the same schema; the projection's id/edge relations
+  are fetched once per statement through the active `QueryExecutor`
+  (`src/executor/databricks_sql.rs:604` on Databricks) and registered
+  query-scoped (a statement-scoped projection, not catalog state —
+  cross-statement named graphs are out of scope and loud if referenced).
+  `YIELD graphName` emits one row. `gds.graph.drop(name, false)` removes
+  the registration and echoes `graphName`; `false` + missing name is a
+  no-op row, `true` + missing is a loud error.
+  `gds.shortestPath.dijkstra.stream(graph, {sourceNode, targetNode,
+  relationshipWeightProperty})` is a per-row host segment: the segment
+  executor reads source/target ids from the prior segment's exported
+  columns, runs forward Dijkstra with early exit over the projection CSR
+  (built once per statement), deterministic tie-break `(totalCost,
+  nodeIds lexicographic)`, and emits typed rows — `index` BIGINT,
+  `sourceNode`/`targetNode` node ids, `totalCost` DOUBLE, `nodeIds`
+  `ARRAY<BIGINT>`, `costs` `ARRAY<DOUBLE>`, `path` re-exported as the
+  node-id list so `nodes(path)` reads downstream. The segment composes
+  inside `CALL { }` bodies (bi-15's `CALL { … UNION ALL … }` arm) because
+  both go through the same binder.
+  `apoc.create.uuidBase64()` is a host scalar evaluated once when the
+  project name argument is bound (complex-14), never per row.
+  Any other in-query procedure stays a loud `BindError::Unsupported`
+  naming the procedure — today's refusal class, narrowed to unnamed
+  procedures only. Standalone procedure-only queries keep today's
+  handler path (`handlers.rs:718`, `executor.rs:621`) untouched.
+- *Map keys*: no new mechanism. `collect({...})` → `UNWIND` keys are
+  already typed where proved (`typed_map_keys`,
+  `src/bound_plan/lower/unwind.rs:1031`; type proof in `key_value_at`,
+  `unwind.rs:1063`; collected-map carry at
+  `src/bound_plan/lower/mod.rs:8581`). Acceptance live-proves the bi-19 /
+  bi-20 shapes (`WITH collect({person1Id, person2Id, totalWeight}) …
+  UNWIND … result.person1Id … results[0].totalWeight`): person ids prove
+  via the id column's plain type, `totalWeight` via the dijkstra
+  segment's declared DOUBLE output — if a key proof fails, the fix is at
+  the segment's output typing, not in the map mechanism.
+
+Rejected alternative: pure-SQL Dijkstra as recursive-CTE trail
+enumeration plus a `min` pick — exponential trails, and Spark forbids
+aggregation in a recursive term (`grouped_steps: false`,
+`databricks.rs:288`), so it fails exactly where it is needed.
+
+**Acceptance.**
+
+- Unit: binder tests (`src/bound_plan/tests.rs`) pin in-query
+  `CALL … YIELD` binding for the five named procedures and loud refusal
+  for an unnamed one; lower tests (`src/bound_plan/lower/tests.rs`) pin
+  the subgraphNodes walk lowering on both dialects (native Spark
+  spellings via `databricks_sql`, :5938), the dijkstra segment's typed
+  output columns, and project/drop one-row shapes; mapper pin in
+  `databricks_spellings` (`databricks.rs:632`) for the walk spellings.
+- Corpus: rows for bi-10/15/19/20 and complex-14 shapes (official files
+  above, header params) in `tests/corpus/queries.jsonl`; LOWERED on both
+  dialects, goldens native; census recorded, never silently dropping.
+  The bi-4/bi-16 `CALL { }` rows stay green as the regression pin for
+  the landed slices.
+- Live: ClickHouse 25.8 and 26.7 execute bi-10/15/19/20 and complex-14
+  against Neo4j oracle rows (`scripts/oracle/run_corpus.py` goldens;
+  totalCost exact, path ids exact where the shortest path is unique);
+  Spark oracle (`scripts/oracle/spark/`, `tests/spark_smoke/`) returns
+  the same rows for the SQL-native subset and the host segment over
+  Delta-fetched projection edges. Live Databricks warehouse confirmation
+  is owner-credentialed (`databricks_sql.rs:604`); the Spark-oracle rows
+  are the local bar and the warehouse row is named owner-run in the
+  slice PR.
+
