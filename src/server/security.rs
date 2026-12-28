@@ -8,6 +8,7 @@
 //! Failures here are startup errors ([`SecurityError`]) — misconfigured
 //! TLS/secrets must never silently fall back to plaintext or env sources.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -160,8 +161,9 @@ pub enum Action {
     StatsRead,
 }
 
-/// An established identity (§0.3). Role resolution happens once at auth
-/// time in the RBAC slice; this slice only carries id + source.
+/// An established identity (§0.3). `role` is resolved once at auth time
+/// from the policy map (`role_for`) and stored here; `authorize` only
+/// compares that resolved role to the action tier. `None` = unmapped.
 #[derive(Clone, Debug)]
 pub struct Principal {
     pub id: String,
@@ -175,14 +177,192 @@ pub enum Authorization {
     Deny { reason: String },
 }
 
-/// The RBAC decision (§0.3). No implementation in this slice: the bundle
-/// field stays `None` until §3 ships `StaticRolePolicy`.
+/// The RBAC decision (§0.3/§3). In-scope impl: [`StaticRolePolicy`].
 pub trait AuthzPolicy: Send + Sync {
     fn role_for(&self, principal_id: &str) -> Option<ServerRole> {
         let _ = principal_id;
         None
     }
+    /// Every mapped principal name (Bolt password provisioning, §3.5).
+    fn principal_names(&self) -> Vec<String> {
+        Vec::new()
+    }
     fn authorize(&self, principal: &Principal, action: &Action) -> Authorization;
+}
+
+impl ServerRole {
+    fn level(self) -> u8 {
+        match self {
+            ServerRole::Read => 1,
+            ServerRole::Write => 2,
+            ServerRole::Admin => 3,
+        }
+    }
+}
+
+impl Action {
+    /// The §0.3 snake_case spelling, used in deny reasons and audit.
+    pub fn name(self) -> &'static str {
+        match self {
+            Action::Health => "health",
+            Action::QueryRead => "query_read",
+            Action::QueryWrite => "query_write",
+            Action::Export => "export",
+            Action::SqlGeneration => "sql_generation",
+            Action::SchemaRead => "schema_read",
+            Action::SchemaLoad => "schema_load",
+            Action::SchemaDelete => "schema_delete",
+            Action::MetricsRead => "metrics_read",
+            Action::StatsRead => "stats_read",
+        }
+    }
+
+    fn required_level(self) -> u8 {
+        // §3.3 tiers. Health is allowed to everyone, unmapped included.
+        match self {
+            Action::Health => 0,
+            Action::QueryRead | Action::SqlGeneration | Action::SchemaRead => 1,
+            Action::QueryWrite | Action::Export => 2,
+            Action::SchemaLoad | Action::SchemaDelete | Action::MetricsRead | Action::StatsRead => {
+                3
+            }
+        }
+    }
+}
+
+/// The only v1 RBAC policy (§3.1): an in-process name→role map parsed from
+/// `CLICKGRAPH_RBAC_PRINCIPALS` (`alice=admin,bob=write,carol=read`).
+/// Strict parse: an unknown role, a duplicate principal, an empty name, or
+/// a malformed entry is a startup error, never a silent skip.
+#[derive(Clone, Debug)]
+pub struct StaticRolePolicy {
+    map: HashMap<String, ServerRole>,
+}
+
+impl StaticRolePolicy {
+    pub fn parse(spec: &str) -> Result<Self, SecurityError> {
+        let err = |msg: String| SecurityError::Misconfigured(msg);
+        if spec.trim().is_empty() {
+            return Err(err(
+                "CLICKGRAPH_RBAC_PRINCIPALS is empty (expected e.g. alice=admin,bob=write)"
+                    .to_string(),
+            ));
+        }
+        let mut map: HashMap<String, ServerRole> = HashMap::new();
+        for entry in spec.split(',') {
+            let entry = entry.trim();
+            let Some((name, role)) = entry.split_once('=') else {
+                return Err(err(format!(
+                    "CLICKGRAPH_RBAC_PRINCIPALS entry '{entry}' is not name=role"
+                )));
+            };
+            let name = name.trim();
+            let role = role.trim();
+            if name.is_empty() {
+                return Err(err(format!(
+                    "CLICKGRAPH_RBAC_PRINCIPALS entry '{entry}' has an empty principal name"
+                )));
+            }
+            if map.contains_key(name) {
+                return Err(err(format!(
+                    "CLICKGRAPH_RBAC_PRINCIPALS names principal '{name}' twice"
+                )));
+            }
+            let role = match role {
+                "read" => ServerRole::Read,
+                "write" => ServerRole::Write,
+                "admin" => ServerRole::Admin,
+                other => {
+                    return Err(err(format!(
+                        "CLICKGRAPH_RBAC_PRINCIPALS gives principal '{name}' unknown role '{other}' (expected read|write|admin)"
+                    )))
+                }
+            };
+            map.insert(name.to_string(), role);
+        }
+        if map.is_empty() {
+            return Err(err(
+                "CLICKGRAPH_RBAC_PRINCIPALS names no principals".to_string()
+            ));
+        }
+        Ok(Self { map })
+    }
+}
+
+impl AuthzPolicy for StaticRolePolicy {
+    fn role_for(&self, principal_id: &str) -> Option<ServerRole> {
+        self.map.get(principal_id).copied()
+    }
+
+    fn principal_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.map.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    fn authorize(&self, principal: &Principal, action: &Action) -> Authorization {
+        // System (boot replay/internal) bypasses the policy (§3.2);
+        // Health is allowed to everyone (§3.3).
+        if principal.source == PrincipalSource::System || *action == Action::Health {
+            return Authorization::Allow;
+        }
+        let have = principal.role.map(|r| r.level()).unwrap_or(0);
+        if have >= action.required_level() {
+            Authorization::Allow
+        } else {
+            Authorization::Deny {
+                reason: format!("principal '{}' may not {}", principal.id, action.name()),
+            }
+        }
+    }
+}
+
+/// Classify a statement for RBAC (§3.4), in the binding order:
+/// (1) COPY TO intercept, (2) export-procedure intercept by name,
+/// (3) `StatementTargets::of` write/read, (4) unparseable or
+/// unclassifiable ⇒ write-tier (fail-closed).
+pub fn classify_query_action(text: &str) -> Action {
+    let stripped = crate::translate::Prelude::parse(text)
+        .map(|p| p.text)
+        .unwrap_or_else(|_| text.to_string());
+    let upper = stripped.trim().to_uppercase();
+    if upper.starts_with("COPY") {
+        return Action::Export;
+    }
+    if upper == "SHOW DATABASES" || upper.starts_with("SHOW DATABASES ") {
+        return Action::QueryRead;
+    }
+    // (2) Export procedures by name, whatever the inner query or
+    // `StatementTargets` say (both report `is_write: false` for them).
+    if let Ok((_, stmt)) = crate::open_cypher_parser::parse_cypher_statement(&stripped) {
+        if let Some((name, _)) = crate::procedures::executor::called(&stmt) {
+            if crate::procedures::apoc_export::is_export_procedure(name) {
+                return Action::Export;
+            }
+        }
+        if crate::procedures::is_procedure_union_query(&stmt) {
+            if let Ok(names) = crate::procedures::extract_procedure_names_from_union(&stripped) {
+                if names
+                    .iter()
+                    .any(|n| crate::procedures::apoc_export::is_export_procedure(n))
+                {
+                    return Action::Export;
+                }
+            }
+        }
+    }
+    // (4) Text neither parser reads is not a read: `StatementTargets`
+    // reports it `is_write: false`, which must not inherit read tier.
+    let legacy_ok = crate::open_cypher_parser::parse_cypher_statement(&stripped).is_ok();
+    if !legacy_ok && !crate::translate::clause_list_parses(&stripped) {
+        return Action::QueryWrite;
+    }
+    // (3) The shared classifier.
+    match crate::translate::StatementTargets::of(&stripped) {
+        Ok(targets) if targets.is_write() => Action::QueryWrite,
+        Ok(_) => Action::QueryRead,
+        Err(_) => Action::QueryWrite,
+    }
 }
 
 /// Audit event kinds (§2.2).
@@ -236,6 +416,11 @@ pub struct AuditEvent {
     pub query_sanitized: Option<String>,
     pub param_keys: Vec<String>,
     pub decision: Option<AuditDecision>,
+    /// The payload/Bolt `role` a client presented that RBAC-on ignored
+    /// instead of passing to the executor/pool (§3.5). Omitted when no
+    /// such role was presented (keeps RBAC-off events byte-identical).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempted_ch_role: Option<String>,
     pub outcome: AuditOutcome,
     pub error_class: Option<String>,
     pub duration_ms: f64,
@@ -281,6 +466,7 @@ impl AuditEvent {
             query_sanitized: None,
             param_keys: Vec::new(),
             decision: None,
+            attempted_ch_role: None,
             outcome: AuditOutcome::Ok,
             error_class: None,
             duration_ms: 0.0,
@@ -301,6 +487,27 @@ impl AuditEvent {
         S: AsRef<str>,
     {
         self.param_keys = sorted_param_keys(keys);
+        self
+    }
+
+    /// Stamp the RBAC fields (§3.5): principal, resolved server role,
+    /// the allow decision, and any present-but-ignored CH role. With
+    /// RBAC off the decision stays `None` and no attempt is recorded, so
+    /// the event is byte-identical to the pre-RBAC shape; a deny site
+    /// overrides `decision` with `Deny` after stamping, before replying.
+    pub fn stamp_rbac(
+        &mut self,
+        principal: &Principal,
+        rbac_on: bool,
+        attempted_ch_role: Option<String>,
+    ) -> &mut Self {
+        self.principal.clone_from(&principal.id);
+        self.principal_source = principal.source;
+        self.server_role = principal.role;
+        if rbac_on {
+            self.decision = Some(AuditDecision::Allow);
+            self.attempted_ch_role = attempted_ch_role.filter(|r| !r.trim().is_empty());
+        }
         self
     }
 
@@ -479,7 +686,8 @@ pub async fn schema_content_hash(name: &str) -> Option<u64> {
 pub struct SecurityServices {
     pub secrets: Arc<dyn SecretProvider>,
     pub audit: Option<Arc<dyn AuditSink>>,
-    /// Always `None` in this slice; RBAC (§3) fills it.
+    /// `Some` only when RBAC is enabled (§3.1); `None` = no policy calls
+    /// anywhere and payload `role` fields honoured as before (§3.5).
     pub authz: Option<Arc<dyn AuthzPolicy>>,
     #[cfg(feature = "tls")]
     pub tls: Option<Arc<dyn TlsConfig>>,
@@ -511,6 +719,82 @@ impl SecurityServices {
             .map(|sink| sink.include_query())
             .unwrap_or(false)
     }
+
+    /// Whether RBAC is on (a policy exists).
+    pub fn rbac_on(&self) -> bool {
+        self.authz.is_some()
+    }
+
+    /// Resolve `id` to a principal with its server-side role (§0.3):
+    /// the role comes from the policy map by name, never from the client.
+    pub fn resolve_principal(&self, id: String, source: PrincipalSource) -> Principal {
+        let role = self.authz.as_ref().and_then(|policy| policy.role_for(&id));
+        Principal { id, source, role }
+    }
+
+    /// The HTTP principal for a request (§3.2). TRUST BOUNDARY: the
+    /// `X-ClickGraph-Principal` header is only honest behind a
+    /// gateway/proxy that strips and sets it, or on a trusted network —
+    /// v1 has no HTTP credential verification (no JWT exists). The
+    /// header is read ONLY when RBAC is on; absent/empty = `anonymous`.
+    /// The role is resolved server-side from the principals map by name.
+    pub fn http_principal(&self, headers: &axum::http::HeaderMap) -> Principal {
+        if !self.rbac_on() {
+            return Principal {
+                id: "anonymous".to_string(),
+                source: PrincipalSource::HttpGateway,
+                role: None,
+            };
+        }
+        let id = headers
+            .get(HTTP_PRINCIPAL_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("anonymous")
+            .to_string();
+        self.resolve_principal(id, PrincipalSource::HttpGateway)
+    }
+
+    /// The Bolt principal for an authenticated username (§3.2).
+    pub fn bolt_principal(&self, id: &str) -> Principal {
+        self.resolve_principal(id.to_string(), PrincipalSource::Bolt)
+    }
+
+    /// Authorize against the configured policy; RBAC off allows (no
+    /// policy object exists, §0.2). Callers gate on `rbac_on()` first
+    /// when they need the off/on distinction for audit stamping.
+    pub fn authorize(&self, principal: &Principal, action: &Action) -> Authorization {
+        match &self.authz {
+            None => Authorization::Allow,
+            Some(policy) => policy.authorize(principal, action),
+        }
+    }
+}
+
+/// The gateway-asserted HTTP principal header (§3.2), honoured only
+/// when RBAC is on (see [`SecurityServices::http_principal`]).
+pub const HTTP_PRINCIPAL_HEADER: &str = "X-ClickGraph-Principal";
+
+/// Build the RBAC policy from config (§3.1): `None` unless RBAC is
+/// enabled (a principals string alone, with RBAC off, is ignored like
+/// `audit_file` while audit is off). Enabled with no principals, or a
+/// principals string that fails the strict parse, is a startup error.
+pub fn build_authz_policy(
+    config: &ServerConfig,
+) -> Result<Option<Arc<dyn AuthzPolicy>>, SecurityError> {
+    if !config.rbac_enabled {
+        return Ok(None);
+    }
+    let spec = config.rbac_principals.as_deref().ok_or_else(|| {
+        SecurityError::Misconfigured(
+            "CLICKGRAPH_RBAC_ENABLED=true requires CLICKGRAPH_RBAC_PRINCIPALS (e.g. alice=admin,bob=write,carol=read)"
+                .to_string(),
+        )
+    })?;
+    Ok(Some(
+        Arc::new(StaticRolePolicy::parse(spec)?) as Arc<dyn AuthzPolicy>
+    ))
 }
 
 /// Build the bundle from server config (§2.1). Opening a configured
@@ -522,7 +806,7 @@ pub fn build_security_services(
     Ok(Arc::new(SecurityServices {
         secrets: Arc::new(EnvSecretProvider),
         audit: build_audit_sink(config)?,
-        authz: None,
+        authz: build_authz_policy(config)?,
         #[cfg(feature = "tls")]
         tls: if config.tls_enabled {
             Some(Arc::new(FileTlsConfig::from_server_config(config)) as Arc<dyn TlsConfig>)
@@ -1507,5 +1791,180 @@ apGlr17NmpYLvucKsUqjKN130/UH66RGkuyyFB/ufddkYJILmEtGvdOaRAy89Uuw
         let services = build_security_services(&config).expect("disabled bundle builds");
         assert!(services.audit.is_none());
         assert!(!path.exists(), "disabled audit must not create the file");
+    }
+
+    // ── RBAC (#1562, SERVER_SECURITY §3) ────────────────────────────────────
+
+    fn rbac_policy() -> StaticRolePolicy {
+        StaticRolePolicy::parse("alice=admin,bob=write,carol=read").expect("policy parses")
+    }
+
+    fn resolved(policy: &StaticRolePolicy, id: &str) -> Principal {
+        Principal {
+            id: id.to_string(),
+            source: PrincipalSource::HttpGateway,
+            role: policy.role_for(id),
+        }
+    }
+
+    fn allows(policy: &StaticRolePolicy, id: &str, action: &Action) -> bool {
+        matches!(
+            policy.authorize(&resolved(policy, id), action),
+            Authorization::Allow
+        )
+    }
+
+    #[test]
+    fn rbac_decision_matrix() {
+        let policy = rbac_policy();
+        // (anonymous/unmapped, read, write, admin) per §3.3 row.
+        let rows: [(Action, [bool; 4]); 10] = [
+            (Action::Health, [true, true, true, true]),
+            (Action::QueryRead, [false, true, true, true]),
+            (Action::QueryWrite, [false, false, true, true]),
+            (Action::Export, [false, false, true, true]),
+            (Action::SqlGeneration, [false, true, true, true]),
+            (Action::SchemaRead, [false, true, true, true]),
+            (Action::SchemaLoad, [false, false, false, true]),
+            (Action::SchemaDelete, [false, false, false, true]),
+            (Action::MetricsRead, [false, false, false, true]),
+            (Action::StatsRead, [false, false, false, true]),
+        ];
+        for (action, expected) in rows {
+            let got = [
+                allows(&policy, "anonymous", &action),
+                allows(&policy, "carol", &action),
+                allows(&policy, "bob", &action),
+                allows(&policy, "alice", &action),
+            ];
+            assert_eq!(got, expected, "{action:?}");
+        }
+        // System bypasses the policy (§3.2).
+        let system = Principal {
+            id: "system".to_string(),
+            source: PrincipalSource::System,
+            role: None,
+        };
+        for (action, _) in rows.iter() {
+            assert!(matches!(
+                policy.authorize(&system, action),
+                Authorization::Allow
+            ));
+        }
+        match policy.authorize(&resolved(&policy, "carol"), &Action::QueryWrite) {
+            Authorization::Deny { reason } => {
+                assert_eq!(reason, "principal 'carol' may not query_write");
+            }
+            Authorization::Allow => panic!("read principal must not write"),
+        }
+    }
+
+    #[test]
+    fn rbac_principals_parse_rejects_unknown_role_and_duplicates() {
+        for bad in [
+            "alice=superuser",
+            "alice=admin,alice=read",
+            "=admin",
+            "alice=",
+            "alice",
+            "alice=admin,,bob=write",
+            "",
+            "alice=admin,=read",
+        ] {
+            assert!(StaticRolePolicy::parse(bad).is_err(), "{bad:?} must fail");
+        }
+        let policy = StaticRolePolicy::parse(" alice = admin , bob=write ").expect("trims entries");
+        assert_eq!(policy.role_for("alice"), Some(ServerRole::Admin));
+        assert_eq!(policy.role_for("bob"), Some(ServerRole::Write));
+        assert_eq!(policy.role_for("carol"), None);
+        let mut names = policy.principal_names();
+        names.sort();
+        assert_eq!(names, ["alice", "bob"]);
+    }
+
+    #[test]
+    fn rbac_unmapped_and_anonymous_deny_except_health() {
+        let policy = rbac_policy();
+        for id in ["anonymous", "mallory"] {
+            assert!(allows(&policy, id, &Action::Health), "{id} health");
+            for action in [
+                Action::QueryRead,
+                Action::QueryWrite,
+                Action::Export,
+                Action::SqlGeneration,
+                Action::SchemaRead,
+                Action::SchemaLoad,
+                Action::SchemaDelete,
+                Action::MetricsRead,
+                Action::StatsRead,
+            ] {
+                assert!(!allows(&policy, id, &action), "{id} {action:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn rbac_unclassifiable_statement_requires_write() {
+        assert_eq!(
+            classify_query_action("this is not cypher at all $$$"),
+            Action::QueryWrite
+        );
+        assert_eq!(
+            classify_query_action("MATCH (u:User) RETURN u.name"),
+            Action::QueryRead
+        );
+        assert_eq!(
+            classify_query_action("CREATE (u:User {name: 'x'})"),
+            Action::QueryWrite
+        );
+        let policy = rbac_policy();
+        let garbage = classify_query_action("$$$ garbage");
+        assert!(!allows(&policy, "carol", &garbage));
+        assert!(allows(&policy, "bob", &garbage));
+    }
+
+    #[test]
+    fn rbac_copy_and_export_require_write_regardless_of_inner_query() {
+        let policy = rbac_policy();
+        for text in [
+            "COPY (MATCH (u:User) RETURN u.name) TO '/tmp/out.csv'",
+            "CALL apoc.export.csv.query(\"MATCH (u:User) RETURN u.name\", '/tmp/out.csv', {})",
+            "CALL apoc.export.json.query(\"MATCH (u:User) RETURN u.name\", '/tmp/out.json', {})",
+        ] {
+            let action = classify_query_action(text);
+            assert_eq!(action, Action::Export, "{text}");
+            assert!(!allows(&policy, "carol", &action), "{text}");
+            assert!(allows(&policy, "bob", &action), "{text}");
+            assert!(allows(&policy, "alice", &action), "{text}");
+        }
+    }
+
+    #[test]
+    fn rbac_bolt_export_procedure_requires_write_despite_statement_default() {
+        let text =
+            "CALL apoc.export.csv.query(\"MATCH (u:User) RETURN u.name\", '/tmp/out.csv', {})";
+        assert!(
+            !crate::translate::StatementTargets::of(text)
+                .expect("targets")
+                .is_write(),
+            "StatementTargets reports a procedure call as not-write (§3.3)"
+        );
+        assert_eq!(classify_query_action(text), Action::Export);
+        let policy = rbac_policy();
+        assert!(!allows(&policy, "carol", &classify_query_action(text)));
+        assert!(allows(&policy, "bob", &classify_query_action(text)));
+    }
+
+    #[test]
+    fn rbac_attempted_ch_role_serializes_only_when_present() {
+        let mut event = sample_query_event();
+        let value = serde_json::to_value(&event).expect("serializes");
+        assert!(
+            value.get("attempted_ch_role").is_none(),
+            "absent attempt stays byte-identical: {value}"
+        );
+        event.attempted_ch_role = Some("ch_role_x".to_string());
+        let value = serde_json::to_value(&event).expect("serializes");
+        assert_eq!(value["attempted_ch_role"], "ch_role_x");
     }
 }

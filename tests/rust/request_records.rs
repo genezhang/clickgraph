@@ -105,11 +105,17 @@ async fn http(text: &str, sql_only: bool) -> StatusCode {
 async fn bolt_handler(db: Option<&str>) -> BoltHandler {
     let context = Arc::new(Mutex::new(BoltContext::new()));
     context.lock().unwrap().set_version(BOLT_VERSION_5_1);
+    let config = Arc::new(BoltConfig::default());
+    let authenticator = Arc::new(clickgraph::server::bolt_protocol::auth::Authenticator::new(
+        config.enable_auth,
+        config.default_user.clone(),
+    ));
     let mut handler = BoltHandler::new(
         context,
-        Arc::new(BoltConfig::default()),
+        config,
         Arc::new(Executor),
         Arc::new(clickgraph::server::security::SecurityServices::env_default()),
+        authenticator,
         "127.0.0.1:0".to_string(),
     );
     let mut extra = json!({ "user_agent": "test/1" });

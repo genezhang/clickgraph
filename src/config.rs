@@ -257,6 +257,21 @@ pub struct ServerConfig {
     /// query text at all. Parameter values are never recorded either way.
     #[serde(default)]
     pub audit_include_query: bool,
+
+    /// Role-based access control (`CLICKGRAPH_RBAC_ENABLED`, #1562,
+    /// SERVER_SECURITY §3.1). Default off: no policy is built, payload
+    /// `role` fields are honoured exactly as before, and behaviour is
+    /// byte-identical. When on, unmapped/absent principals are denied
+    /// everything except health (there is no anonymous-role knob).
+    #[serde(default)]
+    pub rbac_enabled: bool,
+
+    /// Principal→role map (`CLICKGRAPH_RBAC_PRINCIPALS`):
+    /// `alice=admin,bob=write,carol=read`. Strictly parsed when RBAC is
+    /// enabled (unknown role/duplicate/empty name = startup error).
+    /// Ignored while RBAC is disabled.
+    #[serde(default)]
+    pub rbac_principals: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -302,6 +317,8 @@ impl Default for ServerConfig {
             audit_enabled: false,
             audit_file: None,
             audit_include_query: false,
+            rbac_enabled: false,
+            rbac_principals: None,
         }
     }
 }
@@ -359,6 +376,9 @@ impl ServerConfig {
             audit_enabled: parse_env_flag("CLICKGRAPH_AUDIT_ENABLED", false)?,
             audit_file: parse_env_opt("CLICKGRAPH_AUDIT_FILE"),
             audit_include_query: parse_env_flag("CLICKGRAPH_AUDIT_INCLUDE_QUERY", false)?,
+            // RBAC knobs are operational and env-only, like the audit knobs.
+            rbac_enabled: parse_env_flag("CLICKGRAPH_RBAC_ENABLED", false)?,
+            rbac_principals: parse_env_opt("CLICKGRAPH_RBAC_PRINCIPALS"),
         };
 
         config.validate()?;
@@ -424,6 +444,9 @@ impl ServerConfig {
             audit_enabled: parse_env_flag("CLICKGRAPH_AUDIT_ENABLED", false)?,
             audit_file: parse_env_opt("CLICKGRAPH_AUDIT_FILE"),
             audit_include_query: parse_env_flag("CLICKGRAPH_AUDIT_INCLUDE_QUERY", false)?,
+            // RBAC knobs are operational and env-only, like the audit knobs.
+            rbac_enabled: parse_env_flag("CLICKGRAPH_RBAC_ENABLED", false)?,
+            rbac_principals: parse_env_opt("CLICKGRAPH_RBAC_PRINCIPALS"),
         };
 
         config.validate()?;
@@ -489,6 +512,8 @@ impl ServerConfig {
         self.audit_enabled = other.audit_enabled;
         self.audit_file = other.audit_file;
         self.audit_include_query = other.audit_include_query;
+        self.rbac_enabled = other.rbac_enabled;
+        self.rbac_principals = other.rbac_principals;
     }
 
     /// TLS material-source rules (SERVER_SECURITY §1.1): a client CA
