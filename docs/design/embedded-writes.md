@@ -191,3 +191,80 @@ Defer if Phase 1–4 burns more than estimated. CREATE/SET/DELETE covers the com
 | 4 | TCK + hardening | 0.5w | 4.9w |
 | Buffer | unknowns, polish | 0.5w | **5.4w MVP** |
 | 5 | MERGE | 1w | **6.4w with MERGE** |
+
+---
+
+## Wave 4 embedded fidelity (2026-12-28)
+
+### #1436 — chdb quotes 64-bit integers in embedded reads
+
+**Problem.** On a writable schema (no `source:`, and no declared property
+types), a value written by a Cypher write reads back as text: `SET a.age = 26`
+then `RETURN a.age` yields `String("26")`, not an integer, and counts come
+back quoted the same way. `clickgraph-embedded/tests/writes_e2e.rs` fails
+its first read-backs on main for this reason. Cause: the chdb session's
+default `output_format_json_quote_64bit_integers` quotes 64-bit integers in
+JSON output, and the embedded executor parses that text with `serde_json`
+(`ChdbExecutor::execute_json`, `JSONEachRow`), so a quoted `26` is a JSON
+string. No production path sets this setting today — a grep finds it only in
+comments (`node_property_check.rs`, `function_mapper/clickhouse.rs`) and in
+oracle scripts. The remote/server paths never set it either (their session
+settings are `join_use_nulls` / `use_variant_as_common_type` only); they rely
+on their clients' row parsing and server defaults and do not exhibit the
+quoted-integer read-back on these shapes. Setting the option to `0` in the
+chdb session therefore aligns the embedded text parse with the numeric JSON
+the rest of the pipeline expects; it changes no SQL semantics.
+
+**Rejected alternative: add it to `SEMANTIC_SESSION_SETTINGS`.** That list is
+the settings generated SQL depends on for *result correctness*, applied by
+every executor (server pool, remote client) and spelled into `portable_sql`
+output. Adding an output-format setting there would churn the `SETTINGS`
+clause in countless corpus goldens (byte-level changes with no semantic
+change), would push an embedded-serialization concern onto remote/server
+sessions that neither need nor set it today, and would break the existing
+precedent that serialization settings stay out of the semantic list (the
+opt-in `WIDE_NUMBERS_SETTING` / `DATETIME_ISO8601_SETTING` are likewise kept
+out of `SEMANTIC_SESSION_SETTINGS` and ride on `session_settings_with`).
+
+**Resolution: chdb-session-only `SET`.** `sql_generator::chdb_session_settings()`
+returns `session_settings()` plus
+`output_format_json_quote_64bit_integers = 0`, and the chdb executor applies
+exactly that list at session creation. The seam is the single chdb session
+factory: a grep finds one `SessionBuilder` site,
+`ChdbExecutor::new_with_credentials` (`src/executor/chdb_embedded.rs`), and
+every embedded entry point funnels through it — `Database`'s
+`open_chdb_session`, `ChdbExecutor::new` / `new_ephemeral` (including the
+server's embedded mode in `src/server/mod.rs`). Reads and writes in embedded
+mode therefore get the setting on the very session that created the writable
+tables, while `SEMANTIC_SESSION_SETTINGS`, `session_settings_with` and
+`portable_sql` are untouched, so SQL-only output and the corpus goldens stay
+byte-identical. Acceptance: a unit pin that the chdb list contains
+`quote_64bit = 0` and the semantic/portable lists do not; `corpus_sweep` with
+zero golden changes; and `writes_e2e` green on a host where chdb links
+(locally blocked — see #1447 below).
+
+### #1447 — write dispatch over every UNION arm (already fixed; live proof pending)
+
+**Evidence it is already fixed upstream.** The dispatcher no longer reads
+only the first arm's legacy parse: `Connection::query_async`
+(`clickgraph-embedded/src/connection.rs`) parses the shared prepared
+statement and decides writes with `prepared.targets.is_write()` over every
+arm (comment cites #1447), then enters `bound_plan::write::plan_write`. The
+fix landed in `3bf3f30f` (#1504). Existing pins: `write_in_any_arm`
+(`src/translate/prepared.rs`), `a_write_in_a_later_union_arm_routes_to_the_write_path`
+(connection unit test, capturing executor), and the live
+`a_write_in_a_later_union_arm_is_refused_by_the_write_planner` in
+`writes_e2e.rs` (plus its `CYPHER` prelude check). This wave adds the missing
+unit pin that a `COUNT { … }` subquery inside a `SET` reaches the write
+pipeline (a write-planner answer, never the legacy parse / read-path
+fall-through).
+
+**Live-proof acceptance.** With `CLICKGRAPH_CHDB_TESTS=1`,
+`cargo test -p clickgraph-embedded --features embedded --test writes_e2e`
+passes, including the later-arm `SET` shape above and the `COUNT { … }` in
+`SET` / `RETURN` shapes. On the development Mac used for this wave the
+embedded test binaries do not link
+(`ld: mis-aligned LINKEDIT string pool … libchdb.so`, chdb-rust 1.3.1), so
+the live proof is recorded as blocked there rather than claimed; the unit
+pins above are the local evidence, and a linking host (CI/Linux) must run
+the gated suite.
