@@ -7026,6 +7026,77 @@ fn a_list_mixing_labels_or_values_is_not_lowered() {
     );
 }
 
+/// S15a review (#1380): relationships of one type but several definitions
+/// (`R` from A to B and from A to C) in a list carried by a WITH: a
+/// property of an element and ORDER BY the list stay refused by name in
+/// the later segment (their scans are gone there). The same definition
+/// twice keeps the tuple spelling and its property read.
+#[test]
+fn mixed_definitions_of_one_rel_type_stay_loud_after_a_with_1380() {
+    let schema = GraphSchemaConfig::from_yaml_str(
+        r#"
+name: multi_def_rel
+graph_schema:
+  nodes:
+    - label: A
+      database: db
+      table: a
+      node_id: id
+      property_mappings: {id: id}
+    - label: B
+      database: db
+      table: b
+      node_id: id
+      property_mappings: {id: id}
+    - label: C
+      database: db
+      table: c
+      node_id: id
+      property_mappings: {id: id}
+  edges:
+    - type: R
+      database: db
+      table: r_ab
+      from_id: from_id
+      to_id: to_id
+      from_node: A
+      to_node: B
+      property_mappings: {since: since}
+    - type: R
+      database: db
+      table: r_ac
+      from_id: from_id
+      to_id: to_id
+      from_node: A
+      to_node: C
+      property_mappings: {since: since}
+"#,
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap();
+    let lowered = |q: &str| {
+        translate_bound_plan(q, &schema, &ReadOptions::default())
+            .map(|t| t.sql)
+            .map_err(|e| e.to_string())
+    };
+    for q in [
+        "MATCH (a:A)-[r1:R]->(b:B), (a)-[r2:R]->(c:C) WITH [r1, r2] AS l RETURN l[0].since AS s",
+        "MATCH (a:A)-[r1:R]->(b:B), (a)-[r2:R]->(c:C) WITH [r1, r2] AS l RETURN l ORDER BY l",
+    ] {
+        match lowered(q) {
+            Err(e) if e.contains("several labels or types") => {}
+            other => panic!("{q}: expected refused by name, got {other:?}"),
+        }
+    }
+    // One definition twice: the tuple list and its property lower.
+    assert!(lowered(
+        "MATCH (a:A)-[r1:R]->(b:B), (a)-[r2:R]->(b2:B) WITH [r1, r2] AS l \
+             RETURN l[0].since AS s"
+    )
+    .is_ok());
+}
+
 /// S15a (#1380): a list of nodes of several labels returned (or carried by
 /// a WITH) is spelled as graph values, each element by its own label's
 /// map; a list of one label's spellings is unchanged.

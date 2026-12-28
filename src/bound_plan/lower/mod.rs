@@ -470,6 +470,7 @@ impl Query<'_> {
             scalar_columns: BTreeSet::new(),
             subqueries: &self.stmt.subqueries,
             projected: projected_items(&self.stmt.plan),
+            rel_ends: rel_ends_of(self.stmt),
             union_outputs: union_outputs(&self.stmt.plan),
             unwound_lists: unwound_lists(&self.stmt.plan),
             as_values: self.as_values.clone(),
@@ -1632,6 +1633,10 @@ struct Lowerer<'s> {
     subqueries: &'s [Subquery],
     /// The expression each WITH / RETURN item was projected from.
     projected: HashMap<VarId, &'s LogicalExpr>,
+    /// Each pattern relationship's ends (left node, right node, direction),
+    /// by variable: what pins its definition where its scan is gone
+    /// ([`Lowerer::rel_definition_key`]).
+    rel_ends: HashMap<VarId, (VarId, VarId, RelDirection)>,
     /// The variables a UNION produces: its column is any arm's value, and a
     /// `CALL { }` body's first arm's binding is its name, so following that
     /// one arm's source would read every row as that arm's type.
@@ -7342,10 +7347,48 @@ impl<'s> Lowerer<'s> {
     /// category (nodes, or relationships), at one nesting: syntactic,
     /// for a segment past the one that scanned them (their scans are
     /// gone there, so their spellings cannot be told apart).
+    /// The definition (type, stored from/to labels) relationship variable
+    /// `v` is known to be by its pattern endpoints, where they pin it to
+    /// exactly one schema definition of `rel_type` (#1380 review: one
+    /// type may have several definitions, told apart only by their ends).
+    /// `None`: several definitions fit (or none is pinned here), and the
+    /// caller keys by the variable instead.
+    fn rel_definition_key(&self, v: VarId, rel_type: &str) -> Option<String> {
+        let defs = self.schema.rel_schemas_for_type(rel_type);
+        if defs.len() == 1 {
+            let s = defs[0];
+            return Some(format!("rel:{rel_type}:{}:{}", s.from_node, s.to_node));
+        }
+        let (left, right, direction) = *self.rel_ends.get(&v)?;
+        let (from_v, to_v) = match direction {
+            RelDirection::Left => (right, left),
+            _ => (left, right),
+        };
+        let labels = |x: VarId| match &self.binding(x).kind {
+            BindingKind::Node { labels } => Some(labels.clone()),
+            _ => None,
+        };
+        let (from_labels, to_labels) = (labels(from_v)?, labels(to_v)?);
+        let matching: Vec<_> = defs
+            .iter()
+            .filter(|s| {
+                let fwd = from_labels.contains(&s.from_node) && to_labels.contains(&s.to_node);
+                let rev = direction == RelDirection::Either
+                    && from_labels.contains(&s.to_node)
+                    && to_labels.contains(&s.from_node);
+                fwd || rev
+            })
+            .collect();
+        match matching.as_slice() {
+            [s] => Some(format!("rel:{rel_type}:{}:{}", s.from_node, s.to_node)),
+            _ => None,
+        }
+    }
+
     fn syntactic_mixed(&self, e: &LogicalExpr) -> bool {
-        // (category, spelling keys): a leaf of one known label (type) keys
-        // by it; of several (none written) by its variable, whose label a
-        // later segment cannot tell.
+        // (category, spelling keys): a leaf of one known label keys by it;
+        // a relationship by its one pinned definition (above), else by
+        // its variable, whose label a later segment cannot tell.
         fn cat(lowerer: &Lowerer<'_>, e: &LogicalExpr) -> Option<(bool, Vec<String>)> {
             match e {
                 LogicalExpr::List(xs) if !xs.is_empty() => {
@@ -7372,7 +7415,11 @@ impl<'s> Lowerer<'s> {
                             types,
                             length: None,
                         } if types.len() == 1 => {
-                            Some((false, vec![format!("rel:{}", types.iter().next().unwrap())]))
+                            let t = types.iter().next().unwrap();
+                            let key = lowerer
+                                .rel_definition_key(v, t)
+                                .unwrap_or_else(|| format!("rel:?{v}"));
+                            Some((false, vec![key]))
                         }
                         BindingKind::Rel { length: None, .. } => {
                             Some((false, vec![format!("rel:?{v}")]))
@@ -10744,6 +10791,26 @@ fn graph_demand(
             }
         }
     }
+}
+
+/// Each pattern relationship's ends (left node, right node, direction) in
+/// `stmt` and its subqueries, by variable ([`Lowerer::rel_ends`]).
+fn rel_ends_of(stmt: &BoundStatement) -> HashMap<VarId, (VarId, VarId, RelDirection)> {
+    let mut out = HashMap::new();
+    let parts = pattern_parts(&stmt.plan).into_iter().chain(
+        stmt.subqueries
+            .iter()
+            .flat_map(|sq| pattern_parts(&sq.plan)),
+    );
+    for part in parts {
+        for (i, rel) in part.rels.iter().enumerate() {
+            out.insert(
+                rel.var,
+                (part.nodes[i].var, part.nodes[i + 1].var, rel.direction),
+            );
+        }
+    }
+    out
 }
 
 fn pattern_parts(op: &BoundOp) -> Vec<&PatternPart> {
