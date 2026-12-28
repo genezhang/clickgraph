@@ -130,8 +130,7 @@ WHERE v0.user_id = 4))
     FROM vlp_v1_trails AS vp
     JOIN v1_rels AS rel ON rel.__cg_start_label = vp.end_label AND rel.__cg_start_0 = vp.end_id
     JOIN vlp_v1_nodes AS end_node ON end_node.__cg_label = rel.__cg_end_label AND end_node.__cg_id_0 = rel.__cg_end_0
-    WHERE vp.hop_count < 6
-      AND NOT array_contains(vp.path_edges, rel.__cg_key)
+    WHERE NOT array_contains(vp.path_edges, rel.__cg_key)
 ), 
 vlp_v1_path AS (
     SELECT start_key AS start_id, end_key AS end_id, hop_count, path_edges, path_nodes

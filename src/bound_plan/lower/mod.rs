@@ -6085,30 +6085,6 @@ impl<'s> Lowerer<'s> {
                 "{first_key} IN (SELECT start_id FROM ({}))",
                 path::failing_pairs(&var, alias, &ends, &conditions),
             )));
-        } else if matches!(walk, path::Walk::Union(_)) {
-            // #1445: Spark caps a recursive CTE's rows, and the trails'
-            // anchor already starts only at the first node's restricted rows
-            // (`walk.start`, read from the node table, never the BFS), so an
-            // unbounded trail enumeration from even one start node runs past
-            // the cap. Where the conditions are pure length lower bounds,
-            // bound the trails at twice the least length satisfying them: a
-            // failing pair is nearer than that length, and its shortest
-            // satisfying detour is sought within twice it. A crafted graph
-            // whose only satisfying trail is a longer detour misses that
-            // pair here instead of failing outright; ClickHouse keeps the
-            // exhaustive trails above.
-            if walk.max().is_none() {
-                let least = conditions
-                    .iter()
-                    .map(|c| length_lower_bound(c, alias))
-                    .collect::<Option<Vec<_>>>()
-                    .and_then(|v| v.into_iter().max())
-                    .filter(|l| *l > 0);
-                if let Some(least) = least {
-                    let bound = u32::try_from(least.saturating_mul(2)).unwrap_or(u32::MAX);
-                    *walk.max_mut() = Some(bound);
-                }
-            }
         }
         let columns = search.walked_columns();
         let (trails, trail_edges, trails_name) = walk.trails(self.schema)?;
@@ -9649,34 +9625,6 @@ fn length_bound(c: &RenderExpr, alias: &str) -> Option<(i64, bool)> {
         (Operator::LessThan, true) | (Operator::GreaterThan, false) => Some((k - 1, true)),
         (Operator::LessThanEqual, true) | (Operator::GreaterThanEqual, false) => Some((k, true)),
         (Operator::Equal, _) => Some((k, false)),
-        _ => None,
-    }
-}
-
-/// `alias.hop_count > k` (or `>=`, either way round) for an integer `k`: the
-/// least length satisfying it. The lower-bound counterpart of
-/// [`length_bound`].
-fn length_lower_bound(c: &RenderExpr, alias: &str) -> Option<i64> {
-    let RenderExpr::OperatorApplicationExp(op) = c else {
-        return None;
-    };
-    let is_length = |e: &RenderExpr| {
-        matches!(e, RenderExpr::PropertyAccessExp(PropertyAccess {
-            table_alias,
-            column: PropertyValue::Column(col),
-        }) if table_alias.0 == alias && col == "hop_count")
-    };
-    let [x, y] = op.operands.as_slice() else {
-        return None;
-    };
-    let (k, length_left) = match (x, y) {
-        (l, RenderExpr::Literal(Literal::Integer(k))) if is_length(l) => (*k, true),
-        (RenderExpr::Literal(Literal::Integer(k)), l) if is_length(l) => (*k, false),
-        _ => return None,
-    };
-    match (op.operator, length_left) {
-        (Operator::GreaterThan, true) | (Operator::LessThan, false) => Some(k + 1),
-        (Operator::GreaterThanEqual, true) | (Operator::LessThanEqual, false) => Some(k),
         _ => None,
     }
 }

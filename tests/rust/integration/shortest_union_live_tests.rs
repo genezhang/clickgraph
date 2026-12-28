@@ -3,6 +3,15 @@
 //! records). The unit pin only sees the Databricks SQL text; only a real
 //! ClickHouse shows the ClickHouse dialect's trails complete and count.
 //!
+//! Equivalence basis: the generated ClickHouse SQL is byte-identical to
+//! main's shape for this query (corpus golden
+//! `wave3_1445_union_shortest_length.clickhouse.sql`; the #1445 slice does
+//! not change the ClickHouse shape), and #1445 records ClickHouse returning
+//! `c = 28` on main. This test re-asserts that count on the generated SQL
+//! when run against a real ClickHouse; it is an owner/CI-run row — a local
+//! Docker VM (7.7 GiB) OOM-kills enumerating the exhaustive trails, so the
+//! row must not be claimed as run where it OOM'd.
+//!
 //! Skipped without `CLICKHOUSE_URL`, like the other live tiers. The seeded
 //! tables are the standard schema's (`social_integration`), with the same
 //! rows the Python integration suite loads (`conftest.py`).

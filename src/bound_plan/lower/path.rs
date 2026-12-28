@@ -1659,13 +1659,6 @@ impl Walk<'_> {
         }
     }
 
-    pub(super) fn max(&self) -> Option<u32> {
-        match self {
-            Walk::One(c) => c.max,
-            Walk::Union(w) => w.max,
-        }
-    }
-
     pub(super) fn max_mut(&mut self) -> &mut Option<u32> {
         match self {
             Walk::One(c) => &mut c.max,
