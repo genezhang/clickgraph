@@ -1,17 +1,14 @@
 //! #1478: list `=`/`<>`/`IN` with NULL elements run on a live ClickHouse.
 //!
 //! The unit tests only see the SQL text; this tier runs the generated
-//! `arrayZipUnaligned` CASE (and its recursion) and asserts Cypher's
+//! `arrayZip` CASE (and its recursion) and asserts Cypher's
 //! three-valued answers: NULL where a pair is NULL and none differs.
-//! Two deeply nested shapes are loud (a ClickHouse error) rather than
-//! answered; there the pin is correct-or-loud, never silent-wrong.
 //!
 //! Skipped without `CLICKHOUSE_URL`, like the distinct-key live tier.
 
 use serde_json::Value;
 
 use clickgraph::graph_catalog::config::GraphSchemaConfig;
-use clickgraph::translate::{translate_bound_plan, ReadOptions};
 
 fn schema() -> clickgraph::graph_catalog::graph_schema::GraphSchema {
     // The queries below read no table (`system.one` only): any one-node
@@ -70,9 +67,8 @@ async fn rows_result(
     cypher: &str,
     schema: &clickgraph::graph_catalog::graph_schema::GraphSchema,
 ) -> Result<Vec<Value>, String> {
-    let sql = translate_bound_plan(cypher, schema, &ReadOptions::default())
-        .map_err(|e| format!("{cypher}: {e}"))?
-        .sql;
+    let sql = clickgraph::clickhouse_query_generator::cypher_to_sql(cypher, schema)
+        .map_err(|e| format!("{cypher}: {e}"))?;
     let url = std::env::var("CLICKHOUSE_URL").unwrap();
     let response = reqwest::Client::new()
         .post(format!("{url}/?default_format=JSON"))
@@ -83,6 +79,8 @@ async fn rows_result(
                 std::env::var("CLICKHOUSE_PASSWORD").unwrap_or_default(),
             ),
         ])
+        // The session every executor runs the SQL in.
+        .query(&clickgraph::sql_generator::session_settings())
         .body(sql)
         .send()
         .await
@@ -94,16 +92,6 @@ async fn rows_result(
     }
     let json: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     Ok(json["data"].as_array().unwrap().clone())
-}
-
-/// The live ClickHouse's version (`25.8.…` / `26.7.…`).
-async fn version() -> String {
-    let text = run("SELECT version()".to_string(), "version").await;
-    let json: Value = serde_json::from_str(&text).unwrap();
-    json["data"][0]["version()"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string()
 }
 
 /// #1478: the issue repro answers NULL four times, as Neo4j does (today:
@@ -324,63 +312,38 @@ async fn list_equality_empty_on_live_clickhouse() {
     run("DROP TABLE IF EXISTS ln1478r.tags".to_string(), "cleanup").await;
 }
 
-/// #1478 review: a NULL element of a list of lists, and a nested list
-/// against `[]`: correct, or loud — never a silent wrong answer. The
-/// NULL-pair query is correct (NULL) where ClickHouse answers it and
-/// loud (Code 43) on 25.8; the nested-vs-`[]` query may be loud on both.
+/// #1478 review: shapes the zips refused and main answered: a nested or a
+/// mixed list against `[]`, mixed values, a NULL list beside others, and
+/// lists nested deeper than the CASE recurses.
 #[tokio::test]
-async fn nested_null_pair_and_nested_empty_on_live_clickhouse() {
+async fn list_shapes_main_answered_on_live_clickhouse() {
     if std::env::var("CLICKHOUSE_URL").is_err() {
         println!("skipping: CLICKHOUSE_URL not set (offline suite)");
         return;
     }
-    let v = version().await;
-    let q = "WITH [[1], null] AS a RETURN a = [[1], [2]] AS e";
-    match rows_result(q, &schema()).await {
-        Ok(got) => {
-            println!("{q} on {v}: answered {got:?}");
-            assert_eq!(
-                got[0]["e"],
-                Value::Null,
-                "{q} on {v} must be NULL, never true/false: {got:?}"
-            );
-        }
-        Err(e) => {
-            println!("{q} on {v} refused loudly: {e}");
-            assert!(
-                v.starts_with("25."),
-                "{q} loud on {v} (only 25.8 may refuse it): {e}"
-            );
-        }
-    }
-    let q = "UNWIND [[[1]]] AS a RETURN a = [] AS e";
-    match rows_result(q, &schema()).await {
-        Ok(got) => assert_eq!(
-            got[0]["e"],
-            Value::Bool(false),
-            "{q} on {v} must be false if answered: {got:?}"
-        ),
-        Err(e) => println!("{q} refused loudly on {v}: {e}"),
-    }
-}
-
-/// #1478 review: past the depth cap (4) the comparison is loud on live
-/// ClickHouse (Code 43, both versions, with and without a NULL at depth
-/// 5) rather than answered with the dialect's plain `<>` at the deepest
-/// level — the named residual: refused loudly, never silent-wrong.
-#[tokio::test]
-async fn list_equality_beyond_depth_cap_on_live_clickhouse() {
-    if std::env::var("CLICKHOUSE_URL").is_err() {
-        println!("skipping: CLICKHOUSE_URL not set (offline suite)");
-        return;
-    }
-    for q in [
-        "UNWIND [[[[[1, null]]]]] AS a RETURN a = [[[[[1, 2]]]]] AS e",
-        "UNWIND [[[[[1, 2]]]]] AS a RETURN a = [[[[[1, 2]]]]] AS e",
+    let (t, f, null) = (Value::Bool(true), Value::Bool(false), Value::Null);
+    for (list, other, want) in [
+        ("[[1]]", "[]", &f),
+        ("[[]]", "[[1]]", &f),
+        ("[[1, 2], [3]]", "[[1, 2], []]", &f),
+        ("[[[[[1, 2]]]]]", "[[[[[1, 2]]]]]", &t),
+        ("[[[[[1, 2]]]]]", "[[[[[1, 3]]]]]", &f),
     ] {
-        match rows_result(q, &schema()).await {
-            Ok(got) => panic!("{q}: depth-5 answered {got:?}; expected the loud cap residual"),
-            Err(e) => println!("{q} refused loudly past the cap: {e}"),
-        }
+        let q = format!("UNWIND [{list}] AS a RETURN a = {other} AS e");
+        assert_eq!(&rows(&q).await[0]["e"], want, "{q}");
+    }
+    for (list, other, want) in [
+        ("[[1], null]", "[[1], [2]]", &null),
+        ("[[1], null]", "[[2], [2]]", &f),
+        ("[x IN [1, 'a'] | x]", "[1, 'a']", &t),
+        ("[x IN [1, 'a'] | x]", "[1, 'b']", &f),
+        ("[x IN [1, 'a'] | x]", "[]", &f),
+        ("CASE WHEN 1 > 2 THEN [1] END", "[]", &null),
+        ("[x IN [] | x]", "[1]", &f),
+        ("[x IN [] WHERE x > 1]", "[]", &t),
+    ] {
+        let q = format!("WITH {list} AS a RETURN a = {other} AS e");
+        let got = rows(&q).await;
+        assert_eq!(&got[0]["e"], want, "{q}");
     }
 }

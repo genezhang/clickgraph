@@ -255,12 +255,12 @@ impl FunctionMapper for DatabricksFunctionMapper {
         "array_contains"
     }
 
-    fn list_equal(&self, a: &str, b: &str, depth: usize) -> String {
-        list_equal_case(a, b, depth.clamp(1, super::LIST_EQUAL_MAX_DEPTH), false)
+    fn list_equal(&self, a: &str, b: &str, depth: usize, _untyped: bool) -> String {
+        list_equal_case(a, b, depth, false)
     }
 
-    fn list_not_equal(&self, a: &str, b: &str, depth: usize) -> String {
-        list_equal_case(a, b, depth.clamp(1, super::LIST_EQUAL_MAX_DEPTH), true)
+    fn list_not_equal(&self, a: &str, b: &str, depth: usize, _untyped: bool) -> String {
+        list_equal_case(a, b, depth, true)
     }
 
     fn integer_division(&self) -> &'static str {

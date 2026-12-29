@@ -219,6 +219,73 @@ impl Lowerer<'_> {
         )
     }
 
+    /// Whether list `e` may have no element type in SQL (#1478): not known
+    /// to be a list (a parameter, whose value may be `[]`), or a list that
+    /// holds nothing but NULLs and empty lists as far as known here.
+    pub(super) fn may_be_untyped_list(&self, e: &LogicalExpr) -> bool {
+        match e {
+            // A comprehension over `[]`.
+            LogicalExpr::ScalarFnCall(f)
+                if ["arraymap", "arrayfilter"].contains(&f.name.to_lowercase().as_str())
+                    && f.args.last().is_some_and(|l| self.is_empty_list(l)) =>
+            {
+                return true;
+            }
+            LogicalExpr::TableAlias(lx::TableAlias(n)) => {
+                let source = parse_var(n).and_then(|v| self.projected.get(&v));
+                if source.is_some_and(|source| self.may_be_untyped_list(source)) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        let mut shape = self.shape(e, 8);
+        if self.kind(e) == Kind::Unknown {
+            return true;
+        }
+        while let Shape::List(inner) = shape {
+            shape = *inner;
+        }
+        matches!(shape, Shape::Any)
+    }
+
+    /// Whether a side of a list comparison may have no element type, and
+    /// neither is written out with mixed values: those are a `Variant`,
+    /// which the padding zip of untyped lists refuses.
+    pub(super) fn untyped_pair(&self, a: &LogicalExpr, b: &LogicalExpr) -> bool {
+        (self.may_be_untyped_list(a) || self.may_be_untyped_list(b))
+            && !self.writes_mixed_values(a)
+            && !self.writes_mixed_values(b)
+    }
+
+    /// Whether `e` is a list written out (or a WITH item that is) whose
+    /// items are each of one known shape, and not all of the same.
+    fn writes_mixed_values(&self, e: &LogicalExpr) -> bool {
+        match e {
+            LogicalExpr::List(xs) => {
+                let shapes: Vec<Shape> = xs.iter().map(|x| self.shape(x, 8)).collect();
+                xs.iter().any(|x| self.writes_mixed_values(x))
+                    || (!shapes.contains(&Shape::Mixed)
+                        && shapes.into_iter().fold(Shape::Any, Shape::meet) == Shape::Mixed)
+            }
+            LogicalExpr::TableAlias(lx::TableAlias(n)) => parse_var(n)
+                .and_then(|v| self.projected.get(&v))
+                .is_some_and(|source| self.writes_mixed_values(source)),
+            _ => false,
+        }
+    }
+
+    /// Whether `e` is the empty list `[]`, or a WITH item that is.
+    pub(super) fn is_empty_list(&self, e: &LogicalExpr) -> bool {
+        match e {
+            LogicalExpr::List(xs) => xs.is_empty(),
+            LogicalExpr::TableAlias(lx::TableAlias(n)) => parse_var(n)
+                .and_then(|v| self.projected.get(&v))
+                .is_some_and(|source| self.is_empty_list(source)),
+            _ => false,
+        }
+    }
+
     fn shape(&self, e: &LogicalExpr, depth: usize) -> Shape {
         use lx::Operator as O;
         if depth == 0 {

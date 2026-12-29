@@ -9338,8 +9338,8 @@ fn list_equality_with_null_elements_1478() {
              [1,3] IN [y IN [[1,2],[1,null]] | y] AS e6";
     let got = squash(&sql(q));
     assert!(
-        got.contains("arrayZipUnaligned("),
-        "no arrayZipUnaligned CASE in\n{got}"
+        got.contains("arrayZip(w2.v3, arrayResize(w2.v4, length(w2.v3)))"),
+        "no arrayZip CASE in\n{got}"
     );
     // The different-length arm, on the two list columns.
     assert!(
@@ -9384,8 +9384,8 @@ fn list_not_equal_with_null_elements_1478() {
     let q = "WITH [y IN [1,null] | y] AS a RETURN a <> [1,2] AS e";
     let got = squash(&sql(q));
     assert!(
-        got.contains("arrayZipUnaligned("),
-        "no arrayZipUnaligned CASE in\n{got}"
+        got.contains("arrayZip(w1.v1, arrayResize([1, 2], length(w1.v1)))"),
+        "no arrayZip CASE in\n{got}"
     );
     assert!(
         got.contains("length(w1.v1) <> length([1, 2]) THEN true"),
@@ -9411,7 +9411,7 @@ fn in_list_of_lists_with_null_elements_1478() {
              RETURN a IN [b] AS e3, [1,3] IN [y IN [[1,2],[1,null]] | y] AS e6";
     let got = squash(&sql(q));
     assert!(
-        got.contains("arrayZipUnaligned(__cg_in,"),
+        got.contains("arrayZip(__cg_in, arrayResize("),
         "no per-element arrayZip test in\n{got}"
     );
     assert!(!got.contains("has("), "bare `has(` in\n{got}");
@@ -9432,15 +9432,14 @@ fn in_list_of_lists_with_null_elements_1478() {
 fn nested_list_equality_recurses_1478() {
     let q = "UNWIND [[[1, null]]] AS a RETURN a = [[1, 2]] AS e";
     let got = squash(&sql(q));
-    // Above the last level the other side is resized to this side's
-    // length (so the aligned zip cannot throw); at the last level the
-    // unaligned zip pads.
+    // At every level the other side is resized to this side's length, so
+    // the zip cannot throw.
     assert!(
         got.contains("arrayZip(w1.v0, arrayResize([[1, 2]], length(w1.v0)))"),
         "no resized recursed zip in\n{got}"
     );
     assert!(
-        got.contains("arrayZipUnaligned(p.1, p.2)"),
+        got.contains("arrayZip(p.1, arrayResize(p.2, length(p.1)))"),
         "no recursed arrayZip in\n{got}"
     );
     assert!(
@@ -9451,8 +9450,8 @@ fn nested_list_equality_recurses_1478() {
 }
 
 /// #1478 review: lists of different lengths compare by the length arm —
-/// the zip must not throw (Code 190 on `arrayZip`): the last level zips
-/// unaligned (padding), above it the other side is resized.
+/// the zip must not throw (Code 190 on `arrayZip`): the other side is
+/// resized, at every level.
 #[test]
 fn list_equality_different_lengths_1478() {
     for q in [
@@ -9462,12 +9461,12 @@ fn list_equality_different_lengths_1478() {
     ] {
         let got = squash(&sql(q));
         assert!(
-            got.contains("arrayZipUnaligned("),
-            "{q}: no unaligned zip in\n{got}"
+            got.contains("arrayResize("),
+            "{q}: no resized zip in\n{got}"
         );
         assert!(got.contains("<> length("), "{q}: no length arm in\n{got}");
     }
-    // Above the last level, the resize spelling.
+    // Nested lists.
     let got = squash(&sql("UNWIND [[[1, 2]]] AS a RETURN a = [[1]] AS e"));
     assert!(
         got.contains("arrayResize([[1]], length(w1.v0))"),
@@ -9475,31 +9474,69 @@ fn list_equality_different_lengths_1478() {
     );
 }
 
-/// #1478 review: `[]` against a list (and in a WHERE) — the zip of an
-/// empty side threw Code 48 on 25.8; the unaligned zip holds.
+/// #1478 review: `[]` has no pair of elements, so a comparison with it is
+/// one of lengths, whatever the other side holds (a list, a `Variant`: the
+/// zips refuse one or the other). NULL where the other side is.
 #[test]
 fn list_equality_empty_1478() {
-    let got = squash(&sql("UNWIND [[]] AS a RETURN a = [] AS e, a <> [] AS f"));
+    for (q, want) in [
+        ("UNWIND [[]] AS a RETURN a = [] AS e", "(length(w1.v0) = 0)"),
+        (
+            "UNWIND [[1]] AS a RETURN [] <> a AS e",
+            "(length(w1.v0) <> 0)",
+        ),
+        (
+            "UNWIND [[[1]]] AS a RETURN a = [] AS e",
+            "(length(w1.v0) = 0)",
+        ),
+        (
+            "WITH [] AS b UNWIND [[1], []] AS a WITH a, b WHERE a = b RETURN a AS e",
+            " = 0)",
+        ),
+        (
+            "UNWIND [1, 2] AS x WITH collect(x) AS l WHERE l <> [] RETURN l AS e",
+            " <> 0)",
+        ),
+    ] {
+        let got = squash(&sql(q));
+        assert!(got.contains(want), "{q}: no `{want}` in\n{got}");
+        assert!(!got.contains("arrayZip"), "{q}: a zip in\n{got}");
+    }
+}
+
+/// #1478 review: a side with no element type in SQL (a parameter's `[]`, a
+/// list of NULLs) zips unaligned: 25.8 cannot resize it (Code 48). A list
+/// written with mixed values does not: the unaligned zip makes its
+/// `Variant` elements `Nullable` (Code 43).
+#[test]
+fn list_equality_untyped_side_1478() {
+    let got = squash(&sql("UNWIND [[1]] AS a RETURN a = $l AS e"));
     assert!(
-        got.contains("arrayZipUnaligned("),
+        got.contains("arrayZipUnaligned(w1.v0, coalesce("),
         "no unaligned zip in\n{got}"
     );
-    assert!(!got.contains("= [] AS"), "plain `=` in\n{got}");
+    // The parameter may be NULL itself.
+    assert!(got.contains(") IS NULL) THEN NULL ELSE CASE"), "in\n{got}");
+    for q in [
+        "WITH [x IN [1, 'a'] | x] AS a RETURN a = [1, 'a'] AS e",
+        "RETURN $l = [1, 'a'] AS e",
+    ] {
+        let got = squash(&sql(q));
+        assert!(
+            got.contains("arrayResize(") && !got.contains("arrayZipUnaligned("),
+            "{q}: an unaligned zip of mixed values in\n{got}"
+        );
+    }
+}
+
+/// #1478 review: a WITH item that is a literal list lowers as the list, so
+/// two of them fold as two literals do.
+#[test]
+fn list_equality_of_literal_with_items_1478() {
     let got = squash(&sql(
-        "UNWIND [[1], []] AS a WITH a WHERE a = [] RETURN a AS e",
+        "WITH [[1], null] AS a RETURN a = [[1], [2]] AS e, a = [[2], [2]] AS f",
     ));
-    assert!(
-        got.contains("arrayZipUnaligned("),
-        "no unaligned zip in WHERE in\n{got}"
-    );
-    // A collected list against `[]` in a WHERE (the maintainer's shape).
-    let got = squash(&sql(
-        "UNWIND [1, 2] AS x WITH collect(x) AS l WHERE l <> [] RETURN l AS e",
-    ));
-    assert!(
-        got.contains("arrayZipUnaligned("),
-        "no unaligned zip in\n{got}"
-    );
+    assert!(!got.contains("arrayZip"), "not folded in\n{got}");
 }
 
 /// #1478 review: a NULL element of a list of lists is a NULL pair at the
@@ -9507,7 +9544,7 @@ fn list_equality_empty_1478() {
 /// NULL, not only its recursed equality.
 #[test]
 fn nested_null_pair_is_null_1478() {
-    let q = "WITH [[1], null] AS a RETURN a = [[1], [2]] AS e";
+    let q = "UNWIND [[[1], [2]]] AS a RETURN a = [[1], [2]] AS e";
     let got = squash(&sql(q));
     assert!(
         got.contains("p.1 IS NULL OR p.2 IS NULL OR (CASE WHEN length(p.1)"),
@@ -9515,25 +9552,20 @@ fn nested_null_pair_is_null_1478() {
     );
 }
 
-/// #1478 review: recursion stops at the shared depth cap (4): a depth-5
-/// comparison spells exactly as many CASE levels as a depth-4 one (its
-/// fifth level compares with the dialect's plain `<>`, the residual).
+/// #1478 review: the CASE recurses to four levels; deeper lists keep the
+/// plain `=` (the named residual: a NULL element there is a value).
 #[test]
 fn list_equality_depth_cap_1478() {
-    let cases = |q: &str| squash(&sql(q));
-    let depth4 = cases("UNWIND [[[[[1, 2]]]]] AS a RETURN a = [[[[1, 2]]]] AS e");
-    let depth5 = cases("UNWIND [[[[[[1, 2]]]]]] AS a RETURN a = [[[[[1, 2]]]]] AS e");
-    let levels = |s: &str| s.matches("CASE WHEN length(").count();
-    assert!(levels(&depth4) > 1, "depth-4 does not recurse:\n{depth4}");
-    assert_eq!(
-        levels(&depth5),
-        levels(&depth4),
-        "depth-5 recursed past the cap:\n{depth5}"
-    );
-    assert_eq!(
-        depth5.matches("arrayResize(").count(),
-        depth4.matches("arrayResize(").count(),
-        "depth-5 resize count differs:\n{depth5}"
+    let depth4 = squash(&sql(
+        "UNWIND [[[[[1, 2]]]]] AS a RETURN a = [[[[1, 2]]]] AS e",
+    ));
+    assert!(depth4.contains("arrayResize("), "no CASE in\n{depth4}");
+    let depth5 = squash(&sql(
+        "UNWIND [[[[[[1, 2]]]]]] AS a RETURN a = [[[[[1, 2]]]]] AS e, a IN [[[[[[1, 2]]]]]] AS f",
+    ));
+    assert!(
+        depth5.contains("w1.v0 = [[[[[1, 2]]]]]") && !depth5.contains("arrayZip"),
+        "not the plain `=` in\n{depth5}"
     );
 }
 
