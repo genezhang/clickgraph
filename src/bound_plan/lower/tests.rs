@@ -10486,42 +10486,29 @@ fn reduce_with_an_empty_list_accumulator_1381() {
     );
 }
 
-/// `reduce(acc = [], …)` whose list's element type is not provable is
-/// refused at lowering, not left as a bare `[]` for the server (#1381).
+/// `reduce(acc = [], …)` whose accumulator's element type is not provable
+/// keeps the bare `[]` it had (#1381 review): the server answers where
+/// nothing is appended, and refuses the rest. Typing it from the list alone
+/// would silently coerce a transformed element.
 #[test]
-fn reduce_with_an_untyped_empty_accumulator_is_refused_1381() {
-    not_lowered(
+fn reduce_with_an_unproved_empty_accumulator_is_as_before_1381() {
+    for q in [
         "RETURN reduce(acc = [], x IN $l | acc + [x]) AS r",
-        "reduce() with an untyped [] accumulator",
-    );
-    not_lowered(
         "RETURN reduce(acc = [], x IN [] | acc + [x]) AS r",
-        "reduce() with an untyped [] accumulator",
-    );
-    // The social schema declares no column types: a node's tuple slots
-    // are of unknown type there.
-    not_lowered(
+        "WITH [] AS l RETURN reduce(acc = [], x IN l | acc + [x]) AS r",
+        "RETURN reduce(acc = [], x IN [1, 2] | []) AS r",
+        // The social schema declares no column types: a node's tuple slots
+        // are of unknown type there.
         "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH collect(b) AS bs \
          RETURN reduce(acc = [], x IN bs | acc + [x]) AS r",
-        "reduce() with an untyped [] accumulator",
-    );
-    // A transformed element: the accumulator's element type is not the
-    // list's (a `toInteger` of a string is a number, a `toString` of a
-    // number a string). Typing the initial from the list alone here
-    // would silently coerce in the server (#1381 review): refused.
-    not_lowered(
+        // A transformed element's type is not the list's.
         "RETURN reduce(acc = [], x IN ['1', '2'] | acc + [toInteger(x)]) AS r",
-        "reduce() with an untyped [] accumulator",
-    );
-    not_lowered(
         "RETURN reduce(acc = [], x IN [1, 2] | acc + [toString(x)]) AS r",
-        "reduce() with an untyped [] accumulator",
-    );
-    // …also through a CASE branch.
-    not_lowered(
         "RETURN reduce(acc = [], x IN ['1'] | CASE WHEN true THEN acc + [toInteger(x)] ELSE acc END) AS r",
-        "reduce() with an untyped [] accumulator",
-    );
+    ] {
+        let got = squash(&sql(q));
+        assert!(!got.contains("CAST([]"), "{q}: a typed `[]` in\n{got}");
+    }
 }
 
 /// Review of #1489: the empty name, dotted keys in a pattern map, a

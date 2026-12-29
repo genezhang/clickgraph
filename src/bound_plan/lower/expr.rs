@@ -595,8 +595,10 @@ impl Lowerer<'_> {
                 let list = self.held_list(&r.list, items)?;
                 // An empty initial list, typed from the folded list's
                 // elements (#1381): bare `[]` is `Array(Nothing)` to the
-                // server. Unprovable: refused here, at lowering. The
-                // element variable (and accumulator) are registered as a
+                // server. Unprovable: the bare `[]`, as before (an unknown
+                // type keeps its SQL, `VALUE_TYPES.md` §1), which the
+                // server takes where nothing is appended. The element
+                // variable (and accumulator) are registered as a
                 // comprehension's parameter is (`comprehension`), so `x`
                 // reads as the list's element while the body lowers;
                 // only here, where their kinds are the ones derived.
@@ -615,20 +617,21 @@ impl Lowerer<'_> {
                             &x_kind,
                         )
                     });
-                    let Some((elem_type, elem_kind)) = chosen else {
-                        return unsupported("reduce() with an untyped [] accumulator");
-                    };
-                    let Some(spelling) = current_function_mapper().lists() else {
-                        return unsupported(
-                            "a reduce() with an empty accumulator in this SQL dialect",
-                        );
-                    };
-                    if let Some(a) = parse_var(&r.accumulator) {
-                        self.local_kinds
-                            .borrow_mut()
-                            .insert(a, Kind::List(Box::new(elem_kind)));
+                    match (chosen, current_function_mapper().lists()) {
+                        (Some((elem_type, elem_kind)), Some(spelling)) => {
+                            if let Some(a) = parse_var(&r.accumulator) {
+                                self.local_kinds
+                                    .borrow_mut()
+                                    .insert(a, Kind::List(Box::new(elem_kind)));
+                            }
+                            initial = RenderExpr::Raw((spelling.typed_empty)(&elem_type));
+                        }
+                        _ => {
+                            if let Some(v) = parse_var(&r.variable) {
+                                self.local_kinds.borrow_mut().remove(&v);
+                            }
+                        }
                     }
-                    initial = RenderExpr::Raw((spelling.typed_empty)(&elem_type));
                 }
                 let outer = self.in_reduce.replace(true);
                 let expression = self.expr(&r.expression, items);
