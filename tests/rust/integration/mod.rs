@@ -16,4 +16,5 @@ mod order_key_live_tests;
 mod schema_registry_tests;
 mod sql_generation_handler_comment_tests;
 mod translate_seam_endpoint_tests;
+mod variant_null_unwind_live_tests;
 mod with_cte_column_refs;
