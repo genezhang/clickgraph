@@ -26,6 +26,7 @@
 use std::collections::HashMap;
 
 use crate::graph_catalog::expression_parser::PropertyValue;
+use crate::graph_catalog::schema_types::{KeyPartType, SchemaType};
 use crate::query_planner::logical_expr::{
     self as lx, AggregateFnCall as LAgg, LogicalCase, LogicalExpr, OperatorApplication as LOp,
     ScalarFnCall as LScalar,
@@ -36,7 +37,7 @@ use crate::render_plan::render_expr::{
 };
 use crate::sql_generator::emitters::clickhouse::to_sql_query::render_expr_to_sql_plain;
 use crate::sql_generator::function_mapper::{
-    current_function_mapper, MapEntry, LIST_EQUAL_MAX_DEPTH,
+    current_function_mapper, ElemType, MapEntry, LIST_EQUAL_MAX_DEPTH,
 };
 
 use super::elements::Elem;
@@ -619,14 +620,57 @@ impl Lowerer<'_> {
                 }
             }
             LogicalExpr::ReduceExpr(r) => {
+                let x_kind = self.kind(&r.list).element();
+                let mut initial = self.expr(&r.initial_value, items)?;
+                let list = self.held_list(&r.list, items)?;
+                // An empty initial list, typed from the folded list's
+                // elements (#1381): bare `[]` is `Array(Nothing)` to the
+                // server. Unprovable: the bare `[]`, as before (an unknown
+                // type keeps its SQL, `VALUE_TYPES.md` §1), which the
+                // server takes where nothing is appended. The element
+                // variable (and accumulator) are registered as a
+                // comprehension's parameter is (`comprehension`), so `x`
+                // reads as the list's element while the body lowers;
+                // only here, where their kinds are the ones derived.
+                if self.is_empty_list_literal(&r.initial_value, 8)
+                    || matches!(initial, RenderExpr::List(ref xs) if xs.is_empty())
+                {
+                    if let Some(v) = parse_var(&r.variable) {
+                        self.local_kinds.borrow_mut().insert(v, x_kind.clone());
+                    }
+                    let chosen = self.list_elem_type(&r.list, 8).and_then(|t| {
+                        self.reduce_acc_elem_type(
+                            &r.expression,
+                            parse_var(&r.accumulator),
+                            parse_var(&r.variable),
+                            &t,
+                            &x_kind,
+                        )
+                    });
+                    match (chosen, current_function_mapper().lists()) {
+                        (Some((elem_type, elem_kind)), Some(spelling)) => {
+                            if let Some(a) = parse_var(&r.accumulator) {
+                                self.local_kinds
+                                    .borrow_mut()
+                                    .insert(a, Kind::List(Box::new(elem_kind)));
+                            }
+                            initial = RenderExpr::Raw((spelling.typed_empty)(&elem_type));
+                        }
+                        _ => {
+                            if let Some(v) = parse_var(&r.variable) {
+                                self.local_kinds.borrow_mut().remove(&v);
+                            }
+                        }
+                    }
+                }
                 let outer = self.in_reduce.replace(true);
                 let expression = self.expr(&r.expression, items);
                 self.in_reduce.set(outer);
                 let reduce = RenderExpr::ReduceExpr(ReduceExpr {
                     accumulator: r.accumulator.clone(),
-                    initial_value: Box::new(self.expr(&r.initial_value, items)?),
+                    initial_value: Box::new(initial),
                     variable: r.variable.clone(),
-                    list: Box::new(self.held_list(&r.list, items)?),
+                    list: Box::new(list),
                     expression: Box::new(expression?),
                 });
                 // Over a NULL list (held as `[]`, `null_list.rs`): NULL.
@@ -853,6 +897,523 @@ impl Lowerer<'_> {
         ))
     }
 
+    /// Whether `e` is written out as an empty list (through a WITH item
+    /// projected from one), the `reduce()` accumulator of #1381.
+    fn is_empty_list_literal(&self, e: &LogicalExpr, depth: usize) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        match e {
+            LogicalExpr::List(xs) => xs.is_empty(),
+            LogicalExpr::TableAlias(lx::TableAlias(n)) => parse_var(n).is_some_and(|v| {
+                self.projected.get(&v).is_some_and(|src| {
+                    !matches!(src, LogicalExpr::TableAlias(lx::TableAlias(m)) if m == n)
+                        && self.is_empty_list_literal(src, depth - 1)
+                })
+            }),
+            _ => false,
+        }
+    }
+
+    /// The element type of a `reduce()` accumulator whose initial list
+    /// is empty, and its kind: from the body's `acc + other` (the other
+    /// operand's proven element type), else the folded list's element
+    /// type, else (a fold over a list of lists by `acc + x`) its inner
+    /// type; the first a body of that accumulator a list of itself
+    /// proves. The two fallbacks are untrusted — their type is the
+    /// list's, not the body's — so they also require the body to be
+    /// structurally that fold (`acc`, `acc + [x]`, or `acc + x`, through
+    /// CASE branches): a transformed element (`acc + [toInteger(x)]`)
+    /// would otherwise pass on kinds alone and be silently coerced by
+    /// the server to the list's type (#1381 review).
+    fn reduce_acc_elem_type(
+        &self,
+        body: &LogicalExpr,
+        acc: Option<VarId>,
+        x: Option<VarId>,
+        list_elem: &ElemType,
+        list_elem_kind: &Kind,
+    ) -> Option<(ElemType, Kind)> {
+        // The trusted candidate: the proven element type of the other
+        // operand of a top-level `acc + other`.
+        let mut trusted: Option<(ElemType, Kind)> = None;
+        if let (Some(acc), LogicalExpr::Operator(op) | LogicalExpr::OperatorApplicationExp(op)) =
+            (acc, body)
+        {
+            if op.operator == lx::Operator::Addition && op.operands.len() == 2 {
+                let is_acc = |o: &LogicalExpr| matches!(o, LogicalExpr::TableAlias(lx::TableAlias(n)) if parse_var(n) == Some(acc));
+                if let Some(other) = op.operands.iter().find(|o| !is_acc(o)) {
+                    let t = match other {
+                        LogicalExpr::List(xs) if !xs.is_empty() => {
+                            let refs: Vec<&LogicalExpr> = xs.iter().collect();
+                            self.meet_value_elem_types(&refs, 8)
+                        }
+                        _ if matches!(self.kind(other), Kind::List(_)) => {
+                            self.list_elem_type(other, 8)
+                        }
+                        _ => self.value_elem_type(other, 8),
+                    };
+                    if let Some(t) = t {
+                        let k = self.kind(other);
+                        let k = match k {
+                            Kind::List(inner) => *inner,
+                            k => k,
+                        };
+                        trusted = Some((t, k));
+                    }
+                }
+            }
+        }
+        let mut candidates: Vec<(ElemType, Kind, bool, bool)> = Vec::new();
+        if let Some((t, k)) = trusted {
+            candidates.push((t, k, true, false));
+        }
+        // (type, kind, trusted, inner form)
+        candidates.push((list_elem.clone(), list_elem_kind.clone(), false, false));
+        if let ElemType::Array(inner) = list_elem {
+            let k = match list_elem_kind {
+                Kind::List(inner_kind) => (**inner_kind).clone(),
+                k => k.clone(),
+            };
+            candidates.push(((**inner).clone(), k, false, true));
+        }
+        let elem_is_array = matches!(list_elem, ElemType::Array(_));
+        for (t, k, trusted, inner_form) in candidates {
+            if !trusted
+                && !acc
+                    .is_some_and(|a| self.reduce_body_shape(body, a, x, inner_form, elem_is_array))
+            {
+                continue;
+            }
+            let body_kind = match acc {
+                Some(a) => {
+                    self.local_kinds
+                        .borrow_mut()
+                        .insert(a, Kind::List(Box::new(k.clone())));
+                    self.kind(body)
+                }
+                None => self.kind(body),
+            };
+            if body_kind == Kind::List(Box::new(k.clone()))
+                || (trusted && matches!(body_kind, Kind::List(_)))
+            {
+                return Some((t, k));
+            }
+        }
+        None
+    }
+
+    /// Whether `body` is structurally the fold `inner_form` assumes
+    /// (#1381 review): `acc` itself, `acc + [x]` (its elements are the
+    /// folded list's elements), or — for a list of lists — `acc + x`
+    /// (its elements are the inner list's), through CASE branches.
+    /// Anything else transforms the element, and the list's type says
+    /// nothing about the accumulator's.
+    fn reduce_body_shape(
+        &self,
+        body: &LogicalExpr,
+        acc: VarId,
+        x: Option<VarId>,
+        inner_form: bool,
+        elem_is_array: bool,
+    ) -> bool {
+        let is_var = |e: &LogicalExpr, v: VarId| matches!(e, LogicalExpr::TableAlias(lx::TableAlias(n)) if parse_var(n) == Some(v));
+        match body {
+            _ if is_var(body, acc) => true,
+            LogicalExpr::Case(c) => {
+                c.when_then
+                    .iter()
+                    .all(|(_, t)| self.reduce_body_shape(t, acc, x, inner_form, elem_is_array))
+                    && c.else_expr.as_ref().is_none_or(|e| {
+                        self.reduce_body_shape(e, acc, x, inner_form, elem_is_array)
+                    })
+            }
+            LogicalExpr::Operator(op) | LogicalExpr::OperatorApplicationExp(op)
+                if op.operator == lx::Operator::Addition && op.operands.len() == 2 =>
+            {
+                let (a, b) = (&op.operands[0], &op.operands[1]);
+                let other = if is_var(a, acc) {
+                    b
+                } else if is_var(b, acc) {
+                    a
+                } else {
+                    return false;
+                };
+                match other {
+                    // `acc + [x, …]`: only the element variable itself.
+                    LogicalExpr::List(xs) => {
+                        !inner_form
+                            && x.is_some_and(|x| !xs.is_empty() && xs.iter().all(|e| is_var(e, x)))
+                    }
+                    // `acc + x`: the element itself — for the element
+                    // form only when it is no list, for the inner form
+                    // (a list of lists) only then.
+                    _ => x.is_some_and(|x| is_var(other, x)) && inner_form == elem_is_array,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// The type of one element of list `e`, where its source proves it
+    /// (#1381): an element list's tuple type (any slot of unknown type:
+    /// `None`), a list literal's meeting type, an `Array(T)` column's
+    /// `T`. `None`: not provable here.
+    pub(super) fn list_elem_type(&self, e: &LogicalExpr, depth: usize) -> Option<ElemType> {
+        if depth == 0 {
+            return None;
+        }
+        if let Kind::List(inner) = self.kind(e) {
+            if let Kind::Element(elem) = *inner {
+                return self.tuple_elem_type(&elem);
+            }
+        }
+        match self.value_elem_type(e, depth) {
+            Some(ElemType::Array(inner)) => Some(*inner),
+            _ => None,
+        }
+    }
+
+    /// The type of `e`'s value, where its source proves it (#1381):
+    /// literals, a list of a meeting type, a property's column type, a
+    /// WITH item's source, an element's tuple. `None`: not provable here
+    /// (a NULL literal is `None` here too; a meeting of values reads it
+    /// as a nullable one, `meet_value_elem_types`).
+    pub(super) fn value_elem_type(&self, e: &LogicalExpr, depth: usize) -> Option<ElemType> {
+        if depth == 0 {
+            return None;
+        }
+        match e {
+            LogicalExpr::Literal(l) => {
+                let t = match l {
+                    lx::Literal::Integer(_) => "Int64",
+                    lx::Literal::Float(_) => "Float64",
+                    lx::Literal::String(_) => "String",
+                    lx::Literal::Boolean(_) => "Bool",
+                    lx::Literal::Null => return None,
+                };
+                Some(ElemType::Scalar(KeyPartType::parse(t)))
+            }
+            LogicalExpr::List(xs) => {
+                let refs: Vec<&LogicalExpr> = xs.iter().collect();
+                self.meet_value_elem_types(&refs, depth - 1)
+                    .map(|t| ElemType::Array(Box::new(t)))
+            }
+            LogicalExpr::TableAlias(lx::TableAlias(n)) => {
+                let v = parse_var(n)?;
+                if let Kind::Element(elem) = self.kind(e) {
+                    return self.tuple_elem_type(&elem);
+                }
+                if let Some(src) = self.projected.get(&v) {
+                    if !matches!(src, LogicalExpr::TableAlias(lx::TableAlias(m)) if m == n) {
+                        return self.value_elem_type(src, depth - 1);
+                    }
+                }
+                if let Some(list) = self.unwound_lists.get(&v) {
+                    return self.list_elem_type(list, depth - 1);
+                }
+                match self.var_kind(v) {
+                    Some(Kind::List(inner)) => match *inner {
+                        Kind::Element(elem) => self.tuple_elem_type(&elem),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            LogicalExpr::PropertyAccessExp(pa) => {
+                let (PropertyValue::Column(p), Some(v)) =
+                    (&pa.column, parse_var(&pa.table_alias.0))
+                else {
+                    return None;
+                };
+                // A property of a list's element (a comprehension's or a
+                // `reduce()`'s local): its tuple slot's type.
+                if let Some(Kind::Element(elem)) = self.var_kind(v) {
+                    let layout = self.layout(&elem).ok()?;
+                    return prop_slot_elem_type(&layout, p);
+                }
+                let columns = self.property_columns(v, p);
+                let first = columns.first().copied().flatten()?;
+                if columns
+                    .iter()
+                    .any(|t| t.is_none_or(|t| !t.raw.eq_ignore_ascii_case(&first.raw)))
+                {
+                    return None;
+                }
+                let mut kp = first.clone();
+                kp.nullable = columns.iter().any(|t| t.is_some_and(|t| t.nullable));
+                elem_type_of_keypart(&kp)
+            }
+            LogicalExpr::Operator(op) | LogicalExpr::OperatorApplicationExp(op) => {
+                match (op.operator, op.operands.as_slice()) {
+                    (lx::Operator::Distinct, [x]) => self.value_elem_type(x, depth - 1),
+                    (lx::Operator::Addition, [a, b]) => {
+                        let (ta, tb) = (
+                            self.value_elem_type(a, depth - 1)?,
+                            self.value_elem_type(b, depth - 1)?,
+                        );
+                        let meet = |x: ElemType, y: ElemType| self.meet_elem_type(x, y);
+                        match (ta, tb) {
+                            (ElemType::Array(x), ElemType::Array(y)) => {
+                                meet(*x, *y).map(|m| ElemType::Array(Box::new(m)))
+                            }
+                            (ElemType::Array(x), y) => {
+                                meet(*x, y).map(|m| ElemType::Array(Box::new(m)))
+                            }
+                            (x, ElemType::Array(y)) => {
+                                meet(x, *y).map(|m| ElemType::Array(Box::new(m)))
+                            }
+                            (x, y) => meet(x, y),
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            LogicalExpr::ScalarFnCall(f) => {
+                if let Some((how, x, body, list)) = comprehension(f) {
+                    return match how {
+                        Comprehension::Filter => self
+                            .list_elem_type(list, depth - 1)
+                            .map(|t| ElemType::Array(Box::new(t))),
+                        Comprehension::Map => {
+                            let saved = self
+                                .local_kinds
+                                .borrow_mut()
+                                .insert(x, self.kind(list).element());
+                            let t = self.value_elem_type(body, depth - 1);
+                            match saved {
+                                Some(k) => {
+                                    self.local_kinds.borrow_mut().insert(x, k);
+                                }
+                                None => {
+                                    self.local_kinds.borrow_mut().remove(&x);
+                                }
+                            }
+                            t.map(|t| ElemType::Array(Box::new(t)))
+                        }
+                    };
+                }
+                match f.name.to_ascii_lowercase().as_str() {
+                    "range" => Some(ElemType::Array(Box::new(ElemType::Scalar(
+                        KeyPartType::parse("Int64"),
+                    )))),
+                    "split" | "keys" => Some(ElemType::Array(Box::new(ElemType::Scalar(
+                        KeyPartType::parse("String"),
+                    )))),
+                    "tail" | "reverse" => f
+                        .args
+                        .first()
+                        .and_then(|a| self.value_elem_type(a, depth - 1)),
+                    "head" | "last" => f
+                        .args
+                        .first()
+                        .and_then(|a| self.list_elem_type(a, depth - 1)),
+                    _ => None,
+                }
+            }
+            LogicalExpr::AggregateFnCall(f) => match f.name.to_ascii_lowercase().as_str() {
+                "collect" => f
+                    .args
+                    .first()
+                    .and_then(|a| self.value_elem_type(a, depth - 1))
+                    .map(|t| ElemType::Array(Box::new(t))),
+                "count" => Some(ElemType::Scalar(KeyPartType::parse("Int64"))),
+                _ => None,
+            },
+            LogicalExpr::Case(c) => {
+                let mut refs: Vec<&LogicalExpr> = c.when_then.iter().map(|(_, t)| t).collect();
+                match &c.else_expr {
+                    Some(el) => refs.push(el),
+                    None => refs.push(&LOGICAL_NULL),
+                }
+                self.meet_value_elem_types(&refs, depth - 1)
+            }
+            LogicalExpr::ArraySubscript { array, .. } => self.list_elem_type(array, depth - 1),
+            LogicalExpr::ArraySlicing { array, .. } => self.value_elem_type(array, depth - 1),
+            _ => None,
+        }
+    }
+
+    /// The meeting type of the values `xs`: the one type each is read as
+    /// where they agree, NULL making it nullable (#1381). `None` where
+    /// an element's type is not provable, or they do not meet.
+    fn meet_value_elem_types(&self, xs: &[&LogicalExpr], depth: usize) -> Option<ElemType> {
+        let mut acc: Option<ElemType> = None;
+        let mut saw_null = false;
+        let mut saw_any = false;
+        for x in xs {
+            if matches!(x, LogicalExpr::Literal(lx::Literal::Null)) {
+                saw_null = true;
+                continue;
+            }
+            let t = self.value_elem_type(x, depth)?;
+            saw_any = true;
+            acc = Some(match acc {
+                None => t,
+                Some(a) => self.meet_elem_type(a, t)?,
+            });
+        }
+        if !saw_any {
+            return None;
+        }
+        let t = acc?;
+        match saw_null {
+            false => Some(t),
+            true => match t {
+                ElemType::Scalar(mut k) => {
+                    k.nullable = true;
+                    Some(ElemType::Scalar(k))
+                }
+                // ClickHouse has no `Nullable(Array)`/`Nullable(Tuple)`.
+                _ => None,
+            },
+        }
+    }
+
+    /// The one type where `a` and `b` meet (#1381): the same type (either
+    /// nullable), a number meeting in a wider float, and the dialect's
+    /// common type where it has none natively.
+    fn meet_elem_type(&self, a: ElemType, b: ElemType) -> Option<ElemType> {
+        match (a, b) {
+            (ElemType::Scalar(x), ElemType::Scalar(y)) => {
+                if x.schema == y.schema && x.raw.eq_ignore_ascii_case(&y.raw) {
+                    let mut k = x;
+                    k.nullable = k.nullable || y.nullable;
+                    return Some(ElemType::Scalar(k));
+                }
+                if is_int_raw(&x.raw) && is_int_raw(&y.raw) {
+                    let mut k = self
+                        .options
+                        .dialect
+                        .common_type_where_none(&[x.clone(), y.clone()])?;
+                    k.nullable = x.nullable || y.nullable;
+                    return Some(ElemType::Scalar(k));
+                }
+                if (is_int_raw(&x.raw) || is_float_raw(&x.raw))
+                    && (is_int_raw(&y.raw) || is_float_raw(&y.raw))
+                {
+                    let mut k = KeyPartType::parse("Float64");
+                    k.nullable = x.nullable || y.nullable;
+                    return Some(ElemType::Scalar(k));
+                }
+                None
+            }
+            (ElemType::Array(x), ElemType::Array(y)) => self
+                .meet_elem_type(*x, *y)
+                .map(|m| ElemType::Array(Box::new(m))),
+            (ElemType::Tuple(x), ElemType::Tuple(y)) if x.len() == y.len() => x
+                .into_iter()
+                .zip(y)
+                .map(|(a, b)| self.meet_elem_type(a, b))
+                .collect::<Option<Vec<_>>>()
+                .map(ElemType::Tuple),
+            _ => None,
+        }
+    }
+
+    /// A list element's tuple type (`elements.rs` slots): its id slots,
+    /// then its declared properties in name order, each of its schema
+    /// column's type. `None` where any slot's type is not known.
+    fn tuple_elem_type(&self, elem: &Elem) -> Option<ElemType> {
+        let layout = self.layout(elem).ok()?;
+        let mut slots = Vec::new();
+        match (layout.node, layout.rel) {
+            (Some(n), _) => {
+                for c in n.id_physical_columns() {
+                    slots.push(elem_type_of_keypart(n.column_types.get(&c)?)?);
+                }
+                for p in &layout.props {
+                    slots.push(prop_slot_elem_type(&layout, p)?);
+                }
+            }
+            (_, Some(r)) => {
+                let ends = [
+                    (r.from_id.columns(), &r.from_node_id_part_types),
+                    (r.to_id.columns(), &r.to_node_id_part_types),
+                ];
+                for (cols, parts) in &ends {
+                    for (i, c) in cols.iter().enumerate() {
+                        let k = r.column_types.get(*c).cloned().or_else(|| {
+                            (parts.len() == cols.len())
+                                .then(|| parts.get(i).cloned())
+                                .flatten()
+                        })?;
+                        slots.push(elem_type_of_keypart(&k)?);
+                    }
+                }
+                if let Some(id) = &r.edge_id {
+                    for c in id.columns() {
+                        slots.push(elem_type_of_keypart(r.column_types.get(c)?)?);
+                    }
+                }
+                for p in &layout.props {
+                    slots.push(prop_slot_elem_type(&layout, p)?);
+                }
+            }
+            _ => return None,
+        }
+        Some(ElemType::Tuple(slots))
+    }
+}
+
+/// A NULL literal, for a `CASE` with no `ELSE` in a meeting of types.
+static LOGICAL_NULL: LogicalExpr = LogicalExpr::Literal(lx::Literal::Null);
+
+/// An integer type's spelling (`#1381` meets).
+fn is_int_raw(raw: &str) -> bool {
+    let r = raw.to_ascii_lowercase();
+    [
+        "int8", "int16", "int32", "int64", "int128", "int256", "uint8", "uint16", "uint32",
+        "uint64", "uint128", "uint256",
+    ]
+    .contains(&r.as_str())
+}
+
+/// A float type's spelling (`#1381` meets).
+fn is_float_raw(raw: &str) -> bool {
+    matches!(
+        raw.to_ascii_lowercase().as_str(),
+        "float32" | "float64" | "double" | "real"
+    )
+}
+
+/// A column type as an element type: an `Array(T)` column's elements
+/// are of `T`'s type, a plain column's of its own; a map, tuple,
+/// Dynamic or Variant column is of none spelled here.
+fn elem_type_of_keypart(k: &KeyPartType) -> Option<ElemType> {
+    if k.raw.is_empty() {
+        return None;
+    }
+    if let Some(inner) = k.array_element() {
+        return elem_type_of_keypart(&inner).map(|t| ElemType::Array(Box::new(t)));
+    }
+    if k.is_complex() {
+        return None;
+    }
+    Some(ElemType::Scalar(k.clone()))
+}
+
+/// The type of property `p`'s slot in `layout`'s tuple: a declared
+/// boolean's is a boolean (its slot is cast to one, `elements.rs`), else
+/// its column's type. `None` where that is not known.
+fn prop_slot_elem_type(layout: &super::elements::Layout, p: &str) -> Option<ElemType> {
+    let (mappings, types, columns) = match (layout.node, layout.rel) {
+        (Some(n), _) => (&n.property_mappings, &n.property_types, &n.column_types),
+        (_, Some(r)) => (&r.property_mappings, &r.property_types, &r.column_types),
+        _ => return None,
+    };
+    if types.get(p) == Some(&SchemaType::Boolean) {
+        let mut k = KeyPartType::parse("Bool");
+        k.nullable = true;
+        return Some(ElemType::Scalar(k));
+    }
+    match mappings.get(p)? {
+        PropertyValue::Column(c) => elem_type_of_keypart(columns.get(c)?),
+        _ => None,
+    }
+}
+
+impl Lowerer<'_> {
     /// A list comprehension: `[x IN list WHERE p]` (`Filter`) or `[x IN list
     /// | e]` (`Map`). NULL when the list is.
     /// `held`: its list as an operation that knows its NULL takes it

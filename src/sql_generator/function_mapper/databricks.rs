@@ -37,6 +37,24 @@
 
 use super::FunctionMapper;
 
+/// An element type (`Lists::typed_empty`) spelled as Databricks spells
+/// it. A tuple's fields are named as `named_struct` names them (`_1`, …),
+/// so the struct a list's elements are has that type.
+fn elem_type_name(t: &super::ElemType) -> String {
+    match t {
+        super::ElemType::Scalar(k) => crate::sql_generator::SqlDialect::Databricks.cast_target(k),
+        super::ElemType::Array(e) => format!("ARRAY<{}>", elem_type_name(e)),
+        super::ElemType::Tuple(fs) => format!(
+            "STRUCT<{}>",
+            fs.iter()
+                .enumerate()
+                .map(|(i, f)| format!("_{}: {}", i + 1, elem_type_name(f)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
 /// A text of the VARIANT `x` that two values share exactly when Cypher's
 /// DISTINCT takes them as equal: a number (`n:`) by its value, as a Cypher
 /// number (a 64-bit integer or a double): an integral one within BIGINT as
@@ -460,6 +478,7 @@ impl FunctionMapper for DatabricksFunctionMapper {
             null_as_empty: false,
             aggregate_if: |f, v, c| format!("{f}(CASE WHEN {c} THEN {v} END)"),
             fingerprint: |v| format!("xxhash64({v})"),
+            typed_empty: |t| format!("CAST(array() AS ARRAY<{}>)", elem_type_name(t)),
             // A VARIANT object's keys, sorted (its order).
             map_keys: |m| format!("map_keys(CAST({m} AS MAP<STRING, VARIANT>))"),
             // A VARIANT object: each value keeps its type, maps of any keys
