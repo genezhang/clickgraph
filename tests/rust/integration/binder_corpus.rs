@@ -115,10 +115,31 @@ fn the_corpus_lowers_on_databricks() {
 /// #1594: `ldbc_official/bi_bi_16` (a correlated CALL); #1595:
 /// `ldbc_official/bi_bi_4` (a `UNION` body) and
 /// `social_integration/correlated_call_union_all`.
+/// #1606: four negated band-float corpus rows. #1335: three
+/// `w6_distinct_*` corpus rows (`LIMIT 1 BY` path DISTINCTs).
+/// #1606: four negated band-float corpus rows. #1443: the two
+/// `wave3_1443_*` rows (lowered on both dialects; shapes only change).
 /// #1606: four negated band-float corpus rows.
+/// #1402: sixteen unified edge-constraint corpus rows (four Cypher-only
+/// constraint kinds in single-hop, `*1..1`, `*1..2` and union shapes).
+/// #504: the two coupled array-end count rows on `zeek_merged_test`
+/// (existing rows lower differently post-expansion; none flips).
+/// #504 fix round 1: two whole-node coupled rows on `zeek_merged_test`.
+/// #1397: three `w6_*collect_after_unwind*` corpus rows.
 /// #1445: `wave3_1445_union_shortest_length` (the row did not exist at
 /// its base, so the count rises by the row itself).
-const LOWERED: usize = 1484;
+/// #1542: a shortestPath over a node table named `rel` (edge table `f`).
+/// #1380/#1378 (S15a/S15b): five node-list corpus rows (the `min` row is
+/// refused by design).
+/// #1425: `collect_plus_grouped_node`.
+/// #1381: two `reduce()` empty-accumulator corpus rows.
+/// #1383: three UNION-of-`id()` rows and four `reduce`-element rows.
+/// #1606: four negated band-float corpus rows (+4 → 1483).
+/// #1478: three `list_equality_null_elements_*` rows (+3 → 1486).
+/// #1607: `social_integration/subscript_map_key_1607_*` (typed casts; +4 → 1487).
+/// #1574: `unwind_variant_null_literal_1574` and
+/// `unwind_variant_null_literal_count_1574` (two rows, both lower → 1485).
+const LOWERED: usize = 1537;
 
 /// The census of the corpus (not of `CENSUS_CORPUS`) lowers [`LOWERED`].
 fn locked(lowered: usize) {

@@ -74,6 +74,7 @@ graph_schema:
       table: dns_log
       node_id: answers
       property_mappings: {}
+      column_types: {answers: "Array(String)"}
       to_node_properties:
         ip: answers  # Array of resolved IPs
 
