@@ -35,7 +35,7 @@
 //! dialect is Databricks. The mapper-level structural gap is gone —
 //! only the *argument shape* differs, and that lives at the call site.
 
-use super::FunctionMapper;
+use super::{AggregateConstantOrderBy, FunctionMapper};
 
 /// An element type (`Lists::typed_empty`) spelled as Databricks spells
 /// it. A tuple's fields are named as `named_struct` names them (`_1`, …),
@@ -683,6 +683,16 @@ impl FunctionMapper for DatabricksFunctionMapper {
         }
     }
 
+    fn aggregate_constant_order_by(&self) -> AggregateConstantOrderBy {
+        // Spark rejects `ORDER BY CASE WHEN count(*) >= 0 …`
+        // (UNSUPPORTED_EXPR_FOR_OPERATOR, #1416): drop it only under a
+        // proven-impossible pattern, otherwise order by its alias.
+        AggregateConstantOrderBy {
+            drop_when_proven_impossible: true,
+            render_as_projection_alias: true,
+        }
+    }
+
     fn percentile_aggregate(&self, expr: &str, percentile: &str, continuous: bool) -> String {
         if continuous {
             // Spark `percentile(expr, p)` does linear interpolation, matching
@@ -732,6 +742,10 @@ mod tests {
         // Neo4j is the opposite on both, so each direction is explicit.
         assert_eq!(m.order_by_nulls_clause(false), " NULLS LAST");
         assert_eq!(m.order_by_nulls_clause(true), " NULLS FIRST");
+        // #1416: Spark rejects an aggregate-constant ORDER BY term.
+        let agg = m.aggregate_constant_order_by();
+        assert!(agg.drop_when_proven_impossible);
+        assert!(agg.render_as_projection_alias);
         assert_eq!(m.array_concat(), "concat");
         assert_eq!(m.array_contains(), "array_contains");
         assert_eq!(m.integer_division(), "div");

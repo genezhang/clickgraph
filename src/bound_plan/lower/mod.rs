@@ -89,8 +89,9 @@ use crate::graph_catalog::graph_schema::{
 };
 use crate::graph_catalog::schema_types::{KeyPartType, TextSpelling};
 use crate::render_plan::render_expr::{
-    map_render_expr, visit_render_expr_mut, ColumnAlias, Literal, MutVisit, Operator,
-    OperatorApplication, PropertyAccess, RenderCase, RenderExpr, RenderRewrite, TableAlias,
+    is_aggregate_constant, map_render_expr, visit_render_expr_mut, ColumnAlias, Literal, MutVisit,
+    Operator, OperatorApplication, PropertyAccess, RenderCase, RenderExpr, RenderRewrite,
+    TableAlias,
 };
 use crate::render_plan::{
     ArrayJoin, ArrayJoinItem, Cte, CteContent, CteItems, FilterItems, FromTableItem,
@@ -7826,6 +7827,27 @@ impl<'s> Lowerer<'s> {
                     });
                 }
             }
+            // #1416: an aggregate-constant term (`CASE WHEN count(*) >= 0
+            // THEN x ELSE x END`) is `x` in every group. A dialect that
+            // cannot order by the raw CASE renders a returned one by its
+            // projection alias (`plain_select_sql`, which also drops it
+            // under a proven-impossible pattern) and orders by `x` itself
+            // where it is not returned; a constant `x` orders nothing and
+            // is dropped below.
+            let e = match &e {
+                RenderExpr::Case(case)
+                    if !self.empty
+                        && crate::sql_generator::function_mapper::aggregate_constant_order_by_for(
+                            self.options.dialect,
+                        )
+                        .render_as_projection_alias
+                        && is_aggregate_constant(&e)
+                        && !items.values().any(|v| v == &e) =>
+                {
+                    case.when_then[0].1.clone()
+                }
+                _ => e,
+            };
             sorted.push(OrderByItem {
                 expression: e,
                 order,
@@ -9845,6 +9867,7 @@ impl<'s> Lowerer<'s> {
             group_by: GroupByExpressions(group_by),
             having_clause: and_all(having),
             order_by: OrderByItems(body.order_by),
+            proven_impossible: self.empty,
             skip: SkipItem(body.skip),
             limit: LimitItem(body.limit),
             array_join: ArrayJoinItem(body.array_join),
@@ -10013,6 +10036,7 @@ fn empty_plan() -> RenderPlan {
         group_by: GroupByExpressions(Vec::new()),
         having_clause: None,
         order_by: OrderByItems(Vec::new()),
+        proven_impossible: false,
         skip: SkipItem(None),
         limit: LimitItem(None),
         union: UnionItems(None),

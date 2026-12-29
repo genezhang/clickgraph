@@ -6245,6 +6245,145 @@ fn databricks_sql(q: &str, schema: &GraphSchema) -> Result<String, String> {
     })
 }
 
+/// #1416: an impossible pattern's aggregate-constant ORDER BY term is
+/// dropped on Databricks (Spark rejects `ORDER BY CASE WHEN count(*)…`).
+#[test]
+fn databricks_impossible_pattern_drops_aggregate_order_by() {
+    let got = squash(
+        &databricks_sql(
+            "MATCH (u1:User {user_id: 1})-[:FOLLOWS*1..2]-(u2:User), \
+                  (u2)-[:AUTHORED]->(p:Post), \
+                  (u2)<-[:LIKED]-(like:Post) \
+             RETURN u2.user_id AS userId, COUNT(DISTINCT p) AS postCount, \
+                    COUNT(DISTINCT like) AS likeCount \
+             ORDER BY postCount DESC LIMIT 5",
+            &social(),
+        )
+        .unwrap(),
+    );
+    assert!(got.contains("WHERE false"), "{got}");
+    assert!(!got.contains("ORDER BY CASE"), "{got}");
+    assert!(!got.contains("ORDER BY"), "{got}");
+}
+
+/// #1416: a non-impossible aggregate-constant term is not dropped: it
+/// renders as its projection alias on Databricks; ClickHouse keeps the
+/// expression (the rejected shape-only drop emitted no ORDER BY here).
+#[test]
+fn databricks_nonimpossible_aggregate_constant_order_renders_alias() {
+    let q = "MATCH (a:User) OPTIONAL MATCH (a)-[:LIKED]->(b:User) \
+             RETURN a.name AS name, count(b) AS c ORDER BY c DESC";
+    let got = squash(&databricks_sql(q, &social()).unwrap());
+    assert!(got.contains("ORDER BY `c` DESC"), "{got}");
+    let got = squash(&sql(q));
+    assert!(
+        got.contains("ORDER BY CASE WHEN count(*) >= 0 THEN 0 ELSE 0 END DESC"),
+        "{got}"
+    );
+}
+
+/// #1416 companion: an aggregate-constant ORDER BY term matching no returned
+/// item is, on Databricks, ordered by as its value (`CASE WHEN count(*) >= 0
+/// THEN x ELSE x END` is `x`): a constant orders nothing, a grouping key
+/// orders by itself, and neither is refused or sent to Spark as the CASE.
+#[test]
+fn databricks_unreturned_aggregate_constant_order_by_reads_its_value() {
+    let order = |term: &str| {
+        let q = format!("MATCH (n:User) RETURN n.name AS k, count(*) AS c ORDER BY {term}, k DESC");
+        let got = squash(&databricks_sql(&q, &social()).unwrap());
+        got[got.rfind("ORDER BY").expect("an ORDER BY")..].to_string()
+    };
+    let plain = order("n.name");
+    assert_eq!(
+        order("CASE WHEN count(*) >= 0 THEN n.name ELSE n.name END"),
+        plain
+    );
+    let constant = order("CASE WHEN count(*) >= 0 THEN 1 ELSE 1 END");
+    assert!(
+        !constant.contains("count(*)") && !constant.contains(','),
+        "{constant}"
+    );
+}
+
+/// The same below the binder, which refuses an aggregate ORDER BY equal to
+/// no projected item: this binds an accepted query and rewrites its ORDER BY
+/// to `count(b)`. ClickHouse accepts the raw CASE and keeps it; that plan
+/// printed for Databricks is refused loudly by the emitter's own invariant.
+#[test]
+fn databricks_unreturned_aggregate_constant_below_the_binder() {
+    use crate::bound_plan::{bind_statement, BoundOp};
+    use crate::query_planner::logical_expr::{
+        AggregateFnCall as LogicalAggregate, LogicalExpr, TableAlias as LogicalTableAlias,
+    };
+    use crate::server::query_context::{set_current_schema, with_query_context_sync, QueryContext};
+    let schema = social();
+    let q = "MATCH (a:User) OPTIONAL MATCH (a)-[:LIKED]->(b:User) \
+             RETURN a.name AS name, count(a) AS n ORDER BY n DESC";
+    let (_, stmt) = crate::open_cypher_parser::clause_list::parse_clause_statement(q).unwrap();
+    let mut bound = bind_statement(&stmt, &schema).unwrap();
+    let b = bound
+        .bindings
+        .iter()
+        .find(|x| x.name.as_deref() == Some("b"))
+        .expect("the b binding")
+        .id;
+    let BoundOp::Project { projection, .. } = &mut bound.plan else {
+        panic!("the final RETURN projection");
+    };
+    assert_eq!(projection.order_by.len(), 1);
+    // Unreturned: `count(b)` is no projected item (`n` is `count(a)`).
+    projection.order_by[0].expr = LogicalExpr::AggregateFnCall(LogicalAggregate {
+        name: "count".to_string(),
+        args: vec![LogicalExpr::TableAlias(LogicalTableAlias(b.name()))],
+    });
+    let db_ctx = || QueryContext {
+        dialect: crate::sql_generator::SqlDialect::Databricks,
+        ..QueryContext::default()
+    };
+    // Databricks lowering: the constant 0 orders nothing.
+    let for_spark = with_query_context_sync(db_ctx(), || {
+        set_current_schema(std::sync::Arc::new(schema.clone()));
+        lower_statement(
+            &bound,
+            &schema,
+            &LowerOptions {
+                dialect: crate::sql_generator::SqlDialect::Databricks,
+                ..LowerOptions::default()
+            },
+        )
+    })
+    .unwrap();
+    assert!(for_spark.plan.order_by.0.is_empty());
+    // ClickHouse: lowers, and renders the raw CASE (its documented case).
+    let lowered = with_query_context_sync(QueryContext::new(None), || {
+        set_current_schema(std::sync::Arc::new(schema.clone()));
+        lower_statement(&bound, &schema, &LowerOptions::default()).unwrap()
+    });
+    let plan = lowered.plan.clone();
+    let ch_plan = plan.clone();
+    let got = squash(&with_query_context_sync(QueryContext::new(None), || {
+        crate::clickhouse_query_generator::to_sql_query::render_plan_to_sql_plain(ch_plan)
+    }));
+    assert!(
+        got.contains("ORDER BY CASE WHEN count(*) >= 0 THEN 0 ELSE 0 END"),
+        "{got}"
+    );
+    // The emitter hole: rendering that plan for Databricks must refuse
+    // loudly (assert), never emit the raw CASE and never drop it.
+    let payload = with_query_context_sync(db_ctx(), || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::clickhouse_query_generator::to_sql_query::render_plan_to_sql_plain(plan)
+        }))
+    })
+    .unwrap_err();
+    let msg = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_default();
+    assert!(msg.contains("aggregate-constant"), "{msg}");
+}
+
 /// S12a: Spark has no ARRAY JOIN: an UNWIND is a `LATERAL VIEW`, its
 /// positions from `posexplode` (the list read once: review), from one row
 /// `(SELECT 1)`; a scalar is a list of itself or none.

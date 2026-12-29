@@ -368,6 +368,18 @@ pub(crate) trait FunctionMapper: Send + Sync {
     /// verified live). `descending` is `true` for `DESC`, `false` for `ASC`.
     fn order_by_nulls_clause(&self, descending: bool) -> &'static str;
 
+    /// How the dialect treats an ORDER BY term that is an
+    /// aggregate-constant (`CASE WHEN count(*) >= 0 THEN c ELSE c END`,
+    /// #1416). The shared default emits the term as-is (ClickHouse
+    /// accepts it). A dialect that rejects ordering by that aggregate
+    /// expression (Spark: `UNSUPPORTED_EXPR_FOR_OPERATOR`) overrides it:
+    /// drop the term only under a proven-impossible pattern, otherwise
+    /// render it as its projection alias (and refuse it in lowering
+    /// when it is not returned).
+    fn aggregate_constant_order_by(&self) -> AggregateConstantOrderBy {
+        AggregateConstantOrderBy::EMIT_AS_IS
+    }
+
     /// How a single quote INSIDE a single-quoted string literal is spelled (#1217).
     ///
     /// ClickHouse reads a doubled quote (`''`) as one quote. Spark/Databricks parses `''` as two
@@ -439,6 +451,40 @@ pub(crate) trait FunctionMapper: Send + Sync {
     /// (`bound_plan::lower`, EXPLICIT_SCOPE §4.4, S7e1), or `None` when the
     /// lowering does not emit them (the query stays on the legacy path).
     fn lists(&self) -> Option<Lists>;
+}
+
+/// How a dialect treats an aggregate-constant ORDER BY term (#1416);
+/// see [`FunctionMapper::aggregate_constant_order_by`].
+pub(crate) struct AggregateConstantOrderBy {
+    /// Drop the term when the pattern is proven impossible (the result
+    /// has at most one group, so the order cannot change rows).
+    pub drop_when_proven_impossible: bool,
+    /// Render the term as its matched projection's alias (after
+    /// DISTINCT, and for a non-DISTINCT aggregate-constant term).
+    pub render_as_projection_alias: bool,
+}
+
+impl AggregateConstantOrderBy {
+    /// Emit the term as-is: ClickHouse accepts the expression.
+    pub(crate) const EMIT_AS_IS: Self = Self {
+        drop_when_proven_impossible: false,
+        render_as_projection_alias: false,
+    };
+}
+
+/// [`AggregateConstantOrderBy`] for an explicit dialect, without
+/// panicking on a dialect with no mapper (the lowering asks before any
+/// other mapper use; an unimplemented dialect keeps the default).
+pub(crate) fn aggregate_constant_order_by_for(
+    dialect: crate::sql_generator::SqlDialect,
+) -> AggregateConstantOrderBy {
+    use crate::sql_generator::SqlDialect;
+    match dialect {
+        SqlDialect::ClickHouse | SqlDialect::Databricks => {
+            for_dialect(dialect).aggregate_constant_order_by()
+        }
+        _ => AggregateConstantOrderBy::EMIT_AS_IS,
+    }
 }
 
 /// The dialect's parts of a graph value ([`FunctionMapper::graph_values`]).
