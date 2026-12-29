@@ -273,6 +273,29 @@ FROM ldbc.Comment_replyOf_Post AS e
 vlp_v19_trails AS (
     SELECT start_node.__cg_label AS start_label, start_node.__cg_id_0 AS start_id, start_node.__cg_label AS end_label, start_node.__cg_id_0 AS end_id, CAST(0 AS INT) AS hop_count, CAST(array() AS ARRAY<STRING>) AS path_edges, array(start_node.__cg_key) AS path_nodes
     FROM vlp_v19_nodes AS start_node
+    WHERE ((start_node.__cg_label, start_node.__cg_id_0) IN (SELECT DISTINCT 
+      v17.__cg_label AS `label`, 
+      v17.__cg_id_0 AS `id`
+FROM ldbc.Tag AS v0
+CROSS JOIN ldbc.Person AS v1
+JOIN v2_rels AS v2 ON v2.__cg_start_0 = v1.id
+JOIN v3_labels AS v3 ON v2.__cg_end_label = v3.__cg_label AND v2.__cg_end_0 = v3.__cg_id_0
+JOIN vlp_v4_path AS v4 ON v4.start_label = v3.__cg_label AND v4.start_id = v3.__cg_id_0
+JOIN ldbc.Post AS v5 ON v4.end_id = v5.id
+JOIN ldbc.Forum_containerOf_Post AS v6 ON v6.PostId = v5.id
+JOIN ldbc.Forum AS v7 ON v6.ForumId = v7.id
+JOIN v8_rels AS v8 ON v8.__cg_start_label = v3.__cg_label AND v8.__cg_start_0 = v3.__cg_id_0 AND v8.__cg_end_0 = v0.id
+JOIN ldbc.Forum_hasMember_Person AS v9 ON v9.ForumId = v7.id
+JOIN ldbc.Person AS v10 ON v9.PersonId = v10.id
+JOIN ldbc.Comment_hasCreator_Person AS v11 ON v11.PersonId = v10.id
+JOIN ldbc.Comment AS v12 ON v11.CommentId = v12.id
+JOIN ldbc.Comment_hasTag_Tag AS v13 ON v13.CommentId = v12.id AND v13.TagId = v0.id
+JOIN ldbc.Forum_hasMember_Person AS v14 ON v14.ForumId = v7.id
+JOIN ldbc.Person AS v15 ON v14.PersonId = v15.id
+JOIN v16_rels AS v16 ON v16.__cg_start_0 = v15.id
+JOIN v17_labels AS v17 ON v16.__cg_end_label = v17.__cg_label AND v16.__cg_end_0 = v17.__cg_id_0
+JOIN v18_rels AS v18 ON v18.__cg_start_0 = v12.id AND v18.__cg_end_label = v17.__cg_label AND v18.__cg_end_0 = v17.__cg_id_0
+WHERE (v4.end_label = 'Post' AND v0.name = 'Hamid_Karzai')))
     UNION ALL
     SELECT vp.start_label AS start_label, vp.start_id AS start_id, end_node.__cg_label AS end_label, end_node.__cg_id_0 AS end_id, CAST(vp.hop_count + 1 AS INT) AS hop_count, concat(vp.path_edges, array(rel.__cg_key)) AS path_edges, concat(vp.path_nodes, array(end_node.__cg_key)) AS path_nodes
     FROM vlp_v19_trails AS vp

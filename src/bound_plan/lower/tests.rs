@@ -7353,11 +7353,36 @@ fn databricks_two_shortest_paths_deseed_second_search() {
     let got = squash(&sql(q));
     assert!(
         got.contains(
-            "start_node.user_id IN (SELECT DISTINCT v2.user_id AS \"id\" \
+            "vlp_v4_start.user_id IN (SELECT DISTINCT v2.user_id AS \"id\" \
              FROM test_integration.users_test AS v0 JOIN vlp_v1_path AS v1"
         ),
         "ClickHouse anchor lost its seed in\n{got}"
     );
+}
+
+/// #1443: only a search refuses a later recursion reading it (its steps
+/// anti-join it). A plain walk after a plain walk keeps its seed on
+/// Databricks, as it answers there: from every node it passes Spark's
+/// recursion row limit on graphs the seeded walk answers.
+#[test]
+fn databricks_walk_after_a_walk_keeps_its_seed() {
+    for q in [
+        "MATCH (a:User)-[:FOLLOWS*1..2]->(b:User) MATCH (b)-[:FOLLOWS*1..3]->(c:User) \
+         WHERE a.user_id = 4 RETURN count(*) AS c",
+        "MATCH (a:User)-[:FOLLOWS*1..2]->(b:User) WHERE a.user_id = 4 WITH b \
+         MATCH (b)-[:FOLLOWS*1..3]->(c:User) RETURN count(*) AS c",
+    ] {
+        let got = squash(&databricks_sql(q, &social()).unwrap());
+        let anchor = got
+            .rsplit("_path AS (")
+            .next()
+            .and_then(|a| a.split("UNION ALL").next())
+            .unwrap_or_else(|| panic!("no second walk in\n{got}"));
+        assert!(
+            anchor.contains("IN (SELECT"),
+            "the second walk lost its seed in\n{got}"
+        );
+    }
 }
 
 /// #1427: a RETURN's ORDER BY reads a returned path's length (the item's

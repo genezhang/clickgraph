@@ -6489,11 +6489,14 @@ impl<'s> Lowerer<'s> {
         self.rows_holding(v, &[]).is_some()
     }
 
-    /// The CTEs built so far that read a recursive CTE (through other
-    /// CTEs): a recursive relation's own CTEs, and every CTE over them
-    /// (`vlp_{v}_path` over `vlp_{v}_bfs`). A later recursive CTE reading
-    /// one of these is what Spark's analysis refuses (#1443).
-    fn recursive_derived_ctes(&self) -> HashSet<String> {
+    /// The CTEs built so far that read a shortest-path search (through other
+    /// CTEs): the search's own CTE, whose steps anti-join it
+    /// ([`path::anti_joins_itself`]), and every CTE over it (`vlp_{v}_path`
+    /// over `vlp_{v}_bfs`). A later recursive CTE reading one of these is
+    /// what Spark's analysis refuses (#1443); it accepts one reading a plain
+    /// walk's, which keeps its seed (without it the later walk starts from
+    /// every node and passes Spark's recursion row limit).
+    fn search_derived_ctes(&self) -> HashSet<String> {
         let mut tainted: HashSet<String> = HashSet::new();
         loop {
             let mut grew = false;
@@ -6501,7 +6504,7 @@ impl<'s> Lowerer<'s> {
                 if tainted.contains(&cte.cte_name) {
                     continue;
                 }
-                let derives = cte.is_recursive
+                let derives = path::anti_joins_itself(cte)
                     || match &cte.content {
                         CteContent::RawSql(sql) => tainted.iter().any(|n| sql_reads_word(sql, n)),
                         CteContent::Structured(plan) => plan_reads_any(plan, &tainted),
@@ -6519,7 +6522,7 @@ impl<'s> Lowerer<'s> {
 
     /// [`Self::rows_holding`], de-seeded where the dialect cannot nest
     /// recursion (`nested_recursion: false`, #1443): a walk anchor seeded
-    /// from a predecessor recursive relation's rows (`None` here) would
+    /// from a predecessor search's rows (`None` here) would
     /// make the later recursive CTE read it, which Spark refuses. The
     /// walk then enumerates from every start-label node (its own-table
     /// conjuncts stay) and the end ties after the walk is built join the
@@ -6534,7 +6537,7 @@ impl<'s> Lowerer<'s> {
         {
             return Some(rows);
         }
-        let tainted = self.recursive_derived_ctes();
+        let tainted = self.search_derived_ctes();
         let mut names: Vec<String> = rows
             .from
             .0

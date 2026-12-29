@@ -61,6 +61,11 @@ vlp_v3_path AS (
     FROM __cg_nodes_Airport AS start_node
     JOIN test_integration.flights AS rel ON start_node.code = rel.Origin
     JOIN __cg_nodes_Airport AS end_node ON rel.Dest = end_node.code
+    WHERE (start_node.code IN (SELECT DISTINCT 
+      v2.code AS `id`
+FROM __cg_nodes_Airport AS v0
+JOIN vlp_v1_path AS v1 ON v1.start_id = v0.code
+JOIN __cg_nodes_Airport AS v2 ON v1.end_id = v2.code))
     UNION ALL
     SELECT
         vp.start_id,

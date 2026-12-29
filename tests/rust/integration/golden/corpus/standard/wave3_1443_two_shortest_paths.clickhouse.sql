@@ -20,16 +20,16 @@ FROM test_integration.user_follows_test AS e
 WHERE e.follower_id <> e.followed_id
 ), 
 vlp_v1_bfs AS (
-    SELECT DISTINCT start_node.user_id AS start_id, start_node.user_id AS node, CAST(0 AS UInt32) AS depth, CAST(1 AS UInt8) AS new
-    FROM test_integration.users_test AS start_node
-    WHERE start_node.user_id IS NOT NULL AND (start_node.user_id = 4)
+    SELECT DISTINCT vlp_v1_start.user_id AS start_id, vlp_v1_start.user_id AS node, CAST(0 AS UInt32) AS depth, CAST(1 AS UInt8) AS new
+    FROM test_integration.users_test AS vlp_v1_start
+    WHERE vlp_v1_start.user_id IS NOT NULL AND (vlp_v1_start.user_id = 4)
     UNION ALL
-    SELECT DISTINCT vlp_v1_frontier.start_id AS start_id, end_node.user_id AS node, CAST(vlp_v1_frontier.depth + 1 AS UInt32) AS depth, CAST(1 AS UInt8) AS new
+    SELECT DISTINCT vlp_v1_frontier.start_id AS start_id, vlp_v1_end.user_id AS node, CAST(vlp_v1_frontier.depth + 1 AS UInt32) AS depth, CAST(1 AS UInt8) AS new
     FROM vlp_v1_bfs AS vlp_v1_frontier
-    JOIN v1_both AS rel ON rel.__cg_start_0 = vlp_v1_frontier.node
-    JOIN test_integration.users_test AS end_node ON end_node.user_id = rel.__cg_end_0
+    JOIN v1_both AS vlp_v1_rel ON vlp_v1_rel.__cg_start_0 = vlp_v1_frontier.node
+    JOIN test_integration.users_test AS vlp_v1_end ON vlp_v1_end.user_id = vlp_v1_rel.__cg_end_0
     WHERE vlp_v1_frontier.new = 1
-      AND (vlp_v1_frontier.start_id, end_node.user_id) NOT IN (SELECT start_id, node FROM vlp_v1_bfs)
+      AND (vlp_v1_frontier.start_id, vlp_v1_end.user_id) NOT IN (SELECT start_id, node FROM vlp_v1_bfs)
     UNION ALL
     SELECT start_id, node, depth, CAST(0 AS UInt8) AS new
     FROM vlp_v1_bfs
@@ -40,21 +40,21 @@ vlp_v1_path AS (
     WHERE new = 1 AND depth >= 1
 ), 
 vlp_v4_bfs AS (
-    SELECT DISTINCT start_node.user_id AS start_id, start_node.user_id AS node, CAST(0 AS UInt32) AS depth, CAST(1 AS UInt8) AS new
-    FROM test_integration.users_test AS start_node
-    WHERE start_node.user_id IS NOT NULL AND (start_node.user_id IN (SELECT DISTINCT 
+    SELECT DISTINCT vlp_v4_start.user_id AS start_id, vlp_v4_start.user_id AS node, CAST(0 AS UInt32) AS depth, CAST(1 AS UInt8) AS new
+    FROM test_integration.users_test AS vlp_v4_start
+    WHERE vlp_v4_start.user_id IS NOT NULL AND (vlp_v4_start.user_id IN (SELECT DISTINCT 
       v2.user_id AS "id"
 FROM test_integration.users_test AS v0
 JOIN vlp_v1_path AS v1 ON v1.start_id = v0.user_id
 JOIN test_integration.users_test AS v2 ON v1.end_id = v2.user_id
 WHERE v0.user_id = 4))
     UNION ALL
-    SELECT DISTINCT vlp_v4_frontier.start_id AS start_id, end_node.user_id AS node, CAST(vlp_v4_frontier.depth + 1 AS UInt32) AS depth, CAST(1 AS UInt8) AS new
+    SELECT DISTINCT vlp_v4_frontier.start_id AS start_id, vlp_v4_end.user_id AS node, CAST(vlp_v4_frontier.depth + 1 AS UInt32) AS depth, CAST(1 AS UInt8) AS new
     FROM vlp_v4_bfs AS vlp_v4_frontier
-    JOIN test_integration.user_follows_test AS rel ON rel.follower_id = vlp_v4_frontier.node
-    JOIN test_integration.users_test AS end_node ON end_node.user_id = rel.followed_id
+    JOIN test_integration.user_follows_test AS vlp_v4_rel ON vlp_v4_rel.follower_id = vlp_v4_frontier.node
+    JOIN test_integration.users_test AS vlp_v4_end ON vlp_v4_end.user_id = vlp_v4_rel.followed_id
     WHERE vlp_v4_frontier.new = 1
-      AND (vlp_v4_frontier.start_id, end_node.user_id) NOT IN (SELECT start_id, node FROM vlp_v4_bfs)
+      AND (vlp_v4_frontier.start_id, vlp_v4_end.user_id) NOT IN (SELECT start_id, node FROM vlp_v4_bfs)
     UNION ALL
     SELECT start_id, node, depth, CAST(0 AS UInt8) AS new
     FROM vlp_v4_bfs

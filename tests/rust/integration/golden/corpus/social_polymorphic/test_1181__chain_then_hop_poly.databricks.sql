@@ -198,7 +198,13 @@ WHERE ((((e.`interaction_type` = 'FOLLOWS') AND (e.`from_type` = 'User')) AND (e
 vlp_v3_trails AS (
     SELECT start_node.__cg_label AS start_label, start_node.__cg_id_0 AS start_id, start_node.__cg_label AS end_label, start_node.__cg_id_0 AS end_id, CAST(0 AS INT) AS hop_count, CAST(array() AS ARRAY<STRING>) AS path_edges, array(start_node.__cg_key) AS path_nodes
     FROM vlp_v3_nodes AS start_node
-    WHERE (start_node.__cg_label = 'User')
+    WHERE (start_node.__cg_label = 'User') AND ((start_node.__cg_label, start_node.__cg_id_0) IN (SELECT DISTINCT 
+      'User' AS `label`, 
+      v2.user_id AS `id`
+FROM brahmand.users_bench AS v0
+JOIN vlp_v1_path AS v1 ON v1.start_id = v0.user_id
+JOIN brahmand.users_bench AS v2 ON v1.end_id = v2.user_id
+WHERE v1.end_label = 'User'))
     UNION ALL
     SELECT vp.start_label AS start_label, vp.start_id AS start_id, end_node.__cg_label AS end_label, end_node.__cg_id_0 AS end_id, CAST(vp.hop_count + 1 AS INT) AS hop_count, concat(vp.path_edges, array(rel.__cg_key)) AS path_edges, concat(vp.path_nodes, array(end_node.__cg_key)) AS path_nodes
     FROM vlp_v3_trails AS vp

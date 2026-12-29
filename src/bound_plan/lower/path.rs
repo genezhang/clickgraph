@@ -304,6 +304,19 @@ fn realias_reads(s: &str, from: &str, to: &str) -> Option<String> {
     })
 }
 
+/// A search's step reaches no node its earlier steps did: the anti-join over
+/// the search `bfs` itself.
+fn not_reached(bfs: &str) -> String {
+    format!("NOT IN (SELECT start_id, node FROM {bfs})")
+}
+
+/// `cte` is a shortest-path search: a recursive CTE whose steps anti-join it
+/// ([`not_reached`]).
+pub(super) fn anti_joins_itself(cte: &Cte) -> bool {
+    matches!(&cte.content, CteContent::RawSql(sql)
+        if cte.is_recursive && sql.contains(&not_reached(&cte.cte_name)))
+}
+
 /// Build the relation of paths of `call` (the standard layout: the nodes and
 /// the edge each in their own table, single-column identities).
 pub(super) fn path_cte(schema: &GraphSchema, call: PathCall<'_>) -> Result<PathCte, LowerError> {
@@ -788,7 +801,8 @@ pub(super) fn search_cte(call: &Search, all: bool, parents: Parents) -> Result<C
         }
         step.extend(conjunction(&call.rel));
         step.push(format!(
-            "({frontier}.start_id, {end_key}) NOT IN (SELECT start_id, node FROM {bfs})"
+            "({frontier}.start_id, {end_key}) {}",
+            not_reached(&bfs)
         ));
         if let (Some(targets), true) = (call.targets(), spelling.stops_early) {
             step.push(format!(
@@ -914,7 +928,8 @@ fn path_search_cte(
         }
         step.extend(conjunction(&call.rel));
         step.push(format!(
-            "({frontier}.start_id, {end_key}) NOT IN (SELECT start_id, node FROM {bfs})"
+            "({frontier}.start_id, {end_key}) {}",
+            not_reached(&bfs)
         ));
         let stepped: String = carried("node")?
             .iter()
