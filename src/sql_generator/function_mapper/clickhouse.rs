@@ -403,6 +403,20 @@ impl FunctionMapper for ClickhouseFunctionMapper {
         format!("CAST({expr} AS Nullable(Bool))")
     }
 
+    fn count_non_null(&self, expr: &str) -> String {
+        // `count` counts a Variant NULL (proved live, 25.8 and 26.7).
+        format!("countIf(NOT isNull({expr}))")
+    }
+
+    fn count_distinct_non_null(&self, expr: &str) -> String {
+        format!("uniqExactIf({expr}, NOT isNull({expr}))")
+    }
+
+    fn to_string_or_null(&self, expr: &str) -> String {
+        // `toString` of a Variant NULL is '' (proved live, both versions).
+        format!("if(isNull({expr}), NULL, toString({expr}))")
+    }
+
     fn array_concat(&self) -> &'static str {
         "arrayConcat"
     }
