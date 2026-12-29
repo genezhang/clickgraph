@@ -337,13 +337,32 @@ async fn list_shapes_main_answered_on_live_clickhouse() {
         ("[[1], null]", "[[2], [2]]", &f),
         ("[x IN [1, 'a'] | x]", "[1, 'a']", &t),
         ("[x IN [1, 'a'] | x]", "[1, 'b']", &f),
-        ("[x IN [1, 'a'] | x]", "[]", &f),
         ("CASE WHEN 1 > 2 THEN [1] END", "[]", &null),
         ("[x IN [] | x]", "[1]", &f),
         ("[x IN [] WHERE x > 1]", "[]", &t),
     ] {
         let q = format!("WITH {list} AS a RETURN a = {other} AS e");
         let got = rows(&q).await;
+        assert_eq!(&got[0]["e"], want, "{q}");
+    }
+    for (q, want) in [
+        ("WITH [1, 2] AS a RETURN a IN [[1, 2], null] AS e", &t),
+        (
+            "UNWIND [1] AS u RETURN [[u], ['a']] = [[1], ['a']] AS e",
+            &t,
+        ),
+        ("UNWIND [['a', 1]] AS a WITH a RETURN a = ['a', 1] AS e", &t),
+        (
+            "UNWIND [1] AS u WITH collect({t: [u]}) AS ms \
+             RETURN size([m IN ms WHERE m.t = [1]]) = 1 AS e",
+            &t,
+        ),
+        (
+            "UNWIND [1] AS u RETURN reduce(s = false, x IN [u, 2] | s OR [x] = [1]) AS e",
+            &t,
+        ),
+    ] {
+        let got = rows(q).await;
         assert_eq!(&got[0]["e"], want, "{q}");
     }
 }

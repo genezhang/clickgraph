@@ -41,21 +41,12 @@ use crate::sql_generator::function_mapper::{
 
 use super::elements::Elem;
 use super::null_list;
-use super::unwind::{comprehension, Comprehension, KeyValue, Kind};
+use super::unwind::{comprehension, Comprehension, KeyValue, Kind, Plain};
 use super::{parse_var, unsupported, At, LowerError, Lowerer, Scan};
 use crate::bound_plan::expr::subquery_var;
 use crate::bound_plan::types::{BindingKind, BindingSource, SubqueryKind, VarId};
 
 type Items = HashMap<VarId, RenderExpr>;
-
-/// The list nesting of a kind (#1478): `List(Scalar)` is 1, a list of
-/// lists 2; anything else 0.
-fn list_depth(kind: &Kind) -> usize {
-    match kind {
-        Kind::List(k) => 1 + list_depth(k),
-        _ => 0,
-    }
-}
 
 /// Whether `e` is a literal list (recursively) (#1478): two of those
 /// compared still fold at print time (`cypher_literal_eq` in the SQL
@@ -598,12 +589,15 @@ impl Lowerer<'_> {
                 self.case(c, items)?
             }
             LogicalExpr::ReduceExpr(r) => {
+                let outer = self.in_reduce.replace(true);
+                let expression = self.expr(&r.expression, items);
+                self.in_reduce.set(outer);
                 let reduce = RenderExpr::ReduceExpr(ReduceExpr {
                     accumulator: r.accumulator.clone(),
                     initial_value: Box::new(self.expr(&r.initial_value, items)?),
                     variable: r.variable.clone(),
                     list: Box::new(self.held_list(&r.list, items)?),
-                    expression: Box::new(self.expr(&r.expression, items)?),
+                    expression: Box::new(expression?),
                 });
                 // Over a NULL list (held as `[]`, `null_list.rs`): NULL.
                 match self.list_null(&r.list, items)? {
@@ -1134,10 +1128,7 @@ impl Lowerer<'_> {
                 // A list-typed `x` in a list of items: the three-valued
                 // per-element test of `in_values` (#1478), not the SQL
                 // printer's one-element equality.
-                LogicalExpr::List(_)
-                    if matches!(self.kind(x), Kind::List(_))
-                        && !(literal_only(x) && literal_only(list)) =>
-                {
+                LogicalExpr::List(_) if self.list_in_lists(x, list).is_some() => {
                     return self.in_values(x, list, negated, items);
                 }
                 // A list of items: `x = a OR x = b …` (the SQL printer).
@@ -1145,7 +1136,7 @@ impl Lowerer<'_> {
                 // A filter's: as it is (NULL and false drop the row alike)
                 // — except a list-typed `x` (#1478), whose dialect `IN`
                 // is true where Cypher's is NULL.
-                _ if filter && !negated && !null(x) && !matches!(self.kind(x), Kind::List(_)) => {}
+                _ if filter && !negated && !null(x) && self.list_in_lists(x, list).is_none() => {}
                 _ => return self.in_values(x, list, negated, items),
             }
         }
@@ -1182,19 +1173,32 @@ impl Lowerer<'_> {
         (boolean(a) && self.never_boolean(b)) || (self.never_boolean(a) && boolean(b))
     }
 
-    /// The depth at which `a` and `b` compare as lists (#1478): either a
-    /// list, the other a list, NULL or not known — a proved scalar beside a
-    /// list keeps the plain spelling. `None`: not a list comparison, or one
-    /// too deep for the CASE (`LIST_EQUAL_MAX_DEPTH`).
+    /// The depth at which `a` and `b` compare as lists (#1478): both proved
+    /// lists of the same plain values ([`Lowerer::plain_value`]), nested at
+    /// most `LIST_EQUAL_MAX_DEPTH`. `None`: anything else, which keeps
+    /// today's SQL — and in the body of a `reduce`, whose accumulator takes
+    /// its type from its first value and cannot be made NULL.
     pub(super) fn list_comparison(&self, a: &LogicalExpr, b: &LogicalExpr) -> Option<usize> {
-        if literal_only(a) && literal_only(b) {
+        if self.in_reduce.get() || (literal_only(a) && literal_only(b)) {
             return None;
         }
-        let (ka, kb) = (self.kind(a), self.kind(b));
-        let listish = |k: &Kind| matches!(k, Kind::List(_) | Kind::Null | Kind::Unknown);
-        (matches!(ka, Kind::List(_)) || matches!(kb, Kind::List(_)))
-            .then(|| list_depth(&ka).max(list_depth(&kb)))
-            .filter(|depth| *depth <= LIST_EQUAL_MAX_DEPTH && listish(&ka) && listish(&kb))
+        let plain = self.plain_value(a)?;
+        let depth = plain.list_depth();
+        ((1..=LIST_EQUAL_MAX_DEPTH).contains(&depth) && self.plain_value(b)? == plain)
+            .then_some(depth)
+    }
+
+    /// The depth at which list `x` compares with the elements of `list`
+    /// (`x IN list`, #1478), as [`Lowerer::list_comparison`].
+    fn list_in_lists(&self, x: &LogicalExpr, list: &LogicalExpr) -> Option<usize> {
+        if self.in_reduce.get() || (literal_only(x) && literal_only(list)) {
+            return None;
+        }
+        let plain = self.plain_value(x)?;
+        let depth = plain.list_depth();
+        ((1..=LIST_EQUAL_MAX_DEPTH).contains(&depth)
+            && self.plain_value(list)? == Plain::List(Box::new(plain)))
+        .then_some(depth)
     }
 
     /// `a = b` / `a <> b` of lists (#1478): the mapper's three-valued
@@ -1222,43 +1226,19 @@ impl Lowerer<'_> {
         }
         let a_sql = render_expr_to_sql_plain(&a_list);
         let b_sql = render_expr_to_sql_plain(&b_list);
-        if self.kind(a) == Kind::Null || self.kind(b) == Kind::Null {
-            return Ok(Some(RenderExpr::Literal(Literal::Null)));
-        }
         let m = current_function_mapper();
-        let untyped = self.untyped_pair(a, b);
-        // A side not known to be a list may be NULL itself (a parameter):
-        // compared as `[]`, and NULL by the condition below.
-        let held = |e: &LogicalExpr, sql: &str| match self.kind(e) {
-            Kind::Unknown => format!("coalesce({sql}, {})", m.array_literal("")),
-            _ => sql.to_string(),
-        };
-        let (a_held, b_held) = (held(a, &a_sql), held(b, &b_sql));
-        // `[]` has no pair of elements: only the lengths compare, whatever
-        // the other side holds.
-        let empty = match (self.is_empty_list(a), self.is_empty_list(b)) {
-            (_, true) => Some(&a_held),
-            (true, _) => Some(&b_held),
-            _ => None,
-        };
-        let equal = match (op.operator, empty) {
-            (O::Equal, Some(list)) => format!("({} = 0)", m.list_size(list)),
-            (_, Some(list)) => format!("({} <> 0)", m.list_size(list)),
-            (O::Equal, None) => m.list_equal(&a_held, &b_held, depth, untyped),
-            (_, None) => m.list_not_equal(&a_held, &b_held, depth, untyped),
+        let equal = match op.operator {
+            O::Equal => m.list_equal(&a_sql, &b_sql, depth),
+            _ => m.list_not_equal(&a_sql, &b_sql, depth),
         };
         // A NULL list is held as `[]` (`null_list.rs`): NULL where its
         // source is, as `in_values` spells it.
         let mut conds = Vec::new();
         for (e, sql) in [(a, &a_sql), (b, &b_sql)] {
-            if matches!(self.kind(e), Kind::List(_)) {
-                match self.list_null(e, items)?.condition() {
-                    Some(RenderExpr::Literal(Literal::Boolean(false))) => {}
-                    Some(c) => conds.push(render_expr_to_sql_plain(&c)),
-                    None => conds.push(format!("({sql}) IS NULL")),
-                }
-            } else {
-                conds.push(format!("({sql}) IS NULL"));
+            match self.list_null(e, items)?.condition() {
+                Some(RenderExpr::Literal(Literal::Boolean(false))) => {}
+                Some(c) => conds.push(render_expr_to_sql_plain(&c)),
+                None => conds.push(format!("({sql}) IS NULL")),
             }
         }
         let value = match conds.is_empty() {
@@ -1843,13 +1823,8 @@ impl Lowerer<'_> {
         // A list-typed `x` (#1478): found where an element's
         // `list_equal` is true, NULL where one's is NULL — never
         // `has(list, x)`, whose equality takes NULL elements for equal.
-        // (Too deep for the CASE: `has`, as before.)
-        let elem_depth = match self.kind(list) {
-            Kind::List(inner) => list_depth(&inner),
-            _ => 0,
-        };
-        let depth = list_depth(&self.kind(x)).max(elem_depth);
-        if matches!(self.kind(x), Kind::List(_)) && depth <= LIST_EQUAL_MAX_DEPTH {
+        // (Not proved to compare so: `has`, as before.)
+        if let Some(depth) = self.list_in_lists(x, list) {
             let x_sql = render_expr_to_sql_plain(&self.held_list(x, items)?);
             // A NULL `x` list (held as `[]`): NULL by its source, as
             // `list_sql` above; unknown here, read as it is.
@@ -1858,8 +1833,7 @@ impl Lowerer<'_> {
                 Some(c) => format!("WHEN ({}) THEN NULL ", render_expr_to_sql_plain(&c)),
                 None => format!("WHEN ({x_sql}) IS NULL THEN NULL "),
             };
-            let untyped = self.untyped_pair(x, list);
-            let equal = m.list_equal(T, &x_sql, depth, untyped);
+            let equal = m.list_equal(T, &x_sql, depth);
             let found_list = (spelling.filter)(T, &format!("({equal})"), &list_sql);
             let null_elements = (spelling.filter)(T, &format!("({equal}) IS NULL"), &list_sql);
             return Ok(RenderExpr::Raw(m.cast_bool(&format!(

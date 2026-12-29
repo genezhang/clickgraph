@@ -9610,59 +9610,42 @@ fn list_equality_different_lengths_1478() {
     );
 }
 
-/// #1478 review: `[]` has no pair of elements, so a comparison with it is
-/// one of lengths, whatever the other side holds (a list, a `Variant`: the
-/// zips refuse one or the other). NULL where the other side is.
+/// #1478 review: only two lists proved to hold the same plain values pair
+/// their elements. Everything else keeps the SQL it had (`VALUE_TYPES.md`
+/// §1): what the zips cannot take (`[]`, a parameter, values or sublists of
+/// several types, a NULL list, a map's key) and what they would compare as
+/// something else (a date as a number).
 #[test]
-fn list_equality_empty_1478() {
-    for (q, want) in [
-        ("UNWIND [[]] AS a RETURN a = [] AS e", "(length(w1.v0) = 0)"),
-        (
-            "UNWIND [[1]] AS a RETURN [] <> a AS e",
-            "(length(w1.v0) <> 0)",
-        ),
-        (
-            "UNWIND [[[1]]] AS a RETURN a = [] AS e",
-            "(length(w1.v0) = 0)",
-        ),
-        (
-            "WITH [] AS b UNWIND [[1], []] AS a WITH a, b WHERE a = b RETURN a AS e",
-            " = 0)",
-        ),
-        (
-            "UNWIND [1, 2] AS x WITH collect(x) AS l WHERE l <> [] RETURN l AS e",
-            " <> 0)",
-        ),
+fn list_equality_not_proved_is_as_before_1478() {
+    for q in [
+        "UNWIND [[]] AS a RETURN a = [] AS e",
+        "UNWIND [[1]] AS a RETURN [] <> a AS e, a IN [[]] AS f",
+        "UNWIND [[1]] AS a RETURN a = $l AS e, a IN $l AS f, [1, 2] = $l AS g",
+        "WITH {a: ''} AS m RETURN m.a = [] AS e, [m.a] = ['b'] AS f",
+        "WITH [x IN [1, 'a'] | x] AS a RETURN a = [1, 'a'] AS e",
+        "UNWIND [[1, 'a'], ['a', 1]] AS a RETURN a = ['a', 1] AS e",
+        "UNWIND [1] AS u RETURN [[u], ['a']] = [[1], ['a']] AS e",
+        "UNWIND [1] AS u RETURN [u] = ['a'] AS e, [u] = [true] AS f",
+        "UNWIND [1] AS u RETURN [u] IN [null] AS e, [u] IN [null, [1]] AS f",
+        "UNWIND [1] AS u RETURN [u] = [datetime('1970-01-01T00:00:01')] AS e",
+        "UNWIND [1] AS u RETURN [u] = [null] AS e",
     ] {
         let got = squash(&sql(q));
-        assert!(got.contains(want), "{q}: no `{want}` in\n{got}");
         assert!(!got.contains("arrayZip"), "{q}: a zip in\n{got}");
     }
 }
 
-/// #1478 review: a side with no element type in SQL (a parameter's `[]`, a
-/// list of NULLs) zips unaligned: 25.8 cannot resize it (Code 48). A list
-/// written with mixed values does not: the unaligned zip makes its
-/// `Variant` elements `Nullable` (Code 43).
+/// #1478 review: a `reduce` takes its accumulator's type from the initial
+/// value, which a comparison that may be NULL does not fit (Code 53): its
+/// body compares as before, and what surrounds it does not.
 #[test]
-fn list_equality_untyped_side_1478() {
-    let got = squash(&sql("UNWIND [[1]] AS a RETURN a = $l AS e"));
-    assert!(
-        got.contains("arrayZipUnaligned(w1.v0, coalesce("),
-        "no unaligned zip in\n{got}"
-    );
-    // The parameter may be NULL itself.
-    assert!(got.contains(") IS NULL) THEN NULL ELSE CASE"), "in\n{got}");
-    for q in [
-        "WITH [x IN [1, 'a'] | x] AS a RETURN a = [1, 'a'] AS e",
-        "RETURN $l = [1, 'a'] AS e",
-    ] {
-        let got = squash(&sql(q));
-        assert!(
-            got.contains("arrayResize(") && !got.contains("arrayZipUnaligned("),
-            "{q}: an unaligned zip of mixed values in\n{got}"
-        );
-    }
+fn list_equality_in_reduce_is_as_before_1478() {
+    let q = "UNWIND [[1]] AS a RETURN reduce(s = false, x IN [1, 2] | s OR a = [1]) AS e";
+    let got = squash(&sql(q));
+    assert!(!got.contains("arrayZip"), "a zip in\n{got}");
+    let q = "UNWIND [[1]] AS a RETURN reduce(s = 0, x IN a | s + x) = 1 AND a = [1] AS e";
+    let got = squash(&sql(q));
+    assert!(got.contains("arrayZip"), "no zip in\n{got}");
 }
 
 /// #1478 review: a WITH item that is a literal list lowers as the list, so

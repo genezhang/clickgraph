@@ -267,11 +267,11 @@ impl FunctionMapper for DatabricksFunctionMapper {
         "array_contains"
     }
 
-    fn list_equal(&self, a: &str, b: &str, depth: usize, _untyped: bool) -> String {
+    fn list_equal(&self, a: &str, b: &str, depth: usize) -> String {
         list_equal_case(a, b, depth, false)
     }
 
-    fn list_not_equal(&self, a: &str, b: &str, depth: usize, _untyped: bool) -> String {
+    fn list_not_equal(&self, a: &str, b: &str, depth: usize) -> String {
         list_equal_case(a, b, depth, true)
     }
 
