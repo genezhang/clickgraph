@@ -1,0 +1,21 @@
+WITH RECURSIVE vlp_v1_path AS (
+    SELECT 
+        start_node.id as start_id,
+        end_node.id as end_id,
+        1 as hop_count,
+        CAST([] AS Array(String)) as path_relationships,
+        [start_node.id, end_node.id] as path_nodes,
+        [tuple(rel.src, rel.dst)] as path_edges,
+        end_node.name as end_cg_name
+    FROM db.p AS start_node
+    JOIN db.kstart AS rel ON start_node.id = rel.src
+    JOIN db.p AS end_node ON rel.dst = end_node.id
+    WHERE startsWith(start_node.name, 'A')
+)
+SELECT 
+      count(*) AS "n"
+FROM vlp_v1_path AS v1
+JOIN db.p AS v0 ON v1.start_id = v0.id
+JOIN db.p AS v2 ON v1.end_id = v2.id
+
+-- column n: Value [("n", "n")]

@@ -312,6 +312,36 @@ pub struct RenderCase {
     pub else_expr: Option<Box<RenderExpr>>,
 }
 
+/// Whether `e` is an aggregate-constant (`CASE WHEN count(*) >= 0 THEN c
+/// ELSE c END`, `bound_plan::lower::expr::aggregate_constant`): the exact
+/// spelling, condition included — not any single-when `CASE` whose
+/// branches happen to be equal. (#1416)
+pub fn is_aggregate_constant(e: &RenderExpr) -> bool {
+    let RenderExpr::Case(rc) = e else {
+        return false;
+    };
+    if rc.expr.is_some() || rc.when_then.len() != 1 {
+        return false;
+    }
+    let (cond, then) = &rc.when_then[0];
+    let RenderExpr::OperatorApplicationExp(op) = cond else {
+        return false;
+    };
+    if op.operator != Operator::GreaterThanEqual {
+        return false;
+    }
+    let [count, zero] = op.operands.as_slice() else {
+        return false;
+    };
+    let RenderExpr::AggregateFnCall(AggregateFnCall { name, args }) = count else {
+        return false;
+    };
+    name.eq_ignore_ascii_case("count")
+        && matches!(args.as_slice(), [RenderExpr::Star])
+        && matches!(zero, RenderExpr::Literal(Literal::Integer(0)))
+        && rc.else_expr.as_ref().is_some_and(|el| el.as_ref() == then)
+}
+
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
 pub enum Literal {
     Integer(i64),

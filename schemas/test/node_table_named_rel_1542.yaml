@@ -1,0 +1,27 @@
+# #1542 regression fixture: a shortestPath over a node table named `rel`
+# (the search's former baked relationship alias) with edge table `f`.
+# The baked aliases take their namespaced fate (`vlp_{var}_start` / `_end`
+# / `_rel`), so the node table's name is never spelled as an alias read
+# inside the search step.
+
+name: node_table_named_rel_1542
+version: "1.0"
+description: "Node table named rel, edge table f (#1542)"
+
+graph_schema:
+  nodes:
+    - label: U
+      database: db
+      table: rel
+      node_id: uid
+      property_mappings: { uid: uid, name: name }
+
+  edges:
+    - type: F
+      database: db
+      table: f
+      from_id: from_id
+      to_id: to_id
+      from_node: U
+      to_node: U
+      property_mappings: {}
