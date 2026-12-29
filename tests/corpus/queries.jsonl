@@ -1619,3 +1619,4 @@
 {"cypher": "WITH collect({k: 2}) AS ks MATCH (u:User) WHERE u.user_id = ks[0].k RETURN u.name", "name": "subscript_map_key_1607_collect", "schema": "social_integration"}
 {"cypher": "UNWIND [1, 'a', null] AS x RETURN x", "name": "unwind_variant_null_literal_1574", "schema": "social_integration"}
 {"cypher": "UNWIND [1, 'a', null] AS x RETURN count(x) AS c, count(*) AS t", "name": "unwind_variant_null_literal_count_1574", "schema": "social_integration"}
+{"cypher": "MATCH p = shortestPath((a:User)-[:FOLLOWS|LIKED*]-(b)) WHERE a.user_id = 4 AND length(p) > 2 RETURN count(*) AS c", "name": "wave3_1445_union_shortest_length", "schema": "standard"}
