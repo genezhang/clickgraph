@@ -9213,67 +9213,40 @@ fn collect_plus_a_grouped_node_in_an_aggregation_1425() {
     assert!(!got.contains("GROUP BY v0.user_id, v0.age"), "{got}");
 }
 
-/// #1425 review: a standalone non-aggregate item embedding a grouped node's
-/// tuple (`[u] AS s`) is grouped by that node's identity, not by its lowered
-/// expr: the slot `any()`s belong in the SELECT, never in a GROUP BY key
-/// (an aggregate there is an engine refusal).
+/// #1425 review: an item with no aggregate in it is a grouping key, so the
+/// grouped node's tuple in it (`[u] AS s`) reads its columns as they are, in
+/// the SELECT and in the GROUP BY alike; only the item with an aggregate
+/// (`collect(f) + [u]`) reads `any()` of them.
 #[test]
-fn a_standalone_list_of_a_grouped_node_groups_by_its_identity_1425() {
-    let q = "MATCH (u:User) OPTIONAL MATCH (u)-[:FOLLOWS]->(f:User) \
-             WITH u, [u] AS s, collect(f) AS fs \
-             RETURN [x IN s | x.user_id] AS ids, size(fs) AS n";
-    let group_by_of = |got: &str| {
-        let at = got.find("GROUP BY").expect("a GROUP BY");
-        let rest = &got[at..];
-        let end = rest.find(") SELECT").unwrap_or(rest.len());
-        rest[..end].to_string()
-    };
-    let got = squash(&sql(q));
-    let group_by = group_by_of(&got);
-    assert!(
-        !group_by.contains("any("),
-        "any() in GROUP BY: {group_by}\n{got}"
-    );
-    assert!(
-        group_by.contains("[tuple(v0.user_id)]"),
-        "not grouped by the identity tuple: {group_by}\n{got}"
-    );
-    // The SELECT still reads the tuple's slots as any of the group's.
-    assert!(got.contains("[tuple(v0.user_id, any(v0.age)"), "{got}");
-    let got = squash(&databricks_sql(q, &social()).unwrap());
-    let group_by = group_by_of(&got);
-    assert!(
-        !group_by.contains("any_value("),
-        "any_value() in GROUP BY: {group_by}\n{got}"
-    );
-    assert!(got.contains("any_value(v0.age, true)"), "{got}");
-    // Fix round 2: the tuple flattened into a comprehension's Raw SQL (the
-    // list it maps over) and into a map literal's Raw SQL alike: neither
-    // parent leaves a tuple node to rewrite, so the identity replacement
-    // must find the tuple's exact SQL inside the larger Raw.
-    for q in [
-        "MATCH (u:User) OPTIONAL MATCH (u)-[:FOLLOWS]->(f:User) \
-         WITH u, {a: [x IN [u] | x.user_id]} AS m, collect(f) AS fs \
-         RETURN keys(m) AS ks, size(fs) AS n",
-        "MATCH (u:User) OPTIONAL MATCH (u)-[:FOLLOWS]->(f:User) \
-         WITH u, [x IN [u] | x] AS s, collect(f) AS fs \
-         RETURN [y IN s | y.user_id] AS ids, size(fs) AS n",
+fn a_list_of_a_grouped_node_without_an_aggregate_reads_its_columns_1425() {
+    for item in [
+        "[u]",
+        "[x IN [u] | x]",
+        "[x IN [u] | x.name]",
+        "{a: [x IN [u] | x.city]}",
     ] {
-        let got = squash(&sql(q));
-        let group_by = group_by_of(&got);
-        assert!(
-            !group_by.contains("any("),
-            "any() in GROUP BY for {q}: {group_by}\n{got}"
+        let q = format!(
+            "MATCH (u:User) OPTIONAL MATCH (u)-[:FOLLOWS]->(f:User) \
+             WITH u, {item} AS s, count(f) AS c RETURN u.user_id AS id, c"
         );
-        assert!(got.contains("any(v0.age)"), "SELECT lost its slots: {got}");
-        let got = squash(&databricks_sql(q, &social()).unwrap());
-        let group_by = group_by_of(&got);
-        assert!(
-            !group_by.contains("any_value("),
-            "any_value() in GROUP BY for {q}: {group_by}\n{got}"
-        );
-        assert!(got.contains("any_value(v0.age, true)"), "{got}");
+        for got in [sql(&q), databricks_sql(&q, &social()).unwrap()] {
+            let got = squash(&got);
+            let at = got.find("GROUP BY").expect("a GROUP BY");
+            assert!(!got[at..].contains("any"), "an aggregate key in\n{got}");
+            assert!(
+                !got.contains("tuple(v0.user_id, any(v0.age)")
+                    && !got.contains("any_value(v0.age, true), any_value(v0.city, true)"),
+                "slots read of the group in\n{got}"
+            );
+        }
     }
+    // Beside one that has: each its own way.
+    let got = squash(&sql(
+        "MATCH (u:User)-[:FOLLOWS]->(f:User) WITH u, [u] AS s, collect(f) + [u] AS l \
+         RETURN size(s) AS a, size(l) AS b",
+    ));
+    assert!(got.contains("[tuple(v0.user_id, v0.age,"), "{got}");
+    assert!(got.contains("[tuple(v0.user_id, any(v0.age)"), "{got}");
 }
 
 /// S11o6: `collect(CASE … THEN null ELSE [..] END)` collects the lists only

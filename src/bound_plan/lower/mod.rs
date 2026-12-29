@@ -89,8 +89,8 @@ use crate::graph_catalog::graph_schema::{
 };
 use crate::graph_catalog::schema_types::{KeyPartType, TextSpelling};
 use crate::render_plan::render_expr::{
-    map_render_expr, visit_render_expr_mut, ColumnAlias, Literal, MutVisit, Operator,
-    OperatorApplication, PropertyAccess, RenderCase, RenderExpr, RenderRewrite, TableAlias,
+    visit_render_expr_mut, ColumnAlias, Literal, MutVisit, Operator, OperatorApplication,
+    PropertyAccess, RenderCase, RenderExpr, TableAlias,
 };
 use crate::render_plan::{
     ArrayJoin, ArrayJoinItem, Cte, CteContent, CteItems, FilterItems, FromTableItem,
@@ -1703,7 +1703,8 @@ struct Lowerer<'s> {
     /// The elements the projection being lowered groups by their identity
     /// (an aggregating WITH's non-aggregate element items, #1425): their
     /// tuple slots (`elements.rs`) read as any one of their group's values.
-    /// Empty inside an aggregate's argument (per-row slots there).
+    /// Set for an item with an aggregate in it (`collect(f) + [u]`) only, and
+    /// empty inside the aggregate's argument (per-row slots there).
     grouped_elements: RefCell<HashSet<VarId>>,
 }
 
@@ -7640,57 +7641,6 @@ impl<'s> Lowerer<'s> {
         types.iter().all(|t| *t == Some(first)) && !any(&first.raw)
     }
 
-    /// `e` as a grouping key (#1425 review): each registered element's tuple
-    /// (whose non-identity slots read `any()` of their group, `elements.rs`)
-    /// replaced by the tuple of its identity slots alone — an aggregate
-    /// never keys a GROUP BY, and the identity is the group. `e` unchanged
-    /// when it holds no registered tuple.
-    ///
-    /// The tuple may by now exist only as SQL text inside a larger `Raw`:
-    /// comprehension spellings and map literals flatten their parts with
-    /// `render_expr_to_sql_plain` (`expr.rs`), so no tuple node survives to
-    /// rewrite structurally. The replacement is therefore the tuple's exact
-    /// rendered SQL — the deterministic output of the same `elem_tuple`
-    /// call those parents embedded verbatim — replaced as a bounded exact
-    /// substring of each `Raw`, in the dialect's own tuple spelling.
-    fn grouped_identity_key(&self, e: &RenderExpr) -> RenderExpr {
-        let vars: Vec<VarId> = self.grouped_elements.borrow().iter().copied().collect();
-        if vars.is_empty() {
-            return e.clone();
-        }
-        let mut replace: Vec<(String, String)> = Vec::new();
-        for v in vars {
-            let Ok(tuple) = self.elem_tuple(v) else {
-                continue;
-            };
-            let Ok(Some(id)) = self.identity(v) else {
-                continue;
-            };
-            let Some(spelling) = current_function_mapper().lists() else {
-                continue;
-            };
-            let fields: Vec<String> = id.iter().map(render_expr_to_sql_plain).collect();
-            replace.push((render_expr_to_sql_plain(&tuple), (spelling.tuple)(&fields)));
-        }
-        if replace.is_empty() {
-            return e.clone();
-        }
-        replace.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
-        map_render_expr(e, &mut |x| match x {
-            RenderExpr::Raw(sql) => {
-                let replaced = replace
-                    .iter()
-                    .fold(sql.clone(), |s, (from, to)| s.replace(from, to));
-                if replaced == *sql {
-                    RenderRewrite::Recurse
-                } else {
-                    RenderRewrite::Replace(RenderExpr::Raw(replaced))
-                }
-            }
-            _ => RenderRewrite::Recurse,
-        })
-    }
-
     /// The SELECT of a WITH or RETURN over the current relation. For a WITH
     /// (`cte` = the alias its CTE will have), node and relationship items are
     /// exported as columns and the returned scope maps each item to where
@@ -7724,7 +7674,6 @@ impl<'s> Lowerer<'s> {
                 .collect(),
             _ => HashSet::new(),
         };
-        let grouped_before = std::mem::replace(&mut *self.grouped_elements.borrow_mut(), grouped);
         // What each item is, for this projection's ORDER BY / WHERE (and the
         // next segment's reads of a WITH's).
         for it in &p.items {
@@ -7765,6 +7714,12 @@ impl<'s> Lowerer<'s> {
         // Path elements a WITH already exports (`WITH p, p AS q`).
         let mut exported: Vec<VarId> = Vec::new();
         for it in &p.items {
+            // Only an item with an aggregate in it: any other is a grouping
+            // key, whose tuple reads its columns as they are.
+            *self.grouped_elements.borrow_mut() = match it.aggregate {
+                true => grouped.clone(),
+                false => HashSet::new(),
+            };
             if let Some(g) = self.graph_ref(&it.expr).filter(|_| !it.aggregate) {
                 let handled = self.graph_item(
                     g,
@@ -7979,16 +7934,12 @@ impl<'s> Lowerer<'s> {
             // a GROUP BY or DISTINCT key too (Code 44).
             let dynamic_key =
                 self.reads_dynamic_map_key(&it.expr) && self.options.dialect.is_clickhouse();
-            // `e` as a grouping key (#1425 review): a registered element's
-            // tuple by its identity alone, never by its `any()` slots.
-            let key_e = self.grouped_identity_key(&e);
-            let held_key = held.as_ref().map(|h| self.grouped_identity_key(h));
             let map_key = match (self.holds_maps(&it.expr) || value_list || dynamic_key)
                 && !it.aggregate
             {
                 true => match current_function_mapper().cypher_union() {
                     Some(u) => Some(RenderExpr::Raw((u.distinct_key)(
-                        &render_expr_to_sql_plain(held_key.as_ref().unwrap_or(&key_e)),
+                        &render_expr_to_sql_plain(held.as_ref().unwrap_or(&e)),
                     ))),
                     None if !aggregating && !body.distinct => None,
                     None => return unsupported("a grouped or DISTINCT map in this SQL dialect"),
@@ -8000,16 +7951,15 @@ impl<'s> Lowerer<'s> {
             }
             if aggregating && !it.aggregate {
                 body.group_by
-                    .push(map_key.clone().unwrap_or_else(|| key_e.clone()));
+                    .push(map_key.clone().unwrap_or_else(|| e.clone()));
             }
             if let (Some(k), true) = (&map_key, body.distinct) {
                 body.distinct_keys.push(k.clone());
             }
             // Grouped by its key, the value is any one of its group's (as its
-            // column is): what this projection's ORDER BY reads. (A registered
-            // element's tuple already reads so, slot by slot: no second wrap.)
+            // column is): what this projection's ORDER BY reads.
             let read = match (&map_key, aggregating || body.distinct) {
-                (Some(_), true) if key_e == e => match current_function_mapper().cypher_union() {
+                (Some(_), true) => match current_function_mapper().cypher_union() {
                     Some(u) => RenderExpr::Raw((u.any)(&render_expr_to_sql_plain(&e))),
                     None => return unsupported("a map in this SQL dialect"),
                 },
@@ -8023,9 +7973,6 @@ impl<'s> Lowerer<'s> {
             if let (Some(Some(flag)), Some(held)) = (&list_null, &held) {
                 // (An aggregate is its group's already.)
                 let grouped = match (aggregating || body.distinct) && !it.aggregate {
-                    // (A registered element's tuple already reads any of its
-                    // group's, slot by slot: no second wrap, #1425 review.)
-                    true if self.grouped_identity_key(held) != *held => held.clone(),
                     true => match current_function_mapper().cypher_union() {
                         Some(u) => RenderExpr::Raw((u.any)(&render_expr_to_sql_plain(held))),
                         None => return unsupported("a grouped list in this SQL dialect"),
@@ -8189,6 +8136,7 @@ impl<'s> Lowerer<'s> {
                 }
             }
         }
+        self.grouped_elements.borrow_mut().clear();
         // The ORDER BY reads a grouping projection's groups; its WHERE
         // (unless an aggregation's HAVING) the input rows.
         let set_held = |grouped: bool| {
@@ -8260,7 +8208,6 @@ impl<'s> Lowerer<'s> {
                 self.filters.push(e);
             }
         }
-        *self.grouped_elements.borrow_mut() = grouped_before;
         Ok((body, exports, shape))
     }
 

@@ -130,7 +130,7 @@ async fn collect_plus_a_grouped_node_on_live_clickhouse() {
     pairs.sort_unstable();
     assert_eq!(pairs, [(1, 2), (2, 0), (3, 0), (4, 0)], "{got:?}");
     // Fix round 2: the tuple flattened into a comprehension's Raw SQL (here
-    // the list it maps over) groups by the identity just the same.
+    // the list it maps over) is a grouping key of its columns just the same.
     let got = rows(
         "MATCH (u:User) OPTIONAL MATCH (u)-[:FOLLOWS]->(f:User) \
          WITH u, [x IN [u] | x] AS s, collect(f) AS fs \
@@ -143,5 +143,17 @@ async fn collect_plus_a_grouped_node_on_live_clickhouse() {
         .collect();
     pairs.sort_unstable();
     assert_eq!(pairs, [(1, 2), (2, 0), (3, 0), (4, 0)], "{got:?}");
+    // One that reads a property of the node (a slot past the identity's).
+    let got = rows(
+        "MATCH (u:User)-[:FOLLOWS]->(f:User) \
+         WITH u, [x IN [u] | x.city] AS s, count(f) AS c RETURN s[0] AS s, c",
+    )
+    .await;
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(
+        (&got[0]["s"], got[0]["c"].as_u64()),
+        (&Value::from("Berlin"), Some(2)),
+        "{got:?}"
+    );
     teardown().await;
 }
