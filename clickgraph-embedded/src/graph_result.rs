@@ -193,7 +193,12 @@ pub fn transform_rows_to_graph(
                 }
                 // A path or list of the bound-plan path: its nodes and edges.
                 ReturnItemType::Graph(ty) => {
-                    let value = meta.value(&row_map).cloned().unwrap_or(JsonValue::Null);
+                    let mut value = meta.value(&row_map).cloned().unwrap_or(JsonValue::Null);
+                    // #1474: declared-Float whole numbers carry as Float64
+                    // properties, as in the row conversions.
+                    clickgraph::graph_catalog::graph_value_floats::coerce_graph_value_floats(
+                        &mut value, schema,
+                    );
                     let (mut nodes, mut rels) = (Vec::new(), Vec::new());
                     if clickgraph::server::bolt_protocol::graph_values::elements(
                         &value, ty, &mut nodes, &mut rels,
@@ -463,6 +468,49 @@ mod tests {
         assert_eq!(
             result.nodes()[0].properties.get("user_id"),
             Some(&Value::Int64(1))
+        );
+    }
+
+    /// #1474 (fix round 1): a graph value (`collect(n)`, a path) carries a
+    /// declared-Float whole-number property as `Value::Float64` in the
+    /// graph result; a declared Integer stays `Value::Int64`.
+    #[test]
+    fn a_graph_value_carries_declared_floats_as_float64() {
+        use clickgraph::bound_plan::lower::GraphType;
+        let schema = clickgraph::graph_catalog::config::GraphSchemaConfig::from_yaml_str(
+            r#"
+name: t
+graph_schema:
+  nodes:
+    - label: Widget
+      database: test
+      table: widgets
+      node_id: id
+      property_mappings: {id: id, f: f, n: n}
+      property_types: {f: float, n: integer}
+"#,
+        )
+        .expect("parse schema")
+        .to_graph_schema()
+        .expect("to graph schema");
+        let rows = vec![serde_json::json!({
+            "c": [{"elementId": "Widget:1-", "labels": ["Widget"],
+                   "properties": {"f": 2, "n": 7}}]
+        })];
+        let meta = vec![ReturnItemMetadata {
+            field_name: "c".to_string(),
+            item_type: ReturnItemType::Graph(GraphType::List(Box::new(GraphType::Node))),
+            columns: Some(vec![("c".to_string(), "c".to_string())]),
+        }];
+        let result = transform_rows_to_graph(&rows, &meta, &schema);
+        assert_eq!(result.node_count(), 1);
+        assert_eq!(
+            result.nodes()[0].properties.get("f"),
+            Some(&Value::Float64(2.0))
+        );
+        assert_eq!(
+            result.nodes()[0].properties.get("n"),
+            Some(&Value::Int64(7))
         );
     }
 
