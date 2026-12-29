@@ -121,6 +121,7 @@ fn the_corpus_lowers_on_databricks() {
 /// #504: the two coupled array-end count rows on `zeek_merged_test`
 /// (existing rows lower differently post-expansion; none flips).
 /// #504 fix round 1: two whole-node coupled rows on `zeek_merged_test`.
+/// #1397: three `w6_*collect_after_unwind*` corpus rows.
 /// #1542: a shortestPath over a node table named `rel` (edge table `f`).
 /// #1380/#1378 (S15a/S15b): five node-list corpus rows (the `min` row is
 /// refused by design).
@@ -132,7 +133,7 @@ fn the_corpus_lowers_on_databricks() {
 /// #1607: `social_integration/subscript_map_key_1607_*` (typed casts; +4 → 1487).
 /// #1574: `unwind_variant_null_literal_1574` and
 /// `unwind_variant_null_literal_count_1574` (two rows, both lower → 1485).
-const LOWERED: usize = 1528;
+const LOWERED: usize = 1531;
 
 /// The census of the corpus (not of `CENSUS_CORPUS`) lowers [`LOWERED`].
 fn locked(lowered: usize) {

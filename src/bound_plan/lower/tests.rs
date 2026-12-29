@@ -6062,8 +6062,6 @@ fn an_unwind_repeats_each_row_per_element() {
          WHERE EXISTS { MATCH (a)-[:FOLLOWS]->(b:User) WHERE b.user_id > x } RETURN count(*) AS c",
         "MATCH (a:User) UNWIND [1, 2] AS x WITH a, x LIMIT 3 \
          MATCH (a)-[:FOLLOWS*1..2]->(b:User) RETURN count(*) AS c",
-        "MATCH (a:User) UNWIND [1, 2] AS x WITH a.country AS g, collect(x) AS c \
-         OPTIONAL MATCH (b:User) WHERE b.user_id = 5 AND size(c) > 0 RETURN count(b) AS m",
         "MATCH (a:User) UNWIND [1, 2] AS x WITH a, x LIMIT 3 \
          RETURN x, [(a)-[:FOLLOWS]->(b:User) WHERE b.user_id > x | b.name] AS ns",
     ] {
@@ -6073,6 +6071,15 @@ fn an_unwind_repeats_each_row_per_element() {
             "{q}\n{got}"
         );
     }
+    // #1397 §1a: the collected list read later only by `size()` reads no
+    // order, so the rows are not numbered at all (plain collect, fixed
+    // order for the stable lowering).
+    let got = squash(&sql(
+        "MATCH (a:User) UNWIND [1, 2] AS x WITH a.country AS g, collect(x) AS c \
+         OPTIONAL MATCH (b:User) WHERE b.user_id = 5 AND size(c) > 0 RETURN count(b) AS m",
+    ));
+    assert!(!got.contains("row_number"), "{got}");
+    assert!(got.contains("coalesce(groupArray(w1.v1), [])"), "{got}");
     // Read twice before the paging, which is the final SELECT's: the rows
     // are the same on each read, only their numbers differ; numbered
     // stable all the same (a CTE that numbers rows is read twice).
@@ -6294,12 +6301,134 @@ fn an_unwind_keeps_the_order_of_ordered_rows() {
         "{l}"
     );
     assert!(!l.contains("row_number"), "{l}");
-    // Rows in no order, numbered for the UNWIND: by the row's number, then
-    // the position.
+    // Rows in no order, numbered for the UNWIND: #1397 collects each
+    // source row's list first (position-sorted, grouped by the row's
+    // number) and flattens the row lists in row-number order.
     has(
         "MATCH (a:User) UNWIND [1, 2] AS x RETURN collect(x) AS l",
-        &["groupArrayIf((tuple(w2.__o0, w2.__o1), w2.v1), NOT isNull(w2.v1))"],
+        &[
+            "arrayMap(t -> t.2, arraySort(t -> t.1, groupArrayIf((w2.__o1, w2.v1), \
+             NOT isNull(w2.v1)))) AS \"__cg_list\"",
+            "GROUP BY w2.__o0",
+            "arrayFlatten(arrayMap(t -> t.2, arraySort(t -> t.1, groupArrayIf((w3.__cg_row, \
+             w3.__cg_list), true)))) AS \"l\"",
+        ],
     );
+}
+
+/// #1397: a `collect()` over one UNWIND's elements, over rows numbered for
+/// that UNWIND, collects each source row's list first (position-sorted
+/// inside the row) and flattens the row lists in row-number order: one
+/// sort key per source row, not per element.
+#[test]
+fn collect_after_unwind_flattens_per_row_lists() {
+    let got = squash(&sql(
+        "MATCH (a:User) UNWIND [1, 2] AS x RETURN collect(x) AS l",
+    ));
+    // Inner: grouped by the row number, the list position-sorted.
+    assert!(got.contains("AS \"__cg_list\""), "{got}");
+    assert!(
+        got.contains("arraySort(t -> t.1, groupArrayIf((w2.__o1, w2.v1), NOT isNull(w2.v1)))"),
+        "inner position-sorted list missing:\n{got}"
+    );
+    assert!(
+        got.contains("GROUP BY w2.__o0"),
+        "inner groups by row:\n{got}"
+    );
+    // Outer: one (row, list) key per source row, flattened once.
+    assert!(
+        got.contains(
+            "arrayFlatten(arrayMap(t -> t.2, arraySort(t -> t.1, groupArrayIf((w3.__cg_row, \
+             w3.__cg_list), true))))"
+        ),
+        "outer flatten missing:\n{got}"
+    );
+    assert!(
+        !got.contains("tuple(w2.__o0, w2.__o1)"),
+        "per-element key:\n{got}"
+    );
+}
+
+/// #1397: grouped per-row collect: the inner segment groups by the group
+/// key and the row number.
+#[test]
+fn collect_after_unwind_flattens_per_row_lists_grouped() {
+    let got = squash(&sql(
+        "MATCH (a:User) UNWIND [1, 2] AS x WITH a.country AS g, collect(x) AS l RETURN g, l",
+    ));
+    assert!(got.contains("AS \"__cg_list\""), "{got}");
+    assert!(
+        got.contains("GROUP BY w2.p2_v0_country, w2.__o0"),
+        "inner groups by key and row:\n{got}"
+    );
+    assert!(got.contains("arrayFlatten(arrayMap(t -> t.2"), "{got}");
+    assert!(
+        !got.contains("tuple(w2.__o0, w2.__o1)"),
+        "per-element key:\n{got}"
+    );
+    // The element site (`collect` of an unwound node) flattens likewise.
+    let got = squash(&sql(
+        "MATCH (a:User) UNWIND [a] AS b RETURN collect(b) AS l",
+    ));
+    assert!(got.contains("arrayFlatten(arrayMap(t -> t.2"), "{got}");
+    assert!(!got.contains("groupArrayIf((tuple(w"), "{got}");
+}
+
+/// #1397 (§1a): a `collect()` whose order nothing reads does not number
+/// the rows nor carry positions: plain `groupArrayIf`.
+#[test]
+fn size_of_collect_after_unwind_reads_no_order() {
+    let got = squash(&sql(
+        "MATCH (a:User) UNWIND [1, 2] AS x RETURN size(collect(x)) AS s",
+    ));
+    assert!(!got.contains("__cg_row"), "{got}");
+    assert!(!got.contains("__cg_position"), "{got}");
+    assert!(!got.contains("__o1"), "{got}");
+    // The plain unordered spelling: no ordered-collect wrapper at all.
+    assert!(got.contains("coalesce(groupArray(w1.v1), [])"), "{got}");
+    // The same through a WITH: the collected list read later only by
+    // `size()` reads no order either.
+    let got = squash(&sql(
+        "MATCH (a:User) UNWIND [1, 2] AS x WITH collect(x) AS l RETURN size(l) AS s",
+    ));
+    assert!(!got.contains("__cg_row"), "{got}");
+    assert!(!got.contains("__cg_position"), "{got}");
+    assert!(!got.contains("arraySort"), "{got}");
+    // But a subquery body reading the collected list is a later use the
+    // item scan cannot see: the order stays relied on.
+    let got = squash(&sql(
+        "MATCH (a:User) UNWIND [1, 2] AS x WITH collect(x) AS l \
+         RETURN size([(n:User) WHERE n.user_id IN l | n]) AS s",
+    ));
+    assert!(got.contains("__cg_row"), "{got}");
+}
+
+/// #1397 carve-outs keep the per-element spelling: an `ORDER BY`-numbered
+/// collect (no UNWIND), two UNWINDs read in first-seen order, and
+/// Databricks (no per-row flatten).
+#[test]
+fn collect_carve_outs_keep_the_per_element_spelling() {
+    // ORDER BY numbering (also `an_ordered_collect_distinct_keeps_the_first_of_each`).
+    has(
+        "MATCH (a:User) WITH a ORDER BY a.name RETURN collect(DISTINCT a.country) AS l",
+        &["groupArrayIf((w2.__cg_row, w2.p2_v1_country), NOT isNull(w2.p2_v1_country))"],
+    );
+    // Two UNWINDs + LIMIT (also `a_collect_read_in_first_seen_order_over_renumbered_rows`).
+    let got = squash(&sql(
+        "UNWIND [3, 1, 2, 3] AS x UNWIND [1, 2] AS y WITH x, collect(y) AS ys LIMIT 10 RETURN x, ys",
+    ));
+    assert!(!got.contains("arrayFlatten"), "{got}");
+    assert!(got.contains("groupArrayIf((w4.__cg_row, w4.v1)"), "{got}");
+    // Databricks: per-element `collect_list`, never flattened.
+    let got = squash(
+        &databricks_sql(
+            "MATCH (u:User) UNWIND [1, 2] AS x RETURN collect(x) AS l",
+            &social(),
+        )
+        .unwrap(),
+    );
+    assert!(!got.contains("arrayFlatten"), "{got}");
+    assert!(got.contains("collect_list"), "{got}");
 }
 
 /// S7c: an empty list or NULL gives no rows; a value that is not a list is
@@ -6428,7 +6557,7 @@ fn unwound_variant_element_spells_present_only_1574() {
     // spells `groupArrayIf(v, NOT isNull(v))` in `aggregate_value`.
     has(
         "MATCH (x:User) UNWIND [x.name, x.age] AS e RETURN collect(e) AS c",
-        &["groupArrayIf((tuple(w2.__o0, w2.__o1), w2.v1), NOT isNull(w2.v1))"],
+        &["groupArrayIf((w2.__o1, w2.v1), NOT isNull(w2.v1))"],
     );
     has(
         "MATCH (x:User) UNWIND [x.name, x.age] AS e RETURN toString(e) AS t",

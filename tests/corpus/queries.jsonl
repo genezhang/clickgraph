@@ -1578,6 +1578,9 @@
 {"cypher": "MATCH (a:IP)-[:REQUESTED]->(d:Domain)-[:RESOLVED_TO]->(rip:ResolvedIP) RETURN a.ip, d.name, count(rip)", "name": "test_zeek_merged__TestCoupledArrayEnd_test_plain_count_504", "schema": "zeek_merged_test"}
 {"cypher": "MATCH (a:IP)-[:REQUESTED]->(d:Domain) OPTIONAL MATCH (d)-[:RESOLVED_TO]->(rip) RETURN rip", "name": "test_zeek_merged__TestCoupledArrayEnd_test_optional_return_rip_504", "schema": "zeek_merged_test"}
 {"cypher": "MATCH (a:IP)-[:REQUESTED]->(d:Domain) OPTIONAL MATCH (d)-[:RESOLVED_TO]->(rip) RETURN rip, count(rip)", "name": "test_zeek_merged__TestCoupledArrayEnd_test_optional_mixed_whole_count_504", "schema": "zeek_merged_test"}
+{"cypher": "MATCH (n:User) UNWIND [1, 2] AS x RETURN collect(x) AS c", "name": "w6_collect_after_unwind", "schema": "social_integration"}
+{"cypher": "MATCH (n:User) UNWIND [1, 2] AS x WITH n.country AS g, collect(x) AS c RETURN g, c", "name": "w6_collect_after_unwind_grouped", "schema": "social_integration"}
+{"cypher": "MATCH (n:User) UNWIND [1, 2] AS x RETURN size(collect(x)) AS s", "name": "w6_size_collect_after_unwind", "schema": "social_integration"}
 {"cypher": "MATCH p = shortestPath((x:U {uid: 1})-[:F*1..5]->(y:U {uid: 2})) RETURN length(p) AS l, p AS p", "name": "shortest_path_over_node_table_named_rel_1542", "schema": "node_table_named_rel_1542"}
 {"cypher": "MATCH (a:User)-[:LIKED]->(x:Post) RETURN [a, x] AS l", "name": "mixed_label_list_literal_returns_nodes", "schema": "social_integration"}
 {"cypher": "MATCH p = (a:User)-[:LIKED]->(x:Post) RETURN collect(nodes(p)) AS nss", "name": "collect_nodes_of_mixed_path", "schema": "social_integration"}

@@ -3699,6 +3699,44 @@ impl Lowerer<'_> {
             [one] => (Some(one), false),
             _ => (None, false),
         };
+        // #1397: an eligible per-row collect (`collect_per_row`, completed
+        // by `per_row_inner`): the inner segment already holds each
+        // source row's list, so this is one `(row, list)` key per source
+        // row, flattened once. Covers both plain-collect sites below
+        // (generic and element), which eligibility restricted to a
+        // direct collect of the UNWIND variable.
+        if name == "collect" {
+            if let Some(per) = &self.collect_per_row {
+                if let (
+                    Some(
+                        a @ LogicalExpr::TableAlias(crate::query_planner::logical_expr::TableAlias(
+                            n,
+                        )),
+                    ),
+                    Some(row),
+                    Some(list),
+                ) = (arg, &per.outer_row, &per.outer_list)
+                {
+                    if *n == per.var.name() {
+                        let _ = a;
+                        let Some(spelling) = current_function_mapper().lists() else {
+                            return unsupported("collect() over ordered rows in this SQL dialect");
+                        };
+                        let sorted = (spelling.ordered_collect)(
+                            &render_expr_to_sql_plain(list),
+                            &render_expr_to_sql_plain(row),
+                            "true",
+                        );
+                        let flat = format!("arrayFlatten({sorted})");
+                        return Ok(RenderExpr::Raw(if distinct {
+                            (spelling.distinct)(&flat)
+                        } else {
+                            flat
+                        }));
+                    }
+                }
+            }
+        }
         // count(p) / count(DISTINCT p) of a path or a path's list
         // (`value.rs`).
         if let (Some(g), "count") = (arg.and_then(|a| self.graph_ref(a)), name.as_str()) {
@@ -4040,6 +4078,42 @@ fn list_or_null_case<'e>(l: &Lowerer<'_>, e: &'e LogicalExpr) -> Option<&'e Logi
 }
 
 impl Lowerer<'_> {
+    /// #1397: the value and present expressions of `collect(var)`, as the
+    /// plain-collect sites spell them (the generic site's `NOT isNull(v)`,
+    /// the element site's element presence), for the inner per-row
+    /// segment's position-sorted list.
+    pub(super) fn per_row_value_present(&self, var: VarId) -> Result<(String, String), LowerError> {
+        let Some(spelling) = current_function_mapper().lists() else {
+            return unsupported("collect() over ordered rows in this SQL dialect");
+        };
+        let arg =
+            LogicalExpr::TableAlias(crate::query_planner::logical_expr::TableAlias(var.name()));
+        match self.kind(&arg) {
+            Kind::Element(elem) => {
+                let t = self.expr(&arg, &HashMap::new())?;
+                let id = match self.entity(&arg) {
+                    Some(v) => match self.identity(v)? {
+                        Some(id) => id,
+                        None => return unsupported("internal: a listed element with no identity"),
+                    },
+                    None => self.elem_identity(&t, &elem)?,
+                };
+                let present = match elem_presence(&id, &elem).as_slice() {
+                    [one] => {
+                        format!("NOT {}", (spelling.is_null)(&render_expr_to_sql_plain(one)))
+                    }
+                    all => render_expr_to_sql_plain(&super::null_test(all, false)),
+                };
+                Ok((render_expr_to_sql_plain(&t), present))
+            }
+            _ => {
+                let value = render_expr_to_sql_plain(&self.element(&arg, &HashMap::new())?);
+                let present = format!("NOT {}", (spelling.is_null)(&value));
+                Ok((value, present))
+            }
+        }
+    }
+
     /// `collect(CASE … THEN NULL … ELSE [..] END)` ([`list_or_null_case`]):
     /// of the rows whose result is a list, as `collect()` skips NULLs. The
     /// NULL results read the first list result (never collected), so every
