@@ -21,7 +21,11 @@ use crate::sql_generator::function_mapper::{current_function_mapper, GraphValues
 
 use super::unwind::Kind;
 use super::value::GraphType;
-use super::{unsupported, LowerError, Lowerer, Scan};
+
+/// One mixed element's value: its graph type, its SQL, whether it is a
+/// node (else a relationship), and its leaves' spelling keys.
+type MixedValue = (GraphType, String, bool, Vec<String>);
+use super::{parse_var, unsupported, LowerError, Lowerer, Scan};
 use crate::bound_plan::types::VarId;
 use crate::query_planner::logical_expr::LogicalExpr;
 
@@ -90,6 +94,11 @@ impl Layout<'_> {
             (0..self.from).collect(),
             (self.from..self.from + self.to).collect(),
         )
+    }
+
+    /// The tuple's slot count: its id slots and its properties.
+    pub(super) fn count(&self) -> usize {
+        self.leading() + self.props.len()
     }
 
     pub fn prop_slot(&self, prop: &str) -> Option<usize> {
@@ -431,6 +440,132 @@ impl<'s> Lowerer<'s> {
             .map(|i| (spelling.is_null)(&at(*i)))
             .collect();
         Ok((g.null_if)(&absent.join(" AND "), &object))
+    }
+
+    /// A list literal of nodes of several labels, or of relationships of
+    /// several types (S15a, #1380), as graph values: each element spelled
+    /// by its own label's [`Self::elem_value`] map (a node or relationship
+    /// of several possible labels or types by its value whole), the list
+    /// an array of those maps, at any one nesting. `None`: not such a
+    /// list (one shape's tuples, a scalar or mixed-category list: refused
+    /// as before).
+    pub(super) fn mixed_elements_value(
+        &self,
+        e: &LogicalExpr,
+        items: &std::collections::HashMap<VarId, RenderExpr>,
+    ) -> Result<Option<(GraphType, String)>, LowerError> {
+        if !matches!(e, LogicalExpr::List(_)) {
+            return Ok(None);
+        }
+        let Some((ty, value, _, keys)) = self.mixed_value(e, items)? else {
+            return Ok(None);
+        };
+        // One label's (one definition's) list keeps the tuple spelling.
+        if keys.iter().all(|k| k == &keys[0]) {
+            return Ok(None);
+        }
+        Ok(Some((ty, value)))
+    }
+
+    /// `e` as a graph value of its own element spelling, its category
+    /// (node or relationship), and its leaves' spelling keys.
+    fn mixed_value(
+        &self,
+        e: &LogicalExpr,
+        items: &std::collections::HashMap<VarId, RenderExpr>,
+    ) -> Result<Option<MixedValue>, LowerError> {
+        match e {
+            LogicalExpr::List(xs) if !xs.is_empty() => {
+                let mut parts: Vec<MixedValue> = Vec::new();
+                let mut keys = Vec::new();
+                for x in xs {
+                    let Some((ty, value, node, ks)) = self.mixed_value(x, items)? else {
+                        return Ok(None);
+                    };
+                    if let Some((first_ty, _, first_node, _)) = parts.first() {
+                        if ty != *first_ty || node != *first_node {
+                            return Ok(None);
+                        }
+                    }
+                    keys.extend(ks);
+                    parts.push((ty, value, node, Vec::new()));
+                }
+                let (ty, _, node, _) = parts[0].clone();
+                let g = super::value::spelling()?;
+                let values: Vec<String> = parts.into_iter().map(|p| p.1).collect();
+                Ok(Some((
+                    GraphType::List(Box::new(ty)),
+                    (g.list)(&values),
+                    node,
+                    keys,
+                )))
+            }
+            LogicalExpr::TableAlias(crate::query_planner::logical_expr::TableAlias(n)) => {
+                let Some(v) = parse_var(n) else {
+                    return Ok(None);
+                };
+                if let Some(elem) = self.elem_of(v) {
+                    let g = super::value::spelling()?;
+                    let t = self.elem_tuple(v)?;
+                    let node = matches!(elem, Elem::Node(_));
+                    let ty = if node {
+                        GraphType::Node
+                    } else {
+                        GraphType::Relationship
+                    };
+                    let value = self.elem_value(&g, &render_expr_to_sql_plain(&t), &elem)?;
+                    let key = match &elem {
+                        Elem::Node(l) => format!("node:{l}"),
+                        Elem::Rel { rel_type, from, to } => format!("rel:{rel_type}:{from}:{to}"),
+                    };
+                    return Ok(Some((ty, value, node, vec![key])));
+                }
+                // A node or relationship of several possible labels or
+                // types: its value whole, as `RETURN n` spells it.
+                match self.scans.get(&v) {
+                    Some(Scan::Labels { .. }) => {
+                        let value = self.labeled_node(v)?;
+                        let sql = render_expr_to_sql_plain(&value.value);
+                        Ok(Some((
+                            GraphType::Node,
+                            sql,
+                            true,
+                            vec![format!("labeled:{v}")],
+                        )))
+                    }
+                    Some(Scan::Rels { .. }) => {
+                        let value = self.labeled_rel(v)?;
+                        let sql = render_expr_to_sql_plain(&value.value);
+                        Ok(Some((
+                            GraphType::Relationship,
+                            sql,
+                            false,
+                            vec![format!("labeled:{v}")],
+                        )))
+                    }
+                    _ => Ok(None),
+                }
+            }
+            _ => match self.kind(e) {
+                Kind::Element(elem) => {
+                    let g = super::value::spelling()?;
+                    let t = self.expr(e, items)?;
+                    let node = matches!(elem, Elem::Node(_));
+                    let ty = if node {
+                        GraphType::Node
+                    } else {
+                        GraphType::Relationship
+                    };
+                    let value = self.elem_value(&g, &render_expr_to_sql_plain(&t), &elem)?;
+                    let key = match &elem {
+                        Elem::Node(l) => format!("node:{l}"),
+                        Elem::Rel { rel_type, from, to } => format!("rel:{rel_type}:{from}:{to}"),
+                    };
+                    Ok(Some((ty, value, node, vec![key])))
+                }
+                _ => Ok(None),
+            },
+        }
     }
 
     /// When `item` (lowered to `e`) is a list's node or relationship, or a

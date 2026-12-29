@@ -13,6 +13,7 @@ mod id_number_endpoint_tests;
 mod list_null_equality_live_tests;
 mod metrics_endpoint_tests;
 mod negated_float_live_tests;
+mod node_list_live_tests;
 mod order_key_live_tests;
 mod schema_registry_tests;
 mod sql_generation_handler_comment_tests;
