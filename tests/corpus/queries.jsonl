@@ -1581,6 +1581,9 @@
 {"cypher": "MATCH (n:User) UNWIND [1, 2] AS x RETURN collect(x) AS c", "name": "w6_collect_after_unwind", "schema": "social_integration"}
 {"cypher": "MATCH (n:User) UNWIND [1, 2] AS x WITH n.country AS g, collect(x) AS c RETURN g, c", "name": "w6_collect_after_unwind_grouped", "schema": "social_integration"}
 {"cypher": "MATCH (n:User) UNWIND [1, 2] AS x RETURN size(collect(x)) AS s", "name": "w6_size_collect_after_unwind", "schema": "social_integration"}
+{"cypher": "MATCH p = (a:User)-[:FOLLOWS*1..3]->(b:User) RETURN DISTINCT p", "name": "w6_distinct_path_value", "schema": "social_integration"}
+{"cypher": "MATCH p = (a:User)-[:FOLLOWS*1..3]->(b:User) RETURN DISTINCT nodes(p)", "name": "w6_distinct_nodes_value", "schema": "social_integration"}
+{"cypher": "MATCH p = (a:User)-[:FOLLOWS*1..3]->(b:User) WITH DISTINCT p RETURN p", "name": "w6_distinct_path_with", "schema": "social_integration"}
 {"cypher": "MATCH p = shortestPath((x:U {uid: 1})-[:F*1..5]->(y:U {uid: 2})) RETURN length(p) AS l, p AS p", "name": "shortest_path_over_node_table_named_rel_1542", "schema": "node_table_named_rel_1542"}
 {"cypher": "MATCH (a:User)-[:LIKED]->(x:Post) RETURN [a, x] AS l", "name": "mixed_label_list_literal_returns_nodes", "schema": "social_integration"}
 {"cypher": "MATCH p = (a:User)-[:LIKED]->(x:Post) RETURN collect(nodes(p)) AS nss", "name": "collect_nodes_of_mixed_path", "schema": "social_integration"}

@@ -13,6 +13,7 @@ mod coupled_array_end_live_tests;
 #[cfg(feature = "databricks")]
 mod databricks_introspect_tests;
 mod distinct_key_live_tests;
+mod distinct_limit_by_live_tests;
 mod edge_constraint_live_tests;
 mod id_number_endpoint_tests;
 mod list_null_equality_live_tests;

@@ -95,9 +95,9 @@ use crate::render_plan::render_expr::{
 };
 use crate::render_plan::{
     ArrayJoin, ArrayJoinItem, Cte, CteContent, CteItems, FilterItems, FromTableItem,
-    GroupByExpressions, Join, JoinItems, JoinType, LimitItem, OrderByItem, OrderByItems,
-    OrderByOrder, RenderPlan, SelectItem, SelectItems, SkipItem, Union, UnionItems, UnionType,
-    ViewTableRef,
+    GroupByExpressions, Join, JoinItems, JoinType, LimitByItems, LimitItem, OrderByItem,
+    OrderByItems, OrderByOrder, RenderPlan, SelectItem, SelectItems, SkipItem, Union, UnionItems,
+    UnionType, ViewTableRef,
 };
 use crate::sql_generator::emitters::clickhouse::to_sql_query::render_expr_to_sql_plain;
 use crate::sql_generator::function_mapper::current_function_mapper;
@@ -10124,6 +10124,7 @@ impl<'s> Lowerer<'s> {
                 .as_ref()
                 .is_some_and(|a| body.determined.contains(&a.0))
         };
+        let mut limit_by: Vec<RenderExpr> = Vec::new();
         if distinct
             && (first_seen.is_some()
                 || !body.distinct_keys.is_empty()
@@ -10134,22 +10135,45 @@ impl<'s> Lowerer<'s> {
             // (A column that is any one of its group's values — a sort key
             // of a list item, `null_list.rs` — is no key; the first-seen
             // order key is an aggregate of the group.)
-            let any_of_group = current_function_mapper()
-                .cypher_union()
+            let union = current_function_mapper().cypher_union();
+            let any_of_group = union
+                .as_ref()
                 .map(|u| (u.any)("").trim_end_matches(')').to_string());
             let aggregate = |e: &RenderExpr| match (&any_of_group, e) {
                 (Some(prefix), RenderExpr::Raw(sql)) => sql.starts_with(prefix.as_str()),
                 _ => false,
             };
-            group_by = select
+            let keys: Vec<RenderExpr> = select
                 .iter()
                 .filter(|i| !determined(i) && !aggregate(&i.expression))
                 .filter(|i| first_seen.as_ref() != Some(&i.expression))
                 .map(|i| i.expression.clone())
                 .chain(body.distinct_keys)
+                .filter(|g| !is_constant(g))
                 .collect();
-            distinct = false;
-            grouped = true;
+            // `LIMIT 1 BY` the keys (#1335) where the dialect spells it
+            // and the projection is a plain (non-aggregating) DISTINCT:
+            // the first row of each key carries the determined values,
+            // which the key determines — the invariant `any()` already
+            // assumes. Anything else keeps the GROUP BY conversion.
+            let plain = !grouped
+                && first_seen.is_none()
+                && body.order_by.is_empty()
+                && body.skip.is_none()
+                && body.limit.is_none()
+                && group_by.is_empty()
+                && having.is_empty()
+                && !keys.is_empty()
+                && !select.iter().any(|i| aggregate(&i.expression))
+                && !select.iter().any(|i| has_aggregate(&i.expression));
+            if plain && union.as_ref().is_some_and(|u| u.limit_by.is_some()) {
+                limit_by = keys;
+                distinct = false;
+            } else {
+                group_by = keys;
+                distinct = false;
+                grouped = true;
+            }
         }
         group_by.retain(|g| !is_constant(g));
         if grouped || !group_by.is_empty() {
@@ -10192,6 +10216,7 @@ impl<'s> Lowerer<'s> {
             skip: SkipItem(body.skip),
             limit: LimitItem(body.limit),
             array_join: ArrayJoinItem(array_join),
+            limit_by: LimitByItems(limit_by),
             ..empty_plan()
         }
     }
@@ -10360,6 +10385,7 @@ fn empty_plan() -> RenderPlan {
         proven_impossible: false,
         skip: SkipItem(None),
         limit: LimitItem(None),
+        limit_by: LimitByItems(Vec::new()),
         union: UnionItems(None),
     }
 }
@@ -11554,6 +11580,37 @@ fn constraint_columns(
 
 pub(crate) fn parse_var(generated: &str) -> Option<VarId> {
     generated.strip_prefix('v')?.parse().ok().map(VarId)
+}
+
+/// Whether `e` holds an aggregate call, however deep.
+fn has_aggregate(e: &RenderExpr) -> bool {
+    match e {
+        RenderExpr::AggregateFnCall(_) => true,
+        RenderExpr::ScalarFnCall(f) => f.args.iter().any(has_aggregate),
+        RenderExpr::OperatorApplicationExp(op) => op.operands.iter().any(has_aggregate),
+        RenderExpr::List(xs) => xs.iter().any(has_aggregate),
+        RenderExpr::MapLiteral(entries) => entries.iter().any(|(_, v)| has_aggregate(v)),
+        RenderExpr::Case(c) => {
+            c.expr.as_deref().is_some_and(has_aggregate)
+                || c.when_then
+                    .iter()
+                    .any(|(w, t)| has_aggregate(w) || has_aggregate(t))
+                || c.else_expr.as_deref().is_some_and(has_aggregate)
+        }
+        RenderExpr::ReduceExpr(r) => {
+            has_aggregate(&r.initial_value)
+                || has_aggregate(&r.list)
+                || has_aggregate(&r.expression)
+        }
+        RenderExpr::ArraySubscript { array, index } => has_aggregate(array) || has_aggregate(index),
+        RenderExpr::ArraySlicing { array, from, to } => {
+            has_aggregate(array)
+                || from.as_deref().is_some_and(has_aggregate)
+                || to.as_deref().is_some_and(has_aggregate)
+        }
+        RenderExpr::Cast { expr, .. } => has_aggregate(expr),
+        _ => false,
+    }
 }
 
 /// No column, variable or aggregate: the same value on every row.

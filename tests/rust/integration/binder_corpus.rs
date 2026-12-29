@@ -115,6 +115,8 @@ fn the_corpus_lowers_on_databricks() {
 /// #1594: `ldbc_official/bi_bi_16` (a correlated CALL); #1595:
 /// `ldbc_official/bi_bi_4` (a `UNION` body) and
 /// `social_integration/correlated_call_union_all`.
+/// #1606: four negated band-float corpus rows. #1335: three
+/// `w6_distinct_*` corpus rows (`LIMIT 1 BY` path DISTINCTs).
 /// #1606: four negated band-float corpus rows.
 /// #1402: sixteen unified edge-constraint corpus rows (four Cypher-only
 /// constraint kinds in single-hop, `*1..1`, `*1..2` and union shapes).
@@ -133,7 +135,7 @@ fn the_corpus_lowers_on_databricks() {
 /// #1607: `social_integration/subscript_map_key_1607_*` (typed casts; +4 → 1487).
 /// #1574: `unwind_variant_null_literal_1574` and
 /// `unwind_variant_null_literal_count_1574` (two rows, both lower → 1485).
-const LOWERED: usize = 1531;
+const LOWERED: usize = 1534;
 
 /// The census of the corpus (not of `CENSUS_CORPUS`) lowers [`LOWERED`].
 fn locked(lowered: usize) {

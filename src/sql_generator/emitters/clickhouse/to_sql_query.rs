@@ -1610,6 +1610,24 @@ fn plain_select_sql(mut plan: RenderPlan) -> String {
     } else {
         sql.push_str(&order_by.to_sql());
     }
+    if !plan.limit_by.0.is_empty() {
+        let hook = crate::sql_generator::function_mapper::current_function_mapper()
+            .cypher_union()
+            .and_then(|u| u.limit_by);
+        assert!(
+            hook.is_some(),
+            "render_plan_to_sql_plain: LIMIT BY has no dialect spelling"
+        );
+        let keys = plan
+            .limit_by
+            .0
+            .iter()
+            .map(|e| e.to_sql())
+            .collect::<Vec<_>>()
+            .join(", ");
+        sql.push_str(&hook.expect("checked above")(&keys));
+        sql.push('\n');
+    }
     sql.push_str(&limit_offset_clause(plan.skip.0, plan.limit.0));
     sql
 }
@@ -3832,8 +3850,8 @@ mod tests {
         use crate::render_plan::render_expr::ColumnAlias;
         use crate::render_plan::{
             ArrayJoinItem, CteContent, CteItems, FilterItems, FromTableItem, GroupByExpressions,
-            JoinItems, LimitItem, OrderByItems, SelectItem, SelectItems, SkipItem, Union,
-            UnionItems, UnionType, ViewTableRef,
+            JoinItems, LimitByItems, LimitItem, OrderByItems, SelectItem, SelectItems, SkipItem,
+            Union, UnionItems, UnionType, ViewTableRef,
         };
 
         fn cte_ref(name: &str) -> ViewTableRef {
@@ -3868,6 +3886,7 @@ mod tests {
                 proven_impossible: false,
                 skip: SkipItem(None),
                 limit: LimitItem(None),
+                limit_by: LimitByItems(vec![]),
                 union: UnionItems(None),
             }
         }

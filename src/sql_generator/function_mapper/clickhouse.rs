@@ -652,6 +652,7 @@ impl FunctionMapper for ClickhouseFunctionMapper {
             order_key: distinct_key,
             any: |v| format!("any({v})"),
             row_number: |keys| format!("row_number() OVER (ORDER BY {keys})"),
+            limit_by: Some(|keys| format!("LIMIT 1 BY {keys}")),
         })
     }
 
