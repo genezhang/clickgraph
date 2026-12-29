@@ -428,23 +428,25 @@ Decision — **three-valued recursive list equality in the mapper**
 `function_mapper/mod.rs`; depth = operand `Kind::List` nesting from the
 lowering, capped at `LIST_EQUAL_MAX_DEPTH = 4` in PR #1622 — the CASE
 doubles per level, so past four levels the SQL costs more than it can
-answer; deeper elements compare with the dialect's plain `<>`, named
+answer; a comparison of deeper lists keeps today's plain `=`, named
 residual; a `Kind::Unknown` element compares at depth 0). Shape per
 level: lengths differ ⇒ false/true; a differing non-NULL pair ⇒
 false/true; a NULL pair ⇒ NULL; else true/false. The pairing must not
-throw where lengths differ or a side is empty (a plain aligned zip over
-unequal lengths is Code 190): **at the last level (depth ≤ 1) the pairs
-come from `arrayZipUnaligned`** (ClickHouse; Spark's `arrays_zip` pads
-shorter sides with NULLs, so both dialects get the same non-throwing
-pairing), **above the last level `b` is resized to `a`'s length**
-(`arrayZip(a, arrayResize(b, length(a)))`) so the aligned zip holds,
+throw where lengths differ (a plain aligned zip over unequal lengths is
+Code 190): **at every level `b` is resized to `a`'s length**
+(`arrayZip(a, arrayResize(b, length(a)))`; Spark's `arrays_zip` pads the
+shorter side), **except where a side has no element type** (a parameter's
+`[]`, a list of NULLs), which 25.8 cannot resize (Code 48) and
+`arrayZipUnaligned` pairs. The unaligned zip is not the general spelling:
+it makes each element `Nullable`, which a list, map, tuple or `Variant`
+element is not (Code 43),
 and the length arm still decides a mismatch. **Above the last level a
 NULL pair is also a NULL element itself**, not only a NULL recursed
 equality (`list_null_pair`: `x IS NULL OR y IS NULL OR (sub-equality IS
 NULL)`) — a NULL element of a list of lists is no sublist to recurse on
-and must not read as equal. `[]` handling falls out of the non-throwing
-pairing (an empty side zips to no/NULL-padded pairs; the length arm
-decides). Spark spells the same CASE with `arrays_zip` +
+and must not read as equal. A comparison with a written `[]`
+has no pairs and is one of lengths. Spark spells the same CASE with
+`arrays_zip` +
 `exists(...)` over `p.col1`/`p.col2`, null-safe `<=>` for the differs
 test, and a leading `a IS NULL OR b IS NULL` arm (Spark lists can be
 NULL; ClickHouse lists cannot — a NULL ClickHouse list is held as `[]`

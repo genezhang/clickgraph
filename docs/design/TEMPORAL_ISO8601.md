@@ -229,4 +229,5 @@ Spark oracle where credentials allow.
 Implemented-vs-pending ledger: landed today — opt-in ISO setting and
 flag-gated `toString` T-wrap (§1), string constructors, interval-sum
 duration wire. Pending on PR #1629 — §2 map constructors and `time()`.
-Pending, no branch — §3 trimming and the duration ISO model.
+Pending on PR #1631 — the duration ISO model. Pending, no branch — §3
+trimming.
