@@ -1558,5 +1558,64 @@
 {"cypher": "RETURN -1.8e19", "name": "negated_float_band_1_8e19", "schema": "social_integration"}
 {"cypher": "UNWIND [-9.3e18] AS x RETURN x", "name": "unwind_negated_float_band", "schema": "social_integration"}
 {"cypher": "RETURN -1e19 < 0", "name": "negated_float_band_comparison", "schema": "social_integration"}
+{"cypher": "MATCH (a:P)-[:KCHAIN]->(b:P) RETURN count(*) AS n", "name": "edge_constraint_unified__chained_single", "schema": "edge_constraints_unified"}
+{"cypher": "MATCH (a:P)-[:KCHAIN*1..1]->(b:P) RETURN count(*) AS n", "name": "edge_constraint_unified__chained_walk11", "schema": "edge_constraints_unified"}
+{"cypher": "MATCH (a:P)-[:KCHAIN*1..2]->(b:P) RETURN count(*) AS n", "name": "edge_constraint_unified__chained_walk12", "schema": "edge_constraints_unified"}
+{"cypher": "MATCH (a:P)-[:KCHAIN|L]->(b:P) RETURN count(*) AS n", "name": "edge_constraint_unified__chained_union", "schema": "edge_constraints_unified"}
+{"cypher": "MATCH (a:P)-[:KSTART]->(b:P) RETURN count(*) AS n", "name": "edge_constraint_unified__starts_with_single", "schema": "edge_constraints_unified"}
+{"cypher": "MATCH (a:P)-[:KSTART*1..1]->(b:P) RETURN count(*) AS n", "name": "edge_constraint_unified__starts_with_walk11", "schema": "edge_constraints_unified"}
+{"cypher": "MATCH (a:P)-[:KSTART*1..2]->(b:P) RETURN count(*) AS n", "name": "edge_constraint_unified__starts_with_walk12", "schema": "edge_constraints_unified"}
+{"cypher": "MATCH (a:P)-[:KSTART|L]->(b:P) RETURN count(*) AS n", "name": "edge_constraint_unified__starts_with_union", "schema": "edge_constraints_unified"}
+{"cypher": "MATCH (a:P)-[:KREGEX]->(b:P) RETURN count(*) AS n", "name": "edge_constraint_unified__regex_single", "schema": "edge_constraints_unified"}
+{"cypher": "MATCH (a:P)-[:KREGEX*1..1]->(b:P) RETURN count(*) AS n", "name": "edge_constraint_unified__regex_walk11", "schema": "edge_constraints_unified"}
+{"cypher": "MATCH (a:P)-[:KREGEX*1..2]->(b:P) RETURN count(*) AS n", "name": "edge_constraint_unified__regex_walk12", "schema": "edge_constraints_unified"}
+{"cypher": "MATCH (a:P)-[:KREGEX|L]->(b:P) RETURN count(*) AS n", "name": "edge_constraint_unified__regex_union", "schema": "edge_constraints_unified"}
+{"cypher": "MATCH (a:P)-[:KXOR]->(b:P) RETURN count(*) AS n", "name": "edge_constraint_unified__xor_single", "schema": "edge_constraints_unified"}
+{"cypher": "MATCH (a:P)-[:KXOR*1..1]->(b:P) RETURN count(*) AS n", "name": "edge_constraint_unified__xor_walk11", "schema": "edge_constraints_unified"}
+{"cypher": "MATCH (a:P)-[:KXOR*1..2]->(b:P) RETURN count(*) AS n", "name": "edge_constraint_unified__xor_walk12", "schema": "edge_constraints_unified"}
+{"cypher": "MATCH (a:P)-[:KXOR|L]->(b:P) RETURN count(*) AS n", "name": "edge_constraint_unified__xor_union", "schema": "edge_constraints_unified"}
+{"cypher": "MATCH (a:IP)-[:REQUESTED]->(d:Domain) OPTIONAL MATCH (d)-[:RESOLVED_TO]->(rip) RETURN a.ip, d.name, count(rip)", "name": "test_zeek_merged__TestCoupledArrayEnd_test_optional_count_504", "schema": "zeek_merged_test"}
+{"cypher": "MATCH (a:IP)-[:REQUESTED]->(d:Domain)-[:RESOLVED_TO]->(rip:ResolvedIP) RETURN a.ip, d.name, count(rip)", "name": "test_zeek_merged__TestCoupledArrayEnd_test_plain_count_504", "schema": "zeek_merged_test"}
+{"cypher": "MATCH (a:IP)-[:REQUESTED]->(d:Domain) OPTIONAL MATCH (d)-[:RESOLVED_TO]->(rip) RETURN rip", "name": "test_zeek_merged__TestCoupledArrayEnd_test_optional_return_rip_504", "schema": "zeek_merged_test"}
+{"cypher": "MATCH (a:IP)-[:REQUESTED]->(d:Domain) OPTIONAL MATCH (d)-[:RESOLVED_TO]->(rip) RETURN rip, count(rip)", "name": "test_zeek_merged__TestCoupledArrayEnd_test_optional_mixed_whole_count_504", "schema": "zeek_merged_test"}
+{"cypher": "MATCH (n:User) UNWIND [1, 2] AS x RETURN collect(x) AS c", "name": "w6_collect_after_unwind", "schema": "social_integration"}
+{"cypher": "MATCH (n:User) UNWIND [1, 2] AS x WITH n.country AS g, collect(x) AS c RETURN g, c", "name": "w6_collect_after_unwind_grouped", "schema": "social_integration"}
+{"cypher": "MATCH (n:User) UNWIND [1, 2] AS x RETURN size(collect(x)) AS s", "name": "w6_size_collect_after_unwind", "schema": "social_integration"}
+{"cypher": "MATCH p = (a:User)-[:FOLLOWS*1..3]->(b:User) RETURN DISTINCT p", "name": "w6_distinct_path_value", "schema": "social_integration"}
+{"cypher": "MATCH p = (a:User)-[:FOLLOWS*1..3]->(b:User) RETURN DISTINCT nodes(p)", "name": "w6_distinct_nodes_value", "schema": "social_integration"}
+{"cypher": "MATCH p = (a:User)-[:FOLLOWS*1..3]->(b:User) WITH DISTINCT p RETURN p", "name": "w6_distinct_path_with", "schema": "social_integration"}
 {"cypher": "MATCH p = shortestPath((a:User)-[:FOLLOWS*]-(b:User)) WHERE a.user_id = 4 MATCH (b)-[:FOLLOWS*1..2]->(c:User) RETURN count(*) AS c", "name": "wave3_1443_shortest_then_vlp", "schema": "standard"}
 {"cypher": "MATCH p = shortestPath((a:User)-[:FOLLOWS*]-(b:User)) WHERE a.user_id = 4 MATCH q = shortestPath((b)-[:FOLLOWS*]->(c:User)) RETURN count(*) AS c", "name": "wave3_1443_two_shortest_paths", "schema": "standard"}
+{"cypher": "MATCH p = shortestPath((x:U {uid: 1})-[:F*1..5]->(y:U {uid: 2})) RETURN length(p) AS l, p AS p", "name": "shortest_path_over_node_table_named_rel_1542", "schema": "node_table_named_rel_1542"}
+{"cypher": "MATCH (a:User)-[:LIKED]->(x:Post) RETURN [a, x] AS l", "name": "mixed_label_list_literal_returns_nodes", "schema": "social_integration"}
+{"cypher": "MATCH p = (a:User)-[:LIKED]->(x:Post) RETURN collect(nodes(p)) AS nss", "name": "collect_nodes_of_mixed_path", "schema": "social_integration"}
+{"cypher": "MATCH (a:User) RETURN count([(a)-[:FOLLOWS]->(b:User) | b]) AS c", "name": "count_of_pattern_comprehension_of_nodes", "schema": "social_integration"}
+{"cypher": "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN count(CASE WHEN a.age > 26 THEN bs END) AS c", "name": "count_of_case_of_list_of_nodes", "schema": "social_integration"}
+{"cypher": "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN bs[0].name AS n, count(bs[null..1]) AS c", "name": "element_and_slice_of_list_of_nodes", "schema": "social_integration"}
+{"cypher": "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN min(bs) AS m", "name": "min_of_list_of_nodes", "schema": "social_integration"}
+{"cypher": "MATCH (u:User) OPTIONAL MATCH (u)-[:FOLLOWS]->(f:User) WITH u, collect(f) + [u] AS l RETURN [x IN l | x.user_id] AS ids", "name": "collect_plus_grouped_node", "schema": "social_integration"}
+{"cypher": "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN reduce(acc = [], x IN collect(b) | acc + [x]) AS r", "name": "reduce_collect_nodes_1381", "schema": "reduce1381"}
+{"cypher": "RETURN reduce(acc = [], x IN [[1, 2], [3]] | acc + x) AS r", "name": "reduce_list_of_lists_1381", "schema": "reduce1381"}
+{"cypher": "MATCH (p:Post) WHERE p.post_id = 1 RETURN id(p) AS i UNION ALL MATCH (u:User) WHERE u.user_id = 1 RETURN id(u) AS i", "name": "union_of_ids_1383__union_all", "schema": "social_integration"}
+{"cypher": "MATCH (p:Post) WHERE p.post_id = 1 RETURN id(p) AS i UNION MATCH (u:User) WHERE u.user_id = 1 RETURN id(u) AS i", "name": "union_of_ids_1383__union", "schema": "social_integration"}
+{"cypher": "MATCH (a:User) OPTIONAL MATCH (a)-[:NOPE]->(b:User) RETURN id(b) AS i UNION ALL MATCH (u:User) RETURN id(u) AS i", "name": "union_of_ids_1383__impossible_arm", "schema": "social_integration"}
+{"cypher": "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN reduce(s = '', x IN [a] | s + label(x)) AS z", "name": "reduce_element_funcs_1383__label", "schema": "social_integration"}
+{"cypher": "MATCH (a:User)-[r:FOLLOWS]->(b:User) RETURN reduce(s = '', x IN [r] | s + type(x)) AS z", "name": "reduce_element_funcs_1383__type", "schema": "social_integration"}
+{"cypher": "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN reduce(s = '', x IN [a] | s + labels(x)[0]) AS z", "name": "reduce_element_funcs_1383__labels_subscript", "schema": "social_integration"}
+{"cypher": "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN reduce(s = '', x IN [a] | s + x.name) AS z", "name": "reduce_element_funcs_1383__property", "schema": "social_integration"}
+{"cypher": "MATCH (a:User) RETURN label(null) AS z", "name": "label_of_non_node_1383__null", "schema": "social_integration"}
+{"cypher": "MATCH (a:User) RETURN label(a.name) AS z", "name": "label_of_non_node_1383__property", "schema": "social_integration"}
+{"cypher": "MATCH (a:User) RETURN label(1) AS z", "name": "label_of_non_node_1383__literal", "schema": "social_integration"}
+{"cypher": "MATCH (a:User) RETURN type(a.name) AS z", "name": "type_of_non_relationship_1383", "schema": "social_integration"}
+{"cypher": "MATCH (a:User) RETURN labels(a.name) AS z", "name": "labels_of_non_node_1383", "schema": "social_integration"}
+{"cypher": "MATCH (a:User) RETURN id(a.name) AS z", "name": "id_of_non_node_1383", "schema": "social_integration"}
+{"cypher": "MATCH (a:User) RETURN elementId(1) AS z", "name": "elementid_of_non_node_1383", "schema": "social_integration"}
+{"cypher": "UNWIND [1] AS u WITH [y IN [1,null] | y] AS a, [y IN [1,2] | y] AS b RETURN a = [y IN [1,null] | y] AS e1, a = b AS e2, a IN [b] AS e3, [1,3] IN [y IN [[1,2],[1,null]] | y] AS e6", "name": "list_equality_null_elements_issue", "schema": "social_integration"}
+{"cypher": "UNWIND [[1, null]] AS a RETURN a = [1, null] AS e", "name": "list_equality_null_elements_literal", "schema": "social_integration"}
+{"cypher": "WITH [1, null] AS a RETURN a = a AS e", "name": "list_equality_null_elements_self", "schema": "social_integration"}
+{"cypher": "WITH [{id: 2}] AS ms MATCH (u:User) WHERE u.user_id = ms[0].id RETURN u.name", "name": "subscript_map_key_1607_where", "schema": "social_integration"}
+{"cypher": "WITH [{id: 2}] AS ms MATCH (u:User {user_id: ms[0].id}) RETURN u.name", "name": "subscript_map_key_1607_pattern", "schema": "social_integration"}
+{"cypher": "WITH [{id: 2}] AS ms MATCH (u:User) WHERE u.user_id IN [ms[0].id] RETURN u.name", "name": "subscript_map_key_1607_in_list", "schema": "social_integration"}
+{"cypher": "WITH collect({k: 2}) AS ks MATCH (u:User) WHERE u.user_id = ks[0].k RETURN u.name", "name": "subscript_map_key_1607_collect", "schema": "social_integration"}
+{"cypher": "UNWIND [1, 'a', null] AS x RETURN x", "name": "unwind_variant_null_literal_1574", "schema": "social_integration"}
+{"cypher": "UNWIND [1, 'a', null] AS x RETURN count(x) AS c, count(*) AS t", "name": "unwind_variant_null_literal_count_1574", "schema": "social_integration"}

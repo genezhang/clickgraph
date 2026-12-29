@@ -21,6 +21,17 @@ use super::write_helpers;
 /// One pending edge insertion: `(from_raw_id, to_raw_id, properties)`.
 type PendingEdge = (String, String, HashMap<String, Value>);
 
+/// A result cell as an embedded [`Value`]: declared-`Float` whole-number
+/// properties inside a graph value (an object with `properties` plus
+/// `labels` or `type`, or a list thereof) are coerced to `f64` first, so
+/// they read back as `Value::Float64` rather than `Value::Int64` (#1474).
+/// Flat scalar columns are untouched (a named follow-up in the spec).
+fn graph_value_cell(schema: &GraphSchema, v: serde_json::Value) -> Value {
+    let mut v = v;
+    clickgraph::graph_catalog::graph_value_floats::coerce_graph_value_floats(&mut v, schema);
+    Value::from(v)
+}
+
 /// A connection to an embedded ClickGraph database.
 ///
 /// # Example
@@ -1029,10 +1040,13 @@ impl<'db> Connection<'db> {
                 serde_json::Value::Object(map) => columns
                     .iter()
                     .map(|col| {
-                        Value::from(map.get(col).cloned().unwrap_or(serde_json::Value::Null))
+                        graph_value_cell(
+                            &self.schema,
+                            map.get(col).cloned().unwrap_or(serde_json::Value::Null),
+                        )
                     })
                     .collect(),
-                other => vec![Value::from(other)],
+                other => vec![graph_value_cell(&self.schema, other)],
             })
             .collect();
         Ok(QueryResult::new(columns, rows))
@@ -1096,10 +1110,13 @@ impl<'db> Connection<'db> {
                 serde_json::Value::Object(map) => columns
                     .iter()
                     .map(|col| {
-                        Value::from(map.get(col).cloned().unwrap_or(serde_json::Value::Null))
+                        graph_value_cell(
+                            &self.schema,
+                            map.get(col).cloned().unwrap_or(serde_json::Value::Null),
+                        )
                     })
                     .collect(),
-                other => vec![Value::from(other)],
+                other => vec![graph_value_cell(&self.schema, other)],
             })
             .collect();
         Ok(QueryResult::new(columns, rows))
@@ -1207,7 +1224,7 @@ impl<'db> Connection<'db> {
                         .map(|col| {
                             obj.get(col)
                                 .cloned()
-                                .map(Value::from)
+                                .map(|v| graph_value_cell(&schema, v))
                                 .unwrap_or(Value::Null)
                         })
                         .collect();
@@ -1454,7 +1471,7 @@ impl<'db> Connection<'db> {
                         .map(|col| {
                             obj.get(col)
                                 .cloned()
-                                .map(Value::from)
+                                .map(|v| graph_value_cell(&schema, v))
                                 .unwrap_or(Value::Null)
                         })
                         .collect();
@@ -3201,5 +3218,51 @@ graph_schema:
         }
         let sqls = captured.lock().unwrap();
         assert!(sqls.is_empty(), "nothing runs: {:?}", *sqls);
+    }
+
+    /// #1474: a declared-Float whole-number property inside a graph-value
+    /// cell converts to `Value::Float64`; flat scalars and declared
+    /// Integers are unchanged.
+    #[test]
+    fn graph_value_cell_coerces_declared_floats() {
+        let schema = clickgraph::graph_catalog::config::GraphSchemaConfig::from_yaml_str(
+            r#"
+name: t
+graph_schema:
+  nodes:
+    - label: Widget
+      database: test
+      table: widgets
+      node_id: id
+      property_mappings: {id: id, f: f, n: n}
+      property_types: {f: float, n: integer}
+"#,
+        )
+        .expect("parse schema")
+        .to_graph_schema()
+        .expect("to graph schema");
+        let cell = serde_json::json!({
+            "elementId": "Widget:1-", "labels": ["Widget"],
+            "properties": {"f": 2, "n": 7}
+        });
+        let Value::Map(node) = graph_value_cell(&schema, cell) else {
+            panic!("expected a Map");
+        };
+        let Value::Map(props) = node
+            .iter()
+            .find(|(n, _)| n == "properties")
+            .map(|(_, v)| v.clone())
+            .expect("properties")
+        else {
+            panic!("expected a properties Map");
+        };
+        let get = |k: &str| props.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        assert_eq!(get("f"), Some(Value::Float64(2.0)));
+        assert_eq!(get("n"), Some(Value::Int64(7)));
+        // A flat scalar cell is unchanged.
+        assert_eq!(
+            graph_value_cell(&schema, serde_json::json!(2)),
+            Value::Int64(2)
+        );
     }
 }

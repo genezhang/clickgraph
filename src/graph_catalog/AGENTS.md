@@ -19,7 +19,6 @@ config.rs                 ← Parse YAML → GraphSchemaConfig → build GraphSc
     ├─ column_info.rs        ← Query system.columns for auto-discovery
     ├─ expression_parser.rs  ← nom-based parser for computed property expressions
     ├─ filter_parser.rs      ← nom-based parser for schema-level WHERE filters
-    ├─ constraint_compiler.rs← Compile edge constraints (from.prop/to.prop) to SQL
     ├─ schema_validator.rs   ← Validate YAML definitions against actual ClickHouse tables
     │
     ▼
@@ -48,7 +47,6 @@ pattern_schema.rs         ← PatternSchemaContext: a pattern's layout classific
 | schema_types.rs | 532 | **Database-agnostic SchemaType enum** (Integer, Float, String, Boolean, DateTime, Date, Uuid) with dialect-specific SQL literal generation. Used for node ID types and property types. |
 | engine_detection.rs | 481 | MergeTree engine family detection, FINAL keyword support |
 | composite_key_utils.rs | 318 | `TYPE::FROM::TO` composite key building, parsing, matching |
-| constraint_compiler.rs | 289 | Edge constraint expressions → SQL compilation |
 | schema_validator.rs | 145 | Validate graph views against ClickHouse table schemas |
 | errors.rs | 121 | Error types with context helpers (thiserror) |
 | column_info.rs | 108 | ClickHouse `system.columns` metadata querying |
