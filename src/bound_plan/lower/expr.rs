@@ -39,7 +39,7 @@ use crate::sql_generator::function_mapper::{current_function_mapper, MapEntry};
 
 use super::elements::Elem;
 use super::null_list;
-use super::unwind::{comprehension, Comprehension, Kind};
+use super::unwind::{comprehension, Comprehension, KeyValue, Kind};
 use super::{parse_var, unsupported, At, LowerError, Lowerer, Scan};
 use crate::bound_plan::expr::subquery_var;
 use crate::bound_plan::types::{BindingKind, BindingSource, SubqueryKind, VarId};
@@ -224,6 +224,91 @@ impl Lowerer<'_> {
                 .find(|(key, _)| key == k)
                 .map_or(RenderExpr::Literal(Literal::Null), |(_, e)| e.clone()),
         )
+    }
+
+    /// A key read off a list element (`ms[0].id`, `ms[0]['id']`): `array` is
+    /// the element read, `index` the key. Where the list is written out
+    /// ([`Self::map_key_values`]) the key is read typed, as UNWIND reads it
+    /// (`typed_map_keys`, #1587): a `Dynamic` there is a join key ClickHouse
+    /// refuses (26.7) or joins to no rows (25.8) (#1607). A key no map has,
+    /// or one always NULL, is NULL. Where the list does not prove the key's
+    /// type the read keeps today's plain read (the #1612 settlement: typed
+    /// where proved, as before elsewhere; the one position where as-before
+    /// is silently wrong — a join key — is guarded at the filter, #1607).
+    /// `None`: not this shape, or unproved, read as before.
+    fn subscript_map_key(
+        &self,
+        array: &LogicalExpr,
+        index: &LogicalExpr,
+        items: &Items,
+    ) -> Result<Option<RenderExpr>, LowerError> {
+        let LogicalExpr::ArraySubscript { array: list, .. } = array else {
+            return Ok(None);
+        };
+        let LogicalExpr::Literal(lx::Literal::String(k)) = index else {
+            return Ok(None);
+        };
+        // The literal is Cypher text; a key is its value (`ms[0]['a\\b']`).
+        let key = crate::utils::sql_literal::cypher_string_value(k);
+        let values = self.map_key_values(list);
+        if matches!(self.kind(list), Kind::List(inner) if !matches!(*inner, Kind::Map(_))) {
+            return Ok(None);
+        }
+        // Unproved: today's plain read, on every dialect (#1607 review).
+        let Some(values) = values else {
+            return Ok(None);
+        };
+        match values.iter().find(|(name, _)| *name == key) {
+            None => Ok(Some(RenderExpr::Literal(Literal::Null))),
+            Some((_, None)) => Ok(None),
+            Some((_, Some(KeyValue::Null))) => Ok(Some(RenderExpr::Literal(Literal::Null))),
+            Some((name, Some(value @ KeyValue::Typed(_)))) => {
+                let element = self.held_list(array, items)?;
+                let read = self.typed_map_keys(element, vec![(name.clone(), value.clone())]);
+                Ok(Some(read.into_iter().next().expect("one key read").1))
+            }
+        }
+    }
+
+    /// Whether `e` reads a key off a list element whose type the list does
+    /// not prove ([`Self::subscript_map_key`]): the read lowers as a plain
+    /// `Dynamic` read. A proved read (typed, NULL-valued, or a key no map
+    /// has, which reads NULL) is not one.
+    pub(super) fn reads_unproved_subscript_key(&self, e: &LogicalExpr) -> bool {
+        let mut found = false;
+        crate::bound_plan::expr::visit(e, &mut |x| {
+            if found {
+                return;
+            }
+            let LogicalExpr::ArraySubscript { array, index } = x else {
+                return;
+            };
+            let (
+                LogicalExpr::ArraySubscript { array: list, .. },
+                LogicalExpr::Literal(lx::Literal::String(k)),
+            ) = (array.as_ref(), index.as_ref())
+            else {
+                return;
+            };
+            if matches!(self.kind(list), Kind::List(inner) if !matches!(*inner, Kind::Map(_))) {
+                return;
+            }
+            let key = crate::utils::sql_literal::cypher_string_value(k);
+            found = match self.map_key_values(list) {
+                None => true,
+                Some(values) => values.iter().any(|(name, v)| name == &key && v.is_none()),
+            };
+        });
+        found
+    }
+
+    /// `e` (a boolean) false where NULL, in the dialect's spelling
+    /// ([`Lists::null_safe_bool`], #1607; #1621 shares it).
+    pub(super) fn join_key_guard(&self, e: RenderExpr) -> RenderExpr {
+        match current_function_mapper().lists() {
+            Some(lists) => RenderExpr::Raw((lists.null_safe_bool)(&render_expr_to_sql_plain(&e))),
+            None => e,
+        }
     }
 
     /// `m.k.p` of a collected map `m` (S11o8): the property `p` of the
@@ -524,10 +609,15 @@ impl Lowerer<'_> {
                 }
             }
             // (Of a NULL list held as `[]`: NULL, as `[][i]`.)
-            LogicalExpr::ArraySubscript { array, index } => RenderExpr::ArraySubscript {
-                array: Box::new(self.held_list(array, items)?),
-                index: Box::new(self.expr(index, items)?),
-            },
+            LogicalExpr::ArraySubscript { array, index } => {
+                match self.subscript_map_key(array, index, items)? {
+                    Some(read) => read,
+                    None => RenderExpr::ArraySubscript {
+                        array: Box::new(self.held_list(array, items)?),
+                        index: Box::new(self.expr(index, items)?),
+                    },
+                }
+            }
             LogicalExpr::ArraySlicing { array, from, to } => RenderExpr::ArraySlicing {
                 array: Box::new(self.expr(array, items)?),
                 from: from
@@ -810,7 +900,23 @@ impl Lowerer<'_> {
             }
             _ => {}
         }
-        self.operator_body(op, items, filter)
+        let e = self.operator_body(op, items, filter)?;
+        // #1607: a filter equality/`IN` over an unproved subscript map-key
+        // read would become a join on a `Dynamic` key (refused on 26.7,
+        // silently empty on 25.8). Guarded false where NULL, the equality
+        // stays a filter and answers right on both. Projections (filter is
+        // false there) keep today's NULL semantics.
+        match (filter, op.operator) {
+            (true, O::Equal | O::In)
+                if op
+                    .operands
+                    .iter()
+                    .any(|o| self.reads_unproved_subscript_key(o)) =>
+            {
+                Ok(self.join_key_guard(e))
+            }
+            _ => Ok(e),
+        }
     }
 
     fn operator_body(
