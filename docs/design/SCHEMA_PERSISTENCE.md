@@ -145,6 +145,13 @@ One row per registered schema name, in the **configured ClickHouse database**
   through the same server-side stamping. Reads always go through `FINAL`.
   Deletes use ClickHouse **lightweight deletes** (server ≥ 25.x confirmed in
   deployment images); fallback `ALTER TABLE … DELETE` if unavailable.
+  ClickHouse can acknowledge either one without running it when another
+  mutation reaches the table at the same moment (ClickHouse#124167), which two
+  servers sharing a registry can cause. So the store checks that the row is
+  gone and sends the delete again, up to five times; a row that is still there
+  is `persisted: false` (a 500 for a store-only name). Each delete and check
+  covers only the rows the name had when the delete began, so a retry cannot
+  remove what another server registered since.
 - **Read-side gate on stored rows** (`gate_for_replay`): a row is restorable
   only when its `registry_version` is this server's version AND its `source`
   is exactly `api-load` — every other combination is refused into a counted

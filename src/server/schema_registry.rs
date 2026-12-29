@@ -180,6 +180,15 @@ pub fn role_error_if_any(role: &str) -> Option<&'static str> {
 /// degenerate store, not workload capacity.
 pub const REPLAY_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How often a delete ClickHouse acknowledged without running is sent (see
+/// [`ClickhouseSchemaStore::delete`]). About one delete in 25 was lost with
+/// eight running at the same moment, so five in a row means something else.
+const DELETE_ATTEMPTS: u32 = 5;
+
+/// The pause after a lost delete, times the attempt: long enough for the
+/// mutation it collided with to finish.
+const DELETE_RETRY_PAUSE: Duration = Duration::from_millis(20);
+
 /// Whether an op runs under [`STORE_CALL_TIMEOUT`] or
 /// [`REPLAY_READ_TIMEOUT`], the elapsed-outcome maps onto the error path
 /// every caller already handles. The op name lands in the message for the
@@ -1016,13 +1025,25 @@ impl ClickhouseSchemaStore {
             .collect())
     }
 
-    /// `DELETE FROM` (lightweight delete) first; the mutation-based
-    /// `ALTER TABLE ... DELETE` is the fallback for servers that disable
-    /// lightweight deletes. Both are synchronous before returning. Success is
-    /// reported even when the name has no row (an idempotent end state), and
-    /// note the write-on-read surprise: on a database where nothing was ever
-    /// registered, this creates the (empty) registry table. `role` resolves
-    /// the write client (see [`ClickhouseSchemaStore::client_for_write`]).
+    /// Removes the name's rows and checks that they are gone, because
+    /// ClickHouse can acknowledge a delete it never ran: when two mutations
+    /// reach a table at the same moment, the later one can be applied first
+    /// and the earlier one then counts as done (ClickHouse#124167). The admin
+    /// gate keeps one server's deletes apart, not those of two servers
+    /// sharing a registry. A surviving row is deleted again, up to
+    /// [`DELETE_ATTEMPTS`] times, and is an error after that: the next boot
+    /// would restore it.
+    ///
+    /// Only rows up to the newest stamp the name had when the delete began
+    /// are deleted and checked, so a retry cannot remove what another server
+    /// registered since. The stamp and the check read as the default user,
+    /// the one boot replay reads as.
+    ///
+    /// Success is reported even when the name has no row (an idempotent end
+    /// state), and note the write-on-read surprise: on a database where
+    /// nothing was ever registered, this creates the (empty) registry table.
+    /// `role` resolves the write client (see
+    /// [`ClickhouseSchemaStore::client_for_write`]).
     pub async fn delete(&self, name: &str, role: Option<&str>) -> Result<bool, String> {
         self.bound_call("registry delete", self.delete_inner(name, role))
             .await
@@ -1031,25 +1052,75 @@ impl ClickhouseSchemaStore {
     async fn delete_inner(&self, name: &str, role: Option<&str>) -> Result<bool, String> {
         let client = self.client_for_write(role).await;
         self.ensure_table(&client).await?;
-        let lightweight = client
-            .query(&format!("DELETE FROM {REGISTRY_TABLE} WHERE name = ?"))
+        // `max` over no rows is 0: nothing to outlive the delete.
+        let newest: u64 = self
+            .client
+            .query(&format!(
+                "SELECT max(registered_at_ms) FROM {REGISTRY_TABLE} WHERE name = ?"
+            ))
             .bind(name.to_string())
+            .fetch_one()
+            .await
+            .map_err(|e| format!("registry read before the delete failed: {e}"))?;
+        for attempt in 1..=DELETE_ATTEMPTS {
+            Self::send_delete(&client, name, newest).await?;
+            // Without `FINAL`: a newer row must not hide a surviving one.
+            let survivors: u64 = self
+                .client
+                .query(&format!(
+                    "SELECT count() FROM {REGISTRY_TABLE} \
+                     WHERE name = ? AND registered_at_ms <= ?"
+                ))
+                .bind(name.to_string())
+                .bind(newest)
+                .fetch_one()
+                .await
+                .map_err(|e| format!("registry read after the delete failed: {e}"))?;
+            if survivors == 0 {
+                return Ok(true);
+            }
+            log::warn!(
+                "ClickHouse acknowledged the delete of the stored row for \
+                 schema '{}' but the row is still there (attempt {attempt} of \
+                 {DELETE_ATTEMPTS})",
+                log_safe(name)
+            );
+            tokio::time::sleep(DELETE_RETRY_PAUSE * attempt).await;
+        }
+        Err(format!(
+            "registry delete was acknowledged {DELETE_ATTEMPTS} times but the \
+             row is still there"
+        ))
+    }
+
+    /// One delete of the name's rows up to `newest`: `DELETE FROM`
+    /// (lightweight delete) first, and the mutation-based `ALTER TABLE ...
+    /// DELETE` for servers that disable lightweight deletes. Both wait for
+    /// ClickHouse to report the delete as done.
+    async fn send_delete(client: &Client, name: &str, newest: u64) -> Result<(), String> {
+        let lightweight = client
+            .query(&format!(
+                "DELETE FROM {REGISTRY_TABLE} WHERE name = ? AND registered_at_ms <= ?"
+            ))
+            .bind(name.to_string())
+            .bind(newest)
             .with_option("wait_end_of_query", "1")
             .execute()
             .await;
         if lightweight.is_ok() {
-            return Ok(true);
+            return Ok(());
         }
         client
             .query(&format!(
-                "ALTER TABLE {REGISTRY_TABLE} DELETE WHERE name = ?"
+                "ALTER TABLE {REGISTRY_TABLE} DELETE \
+                 WHERE name = ? AND registered_at_ms <= ?"
             ))
             .bind(name.to_string())
+            .bind(newest)
             .with_option("mutations_sync", "1")
             .execute()
             .await
-            .map_err(|e| format!("registry delete failed: {e}"))?;
-        Ok(true)
+            .map_err(|e| format!("registry delete failed: {e}"))
     }
 }
 
@@ -2131,6 +2202,11 @@ mod mutation_tests {
         /// `DELETE FROM` is answered 500 while `ALTER TABLE ... DELETE`
         /// still works (a server with lightweight deletes disabled).
         lightweight_delete_fails: AtomicBool,
+        /// This many deletes are answered 200 and remove nothing
+        /// (ClickHouse#124167).
+        lost_deletes: AtomicU64,
+        /// A row another server registers while the first delete runs.
+        registered_during_delete: Mutex<Option<Registration>>,
         /// A non-INSERT statement containing this text parks until the test
         /// releases the fake (a wedged statement of exactly one kind).
         hang_on: Mutex<Option<String>>,
@@ -2175,6 +2251,8 @@ mod mutation_tests {
                 hold_inserts: AtomicBool::new(false),
                 insert_fails: AtomicBool::new(false),
                 lightweight_delete_fails: AtomicBool::new(false),
+                lost_deletes: AtomicU64::new(0),
+                registered_during_delete: Mutex::new(None),
                 hang_on: Mutex::new(None),
                 fail_on: Mutex::new(None),
                 delay_ms: AtomicU64::new(0),
@@ -2231,6 +2309,12 @@ mod mutation_tests {
             self.shared
                 .lightweight_delete_fails
                 .store(on, Ordering::Relaxed);
+        }
+        fn set_lost_deletes(&self, count: u64) {
+            self.shared.lost_deletes.store(count, Ordering::Relaxed);
+        }
+        fn set_registered_during_delete(&self, row: Registration) {
+            *self.shared.registered_during_delete.lock().unwrap() = Some(row);
         }
         fn set_hang_on(&self, sql_part: &str) {
             *self.shared.hang_on.lock().unwrap() = Some(sql_part.to_string());
@@ -2291,15 +2375,18 @@ mod mutation_tests {
                 .collect()
         }
 
-        /// DELETE-shaped store traffic: the DELETE statements themselves and
-        /// the exists probe a store-only delete runs before them.
+        /// DELETE-shaped store traffic: the DELETE statements themselves, the
+        /// reads around them, and the exists probe a store-only delete runs
+        /// first.
         fn delete_traffic_count(&self) -> usize {
             self.requests_snapshot()
                 .iter()
                 .filter(|r| {
                     r.sql.contains("DELETE FROM")
                         || r.sql.contains("ALTER TABLE")
-                        || (r.sql.contains("SELECT count() FROM") && r.sql.contains("WHERE name ="))
+                        || ((r.sql.contains("SELECT count() FROM")
+                            || r.sql.contains("SELECT max(registered_at_ms)"))
+                            && r.sql.contains("WHERE name ="))
                 })
                 .count()
         }
@@ -2533,7 +2620,7 @@ mod mutation_tests {
                 Some(name) => name,
                 None => return fail("fake: unparseable DELETE name"),
             };
-            shared.rows.lock().unwrap().retain(|r| r.name != name);
+            apply_delete(&shared, &sql, &name);
             return ok(Vec::new());
         }
         if sql.contains("ALTER TABLE") {
@@ -2546,7 +2633,7 @@ mod mutation_tests {
                 Some(name) => name,
                 None => return fail("fake: unparseable ALTER DELETE name"),
             };
-            shared.rows.lock().unwrap().retain(|r| r.name != name);
+            apply_delete(&shared, &sql, &name);
             return ok(Vec::new());
         }
 
@@ -2622,6 +2709,21 @@ mod mutation_tests {
             return ok(out);
         }
 
+        // --------------------------------------- the newest stamp of a name
+        if sql.contains("SELECT max(registered_at_ms)") && sql.contains("WHERE name =") {
+            let name = match single_quoted_after(&sql, "WHERE name =") {
+                Some(name) => name,
+                None => return fail("fake: unparseable max name"),
+            };
+            let rows = shared.rows.lock().unwrap();
+            let newest = rows
+                .iter()
+                .filter(|r| r.name == name)
+                .map(|r| r.registered_at_ms)
+                .max();
+            return ok(encode_u64(newest.unwrap_or(0)));
+        }
+
         // ------------------------------------------------------ floor seed
         if sql.contains("SELECT max(registered_at_ms)") {
             if shared.seed_fails.load(Ordering::SeqCst) {
@@ -2636,12 +2738,13 @@ mod mutation_tests {
                 Some(name) => name,
                 None => return fail("fake: unparseable count name"),
             };
+            let up_to = digits_after(&sql, "registered_at_ms <= ").unwrap_or(u64::MAX);
             let count = shared
                 .rows
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|r| r.name == name)
+                .filter(|r| r.name == name && r.registered_at_ms <= up_to)
                 .count() as u64;
             return ok(encode_u64(count));
         }
@@ -2651,6 +2754,23 @@ mod mutation_tests {
         }
 
         fail("fake: unmatched statement — the store emitted SQL the fake (and the tests) do not know")
+    }
+
+    /// Runs a delete on the fake's table, or loses it the way ClickHouse
+    /// does: acknowledged, and the row stays.
+    fn apply_delete(shared: &FakeShared, sql: &str, name: &str) {
+        let up_to = digits_after(sql, "registered_at_ms <= ").unwrap_or(u64::MAX);
+        let arrived = shared.registered_during_delete.lock().unwrap().take();
+        let mut rows = shared.rows.lock().unwrap();
+        rows.extend(arrived);
+        let lost = shared
+            .lost_deletes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            });
+        if lost.is_err() {
+            rows.retain(|r| r.name != name || r.registered_at_ms > up_to);
+        }
     }
 
     // ------------------------------------------------------------ ::: tests
@@ -3741,6 +3861,64 @@ mod mutation_tests {
                 .iter()
                 .any(|r| r.sql.contains("ALTER TABLE")),
             "the fallback statement was issued"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delete_clickhouse_acknowledged_but_lost_is_sent_again() {
+        for lightweight_fails in [false, true] {
+            let fake = FakeClickHouse::spawn().await;
+            fake.set_lightweight_delete_fails(lightweight_fails);
+            fake.push_row(stored_row("lost", 5));
+            fake.push_row(stored_row("other", 6));
+            fake.set_lost_deletes(2);
+            let store = ClickhouseSchemaStore::new(fake.client());
+
+            assert_eq!(store.delete("lost", None).await, Ok(true));
+            let left: Vec<String> = fake.rows_snapshot().into_iter().map(|r| r.name).collect();
+            assert_eq!(
+                left,
+                ["other"],
+                "an acknowledged delete left its row (mutation: trust the \
+                 acknowledgement instead of reading the table)"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_delete_that_never_takes_effect_is_an_error() {
+        let fake = FakeClickHouse::spawn().await;
+        fake.push_row(stored_row("stuck", 5));
+        fake.set_lost_deletes(u64::MAX);
+        let store = ClickhouseSchemaStore::new(fake.client());
+
+        let err = store
+            .delete("stuck", None)
+            .await
+            .expect_err("the row is still there: the delete did not succeed");
+        assert!(err.contains("still there"), "{err}");
+        assert_eq!(fake.delete_statement_count(), DELETE_ATTEMPTS as usize);
+    }
+
+    #[tokio::test]
+    async fn a_retried_delete_keeps_what_another_server_registered_since() {
+        let fake = FakeClickHouse::spawn().await;
+        fake.push_row(stored_row("shared", 5));
+        fake.set_registered_during_delete(stored_row("shared", 9));
+        fake.set_lost_deletes(1);
+        let store = ClickhouseSchemaStore::new(fake.client());
+
+        assert_eq!(store.delete("shared", None).await, Ok(true));
+        let left: Vec<u64> = fake
+            .rows_snapshot()
+            .into_iter()
+            .map(|r| r.registered_at_ms)
+            .collect();
+        assert_eq!(
+            left,
+            [9],
+            "the old row goes, the newer registration stays (mutation: the \
+             retry deletes by name alone)"
         );
     }
 
