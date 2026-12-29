@@ -353,6 +353,12 @@ pub struct VariableLengthCteGenerator<'a> {
     /// The relation the standard arms walk in place of the edge table
     /// (`CteGenerationContext::walk_relation`); set post-construction.
     pub walk_relation: Option<String>,
+    /// The edge `constraints:` already bound and rendered by the lowering
+    /// (`CteGenerationContext::edge_constraint_*`, #1402): emitted verbatim
+    /// in the base / recursive step. The generator compiles no constraint
+    /// text itself.
+    pub edge_constraint_base: Option<String>,
+    pub edge_constraint_recursive: Option<String>,
 }
 
 impl<'a> VariableLengthCteGenerator<'a> {
@@ -438,163 +444,9 @@ impl<'a> VariableLengthCteGenerator<'a> {
             edge_id,
             path_values: PathValues::default(),
             walk_relation: None,
+            edge_constraint_base: None,
+            edge_constraint_recursive: None,
         }
-    }
-
-    /// Generate edge constraint expression for JOIN/WHERE clause
-    /// Compiles constraint from schema (e.g., "from.timestamp <= to.timestamp")
-    /// into SQL (e.g., "start_node.created_at <= end_node.created_at")
-    ///
-    /// Constraints are added to:
-    /// - Base case: WHERE clause (after node JOINs)
-    /// - Recursive case: WHERE clause (validates each hop)
-    ///
-    /// Generate edge constraint filter with dynamic alias support
-    ///
-    /// For recursive cases, pass the actual aliases used in that SQL block.
-    /// If None, defaults to self.start_node_alias and self.end_node_alias.
-    fn generate_edge_constraint_filter(
-        &self,
-        from_alias: Option<&str>,
-        to_alias: Option<&str>,
-    ) -> Option<String> {
-        // Get the first relationship type (multi-type not supported for constraints)
-        if let Some(rel_types) = &self.relationship_types {
-            if let Some(rel_type) = rel_types.first() {
-                // Look up relationship schema
-                if let Some(rel_schema) = self.schema.get_relationships_schema_opt(rel_type) {
-                    // Check if constraints are defined
-                    if let Some(ref constraint_expr) = rel_schema.constraints {
-                        // Get node schemas for from/to nodes
-                        if let (Some(from_node_schema), Some(to_node_schema)) = (
-                            self.schema.node_schema_opt(&rel_schema.from_node),
-                            self.schema.node_schema_opt(&rel_schema.to_node),
-                        ) {
-                            // Use provided aliases or fall back to defaults
-                            let actual_from_alias = from_alias.unwrap_or(&self.start_node_alias);
-                            let actual_to_alias = to_alias.unwrap_or(&self.end_node_alias);
-
-                            // Compile the constraint expression
-                            match crate::graph_catalog::constraint_compiler::compile_constraint(
-                                constraint_expr,
-                                from_node_schema,
-                                to_node_schema,
-                                actual_from_alias,
-                                actual_to_alias,
-                            ) {
-                                Ok(compiled_sql) => {
-                                    log::debug!(
-                                        "✅ Compiled VLP edge constraint for {} (from={}, to={}): {} → {}",
-                                        rel_type, actual_from_alias, actual_to_alias, constraint_expr, compiled_sql
-                                    );
-                                    // Parenthesized: it is AND-ed with the
-                                    // step's other conditions (an `OR`
-                                    // would escape them, S11h review).
-                                    return Some(format!("({compiled_sql})"));
-                                }
-                                Err(e) => {
-                                    log::warn!(
-                                        "⚠️  Failed to compile VLP edge constraint for {}: {}",
-                                        rel_type,
-                                        e
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    /// Generate edge constraint filter for recursive case
-    ///
-    /// In the recursive case, we don't have a `current_node` join (removed for performance).
-    /// Instead, the "from" node properties come from the CTE (vp.end_<alias>) and
-    /// the "to" node properties come from the joined end_node table.
-    ///
-    /// Maps:
-    /// - `from.property` → `vp.end_<property_alias>` (from CTE columns)
-    /// - `to.property` → `end_node.<column_name>` (from joined table)
-    fn generate_edge_constraint_filter_recursive(&self) -> Option<String> {
-        // Get the first relationship type (multi-type not supported for constraints)
-        let rel_types = self.relationship_types.as_ref()?;
-        let rel_type = rel_types.first()?;
-
-        // Look up relationship schema
-        let rel_schema = self.schema.get_relationships_schema_opt(rel_type)?;
-
-        // Check if constraints are defined
-        let constraint_expr = rel_schema.constraints.as_ref()?;
-
-        // Get node schemas for property resolution
-        let from_node_schema = self.schema.node_schema_opt(&rel_schema.from_node)?;
-        let to_node_schema = self.schema.node_schema_opt(&rel_schema.to_node)?;
-
-        // Build the constraint by replacing property references
-        // Pattern: from.property -> vp.end_<alias>, to.property -> end_node.<column>
-        let mut compiled = constraint_expr.clone();
-
-        // Replace from.property references with vp.end_<property_alias>
-        // We need to find the property alias from self.properties
-        for (property_name, mapping) in &from_node_schema.property_mappings {
-            let from_pattern = format!("from.{}", property_name);
-            if compiled.contains(&from_pattern) {
-                // Find the corresponding property alias in self.properties
-                // The property alias is based on the cypher property name, not column name
-                let column_name = match mapping {
-                    crate::graph_catalog::expression_parser::PropertyValue::Column(col) => {
-                        col.clone()
-                    }
-                    crate::graph_catalog::expression_parser::PropertyValue::Expression(_) => {
-                        continue
-                    }
-                };
-
-                // Find the alias used in CTE for this column
-                // Properties in CTE are stored as end_<alias> where alias is the property's output name
-                let cte_alias = self
-                    .properties
-                    .iter()
-                    .find(|p| {
-                        p.column_name == column_name && p.cypher_alias == self.end_cypher_alias
-                    })
-                    .map(|p| p.alias.clone())
-                    .unwrap_or_else(|| property_name.clone());
-
-                let replacement = format!("vp.end_{}", cte_alias);
-                compiled = compiled.replace(&from_pattern, &replacement);
-            }
-        }
-
-        // Replace to.property references with end_node.<column_name>
-        for (property_name, mapping) in &to_node_schema.property_mappings {
-            let to_pattern = format!("to.{}", property_name);
-            if compiled.contains(&to_pattern) {
-                let column_name = match mapping {
-                    crate::graph_catalog::expression_parser::PropertyValue::Column(col) => {
-                        col.clone()
-                    }
-                    crate::graph_catalog::expression_parser::PropertyValue::Expression(_) => {
-                        continue
-                    }
-                };
-
-                let replacement = format!("{}.{}", self.end_node_alias, column_name);
-                compiled = compiled.replace(&to_pattern, &replacement);
-            }
-        }
-
-        log::debug!(
-            "✅ Compiled VLP edge constraint for recursive case: {} → {}",
-            constraint_expr,
-            compiled
-        );
-
-        // Parenthesized: it is AND-ed with the step's hop limit and edge
-        // uniqueness (an `OR` would escape them, S11h review).
-        Some(format!("({compiled})"))
     }
 
     /// Build the SQL expression for the end node ID.
@@ -1018,9 +870,9 @@ impl<'a> VariableLengthCteGenerator<'a> {
         // Add WHERE clause with the start node's and the relationship's filters
         let mut where_conditions = Vec::new();
 
-        // Add edge constraints if defined in schema (base case uses default aliases)
-        if let Some(constraint_filter) = self.generate_edge_constraint_filter(None, None) {
-            where_conditions.push(constraint_filter);
+        // The edge constraint, bound and rendered by the lowering (#1402).
+        if let Some(constraint_filter) = &self.edge_constraint_base {
+            where_conditions.push(constraint_filter.clone());
         }
 
         if let Some(ref filters) = self.start_node_filters {
@@ -1156,11 +1008,10 @@ impl<'a> VariableLengthCteGenerator<'a> {
 
         let mut where_conditions = vec![format!("vp.hop_count < {}", max_hops), cycle_pred];
 
-        // Add edge constraints if defined in schema
-        // Uses vp.end_* columns for the "from" node (previous end node) and
-        // end_node.* columns for the "to" node (newly joined node)
-        if let Some(constraint_filter) = self.generate_edge_constraint_filter_recursive() {
-            where_conditions.push(constraint_filter);
+        // The edge constraint, bound and rendered by the lowering (#1402):
+        // `vp.end_*` columns for the "from" node, `end_node.*` for the new one.
+        if let Some(constraint_filter) = &self.edge_constraint_recursive {
+            where_conditions.push(constraint_filter.clone());
         }
 
         // ✅ HOLISTIC FIX: Add relationship filters in recursive case too

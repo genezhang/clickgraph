@@ -37,6 +37,24 @@
 
 use super::{AggregateConstantOrderBy, FunctionMapper};
 
+/// An element type (`Lists::typed_empty`) spelled as Databricks spells
+/// it. A tuple's fields are named as `named_struct` names them (`_1`, …),
+/// so the struct a list's elements are has that type.
+fn elem_type_name(t: &super::ElemType) -> String {
+    match t {
+        super::ElemType::Scalar(k) => crate::sql_generator::SqlDialect::Databricks.cast_target(k),
+        super::ElemType::Array(e) => format!("ARRAY<{}>", elem_type_name(e)),
+        super::ElemType::Tuple(fs) => format!(
+            "STRUCT<{}>",
+            fs.iter()
+                .enumerate()
+                .map(|(i, f)| format!("_{}: {}", i + 1, elem_type_name(f)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
 /// A text of the VARIANT `x` that two values share exactly when Cypher's
 /// DISTINCT takes them as equal: a number (`n:`) by its value, as a Cypher
 /// number (a 64-bit integer or a double): an integral one within BIGINT as
@@ -96,6 +114,52 @@ fn order_key(v: &str) -> String {
         "concat(typeof({v}), ':', to_json(named_struct('v', {v}), \
          map('timestampFormat', 'yyyy-MM-dd HH:mm:ss.SSSSSSXXX', \
          'timestampNTZFormat', 'yyyy-MM-dd HH:mm:ss.SSSSSS')))"
+    )
+}
+
+/// #1478: whether the zipped pair (`x`, `y`) differs, at `depth` list
+/// levels remaining: at the last level both not NULL and not null-safe
+/// equal; deeper, the recursed equality is false.
+fn list_differs(x: &str, y: &str, depth: usize) -> String {
+    match depth {
+        0 | 1 => format!("{x} IS NOT NULL AND {y} IS NOT NULL AND NOT ({x} <=> {y})"),
+        d => format!("({} <=> false)", list_equal_case(x, y, d - 1, false)),
+    }
+}
+
+/// #1478: whether the zipped pair (`x`, `y`) makes the lists' equality
+/// NULL: either NULL at the last level; deeper, the pair itself NULL or
+/// the recursed equality NULL.
+fn list_null_pair(x: &str, y: &str, depth: usize) -> String {
+    match depth {
+        0 | 1 => format!("{x} IS NULL OR {y} IS NULL"),
+        d => format!(
+            "{x} IS NULL OR {y} IS NULL OR ({} IS NULL)",
+            list_equal_case(x, y, d - 1, false)
+        ),
+    }
+}
+
+/// #1478: the three-valued list equality CASE over `arrays_zip` pairs:
+/// a NULL list ⇒ NULL (Spark lists can be NULL); lengths differ ⇒
+/// false/true; a differing pair ⇒ false/true; a NULL pair (none
+/// differing) ⇒ NULL; else true/false (`negated`: `<>`).
+/// `arrays_zip` pads the shorter list with NULLs to the longer's length
+/// and of two empty lists is empty, so neither arm throws where lengths
+/// differ or a side is `[]` — the length arm decides a mismatch.
+fn list_equal_case(a: &str, b: &str, depth: usize, negated: bool) -> String {
+    let (lengths, differs, equal) = match negated {
+        true => ("true", "true", "false"),
+        false => ("false", "false", "true"),
+    };
+    format!(
+        "CASE WHEN {a} IS NULL OR {b} IS NULL THEN NULL \
+         WHEN array_size({a}) <> array_size({b}) THEN {lengths} \
+         WHEN exists(arrays_zip({a}, {b}), p -> {predicate}) THEN {differs} \
+         WHEN exists(arrays_zip({a}, {b}), p -> {null_pair}) THEN NULL \
+         ELSE {equal} END",
+        predicate = list_differs("p.col1", "p.col2", depth),
+        null_pair = list_null_pair("p.col1", "p.col2", depth),
     )
 }
 
@@ -192,6 +256,18 @@ impl FunctionMapper for DatabricksFunctionMapper {
         format!("CAST({expr} AS BOOLEAN)")
     }
 
+    fn count_non_null(&self, expr: &str) -> String {
+        format!("count_if(NOT isnull({expr}))")
+    }
+
+    fn count_distinct_non_null(&self, expr: &str) -> String {
+        format!("count(DISTINCT CASE WHEN NOT isnull({expr}) THEN {expr} END)")
+    }
+
+    fn to_string_or_null(&self, expr: &str) -> String {
+        format!("CASE WHEN isnull({expr}) THEN NULL ELSE string({expr}) END")
+    }
+
     fn array_concat(&self) -> &'static str {
         // Spark's `concat` is overloaded for arrays — same call shape as CH's
         // `arrayConcat(a, b)`.
@@ -207,6 +283,14 @@ impl FunctionMapper for DatabricksFunctionMapper {
 
     fn array_contains(&self) -> &'static str {
         "array_contains"
+    }
+
+    fn list_equal(&self, a: &str, b: &str, depth: usize) -> String {
+        list_equal_case(a, b, depth, false)
+    }
+
+    fn list_not_equal(&self, a: &str, b: &str, depth: usize) -> String {
+        list_equal_case(a, b, depth, true)
     }
 
     fn integer_division(&self) -> &'static str {
@@ -367,6 +451,7 @@ impl FunctionMapper for DatabricksFunctionMapper {
             // casts to; no key is needed.
             mixed_order: None,
             value_order: None,
+            null_safe_bool: |b| format!("coalesce({b}, false)"),
             or_empty: Some(|l| format!("coalesce({l}, array())")),
             // `struct(a.x, …)` names its fields after their columns: the
             // fields are named by position to be read by it.
@@ -393,6 +478,7 @@ impl FunctionMapper for DatabricksFunctionMapper {
             null_as_empty: false,
             aggregate_if: |f, v, c| format!("{f}(CASE WHEN {c} THEN {v} END)"),
             fingerprint: |v| format!("xxhash64({v})"),
+            typed_empty: |t| format!("CAST(array() AS ARRAY<{}>)", elem_type_name(t)),
             // A VARIANT object's keys, sorted (its order).
             map_keys: |m| format!("map_keys(CAST({m} AS MAP<STRING, VARIANT>))"),
             // A VARIANT object: each value keeps its type, maps of any keys
