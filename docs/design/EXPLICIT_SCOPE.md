@@ -5349,6 +5349,127 @@ slice that will handle it.
       - Kept: the recursive arm's pipe-joined join for an edge `from_id`
         of another arity than the node's id, which the lowering refuses
         first (`standard_edge`), unreachable.
+- [ ] **S16: coupled OPTIONAL MATCH over an array-valued end (#504, Wave 5).**
+  Spec: this entry (2026-12-28, verified at upstream `1d1c4557` by grep and
+  sql-only probes on `tests/integration/fixtures/schemas/zeek_merged_test.yaml`).
+  - **Problem.** The structural half of #504 is fixed (drift from the issue
+    body: the legacy `CoupledSameRow` scan is deleted with S14c8; the
+    OPTIONAL MATCH now renders as a LEFT JOIN). The counts are still wrong.
+    The schema's own model is one `RESOLVED_TO` edge per element of
+    `dns_log.answers` (`edge_id: [uid, answers]`, `ResolvedIP`'s identity is
+    the `answers` `Array(String)` column), but the lowering reads that
+    column as one scalar identity, so every coupled row yields exactly one
+    edge whatever the array's length:
+    - `MATCH (a:IP)-[:REQUESTED]->(d) OPTIONAL MATCH (d)-[:RESOLVED_TO]->(rip)
+      RETURN a.ip, d.name, count(rip)` lowers (probe, `1d1c4557`) to
+      `WITH optional_o1 AS (SELECT v3.query AS "v2__name", v3.answers AS
+      "v4__ip" FROM zeek.dns_log AS v3 WHERE v3.answers IS NOT NULL) SELECT
+      …, count(o1.v4__ip) FROM zeek.dns_log AS v1 LEFT JOIN optional_o1 AS o1
+      ON v1.query = o1.v2__name … GROUP BY …` — `count` over coupled rows
+      1:1; empty `answers` counts 1, two answers count 1 (Neo4j: 0 and 2).
+    - The non-OPTIONAL form is the same: `count(v1.answers)` per `dns_log`
+      row, and `collect(rip.ip)` is `groupArray(v1.answers)` — an array of
+      arrays, not the flattened IPs.
+  - **Resolution (picked): expand the array-valued end at its scan, so the
+    coupled row becomes one row per element.** Precisely:
+    - Semantics: `count(rip)` over a group is the number of array elements
+      across the group's coupled rows (`length(answers)` summed per row);
+      an empty array contributes 0 (in a plain MATCH it produces no edge
+      row; under OPTIONAL MATCH the LEFT JOIN in `optional_match`
+      (`src/bound_plan/lower/mod.rs:2494`, subquery built by
+      `optional_inner` `:3124`) NULL-extends it, contributing 0); a
+      NULL/absent array contributes 0. `rip.ip` then reads the element,
+      `collect(rip.ip)` flattens by construction, and `RETURN rip` is one
+      node per answer, as the schema's `edge_id` intends.
+    - Seam: `embed_end` (`src/bound_plan/lower/embedded.rs:49`) — the site
+      that takes an embedded end's identity columns from its edge row
+      (`end` columns `:81`, their `IS NOT NULL` filters `:126`), reached by
+      a plain MATCH directly and by OPTIONAL MATCH through
+      `optional_inner` → `lower_match` (`src/bound_plan/lower/mod.rs:3132`;
+      the coupled edge is decided at `decide_rel` `:3637`). The expansion
+      decision is made there, over **identity (end-id) columns only**, from
+      the end node's `column_types` (`NodeSchema.column_types`,
+      `src/graph_catalog/graph_schema.rs:114`; element type via
+      `KeyPartType::array_element`, `src/graph_catalog/schema_types.rs:486`):
+      - `column_types` **empty** → scalar embed, exactly as today. This is
+        every YAML-only schema: `corpus_sweep` loads via
+        `from_yaml_str(...).to_graph_schema()`
+        (`tests/rust/integration/corpus_sweep.rs:121-124`) with no
+        discovery, and no YAML fixture declares `column_types` today
+        (grep `schemas/`, `tests/integration/fixtures/schemas/` = 0 hits),
+        so existing coupled corpus rows keep today's SQL — no refusal, no
+        churn (see Acceptance).
+      - `column_types` **populated** (declared in YAML, applied at
+        `src/graph_catalog/config.rs:2650` from `NodeDefinition.column_types`
+        `:544`, over discovered types `:2585`) and an identity column
+        **absent** from it → scalar embed as well: an unknown type keeps
+        today's SQL (`VALUE_TYPES.md` §1). Types declared for some columns
+        of a scalar-keyed table say nothing of its key, and refusing there
+        would lose queries that answer today.
+      - identity column declared/discovered `Array(…)` → do not
+        scalar-embed; the scan supplying that identity ARRAY JOINs the
+        column (`FunctionMapper::array_join_clause`,
+        `src/sql_generator/function_mapper/mod.rs:83`, the spelling UNWIND
+        already uses, `src/bound_plan/lower/unwind.rs:50`) and reads the
+        element column thereafter (inside `optional_inner`'s subquery for
+        the OPTIONAL shape).
+      - identity columns declared scalar → as today.
+      `count(rip)` then falls out of the entity count in `aggregate_value`
+      (`src/bound_plan/lower/expr.rs:2659`) over element rows, no aggregate
+      special case. Property columns are not covered by the trigger:
+      `rip.ip` reads the element because the identity expanded.
+    - Declaration site (picked): the **ResolvedIP node** definition in
+      `zeek_merged_test.yaml` gains
+      `column_types: {answers: Array(String)}` — `answers` is ResolvedIP's
+      `node_id` (`zeek_merged_test.yaml:75`) and `embed_end` checks the end
+      node's schema (`ns`), not the `RESOLVED_TO` edge's; the edge needs no
+      declaration for this seam.
+    - Churn from that declaration: `zeek_conn_test` (10 corpus rows)
+      unchanged (no `column_types`, scalar default). `zeek_merged_test`
+      (27 rows): 21 unchanged; the 6 `RESOLVED_TO` rows
+      (`TestCoupledDNSPath_test_dns_path_for_specific_domain`,
+      `…_test_dns_path_sql_structure`, `…_test_full_dns_path`,
+      `TestCrossTableCorrelation_test_comma_pattern_full_dns_path`,
+      `…_test_dns_then_connect_to_resolved_ip`,
+      `TestSQLGeneration_test_coupled_dns_path_sql`) churn to the expanded
+      spelling — intended, regenerated in the slice PR. No row flips to a
+      refusal: the declaration covers `answers`, and the other ends'
+      schemas keep empty `column_types`.
+  - **Rejected.** Group-by-everything splitting (compute `length(answers)`
+    only inside `count`/`collect`): fixes this one query's count but leaves
+    `rip.ip`, `collect(rip)` and `RETURN rip` array-valued and wrong, and
+    splits one semantics across aggregates. Document-as-limitation:
+    rejected — the impossibility proof it would require does not exist,
+    because the ARRAY JOIN machinery (`array_join_clause`, UNWIND) is
+    already in the lowering; what was missing is only the schema's
+    array-valued column declaration, which `column_types` already carries.
+  - **Acceptance.**
+    - Units (`src/bound_plan/lower/tests.rs`, zeek-shaped schemas):
+      `coupled_optional_count_counts_array_elements` — with `answers`
+      declared `Array(String)`, the OPTIONAL shape contains the subquery
+      `ARRAY JOIN … AS v4__ip` (or the element alias) under
+      `LEFT JOIN optional_o1` and counts the element column;
+      `coupled_match_count_counts_array_elements` — the non-OPTIONAL shape
+      likewise (same `embed_end` seam);
+      `coupled_count_unchanged_when_identity_type_undeclared` — with
+      `column_types` populated but `answers` absent from it, both shapes
+      keep today's scalar SQL;
+      `coupled_count_scalar_when_column_types_empty` — YAML-only schema
+      (empty `column_types`, the `corpus_sweep` load shape): both shapes
+      keep today's scalar SQL, no `ARRAY JOIN`, no refusal.
+    - Corpus rows: the two queries above on `zeek_merged_test`
+      (`tests/corpus/queries.jsonl`, goldens both dialects; census note in
+      the slice PR), plus the churn pin above: `zeek_conn_test` goldens
+      byte-identical, the 6 named `zeek_merged_test` `RESOLVED_TO` goldens
+      regenerate to the expanded spelling, all other zeek goldens
+      unchanged.
+    - Live (ClickHouse 25.8 **and** 26.7, zeek fixture data as in
+      `tests/integration/test_zeek_merged.py` plus the issue's empty row
+      `query='nx.example', answers=[]`): OPTIONAL query returns
+      `cdn.example.com → 2`, `example.com → 1`, `nx.example → 0`, and a
+      requested domain with no answering row → 0 (Neo4j values from #504);
+      the non-OPTIONAL `count(rip)` agrees per `d.name`. Python live tier
+      (`test_zeek_merged.py` patterns) green on both versions.
 
 ## 11. Wave 2 (2026-12-26): S15 — bound-plan coverage, identity and search aliases
 
