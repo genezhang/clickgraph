@@ -1,0 +1,25 @@
+# #1381: a schema whose every slot column of `User` has a declared type,
+# so a `reduce(acc = [], x IN collect(b) | acc + [x])` fold's accumulator
+# is typed from the element tuple's slot types (corpus rows
+# `reduce_collect_nodes_1381`, `reduce_list_of_lists_1381`).
+name: reduce1381
+
+graph_schema:
+  nodes:
+    - label: User
+      database: db
+      table: users
+      node_id: user_id
+      column_types: {user_id: UInt64, name: String, age: UInt64}
+      property_mappings: {user_id: user_id, name: name, age: age}
+
+  edges:
+    - type: FOLLOWS
+      database: db
+      table: follows
+      from_id: follower_id
+      to_id: followed_id
+      from_node: User
+      to_node: User
+      column_types: {follower_id: UInt64, followed_id: UInt64}
+      property_mappings: {}
