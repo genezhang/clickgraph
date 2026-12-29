@@ -1,7 +1,6 @@
 pub mod column_info;
 pub mod composite_key_utils;
 pub mod config;
-pub mod constraint_compiler;
 pub mod element_id;
 pub mod engine_detection;
 pub mod errors;

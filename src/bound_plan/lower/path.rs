@@ -134,6 +134,12 @@ pub(super) struct PathCall<'a> {
     /// The edge's ends' ids as their nodes spell theirs, in its values
     /// (`Lowerer::end_spellings`).
     pub ends: super::value::EndSpellings,
+    /// The edge `constraints:` bound and rendered for the generator's base
+    /// step (over [`START`]/[`END`]) and recursive step (over `vp`'s carried
+    /// columns and [`END`]), `#1402`: already-rendered predicates, emitted
+    /// verbatim by the generator.
+    pub constraint_base: Option<RenderExpr>,
+    pub constraint_recursive: Option<RenderExpr>,
 }
 
 impl PathCall<'_> {
@@ -321,6 +327,14 @@ pub(super) fn path_cte(schema: &GraphSchema, call: PathCall<'_>) -> Result<PathC
         .with_relationship_types(Some(vec![call.rel_type.to_string()]))
         .with_edge_id(Some(edge_identity(call.edge)));
     context.walk_relation = call.both.map(str::to_string);
+    // The edge constraint's already-rendered predicates (#1402): the
+    // generator ANDs them with the step's other conditions, and the
+    // renderer's own grouping parenthesizes an `OR` (S11h review).
+    context.edge_constraint_base = call.constraint_base.as_ref().map(render_expr_to_sql_plain);
+    context.edge_constraint_recursive = call
+        .constraint_recursive
+        .as_ref()
+        .map(render_expr_to_sql_plain);
     let (node_tuple, rel_tuple) = call.tuples(START, END, REL)?;
     context.path_values.node_tuple = node_tuple.map(|t| (t.one, t.other.unwrap_or_default()));
     context.path_values.rel_tuple = rel_tuple.map(|t| (t.one, t.empty));
@@ -366,61 +380,58 @@ pub(super) fn path_cte(schema: &GraphSchema, call: PathCall<'_>) -> Result<PathC
 /// The properties an edge constraint reads of its `from` node (S11h): the
 /// generator carries them of each path's last node (`end_<alias>`, the
 /// alias prefixed so it never meets the generator's own `end_id`), where the
-/// next step's constraint reads them. It rewrites `from.<property>` by text,
-/// so a property another referenced one starts with is refused.
+/// next step's constraint reads them. Derived from the bound expression's
+/// property references (#1402): parsed, so a literal `from.x` carries
+/// nothing and a property another's name starts carries both.
 fn constraint_carried(call: &PathCall<'_>) -> Result<Vec<NodeProperty>, LowerError> {
     let Some(text) = &call.edge.constraints else {
         return Ok(Vec::new());
     };
-    let names: Vec<&String> = call.node.property_mappings.keys().collect();
-    let read = |prefix: &str| -> Vec<&str> {
-        text.match_indices(prefix)
-            .filter(|(at, _)| {
-                !text[..*at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-            })
-            .map(|(at, _)| {
-                let rest = &text[at + prefix.len()..];
-                let end = rest
-                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                    .unwrap_or(rest.len());
-                &rest[..end]
-            })
-            .collect()
-    };
-    let mut carried = Vec::new();
-    for prefix in ["from.", "to."] {
-        for prop in read(prefix) {
-            if names
-                .iter()
-                .any(|n| n.as_str() != prop && prop.starts_with(n.as_str()))
-            {
-                return unsupported(format!(
-                    "a variable-length relationship whose edge constraint `{text}` reads \
-                     `{prefix}{prop}`, which another property's name starts"
-                ));
-            }
-            if prefix == "to." {
-                continue;
-            }
-            let Some(crate::graph_catalog::expression_parser::PropertyValue::Column(column)) =
-                call.node.property_mappings.get(prop)
-            else {
-                return unsupported(format!(
-                    "a variable-length relationship whose edge constraint `{text}` reads \
-                     `from.{prop}`, which is not a column"
-                ));
-            };
-            let alias = format!("cg_{prop}");
-            if !carried.iter().any(|p: &NodeProperty| p.alias == alias) {
-                carried.push(NodeProperty {
-                    cypher_alias: "path".to_string(),
-                    column_name: column.clone(),
-                    alias,
-                });
-            }
+    use crate::bound_plan::types::VarId;
+    use crate::graph_catalog::expression_parser::PropertyValue;
+    use crate::query_planner::logical_expr::LogicalExpr;
+    let (from, to) = (VarId(0), VarId(1));
+    let bound = crate::bound_plan::expr::bind_edge_constraint(text, from, to)
+        .map_err(|e| LowerError::Unsupported(e.to_string()))?;
+    let mut carried: Vec<NodeProperty> = Vec::new();
+    let mut refusal: Option<String> = None;
+    crate::bound_plan::expr::visit(&bound, &mut |e| {
+        if refusal.is_some() {
+            return;
         }
+        let LogicalExpr::PropertyAccessExp(pa) = e else {
+            return;
+        };
+        if pa.table_alias.0 != from.name() {
+            return;
+        }
+        let PropertyValue::Column(prop) = &pa.column else {
+            refusal = Some(format!(
+                "a variable-length relationship whose edge constraint `{text}` reads \
+                 a computed property of `from`, which is not a column"
+            ));
+            return;
+        };
+        let Some(PropertyValue::Column(column)) = call.node.property_mappings.get(prop) else {
+            refusal = Some(format!(
+                "a variable-length relationship whose edge constraint `{text}` reads \
+                 `from.{prop}`, which is not a column"
+            ));
+            return;
+        };
+        let alias = format!("cg_{prop}");
+        if !carried.iter().any(|p: &NodeProperty| p.alias == alias) {
+            carried.push(NodeProperty {
+                cypher_alias: "path".to_string(),
+                column_name: column.clone(),
+                alias,
+            });
+        }
+    });
+    match refusal {
+        Some(why) => unsupported(why),
+        None => Ok(carried),
     }
-    Ok(carried)
 }
 
 /// What a shortest-path search reads (§4.11): the relations of its nodes
@@ -1751,7 +1762,7 @@ pub(super) fn union_path_ctes(w: &UnionWalk<'_>) -> Result<(Vec<Cte>, String), L
 /// The paths a shortestPath search picks among (`Lowerer::shortest_relation`):
 /// of one table's walk, or of a union's (S7b3b, `keyed`).
 pub(super) enum Walk<'a> {
-    One(PathCall<'a>),
+    One(Box<PathCall<'a>>),
     Union(UnionWalk<'a>),
 }
 
@@ -1835,7 +1846,7 @@ impl Walk<'_> {
                         carried.push(column);
                     }
                 }
-                let built = path_cte(schema, c)?;
+                let built = path_cte(schema, *c)?;
                 let edges = match built.edges {
                     true => TrailEdges::Typed(arity),
                     false => TrailEdges::None,

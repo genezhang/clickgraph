@@ -144,6 +144,8 @@ impl VariableLengthCteStrategy {
         // call (`bound_plan::lower::path`), emitted by the standard arms.
         generator.path_values = context.path_values.clone();
         generator.walk_relation = context.walk_relation.clone();
+        generator.edge_constraint_base = context.edge_constraint_base.clone();
+        generator.edge_constraint_recursive = context.edge_constraint_recursive.clone();
 
         // Generate the CTE using the comprehensive generator
         let cte = generator.generate_cte();
