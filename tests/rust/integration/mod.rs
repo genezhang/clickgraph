@@ -12,6 +12,7 @@ mod corpus_sweep;
 mod coupled_array_end_live_tests;
 #[cfg(feature = "databricks")]
 mod databricks_introspect_tests;
+mod deseeded_walk_live_tests;
 mod distinct_key_live_tests;
 mod distinct_limit_by_live_tests;
 mod edge_constraint_live_tests;

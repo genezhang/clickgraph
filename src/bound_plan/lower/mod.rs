@@ -5880,7 +5880,7 @@ impl<'s> Lowerer<'s> {
                     .collect(),
             ));
         }
-        let rows = match self.rows_holding(v, own) {
+        let rows = match self.deseeded_rows_holding(v, own) {
             Some(rows) => Some(rows),
             None => {
                 let conjuncts: Vec<RenderExpr> =
@@ -6034,7 +6034,7 @@ impl<'s> Lowerer<'s> {
                 conds.push(realias(c, own_alias, alias));
             }
         }
-        if let Some(mut rows) = self.rows_holding(v, own) {
+        if let Some(mut rows) = self.deseeded_rows_holding(v, own) {
             let Some(id) = self.identity(v)? else {
                 return Ok(None);
             };
@@ -6487,6 +6487,69 @@ impl<'s> Lowerer<'s> {
     /// The rows joined so far restrict node `v`: [`Self::rows_holding`].
     fn joined_rows_restrict(&self, v: VarId) -> bool {
         self.rows_holding(v, &[]).is_some()
+    }
+
+    /// The CTEs built so far that read a shortest-path search (through other
+    /// CTEs): the search's own CTE, whose steps anti-join it
+    /// ([`path::anti_joins_itself`]), and every CTE over it (`vlp_{v}_path`
+    /// over `vlp_{v}_bfs`). A later recursive CTE reading one of these is
+    /// what Spark's analysis refuses (#1443); it accepts one reading a plain
+    /// walk's, which keeps its seed (without it the later walk starts from
+    /// every node and passes Spark's recursion row limit).
+    fn search_derived_ctes(&self) -> HashSet<String> {
+        let mut tainted: HashSet<String> = HashSet::new();
+        loop {
+            let mut grew = false;
+            for cte in &self.ctes {
+                if tainted.contains(&cte.cte_name) {
+                    continue;
+                }
+                let derives = path::anti_joins_itself(cte)
+                    || match &cte.content {
+                        CteContent::RawSql(sql) => tainted.iter().any(|n| sql_reads_word(sql, n)),
+                        CteContent::Structured(plan) => plan_reads_any(plan, &tainted),
+                    };
+                if derives {
+                    tainted.insert(cte.cte_name.clone());
+                    grew = true;
+                }
+            }
+            if !grew {
+                return tainted;
+            }
+        }
+    }
+
+    /// [`Self::rows_holding`], de-seeded where the dialect cannot nest
+    /// recursion (`nested_recursion: false`, #1443): a walk anchor seeded
+    /// from a predecessor search's rows (`None` here) would
+    /// make the later recursive CTE read it, which Spark refuses. The
+    /// walk then enumerates from every start-label node (its own-table
+    /// conjuncts stay) and the end ties after the walk is built join the
+    /// pairs back to the seeded node — wider, never wrong. Kept where no
+    /// identity ties the end back (the rows then also decide emptiness).
+    fn deseeded_rows_holding(&self, v: VarId, own: &[RenderExpr]) -> Option<RenderPlan> {
+        let rows = self.rows_holding(v, own)?;
+        if !matches!(
+            current_function_mapper().shortest_path_search(),
+            Some(s) if !s.nested_recursion
+        ) || !matches!(self.identity(v), Ok(Some(_)))
+        {
+            return Some(rows);
+        }
+        let tainted = self.search_derived_ctes();
+        let mut names: Vec<String> = rows
+            .from
+            .0
+            .iter()
+            .map(|t| t.name.clone())
+            .chain(rows.joins.0.iter().map(|j| j.table_name.clone()))
+            .collect();
+        names.retain(|n| tainted.contains(n));
+        match names.is_empty() {
+            true => Some(rows),
+            false => None,
+        }
     }
 
     /// The rows so far that restrict node `v` (no SELECT yet): the relations
@@ -10479,6 +10542,30 @@ fn read_aliases(e: &RenderExpr) -> Option<Vec<String>> {
     });
     read.retain(|a| !bound.contains(a));
     (!opaque).then_some(read)
+}
+
+/// Whether `plan` (or a plan nested in it) reads a relation named in
+/// `names`: its own FROM/JOINs, a nested CTE's, or a UNION arm's.
+fn plan_reads_any(plan: &RenderPlan, names: &HashSet<String>) -> bool {
+    plan.from.0.iter().any(|t| names.contains(&t.name))
+        || plan.joins.0.iter().any(|j| names.contains(&j.table_name))
+        || plan.ctes.0.iter().any(|c| match &c.content {
+            CteContent::RawSql(sql) => names.iter().any(|n| sql_reads_word(sql, n)),
+            CteContent::Structured(p) => plan_reads_any(p, names),
+        })
+        || plan
+            .union
+            .0
+            .iter()
+            .any(|u| u.input.iter().any(|p| plan_reads_any(p, names)))
+}
+
+/// Whether `sql` reads the identifier `word` (not a longer one holding it).
+fn sql_reads_word(sql: &str, word: &str) -> bool {
+    let edge = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    sql.match_indices(word).any(|(i, _)| {
+        !edge(sql[..i].chars().next_back()) && !edge(sql[i + word.len()..].chars().next())
+    })
 }
 
 /// The top-level AND operands of `e`.
