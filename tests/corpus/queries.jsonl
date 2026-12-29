@@ -1558,6 +1558,7 @@
 {"cypher": "RETURN -1.8e19", "name": "negated_float_band_1_8e19", "schema": "social_integration"}
 {"cypher": "UNWIND [-9.3e18] AS x RETURN x", "name": "unwind_negated_float_band", "schema": "social_integration"}
 {"cypher": "RETURN -1e19 < 0", "name": "negated_float_band_comparison", "schema": "social_integration"}
+{"cypher": "MATCH p = shortestPath((x:U {uid: 1})-[:F*1..5]->(y:U {uid: 2})) RETURN length(p) AS l, p AS p", "name": "shortest_path_over_node_table_named_rel_1542", "schema": "node_table_named_rel_1542"}
 {"cypher": "MATCH (a:User)-[:LIKED]->(x:Post) RETURN [a, x] AS l", "name": "mixed_label_list_literal_returns_nodes", "schema": "social_integration"}
 {"cypher": "MATCH p = (a:User)-[:LIKED]->(x:Post) RETURN collect(nodes(p)) AS nss", "name": "collect_nodes_of_mixed_path", "schema": "social_integration"}
 {"cypher": "MATCH (a:User) RETURN count([(a)-[:FOLLOWS]->(b:User) | b]) AS c", "name": "count_of_pattern_comprehension_of_nodes", "schema": "social_integration"}
