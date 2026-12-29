@@ -701,6 +701,7 @@ impl<'s> Lowerer<'s> {
                 };
                 let kind = self.kind(p);
                 // Every match's value, NULL included (unlike collect()).
+                self.no_null_element_list(p, &HashMap::new())?;
                 let e = self.element(p, &HashMap::new())?;
                 (
                     self.in_fixed_order(RenderExpr::Raw((spelling.collect_all)(

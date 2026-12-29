@@ -547,6 +547,9 @@ impl Lowerer<'_> {
             LogicalExpr::List(xs) => {
                 // T4a (#1396): elements of no common type meet in one.
                 let target = self.list_meeting_type(xs);
+                for x in xs {
+                    self.no_null_element_list(x, items)?;
+                }
                 let elements: Vec<RenderExpr> = xs
                     .iter()
                     .map(|x| {
@@ -817,10 +820,7 @@ impl Lowerer<'_> {
                 null_list::ListNull::Never => {}
                 null_list::ListNull::When(c) => conds.push(c),
                 null_list::ListNull::Unknown => {
-                    conds.push(RenderExpr::Raw(format!(
-                        "{} IS NULL",
-                        render_expr_to_sql_plain(&self.expr(b, items)?)
-                    )));
+                    conds.push(super::null_test(&[self.expr(b, items)?], true));
                 }
             }
         }
@@ -902,7 +902,10 @@ impl Lowerer<'_> {
             .insert(x, render_expr_to_sql_plain(&list));
         let (spell, body) = match how {
             Comprehension::Filter => (spelling.filter, self.expr(body, items)?),
-            Comprehension::Map => (spelling.map, self.element(body, items)?),
+            Comprehension::Map => {
+                self.no_null_element_list(body, items)?;
+                (spelling.map, self.element(body, items)?)
+            }
         };
         Ok(RenderExpr::Raw(spell(
             &x.name(),
@@ -1920,8 +1923,13 @@ impl Lowerer<'_> {
             .map(|c| format!("{} IS NULL", render_expr_to_sql_plain(c)))
             .collect();
         let m = current_function_mapper();
+        // (A NULL list held as `[]`: by its condition, `null_list.rs`.)
+        let list_null = match self.list_null(list, items)? {
+            null_list::ListNull::When(c) => render_expr_to_sql_plain(&c),
+            _ => format!("{list_sql} IS NULL"),
+        };
         Ok(RenderExpr::Raw(m.cast_bool(&format!(
-            "CASE WHEN {list_sql} IS NULL THEN NULL WHEN {} = 0 THEN {} WHEN {} THEN NULL \
+            "CASE WHEN {list_null} THEN NULL WHEN {} = 0 THEN {} WHEN {} THEN NULL \
              ELSE {found} END",
             m.list_size(&list_sql),
             if negated { "true" } else { "false" },
@@ -3117,6 +3125,10 @@ impl Lowerer<'_> {
                                 .graph_ref(arg)
                                 .expect("a path's nodes or relationships");
                             let v = self.graph_value(g)?;
+                            // (Of a path nothing matches: no values.)
+                            if matches!(v.value, RenderExpr::Literal(Literal::Null)) {
+                                return Ok(aggregate_constant(RenderExpr::List(vec![])));
+                            }
                             return Ok(RenderExpr::AggregateFnCall(AggregateFnCall {
                                 name: f.name.clone(),
                                 args: vec![v.value],

@@ -18,6 +18,8 @@ use std::collections::HashMap;
 
 use crate::query_planner::logical_expr::{self as lx, LogicalExpr, OperatorApplication as LOp};
 use crate::render_plan::render_expr::{Literal, OperatorApplication, RenderCase, RenderExpr};
+use crate::sql_generator::emitters::clickhouse::to_sql_query::render_expr_to_sql_plain;
+use crate::sql_generator::function_mapper::current_function_mapper;
 
 use super::unwind::{comprehension, Kind};
 use super::{parse_var, LowerError, Lowerer};
@@ -219,6 +221,33 @@ impl Lowerer<'_> {
         }
     }
 
+    /// Refuses `e` as an element of a list where it is a list of nodes or
+    /// relationships that can be NULL: held as `[]` (this module), it would
+    /// be read back as the empty list.
+    pub(super) fn no_null_element_list(
+        &self,
+        e: &LogicalExpr,
+        items: &Items,
+    ) -> Result<(), LowerError> {
+        if !self.holds_elements(e) {
+            return Ok(());
+        }
+        let mut nullable = matches!(self.list_null(e, items)?, ListNull::When(_));
+        // (Of a comprehension's own list, whose NULL is not known, a bound's
+        // still is.)
+        if let LogicalExpr::ArraySlicing { from, to, .. } = e {
+            for b in [from.as_deref(), to.as_deref()].into_iter().flatten() {
+                nullable |= matches!(self.scalar_null(b, items)?, ListNull::When(_));
+            }
+        }
+        match nullable {
+            true => {
+                super::unsupported("a list of nodes or relationships that may be NULL in a list")
+            }
+            false => Ok(()),
+        }
+    }
+
     /// When the list value `e` is NULL ([`ListNull`]). Of an expression
     /// that is not a list, `Unknown`.
     pub(super) fn list_null(&self, e: &LogicalExpr, items: &Items) -> Result<ListNull, LowerError> {
@@ -295,6 +324,20 @@ impl Lowerer<'_> {
                     _ => ListNull::Unknown,
                 }
             }
+            // A list of nodes or relationships in a list of them, by index:
+            // NULL out of range or of a NULL index (`[]`, as held).
+            LogicalExpr::ArraySubscript { array, index }
+                if self.holds_elements(array) && matches!(self.kind(e), Kind::List(_)) =>
+            {
+                let list = render_expr_to_sql_plain(&self.held_list(array, items)?);
+                let idx = render_expr_to_sql_plain(&self.expr(index, items)?);
+                let len = current_function_mapper().list_size(&list);
+                ListNull::When(super::or_all(vec![
+                    RenderExpr::Raw(format!("({idx}) IS NULL")),
+                    RenderExpr::Raw(format!("({idx}) >= {len}")),
+                    RenderExpr::Raw(format!("-({idx}) > {len}")),
+                ]))
+            }
             LogicalExpr::ArraySlicing { array, from, to } => {
                 let mut parts = vec![self.list_null(array, items)?];
                 // Of a list of nodes or relationships (S15b, #1378): NULL
@@ -304,12 +347,9 @@ impl Lowerer<'_> {
                         parts.push(match self.scalar_null(b, items)? {
                             ListNull::Never => ListNull::Never,
                             ListNull::When(c) => ListNull::When(c),
-                            ListNull::Unknown => ListNull::When(RenderExpr::Raw(format!(
-                                "{} IS NULL",
-                                crate::sql_generator::emitters::clickhouse::to_sql_query::render_expr_to_sql_plain(
-                                    &self.expr(b, items)?
-                                )
-                            ))),
+                            ListNull::Unknown => {
+                                ListNull::When(super::null_test(&[self.expr(b, items)?], true))
+                            }
                         });
                     }
                 }

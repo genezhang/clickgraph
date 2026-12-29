@@ -12962,3 +12962,61 @@ fn unproved_subscript_map_key_reads_fall_back_1607() {
     ));
     assert!(!got.contains("ifNull("), "proved read guarded\n{got}");
 }
+
+/// #1640 review: an index into a list of lists of nodes keeps their kind,
+/// so what it gives is returned as nodes (it was the columns' values), NULL
+/// out of range; a list of nodes that can be NULL is no element of a list
+/// (it would be read back as `[]`).
+#[test]
+fn an_indexed_list_of_node_lists_is_nodes_1378() {
+    for q in [
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN [[a, b], [b]][0] AS l",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH [[a, b], [b]] AS n RETURN n[0] AS l",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a.age AS i, collect([a, b]) AS n \
+         RETURN i, n[0] AS l",
+        "MATCH p = (a:User)-[:FOLLOWS]->(b:User) RETURN [nodes(p)][0] AS l",
+    ] {
+        let got = squash(&sql(q));
+        assert!(
+            got.contains("arrayMap(__cg_e -> "),
+            "{q}: not nodes in\n{got}"
+        );
+        assert!(
+            got.contains("CASE WHEN"),
+            "{q}: NULL out of range in\n{got}"
+        );
+    }
+    // `IN` of a list that is NULL is NULL, not false; `IS NULL` a boolean.
+    has(
+        "MATCH (a:User) WITH a, CASE WHEN a.age > 2 THEN [a] END AS l WHERE NOT a IN l \
+         RETURN a.name AS n",
+        &["CAST(CASE WHEN CASE WHEN v0.age > 2 THEN false ELSE true END THEN NULL WHEN"],
+    );
+    has(
+        "MATCH (a:User) RETURN [a, a][0..a.age] IS NULL AS l",
+        &["CAST(v0.age IS NULL AS Nullable(Bool))"],
+    );
+    // Of a path nothing matches: the empty list, not NULL.
+    has(
+        "MATCH p = (a:User)-[:FOLLOWS]->(x:Post) RETURN collect(nodes(p)) AS l",
+        &["THEN [] ELSE [] END AS \"l\""],
+    );
+    let nullable = "CASE WHEN a.age > 2 THEN [a] END";
+    for list in [
+        format!("[[a], {nullable}]"),
+        "[[a], [a][null..1]]".to_string(),
+        "[[a], [[a]][a.age]]".to_string(),
+        format!("[x IN [1, 2] | {nullable}]"),
+        "[x IN [[a], [a, a]] | x[null..]]".to_string(),
+        "[(a)-[:FOLLOWS]->(b:User) | CASE WHEN b.age > 3 THEN [b] END]".to_string(),
+    ] {
+        not_lowered(
+            &format!("MATCH (a:User) RETURN {list} AS l"),
+            "a list of nodes or relationships that may be NULL in a list",
+        );
+    }
+    not_lowered(
+        &format!("MATCH (a:User) WITH a, {nullable} AS c RETURN [[a], c] AS l"),
+        "a list of nodes or relationships that may be NULL in a list",
+    );
+}
