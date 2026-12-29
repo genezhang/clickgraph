@@ -620,52 +620,53 @@ impl Lowerer<'_> {
                 }
             }
             LogicalExpr::ReduceExpr(r) => {
-                let x_kind = self.kind(&r.list).element();
                 let mut initial = self.expr(&r.initial_value, items)?;
                 let list = self.held_list(&r.list, items)?;
+                // Both locals, as a comprehension registers its parameter
+                // (`comprehension`): the variable is a list element, the
+                // accumulator is the initial value's kind (S15h, #1383).
+                let mut acc_kind = self.kind(&r.initial_value);
+                let var_kind = self.kind(&r.list).element();
+                let acc = parse_var(&r.accumulator);
+                let var = parse_var(&r.variable);
+                let var_prev =
+                    var.and_then(|v| self.local_kinds.borrow_mut().insert(v, var_kind.clone()));
                 // An empty initial list, typed from the folded list's
                 // elements (#1381): bare `[]` is `Array(Nothing)` to the
                 // server. Unprovable: the bare `[]`, as before (an unknown
                 // type keeps its SQL, `VALUE_TYPES.md` §1), which the
-                // server takes where nothing is appended. The element
-                // variable (and accumulator) are registered as a
-                // comprehension's parameter is (`comprehension`), so `x`
-                // reads as the list's element while the body lowers;
-                // only here, where their kinds are the ones derived.
+                // server takes where nothing is appended.
                 if self.is_empty_list_literal(&r.initial_value, 8)
                     || matches!(initial, RenderExpr::List(ref xs) if xs.is_empty())
                 {
-                    if let Some(v) = parse_var(&r.variable) {
-                        self.local_kinds.borrow_mut().insert(v, x_kind.clone());
-                    }
                     let chosen = self.list_elem_type(&r.list, 8).and_then(|t| {
-                        self.reduce_acc_elem_type(
-                            &r.expression,
-                            parse_var(&r.accumulator),
-                            parse_var(&r.variable),
-                            &t,
-                            &x_kind,
-                        )
+                        self.reduce_acc_elem_type(&r.expression, acc, var, &t, &var_kind)
                     });
-                    match (chosen, current_function_mapper().lists()) {
-                        (Some((elem_type, elem_kind)), Some(spelling)) => {
-                            if let Some(a) = parse_var(&r.accumulator) {
-                                self.local_kinds
-                                    .borrow_mut()
-                                    .insert(a, Kind::List(Box::new(elem_kind)));
-                            }
-                            initial = RenderExpr::Raw((spelling.typed_empty)(&elem_type));
-                        }
-                        _ => {
-                            if let Some(v) = parse_var(&r.variable) {
-                                self.local_kinds.borrow_mut().remove(&v);
-                            }
-                        }
+                    if let (Some((elem_type, elem_kind)), Some(spelling)) =
+                        (chosen, current_function_mapper().lists())
+                    {
+                        acc_kind = Kind::List(Box::new(elem_kind));
+                        initial = RenderExpr::Raw((spelling.typed_empty)(&elem_type));
                     }
                 }
+                let acc_prev = acc.and_then(|v| self.local_kinds.borrow_mut().insert(v, acc_kind));
                 let outer = self.in_reduce.replace(true);
                 let expression = self.expr(&r.expression, items);
                 self.in_reduce.set(outer);
+                {
+                    let mut lk = self.local_kinds.borrow_mut();
+                    for (v, prev) in [(acc, acc_prev), (var, var_prev)] {
+                        match (v, prev) {
+                            (Some(v), Some(p)) => {
+                                lk.insert(v, p);
+                            }
+                            (Some(v), None) => {
+                                lk.remove(&v);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 let reduce = RenderExpr::ReduceExpr(ReduceExpr {
                     accumulator: r.accumulator.clone(),
                     initial_value: Box::new(initial),
@@ -2777,6 +2778,16 @@ impl Lowerer<'_> {
         elem: &Elem,
         value: Literal,
     ) -> Result<RenderExpr, LowerError> {
+        self.elem_unless_null_expr(t, elem, RenderExpr::Literal(value))
+    }
+
+    /// `value` for an element, NULL where the element tuple `t` is NULL.
+    fn elem_unless_null_expr(
+        &self,
+        t: &RenderExpr,
+        elem: &Elem,
+        value: RenderExpr,
+    ) -> Result<RenderExpr, LowerError> {
         let id = self.elem_identity(t, elem)?;
         Ok(RenderExpr::Case(RenderCase {
             expr: None,
@@ -2784,7 +2795,7 @@ impl Lowerer<'_> {
                 super::null_test(&elem_presence(&id, elem), true),
                 RenderExpr::Literal(Literal::Null),
             )],
-            else_expr: Some(Box::new(RenderExpr::Literal(value))),
+            else_expr: Some(Box::new(value)),
         }))
     }
 
@@ -3422,6 +3433,9 @@ impl Lowerer<'_> {
                         &elem,
                         Literal::String(crate::utils::sql_literal::value_as_cypher_text(label)),
                     ),
+                    ("labels", Elem::Node(label)) => {
+                        self.elem_unless_null_expr(&t, &elem, self.node_labels(label))
+                    }
                     _ => unsupported(format!("{}() of a node or relationship of a list", f.name)),
                 };
             }
@@ -3600,6 +3614,23 @@ impl Lowerer<'_> {
         let map_arg = |a: &LogicalExpr| !matches!(a, LogicalExpr::MapLiteral(_)) || !constructor;
         if f.args.iter().any(|a| self.holds_maps(a) && map_arg(a)) {
             return unsupported(format!("{}() of a map", f.name));
+        }
+        // `label()` &co reaching here: refused by name, never passed through
+        // as a ClickHouse unknown function (S15h, #1383; fix round 1). Every
+        // legitimate arm — an element, an entity scan, a list-element local
+        // of element kind — was handled above, and none of the five names
+        // exists in either SQL dialect, so nothing reaching this block can
+        // execute whatever the argument's kind (scalar, list, parameter, a
+        // nested call): all refuse alike.
+        let lower_name = f.name.to_ascii_lowercase();
+        let non_node = match lower_name.as_str() {
+            "label" | "labels" | "id" => Some(format!("{lower_name}() of a non-node")),
+            "elementid" => Some("elementId() of a non-node".to_string()),
+            "type" => Some("type() of a non-relationship".to_string()),
+            _ => None,
+        };
+        if let Some(why) = non_node {
+            return unsupported(why);
         }
         // A list these read is held (a NULL one as `[]`, `null_list.rs`):
         // `head` / `last` of it is NULL; `isEmpty` reads its NULL

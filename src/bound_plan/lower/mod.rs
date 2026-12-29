@@ -8011,9 +8011,17 @@ impl<'s> Lowerer<'s> {
                 // and the library return as Bolt's number for it.
                 let numbered = match self.rel_id_item(&it.expr)? {
                     Some(e) => Some((None, e)),
-                    None => self
+                    None => match self
                         .labeled_node_id_item(&it.expr, self.as_values.contains(&it.name))?
-                        .map(|(n, e)| (Some(n), e)),
+                        .map(|(n, e)| (Some(n), e))
+                    {
+                        Some(numbered) => Some(numbered),
+                        // `id()` of an element that matches nothing (an
+                        // impossible pattern, S15g #1383): NULL, of the
+                        // numbered kind, so a UNION arm of it still unions
+                        // with another arm's `id()`.
+                        None => self.impossible_id_item(&it.expr).map(|e| (None, e)),
+                    },
                 };
                 if let Some((node, e)) = numbered {
                     if aggregating && !it.aggregate {
@@ -8796,6 +8804,21 @@ impl<'s> Lowerer<'s> {
             return Ok(None);
         };
         Ok(Some(self.unless_null(&[r], RenderExpr::Raw(text))?))
+    }
+
+    /// `e` as an `id()` RETURN item of an element that matches nothing
+    /// (`Scan::Impossible`): NULL, of the numbered kind (S15g, #1383).
+    /// `None`: not one.
+    fn impossible_id_item(&self, e: &LogicalExpr) -> Option<RenderExpr> {
+        let LogicalExpr::ScalarFnCall(f) = e else {
+            return None;
+        };
+        if !f.name.eq_ignore_ascii_case("id") {
+            return None;
+        }
+        let v = self.entity_arg(&f.args)?;
+        matches!(self.scans.get(&v), Some(Scan::Impossible))
+            .then(|| RenderExpr::Literal(Literal::Null))
     }
 
     /// `e` as an `id(n)` RETURN item of a node of several labels (I5b): the
@@ -9926,6 +9949,9 @@ fn read_aliases(e: &RenderExpr) -> Option<Vec<String>> {
             read.push(t.0.clone());
             MutVisit::Stop
         }
+        // A bare name a `reduce` binds (its locals spell raw, S15h #1383)
+        // is not a read either.
+        RenderExpr::Raw(sql) if bound.contains(sql) => MutVisit::Stop,
         RenderExpr::Raw(_) | RenderExpr::Column(_) | RenderExpr::ColumnAlias(_) => {
             opaque = true;
             MutVisit::Stop
