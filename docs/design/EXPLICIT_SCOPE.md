@@ -5402,10 +5402,10 @@ slice that will handle it.
       - `column_types` **populated** (declared in YAML, applied at
         `src/graph_catalog/config.rs:2650` from `NodeDefinition.column_types`
         `:544`, over discovered types `:2585`) and an identity column
-        **absent** from it → `Unsupported` ("an array-valued end whose type
-        is not declared"): type knowledge exists for this table and does
-        not cover this identity column, so scalar-vs-array is genuinely
-        unknown — never a silent 1:1 count.
+        **absent** from it → scalar embed as well: an unknown type keeps
+        today's SQL (`VALUE_TYPES.md` §1). Types declared for some columns
+        of a scalar-keyed table say nothing of its key, and refusing there
+        would lose queries that answer today.
       - identity column declared/discovered `Array(…)` → do not
         scalar-embed; the scan supplying that identity ARRAY JOINs the
         column (`FunctionMapper::array_join_clause`,
@@ -5451,9 +5451,9 @@ slice that will handle it.
       `LEFT JOIN optional_o1` and counts the element column;
       `coupled_match_count_counts_array_elements` — the non-OPTIONAL shape
       likewise (same `embed_end` seam);
-      `coupled_count_refuses_when_identity_type_undeclared` — with
+      `coupled_count_unchanged_when_identity_type_undeclared` — with
       `column_types` populated but `answers` absent from it, both shapes
-      are `Unsupported`;
+      keep today's scalar SQL;
       `coupled_count_scalar_when_column_types_empty` — YAML-only schema
       (empty `column_types`, the `corpus_sweep` load shape): both shapes
       keep today's scalar SQL, no `ARRAY JOIN`, no refusal.
