@@ -47,6 +47,12 @@ fn is_string_operand(expr: &RenderExpr) -> bool {
             crate::server::query_context::get_reduce_binder_type(col.raw())
                 == Some(super::type_inference::RenderType::String)
         }
+        // A registered reduce local spells as a bare raw name (S15h #1383):
+        // the same binder-type lookup TableAlias/Column get.
+        RenderExpr::Raw(sql) => {
+            crate::server::query_context::get_reduce_binder_type(sql)
+                == Some(super::type_inference::RenderType::String)
+        }
         _ => {
             super::type_inference::infer_render_type(expr)
                 == Some(super::type_inference::RenderType::String)
@@ -57,6 +63,24 @@ fn is_string_operand(expr: &RenderExpr) -> bool {
 /// Check if any operand in the expression is string-valued (see [`is_string_operand`]).
 fn has_string_operand(operands: &[RenderExpr]) -> bool {
     operands.iter().any(is_string_operand)
+}
+
+/// Whether `e` holds a NULL literal anywhere: a body that may return NULL,
+/// as a NULL-guarded element function (`label(x)` of a list element) spells
+/// (S15h, #1383).
+fn holds_null_literal(e: &RenderExpr) -> bool {
+    use render_expr::{visit_render_expr_mut, MutVisit};
+    let mut found = false;
+    let mut e = e.clone();
+    visit_render_expr_mut(&mut e, &mut |x| {
+        if matches!(x, RenderExpr::Literal(Literal::Null)) {
+            found = true;
+            MutVisit::Stop
+        } else {
+            MutVisit::Recurse
+        }
+    });
+    found
 }
 
 /// Ternary result for Cypher literal equality evaluation.
@@ -1530,20 +1554,61 @@ fn plain_select_sql(mut plan: RenderPlan) -> String {
         sql.push_str(&having.to_sql());
         sql.push('\n');
     }
-    // As in `render_plan_to_sql`: Databricks resolves a DISTINCT query's
-    // ORDER BY against the SELECT aliases.
-    let distinct_spark_order = plan.select.distinct
-        && matches!(
-            crate::server::query_context::get_current_dialect(),
-            crate::sql_generator::SqlDialect::Databricks
-        );
-    if distinct_spark_order {
+    // #1416: a dialect that rejects ordering by an aggregate-constant
+    // term (`CASE WHEN count(*) >= 0 …`, Spark) drops it only under a
+    // proven-impossible pattern (`plan.proven_impossible`, carried from
+    // lowering); otherwise it renders the term as its projection alias.
+    // As in `render_plan_to_sql`: such a dialect also resolves a
+    // DISTINCT query's ORDER BY against the SELECT aliases (unchanged).
+    let agg_order = crate::sql_generator::function_mapper::current_function_mapper()
+        .aggregate_constant_order_by();
+    let order_by = if agg_order.drop_when_proven_impossible && plan.proven_impossible {
+        OrderByItems(
+            plan.order_by
+                .0
+                .iter()
+                .filter(|i| !crate::render_plan::render_expr::is_aggregate_constant(&i.expression))
+                .cloned()
+                .collect(),
+        )
+    } else {
+        plan.order_by.clone()
+    };
+    // #1416 invariant, second layer: the lowering's `sort_keys` guard is
+    // the refusal layer for every lowering entry (a non-impossible,
+    // unmatched aggregate-constant term is refused there). A plan that
+    // reaches rendering without it (direct RenderPlan construction) must
+    // still never emit the raw CASE to such a dialect — and dropping it
+    // here would be silent, so assert instead. Unmatched terms that are
+    // not aggregate-constants keep the DISTINCT raw fallback below.
+    if agg_order.render_as_projection_alias && !plan.proven_impossible {
+        for item in &order_by.0 {
+            if crate::render_plan::render_expr::is_aggregate_constant(&item.expression) {
+                assert!(
+                    plan.select
+                        .items
+                        .iter()
+                        .any(|s| s.expression == item.expression && s.col_alias.is_some()),
+                    "internal: an aggregate-constant ORDER BY term with no returned \
+                     projection reached rendering ({}) — sort_keys must refuse it (#1416)",
+                    item.expression.to_sql()
+                );
+            }
+        }
+    }
+    let alias_order = agg_order.render_as_projection_alias
+        && (plan.select.distinct
+            || order_by
+                .0
+                .iter()
+                .any(|i| crate::render_plan::render_expr::is_aggregate_constant(&i.expression)));
+    if alias_order {
         sql.push_str(&render_order_by_with_select_aliases(
-            &plan.order_by,
+            &order_by,
             &plan.select,
         ));
     } else {
-        sql.push_str(&plan.order_by.to_sql());
+        sql.push_str(&order_by.to_sql());
     }
     sql.push_str(&limit_offset_clause(plan.skip.0, plan.limit.0));
     sql
@@ -1789,7 +1854,10 @@ impl ToSql for GroupByExpressions {
 /// terms against the (aliased) DISTINCT output, so a term that matches a SELECT
 /// projection is rendered as that projection's alias (backtick-quoted) rather
 /// than the underlying `table.col`, which is no longer in scope after DISTINCT.
-/// Terms with no matching projection fall back to the raw expression.
+/// Terms with no matching projection fall back to the raw expression —
+/// except an unmatched aggregate-constant term, which `plain_select_sql`
+/// asserts away before calling this (such a dialect rejects the raw CASE,
+/// and dropping it would be silent): #1416.
 fn render_order_by_with_select_aliases(order_by: &OrderByItems, select: &SelectItems) -> String {
     if order_by.0.is_empty() {
         return String::new();
@@ -1820,31 +1888,11 @@ fn render_order_by_with_select_aliases(order_by: &OrderByItems, select: &SelectI
 impl ToSql for OrderByItems {
     fn to_sql(&self) -> String {
         let mut sql: String = String::new();
-        // Databricks: ORDER BY an aggregate expression such as the
-        // `aggregate_constant`'s `CASE WHEN count(*) >= 0 THEN c ELSE c END`
-        // is rejected (UNSUPPORTED_EXPR_FOR_OPERATOR). The case is a constant
-        // on every group, so ordering by it is a no-op and can be dropped.
-        // ClickHouse keeps it (it accepts the expression). (#1416)
-        let is_databricks = matches!(
-            crate::server::query_context::get_current_dialect(),
-            crate::sql_generator::SqlDialect::Databricks
-        );
-        let items: Vec<&OrderByItem> = self
-            .0
-            .iter()
-            .filter(|item| {
-                if !is_databricks {
-                    return true;
-                }
-                !matches!(
-                    &item.expression,
-                    RenderExpr::Case(rc)
-                        if rc.when_then.len() == 1
-                            && rc.else_expr.as_ref().map(|e| e.as_ref())
-                                == Some(&rc.when_then[0].1)
-                )
-            })
-            .collect();
+        // #1416: no shape-based drop here (it dropped ordering for
+        // non-impossible terms and user CASEs alike). The proven-
+        // impossible drop and the projection-alias rendering happen in
+        // `plain_select_sql`, which holds the plan's flag and SELECT.
+        let items: Vec<&OrderByItem> = self.0.iter().collect();
         if items.is_empty() {
             return sql;
         }
@@ -2962,6 +3010,18 @@ impl RenderExpr {
                     }
                     _ => init_sql,
                 };
+                // S15h (#1383): a body that may return NULL (a NULL-guarded
+                // element function spells one) needs a Nullable accumulator
+                // on ClickHouse, whose arrayFold requires the lambda's
+                // return type to equal the accumulator's (Code 53).
+                let init_cast = if crate::server::query_context::get_current_dialect()
+                    == crate::sql_generator::SqlDialect::ClickHouse
+                    && holds_null_literal(&reduce.expression)
+                {
+                    format!("toNullable({init_cast})")
+                } else {
+                    init_cast
+                };
 
                 // #955: a fold over an EMPTY list literal does zero iterations,
                 // so the result is exactly the initial accumulator. Emitting the
@@ -3805,6 +3865,7 @@ mod tests {
                 group_by: GroupByExpressions(vec![]),
                 having_clause: None,
                 order_by: OrderByItems(vec![]),
+                proven_impossible: false,
                 skip: SkipItem(None),
                 limit: LimitItem(None),
                 union: UnionItems(None),

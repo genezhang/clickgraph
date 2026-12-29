@@ -34,6 +34,12 @@ pub struct RenderPlan {
     pub group_by: GroupByExpressions,
     pub having_clause: Option<RenderExpr>, // HAVING clause for post-aggregation filtering
     pub order_by: OrderByItems,
+    /// The pattern this SELECT reads is proven impossible (the lowering's
+    /// `empty`: an impossible scan, rendered `WHERE false`), so an
+    /// aggregate-constant ORDER BY term may be dropped where the dialect
+    /// rejects it (#1416). Carried from lowering to rendering.
+    #[serde(default)]
+    pub proven_impossible: bool,
     pub skip: SkipItem,
     pub limit: LimitItem,
     pub union: UnionItems,

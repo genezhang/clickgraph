@@ -24,6 +24,12 @@ pub struct CteGenerationContext {
     /// plan's undirected relationship: its table in both directions, with
     /// the walked columns named in the pattern context).
     pub walk_relation: Option<String>,
+    /// The edge `constraints:` already bound and rendered for the walk's
+    /// base step (`start_node`/`end_node`) and recursive step (`vp`'s
+    /// carried columns / `end_node`) (#1402): the generator emits them
+    /// verbatim and compiles no constraint text itself.
+    pub edge_constraint_base: Option<String>,
+    pub edge_constraint_recursive: Option<String>,
 }
 
 impl CteGenerationContext {
