@@ -456,6 +456,20 @@ impl FunctionMapper for ClickhouseFunctionMapper {
         format!("CAST({expr} AS Nullable(Bool))")
     }
 
+    fn count_non_null(&self, expr: &str) -> String {
+        // `count` counts a Variant NULL (proved live, 25.8 and 26.7).
+        format!("countIf(NOT isNull({expr}))")
+    }
+
+    fn count_distinct_non_null(&self, expr: &str) -> String {
+        format!("uniqExactIf({expr}, NOT isNull({expr}))")
+    }
+
+    fn to_string_or_null(&self, expr: &str) -> String {
+        // `toString` of a Variant NULL is '' (proved live, both versions).
+        format!("if(isNull({expr}), NULL, toString({expr}))")
+    }
+
     fn array_concat(&self) -> &'static str {
         "arrayConcat"
     }
@@ -673,6 +687,7 @@ impl FunctionMapper for ClickhouseFunctionMapper {
             null_as_empty: true,
             aggregate_if: |f, v, c| format!("{f}If({v}, {c})"),
             fingerprint: |v| format!("cityHash64({v})"),
+            null_safe_bool: |b| format!("ifNull({b}, false)"),
             map_keys: |m| format!("mapKeys({m})"),
             // A `Map(String, Dynamic)`, as a graph value's (S6c): each value
             // keeps its type, maps of any keys are of one type, and the

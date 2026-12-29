@@ -238,6 +238,18 @@ impl FunctionMapper for DatabricksFunctionMapper {
         format!("CAST({expr} AS BOOLEAN)")
     }
 
+    fn count_non_null(&self, expr: &str) -> String {
+        format!("count_if(NOT isnull({expr}))")
+    }
+
+    fn count_distinct_non_null(&self, expr: &str) -> String {
+        format!("count(DISTINCT CASE WHEN NOT isnull({expr}) THEN {expr} END)")
+    }
+
+    fn to_string_or_null(&self, expr: &str) -> String {
+        format!("CASE WHEN isnull({expr}) THEN NULL ELSE string({expr}) END")
+    }
+
     fn array_concat(&self) -> &'static str {
         // Spark's `concat` is overloaded for arrays — same call shape as CH's
         // `arrayConcat(a, b)`.
@@ -421,6 +433,7 @@ impl FunctionMapper for DatabricksFunctionMapper {
             // casts to; no key is needed.
             mixed_order: None,
             value_order: None,
+            null_safe_bool: |b| format!("coalesce({b}, false)"),
             or_empty: Some(|l| format!("coalesce({l}, array())")),
             // `struct(a.x, …)` names its fields after their columns: the
             // fields are named by position to be read by it.
