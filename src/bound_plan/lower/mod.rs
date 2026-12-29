@@ -7828,28 +7828,26 @@ impl<'s> Lowerer<'s> {
                 }
             }
             // #1416: an aggregate-constant term (`CASE WHEN count(*) >= 0
-            // THEN c ELSE c END`) that this dialect renders by projection
-            // alias must match a returned item, unless the pattern is
-            // proven impossible (then rendering drops it: at most one
-            // group, so the order cannot change rows). Never dropped
-            // silently, never emitted as the raw CASE there. This guard is
-            // the refusal layer for every lowering entry; the emitter
-            // asserts the same invariant for plans built without lowering
-            // (`plain_select_sql`), pinned in `lower::tests`.
-            if !self.empty
-                && crate::sql_generator::function_mapper::aggregate_constant_order_by_for(
-                    self.options.dialect,
-                )
-                .render_as_projection_alias
-                && is_aggregate_constant(&e)
-                && !items.values().any(|v| v == &e)
-            {
-                return unsupported(format!(
-                    "ORDER BY an aggregate-constant term that is not returned ({}) \
-                     in this SQL dialect",
-                    render_expr_to_sql_plain(&e)
-                ));
-            }
+            // THEN x ELSE x END`) is `x` in every group. A dialect that
+            // cannot order by the raw CASE renders a returned one by its
+            // projection alias (`plain_select_sql`, which also drops it
+            // under a proven-impossible pattern) and orders by `x` itself
+            // where it is not returned; a constant `x` orders nothing and
+            // is dropped below.
+            let e = match &e {
+                RenderExpr::Case(case)
+                    if !self.empty
+                        && crate::sql_generator::function_mapper::aggregate_constant_order_by_for(
+                            self.options.dialect,
+                        )
+                        .render_as_projection_alias
+                        && is_aggregate_constant(&e)
+                        && !items.values().any(|v| v == &e) =>
+                {
+                    case.when_then[0].1.clone()
+                }
+                _ => e,
+            };
             sorted.push(OrderByItem {
                 expression: e,
                 order,

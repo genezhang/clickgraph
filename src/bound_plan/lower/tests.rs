@@ -6282,19 +6282,35 @@ fn databricks_nonimpossible_aggregate_constant_order_renders_alias() {
     );
 }
 
-/// #1416 companion, pinned below the binder: an aggregate-constant
-/// ORDER BY term matching no returned item is refused by `sort_keys`
-/// on Databricks. The binder normally refuses this shape first on both
-/// dialects (a standalone Sort refuses aggregates, a projection's
-/// aggregate ORDER BY must equal a projected item), so this test binds
-/// an accepted query and then rewrites its ORDER BY to `count(b)` —
-/// the shape a future binder-bypassing lowering entry could produce.
-/// ClickHouse (documented case, seam evidence: the mapper hook emits
-/// as-is there and CH accepts the expression) lowers and renders the
-/// raw CASE; rendering that same plan under Databricks must not emit
-/// it either (the emitter-side invariant assert).
+/// #1416 companion: an aggregate-constant ORDER BY term matching no returned
+/// item is, on Databricks, ordered by as its value (`CASE WHEN count(*) >= 0
+/// THEN x ELSE x END` is `x`): a constant orders nothing, a grouping key
+/// orders by itself, and neither is refused or sent to Spark as the CASE.
 #[test]
-fn databricks_unreturned_aggregate_constant_order_by_is_unsupported() {
+fn databricks_unreturned_aggregate_constant_order_by_reads_its_value() {
+    let order = |term: &str| {
+        let q = format!("MATCH (n:User) RETURN n.name AS k, count(*) AS c ORDER BY {term}, k DESC");
+        let got = squash(&databricks_sql(&q, &social()).unwrap());
+        got[got.rfind("ORDER BY").expect("an ORDER BY")..].to_string()
+    };
+    let plain = order("n.name");
+    assert_eq!(
+        order("CASE WHEN count(*) >= 0 THEN n.name ELSE n.name END"),
+        plain
+    );
+    let constant = order("CASE WHEN count(*) >= 0 THEN 1 ELSE 1 END");
+    assert!(
+        !constant.contains("count(*)") && !constant.contains(','),
+        "{constant}"
+    );
+}
+
+/// The same below the binder, which refuses an aggregate ORDER BY equal to
+/// no projected item: this binds an accepted query and rewrites its ORDER BY
+/// to `count(b)`. ClickHouse accepts the raw CASE and keeps it; that plan
+/// printed for Databricks is refused loudly by the emitter's own invariant.
+#[test]
+fn databricks_unreturned_aggregate_constant_below_the_binder() {
     use crate::bound_plan::{bind_statement, BoundOp};
     use crate::query_planner::logical_expr::{
         AggregateFnCall as LogicalAggregate, LogicalExpr, TableAlias as LogicalTableAlias,
@@ -6324,8 +6340,8 @@ fn databricks_unreturned_aggregate_constant_order_by_is_unsupported() {
         dialect: crate::sql_generator::SqlDialect::Databricks,
         ..QueryContext::default()
     };
-    // Databricks lowering: the sort_keys guard refuses, naming the term.
-    let err = with_query_context_sync(db_ctx(), || {
+    // Databricks lowering: the constant 0 orders nothing.
+    let for_spark = with_query_context_sync(db_ctx(), || {
         set_current_schema(std::sync::Arc::new(schema.clone()));
         lower_statement(
             &bound,
@@ -6336,12 +6352,8 @@ fn databricks_unreturned_aggregate_constant_order_by_is_unsupported() {
             },
         )
     })
-    .unwrap_err()
-    .to_string();
-    assert!(
-        err.contains("aggregate-constant term that is not returned") && err.contains("count(*)"),
-        "{err}"
-    );
+    .unwrap();
+    assert!(for_spark.plan.order_by.0.is_empty());
     // ClickHouse: lowers, and renders the raw CASE (its documented case).
     let lowered = with_query_context_sync(QueryContext::new(None), || {
         set_current_schema(std::sync::Arc::new(schema.clone()));
