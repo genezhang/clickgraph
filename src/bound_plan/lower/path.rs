@@ -1369,6 +1369,72 @@ fn with_ends(relation: &str, alias: &str, ends: &[PickEnd]) -> String {
     from
 }
 
+/// The pairs the bounded fast level's trails (`trails`, a union's,
+/// keyed) reach but do not satisfy `conditions` for, as
+/// `vlp_{var}_remaining` (`start_id`, `end_id`): the pairs a dialect
+/// that cannot nest recursions (#1445) must still answer from the
+/// unbounded trails. Read in the fallback trails' anchor, so it reads
+/// only the fast level's trails — a single-step recursive CTE Spark
+/// accepts there (the search's multi-step BFS it refuses, its steps
+/// holding a self anti-join). For the conditions the ladder gates on
+/// (pure length lower bounds, least `L0`, and length-free conjuncts)
+/// every failing pair with a satisfying trail is here when the fast
+/// level missed it: its distance is below `L0`, so its shortest path is
+/// among the fast trails (twice `L0` long at most), and no fast trail
+/// satisfies it. With `distinct_ends` a pair of one node is no path's
+/// pair, as the pick there has it.
+pub(super) fn remaining_pairs_cte(
+    var: &str,
+    trails: &str,
+    alias: &str,
+    ends: &[PickEnd],
+    conditions: &[RenderExpr],
+    distinct_ends: bool,
+) -> Cte {
+    let name = format!("vlp_{var}_remaining");
+    let holds = conjunction(conditions).unwrap_or_else(|| "true".to_string());
+    // A pair's fast trails are marked (0 any, 1 satisfying) and grouped:
+    // `sum(sat) = 0` is a reached pair the fast level left unsatisfied.
+    let distinct = if distinct_ends {
+        format!(" WHERE {alias}.start_id <> {alias}.end_id")
+    } else {
+        String::new()
+    };
+    let keyed =
+        format!("(SELECT start_key AS start_id, end_key AS end_id, hop_count FROM {trails})");
+    let sql = format!(
+        "{name} AS (\n    \
+         SELECT start_id, end_id FROM (\n        \
+         SELECT {alias}.start_id AS start_id, {alias}.end_id AS end_id, 0 AS sat \
+         FROM {keyed} AS {alias}{distinct}\n        \
+         UNION ALL\n        \
+         SELECT {alias}.start_id AS start_id, {alias}.end_id AS end_id, 1 AS sat \
+         FROM {} WHERE {holds}\n    \
+         ) GROUP BY start_id, end_id HAVING sum(sat) = 0\n)",
+        with_ends(&keyed, alias, ends),
+    );
+    Cte::new(name.clone(), CteContent::RawSql(sql), false)
+}
+
+/// The trails a pick reads on a dialect that cannot nest recursions
+/// (#1445), as `vlp_{var}_path`: every trail of the bounded fast level
+/// (`fast`), and of the unbounded fallback (`fallback`) only the rows of
+/// the pairs it left unsatisfied (`vlp_{var}_remaining`) — a pair the
+/// fast level satisfied needs no fallback row (and must not get one: the
+/// pick would read its shortest trails twice).
+pub(super) fn unioned_trails_cte(var: &str, fast: &str, fallback: &str, columns: &[&str]) -> Cte {
+    let name = format!("vlp_{var}_path");
+    let cols = columns.join(", ");
+    let sql = format!(
+        "{name} AS (\n    \
+         SELECT start_id, end_id, hop_count, {cols} FROM {fast}\n    \
+         UNION ALL\n    \
+         SELECT start_id, end_id, hop_count, {cols} FROM {fallback}\n    \
+         WHERE (start_id, end_id) IN (SELECT start_id, end_id FROM vlp_{var}_remaining)\n)",
+    );
+    Cte::new(name.clone(), CteContent::RawSql(sql), false)
+}
+
 /// The pairs the search of `var` reaches (`vlp_{var}_near`) whose distance
 /// fails `conditions` (or leaves them unknown): `start_id`, `end_id`. Only
 /// for them is a longer path the shortest that satisfies them.

@@ -126,6 +126,8 @@ fn the_corpus_lowers_on_databricks() {
 /// (existing rows lower differently post-expansion; none flips).
 /// #504 fix round 1: two whole-node coupled rows on `zeek_merged_test`.
 /// #1397: three `w6_*collect_after_unwind*` corpus rows.
+/// #1445: `wave3_1445_union_shortest_length` (the row did not exist at
+/// its base, so the count rises by the row itself).
 /// #1542: a shortestPath over a node table named `rel` (edge table `f`).
 /// #1380/#1378 (S15a/S15b): five node-list corpus rows (the `min` row is
 /// refused by design).

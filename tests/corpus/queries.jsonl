@@ -1586,6 +1586,7 @@
 {"cypher": "MATCH p = (a:User)-[:FOLLOWS*1..3]->(b:User) WITH DISTINCT p RETURN p", "name": "w6_distinct_path_with", "schema": "social_integration"}
 {"cypher": "MATCH p = shortestPath((a:User)-[:FOLLOWS*]-(b:User)) WHERE a.user_id = 4 MATCH (b)-[:FOLLOWS*1..2]->(c:User) RETURN count(*) AS c", "name": "wave3_1443_shortest_then_vlp", "schema": "standard"}
 {"cypher": "MATCH p = shortestPath((a:User)-[:FOLLOWS*]-(b:User)) WHERE a.user_id = 4 MATCH q = shortestPath((b)-[:FOLLOWS*]->(c:User)) RETURN count(*) AS c", "name": "wave3_1443_two_shortest_paths", "schema": "standard"}
+{"cypher": "MATCH p = shortestPath((a:User)-[:FOLLOWS|LIKED*]-(b)) WHERE a.user_id = 4 AND length(p) > 2 RETURN count(*) AS c", "name": "wave3_1445_union_shortest_length", "schema": "standard"}
 {"cypher": "MATCH p = shortestPath((x:U {uid: 1})-[:F*1..5]->(y:U {uid: 2})) RETURN length(p) AS l, p AS p", "name": "shortest_path_over_node_table_named_rel_1542", "schema": "node_table_named_rel_1542"}
 {"cypher": "MATCH (a:User)-[:LIKED]->(x:Post) RETURN [a, x] AS l", "name": "mixed_label_list_literal_returns_nodes", "schema": "social_integration"}
 {"cypher": "MATCH p = (a:User)-[:LIKED]->(x:Post) RETURN collect(nodes(p)) AS nss", "name": "collect_nodes_of_mixed_path", "schema": "social_integration"}
@@ -1619,4 +1620,3 @@
 {"cypher": "WITH collect({k: 2}) AS ks MATCH (u:User) WHERE u.user_id = ks[0].k RETURN u.name", "name": "subscript_map_key_1607_collect", "schema": "social_integration"}
 {"cypher": "UNWIND [1, 'a', null] AS x RETURN x", "name": "unwind_variant_null_literal_1574", "schema": "social_integration"}
 {"cypher": "UNWIND [1, 'a', null] AS x RETURN count(x) AS c, count(*) AS t", "name": "unwind_variant_null_literal_count_1574", "schema": "social_integration"}
-{"cypher": "MATCH p = shortestPath((a:User)-[:FOLLOWS|LIKED*]-(b)) WHERE a.user_id = 4 AND length(p) > 2 RETURN count(*) AS c", "name": "wave3_1445_union_shortest_length", "schema": "standard"}

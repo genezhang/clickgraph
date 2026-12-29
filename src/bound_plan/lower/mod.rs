@@ -6327,7 +6327,108 @@ impl<'s> Lowerer<'s> {
             )));
         }
         let columns = search.walked_columns();
-        let (trails, trail_edges, trails_name) = walk.trails(self.schema)?;
+        // #1445: where the dialect cannot nest recursions (Spark), the
+        // trails' anchor cannot be restricted to the failing pairs' first
+        // nodes through the search, and an unbounded enumeration from the
+        // restricted first nodes runs past its recursion row limit. A
+        // union walk with a pure length lower bound instead enumerates in
+        // two levels: a fast level bounded at twice the least satisfying
+        // length, and the unbounded trails — anchored only at the first
+        // nodes of the pairs that level left unsatisfied
+        // (`path::remaining_pairs_cte`) — whose rows enter the pick only
+        // for those pairs (`path::unioned_trails_cte`). The bound is the
+        // fast level's only, never the answer's: a pair whose shortest
+        // satisfying trail is a longer detour is answered by the
+        // unbounded level exactly as the single exhaustive enumeration
+        // answers it, and a dialect that can nest keeps that shape.
+        // The remaining pairs are read off the fast level's trails alone
+        // (`path::remaining_pairs_cte`), which is exact only when every
+        // condition is a pure length lower bound or reads no length: a
+        // failing pair with a satisfying trail then has length-free
+        // conjuncts true of its ends and a distance below the least
+        // satisfying length, so its shortest path is a fast trail.
+        let fast_bound = if !nested
+            && search.max.is_none()
+            && matches!(walk, path::Walk::Union(_))
+            && conditions.iter().all(|c| {
+                !matches!(c, RenderExpr::Raw(_))
+                    && (length_lower_bound(c, alias).is_some() || !reads_hop_count(c, alias))
+            }) {
+            conditions
+                .iter()
+                .filter_map(|c| length_lower_bound(c, alias))
+                .max()
+                .filter(|l| *l > 0)
+                .map(|l| u32::try_from(l.saturating_mul(2)).unwrap_or(u32::MAX))
+        } else {
+            None
+        };
+        let (trails, trail_edges, trails_name) = match fast_bound {
+            Some(bound) => {
+                let path::Walk::Union(w0) = &walk else {
+                    unreachable!("the fast level is a union walk's")
+                };
+                let (var_a, var_b) = (format!("{var}_a"), format!("{var}_b"));
+                let remaining = format!("vlp_{var}_remaining");
+                let mut start_b = w0.start.clone();
+                start_b.push(RenderExpr::Raw(format!(
+                    "{} IN (SELECT start_id FROM {remaining})",
+                    search.node_key(path::START)
+                )));
+                let fast_walk = path::UnionWalk {
+                    var: &var_a,
+                    nodes: w0.nodes,
+                    rels: w0.rels,
+                    min: w0.min,
+                    max: Some(bound),
+                    start: w0.start.clone(),
+                    end: w0.end.clone(),
+                    rel: w0.rel.clone(),
+                    node_values: w0.node_values,
+                    rel_values: w0.rel_values,
+                    keyed: w0.keyed,
+                };
+                let fallback_walk = path::UnionWalk {
+                    var: &var_b,
+                    nodes: w0.nodes,
+                    rels: w0.rels,
+                    min: w0.min,
+                    max: w0.max,
+                    start: start_b,
+                    end: w0.end.clone(),
+                    rel: w0.rel.clone(),
+                    node_values: w0.node_values,
+                    rel_values: w0.rel_values,
+                    keyed: w0.keyed,
+                };
+                let (mut ctes, fast_name) = path::union_path_ctes(&fast_walk)?;
+                let (fallback_ctes, fallback_name) = path::union_path_ctes(&fallback_walk)?;
+                ctes.push(path::remaining_pairs_cte(
+                    &var,
+                    &format!("vlp_{var_a}_trails"),
+                    alias,
+                    &ends,
+                    &conditions,
+                    min >= 1,
+                ));
+                ctes.extend(fallback_ctes);
+                let mut carried_cols = vec!["path_edges", "path_nodes"];
+                if w0.node_values {
+                    carried_cols.push(path::VALUE_COLUMNS[0]);
+                }
+                if w0.rel_values {
+                    carried_cols.push(path::VALUE_COLUMNS[1]);
+                }
+                ctes.push(path::unioned_trails_cte(
+                    &var,
+                    &fast_name,
+                    &fallback_name,
+                    &carried_cols,
+                ));
+                (ctes, path::TrailEdges::Texts, format!("vlp_{var}_path"))
+            }
+            None => walk.trails(self.schema)?,
+        };
         let (pick, name) = path::pick_cte(
             &var,
             &trails_name,
@@ -10507,6 +10608,52 @@ fn length_bound(c: &RenderExpr, alias: &str) -> Option<(i64, bool)> {
         (Operator::Equal, _) => Some((k, false)),
         _ => None,
     }
+}
+
+/// `alias.hop_count > k` (or `>=`, either way round) for an integer `k`: the
+/// least length satisfying it. The lower-bound counterpart of
+/// [`length_bound`]; spells only the fast level's bound (#1445), whose
+/// correctness never rests on it.
+fn length_lower_bound(c: &RenderExpr, alias: &str) -> Option<i64> {
+    let RenderExpr::OperatorApplicationExp(op) = c else {
+        return None;
+    };
+    let is_length = |e: &RenderExpr| {
+        matches!(e, RenderExpr::PropertyAccessExp(PropertyAccess {
+            table_alias,
+            column: PropertyValue::Column(col),
+        }) if table_alias.0 == alias && col == "hop_count")
+    };
+    let [x, y] = op.operands.as_slice() else {
+        return None;
+    };
+    let (k, length_left) = match (x, y) {
+        (l, RenderExpr::Literal(Literal::Integer(k))) if is_length(l) => (*k, true),
+        (RenderExpr::Literal(Literal::Integer(k)), l) if is_length(l) => (*k, false),
+        _ => return None,
+    };
+    match (op.operator, length_left) {
+        (Operator::GreaterThan, true) | (Operator::LessThan, false) => k.checked_add(1),
+        (Operator::GreaterThanEqual, true) | (Operator::LessThanEqual, false) => Some(k),
+        _ => None,
+    }
+}
+
+/// Whether `c` reads `alias.hop_count` (a path's length).
+fn reads_hop_count(c: &RenderExpr, alias: &str) -> bool {
+    let mut found = false;
+    let mut e = c.clone();
+    visit_render_expr_mut(&mut e, &mut |x| match x {
+        RenderExpr::PropertyAccessExp(PropertyAccess {
+            table_alias,
+            column: PropertyValue::Column(col),
+        }) if table_alias.0 == alias && col == "hop_count" => {
+            found = true;
+            MutVisit::Stop
+        }
+        _ => MutVisit::Recurse,
+    });
+    found
 }
 
 /// Every table alias `e` reads, or `None` when a part of it reads what is

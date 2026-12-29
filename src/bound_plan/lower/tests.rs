@@ -7385,46 +7385,85 @@ fn databricks_walk_after_a_walk_keeps_its_seed() {
     }
 }
 
-/// #1445: a union shortest path with a length condition seeds its trails
-/// anchor from the first node's WHERE conjuncts on Spark
-/// (`nested_recursion: false`): the anchor reads the node table, never the
-/// BFS, so trail enumeration starts only at `a.user_id = 4`. (That seeding
-/// already held at the base commit, via `walk_restriction`'s IN-subquery;
-/// the enumeration from even that one start node is unbounded and fails
-/// loudly at Spark's recursion row limit — no length bound may be spelled
-/// here, or a pair whose only satisfying trail is longer would be dropped
-/// silently.) The pick keeps reading only the materialized `vlp_v1_path` /
-/// `vlp_v1_near`.
+/// #1445: on a dialect whose shortest-path search cannot nest recursions
+/// (`nested_recursion: false`, Spark), a union shortest path with a pure
+/// length lower-bound condition enumerates its trails in two levels: a
+/// fast level bounded at twice the least satisfying length (6 for
+/// `length(p) > 2`), then — for the pairs that level did not satisfy
+/// (`vlp_v1_remaining`) — the unbounded trails anchored only at their
+/// first nodes. The bound is only a fast path: a pair whose shortest
+/// satisfying trail is longer (a detour past any static bound) is still
+/// answered by the unbounded level, never dropped. ClickHouse
+/// (`nested_recursion: true`) keeps its single exhaustive level.
 #[test]
-fn databricks_union_shortest_path_length_condition_seeds_trails() {
-    for q in [
-        "MATCH p = shortestPath((a:User)-[:FOLLOWS|LIKED*]-(b)) \
-         WHERE a.user_id = 4 AND length(p) > 2 RETURN count(*) AS c",
-        "MATCH p = allShortestPaths((a:User)-[:FOLLOWS|LIKED*]-(b)) \
-         WHERE a.user_id = 4 AND length(p) > 2 RETURN count(*) AS c",
-    ] {
-        let got = squash(&databricks_sql(q, &social()).unwrap());
-        let trails = got
-            .split("vlp_v1_trails AS (")
-            .nth(1)
-            .unwrap_or_else(|| panic!("no trails CTE in\n{got}"));
-        let anchor = trails.split("UNION ALL").next().unwrap();
-        assert!(
-            anchor.contains("user_id = 4"),
-            "trails anchor not seeded from a.user_id = 4: {anchor}\n{got}"
+fn databricks_union_shortest_path_length_condition_terminates_per_pair() {
+    for mode in ["shortestPath", "allShortestPaths"] {
+        let q = format!(
+            "MATCH p = {mode}((a:User)-[:FOLLOWS|LIKED*]-(b)) \
+             WHERE a.user_id = 4 AND length(p) > 2 RETURN count(*) AS c"
         );
-        // No trail-length bound: unbounded enumeration fails loudly at
-        // Spark's recursion row limit rather than dropping pairs silently.
-        assert!(
-            !trails.contains("vp.hop_count <"),
-            "trails step must stay unbounded (loud failure, never a silent drop): {got}"
+        let got = squash(&databricks_sql(&q, &social()).unwrap());
+        // The trails anchor stays seeded by the first node's conjuncts.
+        assert!(got.contains("user_id = 4"), "{mode}: {got}");
+        // The fast level: bounded trails, the only hop bound in the SQL.
+        assert!(got.contains("vlp_v1_a_trails"), "{mode}: {got}");
+        assert!(got.contains("vp.hop_count < 6"), "{mode}: {got}");
+        assert_eq!(
+            got.matches("hop_count <").count(),
+            1,
+            "{mode}: only the fast level may bound hops: {got}"
         );
-        assert!(!got.contains("HAVING"), "{got}");
-        assert!(!got.contains("GROUP BY vlp_v1_frontier.start_id"), "{got}");
-        // The pick reads only the materialized non-recursive relations.
-        assert!(got.contains("FROM vlp_v1_near"), "{got}");
-        assert!(got.contains("FROM vlp_v1_path AS v1"), "{got}");
+        // The pairs the fast level left unsatisfied, and the unbounded
+        // fallback anchored only at their first nodes.
+        assert!(got.contains("vlp_v1_remaining"), "{mode}: {got}");
+        assert!(got.contains("vlp_v1_b_trails"), "{mode}: {got}");
+        assert!(
+            got.contains("IN (SELECT start_id FROM vlp_v1_remaining)"),
+            "{mode}: fallback anchor not restricted to remaining pairs: {got}"
+        );
+        assert!(
+            got.contains("IN (SELECT start_id, end_id FROM vlp_v1_remaining)"),
+            "{mode}: fallback rows not limited to remaining pairs: {got}"
+        );
+        // The remaining pairs are the fast trails' pairs with no
+        // satisfying fast trail, grouped and marked — over the fast
+        // trails only, never the search (Spark refuses that in an
+        // anchor).
+        assert!(got.contains("HAVING sum(sat) = 0"), "{mode}: {got}");
+        assert!(
+            !got.contains("GROUP BY vlp_v1_frontier.start_id"),
+            "{mode}: {got}"
+        );
+        // ClickHouse keeps the exhaustive single level, byte for byte the
+        // pre-#1445 shape (no ladder CTEs at all).
+        let ch = squash(&sql(&q));
+        assert!(
+            !ch.contains("_remaining"),
+            "{mode}: CH gained the ladder: {ch}"
+        );
+        assert!(
+            !ch.contains("_a_trails"),
+            "{mode}: CH gained the ladder: {ch}"
+        );
+        assert!(
+            !ch.contains("hop_count <"),
+            "{mode}: CH trails bounded: {ch}"
+        );
     }
+}
+
+/// #1445 minor: a length lower bound at `i64::MAX` must not overflow the
+/// `k + 1` step in `length_lower_bound` — the condition simply yields no
+/// usable bound, the ladder gate stays closed, and lowering keeps the
+/// single exhaustive trails enumeration (loud on Spark, never a panic).
+#[test]
+fn databricks_union_shortest_path_huge_length_bound_does_not_overflow() {
+    let q = "MATCH p = shortestPath((a:User)-[:FOLLOWS|LIKED*]-(b)) \
+             WHERE a.user_id = 4 AND length(p) > 9223372036854775807 \
+             RETURN count(*) AS c";
+    let got = squash(&databricks_sql(q, &social()).unwrap());
+    assert!(!got.contains("vlp_v1_remaining"), "ladder opened: {got}");
+    assert!(!got.contains("hop_count <"), "trails bounded: {got}");
 }
 
 /// #1427: a RETURN's ORDER BY reads a returned path's length (the item's
