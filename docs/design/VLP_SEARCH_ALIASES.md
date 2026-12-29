@@ -127,11 +127,16 @@ repro is the frontier).
 
 ## End state (#1542)
 
-Every FROM alias the search bakes takes the same `vlp_{var}_*` scheme in the
-follow-up (`rel`, `start_node` / `end_node`, and the carried values' START /
-END / REL alias parameters), so the collision class closes once — and the
-#1085 gate on a VLP endpoint named `t` (rejected today, `TODO(multi-vlp)`)
-folds into the same namespacing instead of rejecting the query.
+Done (#1542): every FROM alias the search bakes takes the same `vlp_{var}_*`
+scheme — `vlp_{var}_start` / `_end` / `_rel` are carried on `Search` from its
+construction, and every conjunct and value object the search carries (the
+composite-id guards, `table_node_object` / `table_rel_object`, the walk
+tuples, `edge_text`) reads through them, as do the templates' `AS` spellings
+and reads. A node table named `rel` no longer meets an alias of its own name
+in the search step. Still bare, as a named follow-up: the non-search walk
+generator's base-case aliases (`path_cte`'s pushed predicates over
+`START` / `END`), which ride the generator's templates, not `Search`.
+(The #1085 gate on a VLP endpoint named `t` is separate and unchanged.)
 
 ## Success criteria
 

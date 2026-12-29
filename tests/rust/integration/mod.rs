@@ -5,6 +5,7 @@
 mod binder_corpus;
 mod bolt_statement_front_end_tests;
 mod clause_list_parity;
+mod collect_grouped_node_live_tests;
 mod corpus_sweep;
 #[cfg(feature = "databricks")]
 mod databricks_introspect_tests;
@@ -13,6 +14,7 @@ mod id_number_endpoint_tests;
 mod list_null_equality_live_tests;
 mod metrics_endpoint_tests;
 mod negated_float_live_tests;
+mod node_list_live_tests;
 mod order_key_live_tests;
 mod reduce_accumulator_live_tests;
 mod schema_registry_tests;
@@ -20,4 +22,5 @@ mod sql_generation_handler_comment_tests;
 mod subscript_map_key_live_tests;
 mod translate_seam_endpoint_tests;
 mod variant_null_unwind_live_tests;
+mod walk_key_fold_live_tests;
 mod with_cte_column_refs;
