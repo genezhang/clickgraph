@@ -1560,3 +1560,12 @@
 {"cypher": "RETURN -1e19 < 0", "name": "negated_float_band_comparison", "schema": "social_integration"}
 {"cypher": "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN reduce(acc = [], x IN collect(b) | acc + [x]) AS r", "name": "reduce_collect_nodes_1381", "schema": "reduce1381"}
 {"cypher": "RETURN reduce(acc = [], x IN [[1, 2], [3]] | acc + x) AS r", "name": "reduce_list_of_lists_1381", "schema": "reduce1381"}
+{"cypher": "UNWIND [1] AS u WITH [y IN [1,null] | y] AS a, [y IN [1,2] | y] AS b RETURN a = [y IN [1,null] | y] AS e1, a = b AS e2, a IN [b] AS e3, [1,3] IN [y IN [[1,2],[1,null]] | y] AS e6", "name": "list_equality_null_elements_issue", "schema": "social_integration"}
+{"cypher": "UNWIND [[1, null]] AS a RETURN a = [1, null] AS e", "name": "list_equality_null_elements_literal", "schema": "social_integration"}
+{"cypher": "WITH [1, null] AS a RETURN a = a AS e", "name": "list_equality_null_elements_self", "schema": "social_integration"}
+{"cypher": "WITH [{id: 2}] AS ms MATCH (u:User) WHERE u.user_id = ms[0].id RETURN u.name", "name": "subscript_map_key_1607_where", "schema": "social_integration"}
+{"cypher": "WITH [{id: 2}] AS ms MATCH (u:User {user_id: ms[0].id}) RETURN u.name", "name": "subscript_map_key_1607_pattern", "schema": "social_integration"}
+{"cypher": "WITH [{id: 2}] AS ms MATCH (u:User) WHERE u.user_id IN [ms[0].id] RETURN u.name", "name": "subscript_map_key_1607_in_list", "schema": "social_integration"}
+{"cypher": "WITH collect({k: 2}) AS ks MATCH (u:User) WHERE u.user_id = ks[0].k RETURN u.name", "name": "subscript_map_key_1607_collect", "schema": "social_integration"}
+{"cypher": "UNWIND [1, 'a', null] AS x RETURN x", "name": "unwind_variant_null_literal_1574", "schema": "social_integration"}
+{"cypher": "UNWIND [1, 'a', null] AS x RETURN count(x) AS c, count(*) AS t", "name": "unwind_variant_null_literal_count_1574", "schema": "social_integration"}
