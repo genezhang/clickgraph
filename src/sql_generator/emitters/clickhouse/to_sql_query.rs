@@ -1534,15 +1534,14 @@ fn plain_select_sql(mut plan: RenderPlan) -> String {
     sql.push_str(&plan.select.to_sql());
     sql.push_str(&plan.from.to_sql());
     sql.push_str(&plan.joins.to_sql());
-    // An UNWIND (`Lowerer::unwind`): ONE clause of its lists, read in step
-    // (`FunctionMapper::array_join_clause`), after the joins.
-    if !plan.array_join.0.is_empty() {
-        let lists: Vec<(String, String, Option<String>)> = plan
-            .array_join
-            .0
-            .iter()
-            .map(|a| (a.expression.to_sql(), a.alias.clone(), a.position.clone()))
-            .collect();
+    // An UNWIND (`Lowerer::unwind`) and an array-valued embedded end's
+    // expansion (#504): one clause per list, after the joins. A bound
+    // plan puts at most one UNWIND list in a SELECT (each UNWIND ends its
+    // segment), so this is byte-identical there; several lists (several
+    // expanded scans, or an expansion and an UNWIND) repeat in sequence
+    // (cartesian), as `ArrayJoinItem::to_sql` spells them.
+    for a in &plan.array_join.0 {
+        let lists = vec![(a.expression.to_sql(), a.alias.clone(), a.position.clone())];
         sql.push_str(
             &crate::sql_generator::function_mapper::current_function_mapper()
                 .array_join_clause(&lists),

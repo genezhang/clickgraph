@@ -608,6 +608,299 @@ fn relationships_of_different_types_on_one_row_are_not_compared() {
     assert!(got.contains("v1.fid <> v3.fid"), "{got}");
 }
 
+/// #504: a zeek-shaped coupled schema (`dns_log` with `REQUESTED` +
+/// `RESOLVED_TO` over the `answers` array) whose ResolvedIP node declares
+/// `resolved_types` as its `column_types` line(s).
+fn coupled_schema(resolved_types: &str) -> GraphSchema {
+    GraphSchemaConfig::from_yaml_str(&format!(
+        r#"
+name: coupled504
+graph_schema:
+  nodes:
+    - label: IP
+      database: zeek
+      table: dns_log
+      node_id: id.orig_h
+      property_mappings: {{}}
+      from_node_properties: {{ ip: id.orig_h }}
+    - label: Domain
+      database: zeek
+      table: dns_log
+      node_id: name
+      property_mappings: {{}}
+      from_node_properties: {{ name: query }}
+      to_node_properties: {{ name: query }}
+    - label: ResolvedIP
+      database: zeek
+      table: dns_log
+      node_id: answers
+      property_mappings: {{}}
+      to_node_properties: {{ ip: answers }}
+{resolved_types}  edges:
+    - type: REQUESTED
+      database: zeek
+      table: dns_log
+      from_id: id.orig_h
+      to_id: query
+      from_node: IP
+      to_node: Domain
+      edge_id: uid
+      property_mappings: {{ uid: uid }}
+    - type: RESOLVED_TO
+      database: zeek
+      table: dns_log
+      from_id: query
+      to_id: answers
+      from_node: Domain
+      to_node: ResolvedIP
+      edge_id: [uid, answers]
+      property_mappings: {{ uid: uid }}
+"#
+    ))
+    .unwrap()
+    .to_graph_schema()
+    .unwrap()
+}
+
+const COUPLED_OPTIONAL: &str = "MATCH (a:IP)-[:REQUESTED]->(d:Domain) \
+    OPTIONAL MATCH (d)-[:RESOLVED_TO]->(rip:ResolvedIP) \
+    RETURN a.ip, d.name, count(rip)";
+const COUPLED_PLAIN: &str =
+    "MATCH (a:IP)-[:REQUESTED]->(d:Domain)-[:RESOLVED_TO]->(rip:ResolvedIP) \
+    RETURN a.ip, d.name, count(rip)";
+
+/// #504: with `answers` declared `Array(String)`, the OPTIONAL shape's
+/// subquery ARRAY JOINs the column and counts the element: inside
+/// `optional_inner`, under the `LEFT JOIN optional_o1`.
+#[test]
+fn coupled_optional_count_counts_array_elements() {
+    let schema = coupled_schema("      column_types: {answers: \"Array(String)\"}\n");
+    let got = lowered(COUPLED_OPTIONAL, &schema, &LowerOptions::default());
+    for part in [
+        "ARRAY JOIN v3.answers AS __cg_v3_answers",
+        "__cg_v3_answers AS \"v4__ip\"",
+        "LEFT JOIN optional_o1 AS o1",
+        "count(o1.v4__ip)",
+    ] {
+        assert!(got.contains(part), "missing `{part}` in\n{got}");
+    }
+    assert!(!got.contains("count(v3.answers)"), "{got}");
+}
+
+/// #504: the plain MATCH shape expands at the same `embed_end` seam, and
+/// `collect(rip.ip)` flattens by construction.
+#[test]
+fn coupled_match_count_counts_array_elements() {
+    let schema = coupled_schema("      column_types: {answers: \"Array(String)\"}\n");
+    let got = lowered(COUPLED_PLAIN, &schema, &LowerOptions::default());
+    for part in [
+        "ARRAY JOIN v3.answers AS __cg_v3_answers",
+        "count(__cg_v3_answers)",
+    ] {
+        assert!(got.contains(part), "missing `{part}` in\n{got}");
+    }
+    assert!(!got.contains("count(v3.answers)"), "{got}");
+    let got = lowered(
+        "MATCH (a:IP)-[:REQUESTED]->(d:Domain)-[:RESOLVED_TO]->(rip:ResolvedIP) \
+         RETURN d.name, collect(rip.ip)",
+        &schema,
+        &LowerOptions::default(),
+    );
+    assert!(got.contains("groupArray(__cg_v3_answers)"), "{got}");
+    assert!(!got.contains("groupArray(v3.answers)"), "{got}");
+}
+
+/// #504: `column_types` populated but the identity column absent from it: an
+/// unknown type keeps its SQL (`VALUE_TYPES.md` §1), so a scalar identity
+/// whose type is not written down is never refused for its neighbours'.
+#[test]
+fn coupled_count_unchanged_when_identity_type_undeclared() {
+    let untyped = coupled_schema("");
+    let partial = coupled_schema("      column_types: {query: String}\n");
+    for q in [COUPLED_OPTIONAL, COUPLED_PLAIN] {
+        let got = lowered(q, &partial, &LowerOptions::default());
+        assert!(!got.contains("ARRAY JOIN"), "{got}");
+        assert_eq!(got, lowered(q, &untyped, &LowerOptions::default()), "{q}");
+    }
+}
+
+/// #504: no `column_types` at all (every YAML-only schema, the
+/// `corpus_sweep` load shape): today's scalar SQL, byte for byte in the
+/// parts that matter, no ARRAY JOIN and no refusal.
+#[test]
+fn coupled_count_scalar_when_column_types_empty() {
+    let schema = coupled_schema("");
+    let got = lowered(COUPLED_OPTIONAL, &schema, &LowerOptions::default());
+    for part in [
+        "v3.answers AS \"v4__ip\"",
+        "v3.answers IS NOT NULL",
+        "LEFT JOIN optional_o1 AS o1",
+        "count(o1.v4__ip)",
+    ] {
+        assert!(got.contains(part), "missing `{part}` in\n{got}");
+    }
+    assert!(!got.contains("ARRAY JOIN"), "{got}");
+    let got = lowered(COUPLED_PLAIN, &schema, &LowerOptions::default());
+    for part in ["count(v3.answers)", "v3.answers IS NOT NULL"] {
+        assert!(got.contains(part), "missing `{part}` in\n{got}");
+    }
+    assert!(!got.contains("ARRAY JOIN"), "{got}");
+    // Whole-node reads are as before too: the node relation, grouped by
+    // the (unknown-typed) identity column.
+    let got = lowered(
+        "MATCH (a:IP)-[:REQUESTED]->(d:Domain)-[:RESOLVED_TO]->(rip:ResolvedIP) RETURN rip",
+        &schema,
+        &LowerOptions::default(),
+    );
+    assert!(got.contains("__cg_nodes_ResolvedIP AS"), "{got}");
+    assert!(!got.contains("ARRAY JOIN"), "{got}");
+}
+
+/// #504 (fix round 1): `RETURN rip` is one node per answer: the exploded
+/// element is the node's identity in both shapes, and no node-relation
+/// CTE grouped by the whole array stands between them.
+#[test]
+fn coupled_return_rip_reads_array_elements() {
+    let schema = coupled_schema("      column_types: {answers: \"Array(String)\"}\n");
+    let got = lowered(
+        "MATCH (a:IP)-[:REQUESTED]->(d:Domain) OPTIONAL MATCH (d)-[:RESOLVED_TO]->(rip) RETURN rip",
+        &schema,
+        &LowerOptions::default(),
+    );
+    for part in [
+        "ARRAY JOIN v3.answers AS __cg_v3_answers",
+        "__cg_v3_answers AS \"v4__ip\"",
+        "o1.p2_v4_ip",
+    ] {
+        assert!(got.contains(part), "missing `{part}` in\n{got}");
+    }
+    assert!(!got.contains("__cg_nodes_ResolvedIP"), "{got}");
+    assert!(!got.contains("v3.answers AS \"v4__ip\""), "{got}");
+    let got = lowered(
+        "MATCH (a:IP)-[:REQUESTED]->(d:Domain)-[:RESOLVED_TO]->(rip:ResolvedIP) RETURN rip",
+        &schema,
+        &LowerOptions::default(),
+    );
+    for part in [
+        "ARRAY JOIN v3.answers AS __cg_v3_answers",
+        "__cg_v3_answers AS \"rip.ip\"",
+    ] {
+        assert!(got.contains(part), "missing `{part}` in\n{got}");
+    }
+    assert!(!got.contains("__cg_nodes_ResolvedIP"), "{got}");
+}
+
+/// #504 (fix round 1): `collect(rip)` collects one node per answer, and a
+/// mixed `RETURN rip, count(rip)` counts per element (the whole node is
+/// the group key), in the OPTIONAL shape.
+#[test]
+fn coupled_collect_and_mixed_rip_count_array_elements() {
+    let schema = coupled_schema("      column_types: {answers: \"Array(String)\"}\n");
+    let got = lowered(
+        "MATCH (a:IP)-[:REQUESTED]->(d:Domain) OPTIONAL MATCH (d)-[:RESOLVED_TO]->(rip) \
+         RETURN d.name, collect(rip)",
+        &schema,
+        &LowerOptions::default(),
+    );
+    for part in ["ARRAY JOIN v3.answers AS __cg_v3_answers", "o1.v4__ip"] {
+        assert!(got.contains(part), "missing `{part}` in\n{got}");
+    }
+    assert!(!got.contains("__cg_nodes_ResolvedIP"), "{got}");
+    let got = lowered(
+        "MATCH (a:IP)-[:REQUESTED]->(d:Domain) OPTIONAL MATCH (d)-[:RESOLVED_TO]->(rip) \
+         RETURN rip, count(rip)",
+        &schema,
+        &LowerOptions::default(),
+    );
+    for part in [
+        "ARRAY JOIN v3.answers AS __cg_v3_answers",
+        "count(o1.v4__ip)",
+        "GROUP BY o1.p2_v4_ip, o1.v4__ip",
+    ] {
+        assert!(got.contains(part), "missing `{part}` in\n{got}");
+    }
+    assert!(!got.contains("__cg_nodes_ResolvedIP"), "{got}");
+}
+
+/// #504 (fix round 1): a standalone `MATCH (rip)` reads the node relation
+/// expanded: one row per element, grouped by the element.
+#[test]
+fn coupled_standalone_rip_reads_array_elements() {
+    let schema = coupled_schema("      column_types: {answers: \"Array(String)\"}\n");
+    let got = lowered(
+        "MATCH (rip:ResolvedIP) RETURN rip",
+        &schema,
+        &LowerOptions::default(),
+    );
+    for part in ["ARRAY JOIN e.answers AS __cg_id_ip", "__cg_id_ip AS \"ip\""] {
+        assert!(got.contains(part), "missing `{part}` in\n{got}");
+    }
+    assert!(!got.contains("e.answers AS \"ip\""), "{got}");
+}
+
+/// #504 (fix round 1): the same for whole-node reads, in both MATCH shapes
+/// and standalone: types populated but the identity absent change nothing.
+#[test]
+fn coupled_whole_node_unchanged_when_identity_type_undeclared() {
+    let untyped = coupled_schema("");
+    let partial = coupled_schema("      column_types: {query: String}\n");
+    for q in [
+        "MATCH (a:IP)-[:REQUESTED]->(d:Domain) OPTIONAL MATCH (d)-[:RESOLVED_TO]->(rip) RETURN rip",
+        "MATCH (a:IP)-[:REQUESTED]->(d:Domain)-[:RESOLVED_TO]->(rip:ResolvedIP) RETURN rip",
+        "MATCH (a:IP)-[:REQUESTED]->(d:Domain) OPTIONAL MATCH (d)-[:RESOLVED_TO]->(rip) \
+         RETURN d.name, collect(rip)",
+        "MATCH (a:IP)-[:REQUESTED]->(d:Domain) OPTIONAL MATCH (d)-[:RESOLVED_TO]->(rip) \
+         RETURN rip, count(rip)",
+        "MATCH (rip:ResolvedIP) RETURN rip",
+    ] {
+        let got = lowered(q, &partial, &LowerOptions::default());
+        assert!(!got.contains("ARRAY JOIN"), "{got}");
+        assert_eq!(got, lowered(q, &untyped, &LowerOptions::default()), "{q}");
+    }
+}
+
+/// #504: an OPTIONAL MATCH that needs a drive (`WHERE` reads an input
+/// variable the pattern does not share) snapshots the rows so far: the
+/// snapshot keeps the outer expansion and so does the outer SELECT.
+#[test]
+fn coupled_expansion_survives_an_optional_drive() {
+    let schema = coupled_schema("      column_types: {answers: \"Array(String)\"}\n");
+    let got = lowered(
+        "MATCH (a:IP)-[:REQUESTED]->(d:Domain)-[:RESOLVED_TO]->(rip:ResolvedIP) \
+         OPTIONAL MATCH (d)-[:RESOLVED_TO]->(r2:ResolvedIP) WHERE r2.ip = a.ip \
+         RETURN a.ip, d.name, count(rip), count(r2)",
+        &schema,
+        &LowerOptions::default(),
+    );
+    // The outer rows are closed into `with_w1` for the drive, with their
+    // expansion in that CTE; the OPTIONAL subquery expands its own scan.
+    assert_eq!(got.matches("ARRAY JOIN").count(), 2, "{got}");
+    assert!(got.contains("__cg_v3_answers AS \"v4__ip\""), "{got}");
+    assert!(got.contains("count(w1.v4__ip)"), "{got}");
+    assert!(
+        got.contains("ARRAY JOIN v5.answers AS __cg_v5_answers"),
+        "{got}"
+    );
+    assert!(got.contains("count(o3.v6__ip)"), "{got}");
+    assert!(got.contains("LEFT JOIN optional_"), "{got}");
+    // A subquery drive snapshots the expanded rows (`snapshot`): the
+    // drive, the subquery and the final SELECT each carry an expansion.
+    let got = lowered(
+        "MATCH (a:IP)-[:REQUESTED]->(d:Domain)-[:RESOLVED_TO]->(rip:ResolvedIP) \
+         RETURN a.ip, rip.ip, \
+         EXISTS { MATCH (d)-[:RESOLVED_TO]->(z:ResolvedIP) WHERE z.ip = a.ip }",
+        &schema,
+        &LowerOptions::default(),
+    );
+    assert_eq!(
+        got.matches("ARRAY JOIN v3.answers AS __cg_v3_answers")
+            .count(),
+        2,
+        "{got}"
+    );
+    assert!(got.contains("__cg_v3_answers AS \"rip.ip\""), "{got}");
+}
+
 #[test]
 fn a_closed_pattern_ties_one_scan_twice() {
     has(
