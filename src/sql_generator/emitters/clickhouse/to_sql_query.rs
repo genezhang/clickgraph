@@ -47,6 +47,12 @@ fn is_string_operand(expr: &RenderExpr) -> bool {
             crate::server::query_context::get_reduce_binder_type(col.raw())
                 == Some(super::type_inference::RenderType::String)
         }
+        // A registered reduce local spells as a bare raw name (S15h #1383):
+        // the same binder-type lookup TableAlias/Column get.
+        RenderExpr::Raw(sql) => {
+            crate::server::query_context::get_reduce_binder_type(sql)
+                == Some(super::type_inference::RenderType::String)
+        }
         _ => {
             super::type_inference::infer_render_type(expr)
                 == Some(super::type_inference::RenderType::String)
@@ -57,6 +63,24 @@ fn is_string_operand(expr: &RenderExpr) -> bool {
 /// Check if any operand in the expression is string-valued (see [`is_string_operand`]).
 fn has_string_operand(operands: &[RenderExpr]) -> bool {
     operands.iter().any(is_string_operand)
+}
+
+/// Whether `e` holds a NULL literal anywhere: a body that may return NULL,
+/// as a NULL-guarded element function (`label(x)` of a list element) spells
+/// (S15h, #1383).
+fn holds_null_literal(e: &RenderExpr) -> bool {
+    use render_expr::{visit_render_expr_mut, MutVisit};
+    let mut found = false;
+    let mut e = e.clone();
+    visit_render_expr_mut(&mut e, &mut |x| {
+        if matches!(x, RenderExpr::Literal(Literal::Null)) {
+            found = true;
+            MutVisit::Stop
+        } else {
+            MutVisit::Recurse
+        }
+    });
+    found
 }
 
 /// Ternary result for Cypher literal equality evaluation.
@@ -2962,6 +2986,18 @@ impl RenderExpr {
                         format!("{}({})", fmap.cast_float64(), init_sql)
                     }
                     _ => init_sql,
+                };
+                // S15h (#1383): a body that may return NULL (a NULL-guarded
+                // element function spells one) needs a Nullable accumulator
+                // on ClickHouse, whose arrayFold requires the lambda's
+                // return type to equal the accumulator's (Code 53).
+                let init_cast = if crate::server::query_context::get_current_dialect()
+                    == crate::sql_generator::SqlDialect::ClickHouse
+                    && holds_null_literal(&reduce.expression)
+                {
+                    format!("toNullable({init_cast})")
+                } else {
+                    init_cast
                 };
 
                 // #955: a fold over an EMPTY list literal does zero iterations,
