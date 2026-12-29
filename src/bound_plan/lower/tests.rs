@@ -6557,7 +6557,7 @@ fn unwound_variant_element_spells_present_only_1574() {
     // spells `groupArrayIf(v, NOT isNull(v))` in `aggregate_value`.
     has(
         "MATCH (x:User) UNWIND [x.name, x.age] AS e RETURN collect(e) AS c",
-        &["groupArrayIf((tuple(w2.__o0, w2.__o1), w2.v1), NOT isNull(w2.v1))"],
+        &["groupArrayIf((w2.__o1, w2.v1), NOT isNull(w2.v1))"],
     );
     has(
         "MATCH (x:User) UNWIND [x.name, x.age] AS e RETURN toString(e) AS t",
