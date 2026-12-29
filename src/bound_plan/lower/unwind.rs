@@ -193,6 +193,55 @@ enum Shape {
     Mixed,
 }
 
+/// What every value of an expression is ([`Lowerer::plain_value`]):
+/// numbers compare across their types, so they are one.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Plain {
+    Num,
+    Str,
+    Bool,
+    List(Box<Plain>),
+}
+
+impl Plain {
+    /// Of a column of ClickHouse type `raw` (lowercase); `None`: a type
+    /// whose values ClickHouse would compare as another's (`Date`, `Enum`).
+    fn of_type(raw: &str) -> Option<Plain> {
+        let inner = |outer: &str| raw.strip_prefix(outer)?.strip_suffix(')');
+        if let Some(element) = inner("array(") {
+            return Plain::of_type(element).map(|p| Plain::List(Box::new(p)));
+        }
+        if let Some(value) = inner("nullable(").or_else(|| inner("lowcardinality(")) {
+            return Plain::of_type(value);
+        }
+        let number = |name: &str| {
+            raw.strip_prefix(name)
+                .is_some_and(|bits| bits.bytes().all(|b| b.is_ascii_digit()))
+        };
+        match raw {
+            "bool" => Some(Plain::Bool),
+            "string" => Some(Plain::Str),
+            _ if number("int") || number("uint") || number("float") => Some(Plain::Num),
+            _ => None,
+        }
+    }
+
+    fn element(self) -> Option<Plain> {
+        match self {
+            Plain::List(element) => Some(*element),
+            _ => None,
+        }
+    }
+
+    /// How deep a list of lists it is (0: not a list).
+    pub(super) fn list_depth(&self) -> usize {
+        match self {
+            Plain::List(element) => 1 + element.list_depth(),
+            _ => 0,
+        }
+    }
+}
+
 impl Shape {
     fn meet(self, other: Shape) -> Shape {
         match (self, other) {
@@ -217,6 +266,106 @@ impl Lowerer<'_> {
             self.shape(e, 8),
             Shape::List(s) if !matches!(*s, Shape::Mixed | Shape::List(_))
         )
+    }
+
+    /// What every value of `e` is, where that is proved (#1478): the one
+    /// condition on which the mapper's three-valued list comparison pairs
+    /// elements. `None` keeps today's SQL (`VALUE_TYPES.md` §1): a value
+    /// not known here (a parameter, an undeclared property, a map's key),
+    /// `[]` and a list of NULLs (no element type), values of several types
+    /// (a `Variant`), a date or a duration, and a list that may hold a NULL
+    /// list. A NULL among scalars is what the comparison is for.
+    pub(super) fn plain_value(&self, e: &LogicalExpr) -> Option<Plain> {
+        self.plain_value_of(e, &[], 8)
+    }
+
+    /// `params`: the comprehension parameters `e` is inside of.
+    fn plain_value_of(
+        &self,
+        e: &LogicalExpr,
+        params: &[(VarId, Plain)],
+        depth: usize,
+    ) -> Option<Plain> {
+        use lx::Operator as O;
+        if depth == 0 {
+            return None;
+        }
+        let plain = |x: &LogicalExpr| self.plain_value_of(x, params, depth - 1);
+        let null = |x: &LogicalExpr| matches!(x, LogicalExpr::Literal(lx::Literal::Null));
+        let list = |x: Plain| Plain::List(Box::new(x));
+        match e {
+            LogicalExpr::List(xs) => {
+                let mut values = xs.iter().filter(|x| !null(x));
+                let first = plain(values.next()?)?;
+                let one = values.all(|x| plain(x).as_ref() == Some(&first));
+                let null_list = matches!(first, Plain::List(_)) && xs.iter().any(null);
+                (one && !null_list).then(|| list(first))
+            }
+            LogicalExpr::TableAlias(lx::TableAlias(n)) => {
+                let v = parse_var(n)?;
+                if let Some((_, p)) = params.iter().find(|(x, _)| *x == v) {
+                    return Some(p.clone());
+                }
+                match self.unwound_lists.get(&v) {
+                    Some(source) => plain(source)?.element(),
+                    None => plain(self.projected.get(&v)?),
+                }
+            }
+            LogicalExpr::PropertyAccessExp(_) => match self.shape(e, 1) {
+                Shape::Typed(raw) => Plain::of_type(&raw),
+                _ => None,
+            },
+            LogicalExpr::Operator(op) | LogicalExpr::OperatorApplicationExp(op) => {
+                let numbers = || op.operands.iter().all(|x| plain(x) == Some(Plain::Num));
+                match op.operator {
+                    O::Addition => {
+                        let first = plain(op.operands.first()?)?;
+                        (op.operands
+                            .iter()
+                            .all(|x| plain(x).as_ref() == Some(&first)))
+                        .then_some(first)
+                        .filter(|p| *p != Plain::Bool)
+                    }
+                    O::Subtraction
+                    | O::Multiplication
+                    | O::Division
+                    | O::ModuloDivision
+                    | O::Exponentiation => numbers().then_some(Plain::Num),
+                    _ => None,
+                }
+            }
+            LogicalExpr::ScalarFnCall(f) => {
+                if let Some((how, x, body, source)) = comprehension(f) {
+                    let source = plain(source)?;
+                    if how == Comprehension::Filter {
+                        return Some(source);
+                    }
+                    let mut params = params.to_vec();
+                    params.push((x, source.element()?));
+                    return self.plain_value_of(body, &params, depth - 1).map(list);
+                }
+                match self.shape(e, 1) {
+                    Shape::Num => Some(Plain::Num),
+                    Shape::Str => Some(Plain::Str),
+                    Shape::List(element) if *element == Shape::Num => Some(list(Plain::Num)),
+                    Shape::List(element) if *element == Shape::Str => Some(list(Plain::Str)),
+                    _ => None,
+                }
+            }
+            LogicalExpr::AggregateFnCall(f) => match f.name.to_ascii_lowercase().as_str() {
+                "collect" => plain(f.args.first()?).map(list),
+                "count" => Some(Plain::Num),
+                _ => None,
+            },
+            LogicalExpr::ArraySlicing { array, .. } => plain(array),
+            LogicalExpr::Literal(_) => match self.shape(e, 1) {
+                Shape::Num => Some(Plain::Num),
+                Shape::Str => Some(Plain::Str),
+                Shape::Bool => Some(Plain::Bool),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     fn shape(&self, e: &LogicalExpr, depth: usize) -> Shape {

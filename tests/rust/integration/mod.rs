@@ -10,6 +10,7 @@ mod corpus_sweep;
 mod databricks_introspect_tests;
 mod distinct_key_live_tests;
 mod id_number_endpoint_tests;
+mod list_null_equality_live_tests;
 mod metrics_endpoint_tests;
 mod negated_float_live_tests;
 mod order_key_live_tests;

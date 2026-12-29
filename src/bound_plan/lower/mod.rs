@@ -78,7 +78,7 @@ mod unwind;
 mod value;
 pub mod write;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -461,6 +461,7 @@ impl Query<'_> {
             kinds_before: HashMap::new(),
             never_boolean: HashSet::new(),
             local_kinds: RefCell::new(HashMap::new()),
+            in_reduce: Cell::new(false),
             local_map_keys: RefCell::new(HashMap::new()),
             local_lists: RefCell::new(HashMap::new()),
             collect_order: None,
@@ -1608,6 +1609,8 @@ struct Lowerer<'s> {
     /// in as [`Lowerer::kind`] reads the comprehension (variables are unique
     /// per query, so one map serves every scope).
     local_kinds: RefCell<HashMap<VarId, unwind::Kind>>,
+    /// Whether the body of a `reduce` is being lowered (#1478).
+    in_reduce: Cell<bool>,
     /// A comprehension parameter's map keys, each read in the type the list
     /// gives its value, as UNWIND's unwound column's are (`unwind.rs`):
     /// only where the list says what each key's value is.

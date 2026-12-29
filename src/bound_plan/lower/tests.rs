@@ -9463,6 +9463,231 @@ fn a_boolean_compared_with_a_number_is_a_boolean() {
     );
 }
 
+/// #1478: `=` / `<>` of lists holding NULL elements is three-valued (NULL
+/// where a pair is NULL and none differs), spelled by the mapper's
+/// `arrayZip` CASE, never a plain `=` between the lists. Literal-literal
+/// lists still fold in the binder; bool/number element lists stay refused.
+#[test]
+fn list_equality_with_null_elements_1478() {
+    let q = "UNWIND [1] AS u WITH [y IN [1,null] | y] AS a, [y IN [1,2] | y] AS b \
+             RETURN a = [y IN [1,null] | y] AS e1, a = b AS e2, a IN [b] AS e3, \
+             [1,3] IN [y IN [[1,2],[1,null]] | y] AS e6";
+    let got = squash(&sql(q));
+    assert!(
+        got.contains("arrayZip(w2.v3, arrayResize(w2.v4, length(w2.v3)))"),
+        "no arrayZip CASE in\n{got}"
+    );
+    // The different-length arm, on the two list columns.
+    assert!(
+        got.contains("length(w2.v3) <> length(w2.v4)"),
+        "no length arm in\n{got}"
+    );
+    // No plain `=` between the two list columns (`e1`, `e2`, or `e3`'s
+    // one-element list).
+    for plain in ["w2.v3 = w2.v4", "w2.v3 = arrayMap("] {
+        assert!(!got.contains(plain), "plain `{plain}` in\n{got}");
+    }
+    // Regression pins: a literal fold stays a fold, and a scalar `IN`
+    // keeps its `has()` spelling.
+    let folded = squash(&sql("RETURN [1, null] = [1, null] AS e"));
+    assert!(
+        folded.contains("CAST(null AS Nullable(Bool))") && !folded.contains("arrayZip"),
+        "literal fold changed:\n{folded}"
+    );
+    let scalar_in = squash(&sql(
+        "UNWIND [2] AS x RETURN x IN [y IN [1, null] | y] AS a",
+    ));
+    assert!(
+        scalar_in.contains("has(arrayMap(") && !scalar_in.contains("arrayZip"),
+        "scalar IN spelling changed:\n{scalar_in}"
+    );
+    // Bool/number element lists stay loudly refused, reversed included.
+    not_lowered(
+        "RETURN [true, 1] = [1, true] AS e",
+        "a list of booleans compared with a list of other values",
+    );
+    not_lowered(
+        "WITH 1 < 2 AS b RETURN [true, b] = [1, true] AS e",
+        "a list of booleans compared with a list of other values",
+    );
+}
+
+/// #1478: `<>` of lists is the differs-first CASE (true where a pair
+/// differs or lengths do, NULL where a pair is NULL and none differs),
+/// never a negated plain `<>` and never the negation of the `=` text.
+#[test]
+fn list_not_equal_with_null_elements_1478() {
+    let q = "WITH [y IN [1,null] | y] AS a RETURN a <> [1,2] AS e";
+    let got = squash(&sql(q));
+    assert!(
+        got.contains("arrayZip(w1.v1, arrayResize([1, 2], length(w1.v1)))"),
+        "no arrayZip CASE in\n{got}"
+    );
+    assert!(
+        got.contains("length(w1.v1) <> length([1, 2]) THEN true"),
+        "no differs-first length arm in\n{got}"
+    );
+    assert!(
+        got.contains("p.1 IS NOT NULL AND p.2 IS NOT NULL AND p.1 <> p.2"),
+        "no differs predicate in\n{got}"
+    );
+    assert!(
+        got.contains("p.1 IS NULL OR p.2 IS NULL"),
+        "no NULL-pair predicate in\n{got}"
+    );
+    assert!(!got.contains("<> [1, 2] AS"), "plain `<>` in\n{got}");
+}
+
+/// #1478: `x IN l` of a list-typed `x` (a searched list in a list of lists,
+/// and `a IN [b]`) is the three-valued per-element `list_equal` test: no
+/// bare `has(` / `array_contains` around the list-typed `x`.
+#[test]
+fn in_list_of_lists_with_null_elements_1478() {
+    let q = "WITH [y IN [1,null] | y] AS a, [y IN [1,2] | y] AS b \
+             RETURN a IN [b] AS e3, [1,3] IN [y IN [[1,2],[1,null]] | y] AS e6";
+    let got = squash(&sql(q));
+    assert!(
+        got.contains("arrayZip(__cg_in, arrayResize("),
+        "no per-element arrayZip test in\n{got}"
+    );
+    assert!(!got.contains("has("), "bare `has(` in\n{got}");
+    // Found ⇔ an element's list_equal is true; NULL ⇔ one's is NULL.
+    assert!(
+        got.contains("length(arrayFilter(__cg_in -> (CASE WHEN length("),
+        "no found filter in\n{got}"
+    );
+    assert!(
+        got.contains("IS NULL, [w1.v3])"),
+        "no NULL-element filter in\n{got}"
+    );
+}
+
+/// #1478: list equality recurses to the operands' nesting depth: a
+/// depth-2 pair compares its sublists by the same CASE.
+#[test]
+fn nested_list_equality_recurses_1478() {
+    let q = "UNWIND [[[1, null]]] AS a RETURN a = [[1, 2]] AS e";
+    let got = squash(&sql(q));
+    // At every level the other side is resized to this side's length, so
+    // the zip cannot throw.
+    assert!(
+        got.contains("arrayZip(w1.v0, arrayResize([[1, 2]], length(w1.v0)))"),
+        "no resized recursed zip in\n{got}"
+    );
+    assert!(
+        got.contains("arrayZip(p.1, arrayResize(p.2, length(p.1)))"),
+        "no recursed arrayZip in\n{got}"
+    );
+    assert!(
+        got.contains("length(p.1) <> length(p.2)"),
+        "no recursed length arm in\n{got}"
+    );
+    assert!(!got.contains("= [[1, 2]] AS"), "plain `=` in\n{got}");
+}
+
+/// #1478 review: lists of different lengths compare by the length arm —
+/// the zip must not throw (Code 190 on `arrayZip`): the other side is
+/// resized, at every level.
+#[test]
+fn list_equality_different_lengths_1478() {
+    for q in [
+        "RETURN [y IN [1, 2] | y] = [1] AS e",
+        "UNWIND [[1, 2]] AS a RETURN a = [1] AS e, a <> [1] AS f",
+        "RETURN range(1, 3) = [1, 2, 3] AS e, range(1, 3) <> [1, 2] AS f",
+    ] {
+        let got = squash(&sql(q));
+        assert!(
+            got.contains("arrayResize("),
+            "{q}: no resized zip in\n{got}"
+        );
+        assert!(got.contains("<> length("), "{q}: no length arm in\n{got}");
+    }
+    // Nested lists.
+    let got = squash(&sql("UNWIND [[[1, 2]]] AS a RETURN a = [[1]] AS e"));
+    assert!(
+        got.contains("arrayResize([[1]], length(w1.v0))"),
+        "no resized zip in\n{got}"
+    );
+}
+
+/// #1478 review: only two lists proved to hold the same plain values pair
+/// their elements. Everything else keeps the SQL it had (`VALUE_TYPES.md`
+/// §1): what the zips cannot take (`[]`, a parameter, values or sublists of
+/// several types, a NULL list, a map's key) and what they would compare as
+/// something else (a date as a number).
+#[test]
+fn list_equality_not_proved_is_as_before_1478() {
+    for q in [
+        "UNWIND [[]] AS a RETURN a = [] AS e",
+        "UNWIND [[1]] AS a RETURN [] <> a AS e, a IN [[]] AS f",
+        "UNWIND [[1]] AS a RETURN a = $l AS e, a IN $l AS f, [1, 2] = $l AS g",
+        "WITH {a: ''} AS m RETURN m.a = [] AS e, [m.a] = ['b'] AS f",
+        "WITH [x IN [1, 'a'] | x] AS a RETURN a = [1, 'a'] AS e",
+        "UNWIND [[1, 'a'], ['a', 1]] AS a RETURN a = ['a', 1] AS e",
+        "UNWIND [1] AS u RETURN [[u], ['a']] = [[1], ['a']] AS e",
+        "UNWIND [1] AS u RETURN [u] = ['a'] AS e, [u] = [true] AS f",
+        "UNWIND [1] AS u RETURN [u] IN [null] AS e, [u] IN [null, [1]] AS f",
+        "UNWIND [1] AS u RETURN [u] = [datetime('1970-01-01T00:00:01')] AS e",
+        "UNWIND [1] AS u RETURN [u] = [null] AS e",
+    ] {
+        let got = squash(&sql(q));
+        assert!(!got.contains("arrayZip"), "{q}: a zip in\n{got}");
+    }
+}
+
+/// #1478 review: a `reduce` takes its accumulator's type from the initial
+/// value, which a comparison that may be NULL does not fit (Code 53): its
+/// body compares as before, and what surrounds it does not.
+#[test]
+fn list_equality_in_reduce_is_as_before_1478() {
+    let q = "UNWIND [[1]] AS a RETURN reduce(s = false, x IN [1, 2] | s OR a = [1]) AS e";
+    let got = squash(&sql(q));
+    assert!(!got.contains("arrayZip"), "a zip in\n{got}");
+    let q = "UNWIND [[1]] AS a RETURN reduce(s = 0, x IN a | s + x) = 1 AND a = [1] AS e";
+    let got = squash(&sql(q));
+    assert!(got.contains("arrayZip"), "no zip in\n{got}");
+}
+
+/// #1478 review: a WITH item that is a literal list lowers as the list, so
+/// two of them fold as two literals do.
+#[test]
+fn list_equality_of_literal_with_items_1478() {
+    let got = squash(&sql(
+        "WITH [[1], null] AS a RETURN a = [[1], [2]] AS e, a = [[2], [2]] AS f",
+    ));
+    assert!(!got.contains("arrayZip"), "not folded in\n{got}");
+}
+
+/// #1478 review: a NULL element of a list of lists is a NULL pair at the
+/// outer level too — above the last level the pair itself is tested
+/// NULL, not only its recursed equality.
+#[test]
+fn nested_null_pair_is_null_1478() {
+    let q = "UNWIND [[[1], [2]]] AS a RETURN a = [[1], [2]] AS e";
+    let got = squash(&sql(q));
+    assert!(
+        got.contains("p.1 IS NULL OR p.2 IS NULL OR (CASE WHEN length(p.1)"),
+        "no NULL-pair guard above the last level in\n{got}"
+    );
+}
+
+/// #1478 review: the CASE recurses to four levels; deeper lists keep the
+/// plain `=` (the named residual: a NULL element there is a value).
+#[test]
+fn list_equality_depth_cap_1478() {
+    let depth4 = squash(&sql(
+        "UNWIND [[[[[1, 2]]]]] AS a RETURN a = [[[[1, 2]]]] AS e",
+    ));
+    assert!(depth4.contains("arrayResize("), "no CASE in\n{depth4}");
+    let depth5 = squash(&sql(
+        "UNWIND [[[[[[1, 2]]]]]] AS a RETURN a = [[[[[1, 2]]]]] AS e, a IN [[[[[[1, 2]]]]]] AS f",
+    ));
+    assert!(
+        depth5.contains("w1.v0 = [[[[[1, 2]]]]]") && !depth5.contains("arrayZip"),
+        "not the plain `=` in\n{depth5}"
+    );
+}
+
 /// #1412: a simple CASE compares with `=`, three-valued: a NULL input or
 /// `WHEN` value never matches (ClickHouse's `caseWithExpression` takes NULL
 /// for equal to NULL).
