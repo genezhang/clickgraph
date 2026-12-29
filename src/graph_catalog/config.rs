@@ -2294,19 +2294,49 @@ impl GraphSchemaConfig {
     }
 
     /// Validate edge constraint expressions
-    /// Warns if constraints don't contain 'from.' or 'to.' references
+    /// Warns if the bound constraint reads neither end (#1402: parsed, so a
+    /// literal `'from.x'` warns and a constant constraint is a `filter:`).
+    /// An unparseable constraint keeps the older substring warning.
     fn validate_edge_constraints(&self) -> Result<(), GraphSchemaError> {
+        use crate::bound_plan::types::VarId;
+        use crate::query_planner::logical_expr::LogicalExpr;
+        // Whether the constraint, bound as Cypher over two dummy ends,
+        // reads a property of either; `None` when it does not bind.
+        let reads_end = |text: &str| -> Option<bool> {
+            let (from, to) = (VarId(0), VarId(1));
+            let bound = crate::bound_plan::bind_edge_constraint(text, from, to).ok()?;
+            let mut reads = false;
+            crate::bound_plan::visit(&bound, &mut |e| {
+                if let LogicalExpr::PropertyAccessExp(pa) = e {
+                    if pa.table_alias.0 == from.name() || pa.table_alias.0 == to.name() {
+                        reads = true;
+                    }
+                }
+            });
+            Some(reads)
+        };
+        let warn = |kind: &str, name: &str, text: &str| match reads_end(text) {
+            Some(true) => {}
+            Some(false) => {
+                log::warn!(
+                    "⚠️  {kind} '{name}': constraints field '{text}' reads neither \
+                     'from' nor 'to' as Cypher. \
+                     Did you mean to use the 'filter' field instead?"
+                );
+            }
+            None => {
+                if !text.contains("from.") && !text.contains("to.") {
+                    log::warn!(
+                        "⚠️  {kind} '{name}': constraints field '{text}' doesn't contain 'from.' or 'to.' references. \
+                         Did you mean to use the 'filter' field instead?"
+                    );
+                }
+            }
+        };
         // Check legacy relationships
         for rel in &self.graph_schema.relationships {
             if let Some(ref constraint_expr) = rel.constraints {
-                if !constraint_expr.contains("from.") && !constraint_expr.contains("to.") {
-                    log::warn!(
-                        "⚠️  Relationship '{}': constraints field '{}' doesn't contain 'from.' or 'to.' references. \
-                         Did you mean to use the 'filter' field instead?",
-                        rel.type_name,
-                        constraint_expr
-                    );
-                }
+                warn("Relationship", &rel.type_name, constraint_expr);
             }
         }
 
@@ -2315,25 +2345,12 @@ impl GraphSchemaConfig {
             match edge {
                 EdgeDefinition::Standard(std_edge) => {
                     if let Some(ref constraint_expr) = std_edge.constraints {
-                        if !constraint_expr.contains("from.") && !constraint_expr.contains("to.") {
-                            log::warn!(
-                                "⚠️  Edge '{}': constraints field '{}' doesn't contain 'from.' or 'to.' references. \
-                                 Did you mean to use the 'filter' field instead?",
-                                std_edge.type_name,
-                                constraint_expr
-                            );
-                        }
+                        warn("Edge", &std_edge.type_name, constraint_expr);
                     }
                 }
                 EdgeDefinition::Polymorphic(poly_edge) => {
                     if let Some(ref constraint_expr) = poly_edge.constraints {
-                        if !constraint_expr.contains("from.") && !constraint_expr.contains("to.") {
-                            log::warn!(
-                                "⚠️  Polymorphic edge: constraints field '{}' doesn't contain 'from.' or 'to.' references. \
-                                 Did you mean to use the 'filter' field instead?",
-                                constraint_expr
-                            );
-                        }
+                        warn("Polymorphic edge", "", constraint_expr);
                     }
                 }
             }

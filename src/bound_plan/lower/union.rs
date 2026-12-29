@@ -90,6 +90,9 @@ pub(super) fn lower(
     dynamic_values: bool,
 ) -> Result<Lowered, LowerError> {
     let mut as_values = q.as_values.clone();
+    // Columns an earlier pass found to hold `id()`s read differently
+    // (`mixed_ids`): their final kind is the numbered one (S15g, #1383).
+    let mut id_columns: BTreeSet<String> = BTreeSet::new();
     loop {
         let q = Query {
             stmt: q.stmt,
@@ -103,12 +106,24 @@ pub(super) fn lower(
         // Only the last pass's CTEs are the plan's.
         q.unstable.borrow_mut().clear();
         match lower_arms(&q, arms, arm_columns, all, first_cte, dynamic_values)? {
-            Pass::Lowered(lowered) => return Ok(*lowered),
-            Pass::AsValues(names) => {
+            Pass::Lowered(mut lowered) => {
+                // S15g (#1383): a column `AsValues` was triggered for by
+                // `mixed_ids` alone keeps the element-id kind at the
+                // UNION's return, so its metadata is `ElementIdNumber`
+                // and Bolt numbers it from the element-id text.
+                for column in lowered.shape.iter_mut() {
+                    if id_columns.contains(&column.name) && column.kind == ResultKind::Value {
+                        column.kind = ResultKind::ElementIdNumber;
+                    }
+                }
+                return Ok(*lowered);
+            }
+            Pass::AsValues(names, ids) => {
                 if names.is_subset(&as_values) {
                     return unsupported("internal: a UNION column still of different kinds");
                 }
                 as_values.extend(names);
+                id_columns.extend(ids);
             }
         }
     }
@@ -118,7 +133,9 @@ pub(super) fn lower(
 /// values in every arm.
 enum Pass {
     Lowered(Box<Lowered>),
-    AsValues(BTreeSet<String>),
+    /// Columns to return as values in every arm; the subset that are
+    /// `mixed_ids` columns (S15g, #1383).
+    AsValues(BTreeSet<String>, BTreeSet<String>),
 }
 
 fn lower_arms(
@@ -173,7 +190,7 @@ fn lower_arms(
             // needs no element identity, so under UNION as well as UNION ALL.
             let mixed_ids = mixed_ids(first, &shape);
             if !mixed_ids.is_empty() {
-                return Ok(Pass::AsValues(mixed_ids));
+                return Ok(Pass::AsValues(mixed_ids.clone(), mixed_ids));
             }
             let mixed = mixed_elements(first, &shape);
             if !mixed.is_empty() {
@@ -186,7 +203,7 @@ fn lower_arms(
                          relationships of different definitions",
                     );
                 }
-                return Ok(Pass::AsValues(mixed));
+                return Ok(Pass::AsValues(mixed, BTreeSet::new()));
             }
             same_kinds(first, &shape)?;
             if !dynamic_values {

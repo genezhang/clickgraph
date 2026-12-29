@@ -78,7 +78,7 @@ mod unwind;
 mod value;
 pub mod write;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -89,14 +89,15 @@ use crate::graph_catalog::graph_schema::{
 };
 use crate::graph_catalog::schema_types::{KeyPartType, TextSpelling};
 use crate::render_plan::render_expr::{
-    visit_render_expr_mut, ColumnAlias, Literal, MutVisit, Operator, OperatorApplication,
-    PropertyAccess, RenderCase, RenderExpr, TableAlias,
+    is_aggregate_constant, map_render_expr, visit_render_expr_mut, ColumnAlias, Literal, MutVisit,
+    Operator, OperatorApplication, PropertyAccess, RenderCase, RenderExpr, RenderRewrite,
+    TableAlias,
 };
 use crate::render_plan::{
     ArrayJoin, ArrayJoinItem, Cte, CteContent, CteItems, FilterItems, FromTableItem,
-    GroupByExpressions, Join, JoinItems, JoinType, LimitItem, OrderByItem, OrderByItems,
-    OrderByOrder, RenderPlan, SelectItem, SelectItems, SkipItem, Union, UnionItems, UnionType,
-    ViewTableRef,
+    GroupByExpressions, Join, JoinItems, JoinType, LimitByItems, LimitItem, OrderByItem,
+    OrderByItems, OrderByOrder, RenderPlan, SelectItem, SelectItems, SkipItem, Union, UnionItems,
+    UnionType, ViewTableRef,
 };
 use crate::sql_generator::emitters::clickhouse::to_sql_query::render_expr_to_sql_plain;
 use crate::sql_generator::function_mapper::current_function_mapper;
@@ -429,7 +430,7 @@ impl Query<'_> {
 
     /// A lowerer of this query, continuing the CTEs `ctes` (taken).
     fn lowerer(&self, op: &BoundOp, ctes: &mut Vec<Cte>) -> Lowerer<'_> {
-        let demands = order_demands(op);
+        let demands = order_demands(op, &self.stmt.subqueries);
         Lowerer {
             schema: self.schema,
             bindings: &self.stmt.bindings,
@@ -446,6 +447,9 @@ impl Query<'_> {
             empty: false,
             order: RowOrder::Unordered,
             elided: HashMap::new(),
+            array_joins: Vec::new(),
+            expanded: HashMap::new(),
+            expanded_types: HashMap::new(),
             paths: HashMap::new(),
             key_targets: HashMap::new(),
             key_targets_by_label: HashMap::new(),
@@ -461,19 +465,28 @@ impl Query<'_> {
             kinds_before: HashMap::new(),
             never_boolean: HashSet::new(),
             local_kinds: RefCell::new(HashMap::new()),
+            in_reduce: Cell::new(false),
             local_map_keys: RefCell::new(HashMap::new()),
             local_lists: RefCell::new(HashMap::new()),
             collect_order: None,
+            collect_per_row: None,
+            per_row_var: None,
+            unwind_count: 0,
+            unwind_row_numbers: HashSet::new(),
+            unwind_positions: HashSet::new(),
             one_row: true,
             identities: Vec::new(),
             wide_columns: BTreeSet::new(),
             scalar_columns: BTreeSet::new(),
             subqueries: &self.stmt.subqueries,
             projected: projected_items(&self.stmt.plan),
+            rel_ends: rel_ends_of(self.stmt),
             union_outputs: union_outputs(&self.stmt.plan),
             unwound_lists: unwound_lists(&self.stmt.plan),
+            variant_unwound: HashSet::new(),
             as_values: self.as_values.clone(),
             ordered_unwinds: demands.unwinds,
+            unread_collects: demands.unread_collects,
             first_seen_projections: demands.first_seen,
             numbers: HashSet::new(),
             id_values: HashMap::new(),
@@ -486,6 +499,7 @@ impl Query<'_> {
             final_items: false,
             collect_by_any: false,
             grouped_with: None,
+            grouped_elements: RefCell::new(HashSet::new()),
         }
     }
 }
@@ -1487,6 +1501,11 @@ struct Segment<'s> {
     joins: Vec<Join>,
     pending: Vec<Tie>,
     filters: Vec<RenderExpr>,
+    /// ARRAY JOINs this segment's scans supply (#504: an array-valued
+    /// embedded end, `embedded.rs`), merged into its rendered plan.
+    array_joins: Vec<ArrayJoin>,
+    /// `(alias, column) -> element alias` of those joins, for this segment.
+    expanded: HashMap<(String, String), String>,
     empty: bool,
     order: RowOrder,
     elided: HashMap<VarId, VarId>,
@@ -1541,6 +1560,14 @@ struct Lowerer<'s> {
     /// Nodes read from a relationship's endpoint columns instead of their
     /// own table (an OPTIONAL MATCH's shared node, `anchor_correlation`).
     elided: HashMap<VarId, VarId>,
+    /// ARRAY JOINs this segment supplies (#504), taken by [`Self::render`].
+    array_joins: Vec<ArrayJoin>,
+    /// `(alias, column) -> element alias` of this segment's joins.
+    expanded: HashMap<(String, String), String>,
+    /// The element type of each expanded identity property, by variable
+    /// (#504): kept across segments, where the element is a plain column
+    /// of the segment's CTE.
+    expanded_types: HashMap<VarId, HashMap<String, KeyPartType>>,
     /// Path variables (`p = …`) and their elements, of every clause.
     paths: HashMap<VarId, PathElements>,
     /// #1360: the CAST target of each key part of a walked node's identity,
@@ -1607,6 +1634,8 @@ struct Lowerer<'s> {
     /// in as [`Lowerer::kind`] reads the comprehension (variables are unique
     /// per query, so one map serves every scope).
     local_kinds: RefCell<HashMap<VarId, unwind::Kind>>,
+    /// Whether the body of a `reduce` is being lowered (#1478).
+    in_reduce: Cell<bool>,
     /// A comprehension parameter's map keys, each read in the type the list
     /// gives its value, as UNWIND's unwound column's are (`unwind.rs`):
     /// only where the list says what each key's value is.
@@ -1617,6 +1646,25 @@ struct Lowerer<'s> {
     /// While a projection over rows in an order is lowered: the rows'
     /// number in that order, which `collect()` lists its values in.
     collect_order: Option<RenderExpr>,
+    /// #1397: while an eligible projection (one UNWIND, rows numbered for
+    /// it, direct `collect()`s of its variable, ClickHouse) is lowered:
+    /// the per-row collect-then-flatten plan. Set by `order_collect`,
+    /// completed by `per_row_inner` (the row and list columns the inner
+    /// segment exports).
+    collect_per_row: Option<PerRowCollect>,
+    /// The UNWIND variable whose rows were last numbered for an UNWIND
+    /// (#1397 provenance; cleared when rows are numbered otherwise or a
+    /// MATCH leaves them in no order).
+    per_row_var: Option<VarId>,
+    /// UNWINDs lowered since that numbering (or the last MATCH): per-row
+    /// collect requires exactly one.
+    unwind_count: usize,
+    /// Row-number columns (as SQL) numbered for an UNWIND (`unwind.rs`),
+    /// propagated through segment exports like `numbers`: their
+    /// provenance, which `numbers` alone does not track (#1397).
+    unwind_row_numbers: HashSet<String>,
+    /// Position columns (as SQL) of those UNWINDs, likewise propagated.
+    unwind_positions: HashSet<String>,
     /// The rows so far are at most one (no MATCH yet, or an aggregation with
     /// no grouping item since).
     one_row: bool,
@@ -1632,17 +1680,30 @@ struct Lowerer<'s> {
     subqueries: &'s [Subquery],
     /// The expression each WITH / RETURN item was projected from.
     projected: HashMap<VarId, &'s LogicalExpr>,
+    /// Each pattern relationship's ends (left node, right node, direction),
+    /// by variable: what pins its definition where its scan is gone
+    /// ([`Lowerer::rel_definition_key`]).
+    rel_ends: HashMap<VarId, (VarId, VarId, RelDirection)>,
     /// The variables a UNION produces: its column is any arm's value, and a
     /// `CALL { }` body's first arm's binding is its name, so following that
     /// one arm's source would read every row as that arm's type.
     union_outputs: HashSet<VarId>,
     /// Each UNWIND's variable and the list it unwinds (`scalar_list_one_class`).
     unwound_lists: HashMap<VarId, &'s LogicalExpr>,
+    /// Variables UNWIND exported from a list that may hold a `Variant`
+    /// element (#1574): `IS NULL`/`coalesce`/DISTINCT read a `Variant`
+    /// NULL as NULL, but `count`/`collect`/`toString` spell it apart on
+    /// the plain element (option 2 in `expr.rs`, where the live matrix
+    /// proved them).
+    variant_unwound: HashSet<VarId>,
     /// RETURN items returned as values ([`Query::as_values`]).
     as_values: BTreeSet<String>,
     /// The UNWINDs (by variable) whose elements a later clause takes in
     /// order ([`order_demands`]).
     ordered_unwinds: HashSet<VarId>,
+    /// Direct `collect()` items whose order nothing reads
+    /// ([`order_demands`], #1397 §1a).
+    unread_collects: HashSet<VarId>,
     /// The DISTINCT / aggregating projections (by their first item's
     /// variable) whose first-seen order a later clause relies on
     /// ([`order_demands`]).
@@ -1689,6 +1750,12 @@ struct Lowerer<'s> {
     /// The last WITH, when it aggregates: its CTE's alias, its grouping
     /// keys and its aggregated values (each determined by the keys).
     grouped_with: Option<(String, Vec<VarId>, Vec<VarId>)>,
+    /// The elements the projection being lowered groups by their identity
+    /// (an aggregating WITH's non-aggregate element items, #1425): their
+    /// tuple slots (`elements.rs`) read as any one of their group's values.
+    /// Set for an item with an aggregate in it (`collect(f) + [u]`) only, and
+    /// empty inside the aggregate's argument (per-row slots there).
+    grouped_elements: RefCell<HashSet<VarId>>,
 }
 
 /// The elements of a path variable, in path order.
@@ -1946,6 +2013,20 @@ fn min_of(e: &RenderExpr) -> RenderExpr {
     })
 }
 
+/// #1397: an eligible per-row collect: `collect(var)` over the elements
+/// of one UNWIND whose source rows were numbered for it. `row` /
+/// `position` are the order keys as the projection's input segment
+/// spells them; `outer_row` / `outer_list` are the columns the inner
+/// per-row segment exports (set by `per_row_inner`).
+#[derive(Clone)]
+struct PerRowCollect {
+    var: VarId,
+    row: RenderExpr,
+    position: Option<RenderExpr>,
+    outer_row: Option<RenderExpr>,
+    outer_list: Option<RenderExpr>,
+}
+
 /// What a projection or a SKIP / LIMIT puts in its SELECT.
 #[derive(Default)]
 struct Body {
@@ -2022,6 +2103,8 @@ impl<'s> Lowerer<'s> {
                 }
                 // Joining other rows to them leaves the rows in no order.
                 self.order = RowOrder::Unordered;
+                self.per_row_var = None;
+                self.unwind_count = 0;
                 self.one_row = false;
                 Ok(())
             }
@@ -3162,6 +3245,8 @@ impl<'s> Lowerer<'s> {
         std::mem::swap(&mut self.empty, &mut s.empty);
         std::mem::swap(&mut self.order, &mut s.order);
         std::mem::swap(&mut self.elided, &mut s.elided);
+        std::mem::swap(&mut self.array_joins, &mut s.array_joins);
+        std::mem::swap(&mut self.expanded, &mut s.expanded);
         std::mem::swap(&mut self.graph_values, &mut s.graph_values);
         std::mem::swap(&mut self.map_keys, &mut s.map_keys);
         std::mem::swap(&mut self.list_nulls, &mut s.list_nulls);
@@ -3468,7 +3553,7 @@ impl<'s> Lowerer<'s> {
             };
             let (ll, rl) = (self.labels_of(left)?, self.labels_of(right)?);
             let arms = self.rel_arms(types, r.direction, &ll, &rl)?;
-            let ends = self.decide_rel(r.var, arms, left, right)?;
+            let mut ends = self.decide_rel(r.var, arms, left, right)?;
             // Ends embedded in its rows are read there (S8b): before the
             // ties, which read the ends' identities.
             if let [(from, ..), (to, ..)] = ends.as_slice() {
@@ -3477,6 +3562,13 @@ impl<'s> Lowerer<'s> {
                     if embeddable.contains(&(end, r.var)) {
                         self.embed_end(r.var, end, is_from)?;
                     }
+                }
+                // #504: `decide_rel` spelled the end columns before an
+                // array-valued end's expansion was recorded; spell them
+                // again so its tie reads the element (and drops, as a
+                // tie to its own row).
+                if matches!(self.scans.get(&r.var), Some(Scan::Rel { both: None, .. })) {
+                    ends = self.stored_ends(r.var, from, to)?;
                 }
             }
             if let Some(c) = self.rel_constraint(r.var, left, right, &ends)? {
@@ -3557,20 +3649,97 @@ impl<'s> Lowerer<'s> {
         let Some(text) = &rs.constraints else {
             return Ok(None);
         };
-        // Read as everywhere else a constraint is (the generator, a
+        // Read as everywhere else a constraint is (a walk's steps, a
         // union's arms): of the nodes' declared column properties.
         let node = |label: &str| self.schema.node_schema_opt(label);
         let (Some(from_ns), Some(to_ns)) = (node(&rs.from_node), node(&rs.to_node)) else {
             return unsupported("an edge constraint between labels without node schemas");
         };
-        if let Err(e) = crate::graph_catalog::constraint_compiler::compile_constraint(
-            text, from_ns, to_ns, "from", "to",
-        ) {
-            return unsupported(format!("edge constraint `{text}`: {e}"));
-        }
         let bound = crate::bound_plan::expr::bind_edge_constraint(text, from, to)
             .map_err(|e| LowerError::Unsupported(e.to_string()))?;
+        constraint_columns(text, &bound, from, to, from_ns, to_ns)?;
         Ok(Some(self.expr(&bound, &HashMap::new())?))
+    }
+
+    /// Render an edge `constraints:` (#1402: bound once as Cypher, rendered
+    /// here for every mechanism) over two synthetic ends: `from`/`to` scanned
+    /// as their node schemas at `from_alias`/`to_alias` for the rendering
+    /// (restored after), so every dialect spelling comes from
+    /// [`Lowerer::expr`]. With `rec_from` (a walk's recursive step) the
+    /// `from` end's columns are the CTE's carried `end_cg_<prop>` columns:
+    /// substituted on the rendered expression's columns, never on text.
+    #[allow(clippy::too_many_arguments)]
+    fn render_edge_constraint(
+        &mut self,
+        text: &str,
+        from_ns: &'s NodeSchema,
+        to_ns: &'s NodeSchema,
+        from_label: &str,
+        to_label: &str,
+        from: VarId,
+        to: VarId,
+        from_alias: &str,
+        to_alias: &str,
+        rec_from: bool,
+    ) -> Result<RenderExpr, LowerError> {
+        debug_assert_ne!(from, to, "one variable read as both ends: substituted");
+        let bound = crate::bound_plan::expr::bind_edge_constraint(text, from, to)
+            .map_err(|e| LowerError::Unsupported(e.to_string()))?;
+        let refs = constraint_columns(text, &bound, from, to, from_ns, to_ns)?;
+        let saved_from = self.scans.insert(
+            from,
+            Scan::Node {
+                schema: from_ns,
+                label: from_label.to_string(),
+                at: At::Table(from_alias.to_string()),
+            },
+        );
+        let saved_to = self.scans.insert(
+            to,
+            Scan::Node {
+                schema: to_ns,
+                label: to_label.to_string(),
+                at: At::Table(to_alias.to_string()),
+            },
+        );
+        let rendered = self.expr(&bound, &HashMap::new());
+        match saved_from {
+            Some(scan) => {
+                self.scans.insert(from, scan);
+            }
+            None => {
+                self.scans.remove(&from);
+            }
+        }
+        match saved_to {
+            Some(scan) => {
+                self.scans.insert(to, scan);
+            }
+            None => {
+                self.scans.remove(&to);
+            }
+        }
+        let mut rendered = rendered?;
+        if rec_from {
+            let subs: Vec<(String, String)> = refs
+                .iter()
+                .filter(|(v, _, _)| *v == from)
+                .map(|(_, prop, col)| (col.clone(), format!("end_cg_{prop}")))
+                .collect();
+            rendered = map_render_expr(&rendered, &mut |e| {
+                if let RenderExpr::PropertyAccessExp(pa) = e {
+                    if pa.table_alias.0 == from_alias {
+                        if let PropertyValue::Column(col) = &pa.column {
+                            if let Some((_, carried)) = subs.iter().find(|(c, _)| c == col) {
+                                return RenderRewrite::Replace(col_at(from_alias, carried));
+                            }
+                        }
+                    }
+                }
+                RenderRewrite::Recurse
+            });
+        }
+        Ok(rendered)
     }
 
     /// The arms of a relationship of one of `types` written in `direction`
@@ -4340,7 +4509,7 @@ impl<'s> Lowerer<'s> {
     /// `constraints:` keeps (S11h): joined to its two nodes' tables, the
     /// constraint among `filters`. No joins when it has none.
     fn constrained_rows(
-        &self,
+        &mut self,
         rs: &RelationshipSchema,
         row: &str,
         filters: &mut Vec<RenderExpr>,
@@ -4387,11 +4556,46 @@ impl<'s> Lowerer<'s> {
                 .collect();
             joins.push(j);
         }
-        let sql = crate::graph_catalog::constraint_compiler::compile_constraint(
-            text, from_ns, to_ns, FROM, TO,
-        )
-        .map_err(|e| LowerError::Unsupported(format!("edge constraint `{text}`: {e}")))?;
-        filters.push(RenderExpr::Raw(format!("({sql})")));
+        // Bound once as Cypher, rendered over the synthetic ends (#1402):
+        // two node bindings of this statement scanned as the joins' aliases
+        // for the rendering (`render_edge_constraint` restores their scans).
+        let synthetic = |label: &str, skip: Option<VarId>| {
+            self.bindings
+                .iter()
+                .find(|b| {
+                    Some(b.id) != skip
+                        && matches!(&b.kind, BindingKind::Node { labels }
+                            if labels.is_empty() || labels.contains(label))
+                })
+                .or_else(|| {
+                    self.bindings.iter().find(|b| {
+                        Some(b.id) != skip
+                            && matches!(b.kind, BindingKind::Node { .. } | BindingKind::Rel { .. })
+                    })
+                })
+                .map(|b| b.id)
+        };
+        let (Some(from_v), Some(to_v)) = (
+            synthetic(&rs.from_node, None),
+            synthetic(&rs.to_node, synthetic(&rs.from_node, None)),
+        ) else {
+            return unsupported("an edge constraint without two node variables to read it of");
+        };
+        let rendered = self.render_edge_constraint(
+            text,
+            from_ns,
+            to_ns,
+            &rs.from_node,
+            &rs.to_node,
+            from_v,
+            to_v,
+            FROM,
+            TO,
+            false,
+        )?;
+        // The rendered expression's own grouping parenthesizes it among
+        // the arm's other filters.
+        filters.push(rendered);
         Ok(joins)
     }
 
@@ -4718,18 +4922,9 @@ impl<'s> Lowerer<'s> {
         }
         let range = if walks { (min, max) } else { (0, Some(0)) };
         let ns = self.schema.node_schema_opt(&fl).expect("a scanned label");
-        // The generator applies the edge constraint (S11h), compiling it as
-        // here; what it cannot compile it would drop.
-        if let Some(text) = &rs.constraints {
-            if let Err(e) = crate::graph_catalog::constraint_compiler::compile_constraint(
-                text, ns, ns, "from", "to",
-            ) {
-                return unsupported(format!(
-                    "a variable-length relationship whose edge constraint `{text}` \
-                     does not compile: {e}"
-                ));
-            }
-        }
+        // An edge constraint is bound and rendered where the walk is built
+        // (`build_path` / `path_cte`, #1402): what does not bind or render
+        // is refused there, as a single hop's is.
         let plain = |filter: bool, params: bool, fin: bool| !filter && !params && !fin;
         if !plain(
             rs.filter.is_some(),
@@ -4835,7 +5030,10 @@ impl<'s> Lowerer<'s> {
         // from every node: review), the walk of its definitions follows only
         // the relationships the constraint keeps (`Self::constrained_rows`).
         if edge.constraints.is_some()
-            && (undirected || shortest.is_some() || self.walk_first(left, right, own) != from_end)
+            && (undirected
+                || shortest.is_some()
+                || left == right
+                || self.walk_first(left, right, own) != from_end)
         {
             return self.build_union_path(
                 r,
@@ -4926,6 +5124,46 @@ impl<'s> Lowerer<'s> {
         // fold of the node and both of the edge's ends, spelled now (single-
         // column ids walk typed joins and get none).
         let key_casts = self.path_key_targets(node, edge);
+        // An edge constraint, bound once and rendered for each of the
+        // generator's steps (#1402): the base step over its start/end nodes,
+        // the recursive step over the last node's carried columns (`vp`)
+        // and the node joined. The generator only emits these predicates.
+        let (constraint_base, constraint_recursive) = match &edge.constraints {
+            None => (None, None),
+            Some(text) => {
+                let (Some(from_ns), Some(to_ns)) = (
+                    self.schema.node_schema_opt(&edge.from_node),
+                    self.schema.node_schema_opt(&edge.to_node),
+                ) else {
+                    return unsupported("an edge constraint between labels without node schemas");
+                };
+                let base = self.render_edge_constraint(
+                    text,
+                    from_ns,
+                    to_ns,
+                    &edge.from_node,
+                    &edge.to_node,
+                    from_end,
+                    last,
+                    path::START,
+                    path::END,
+                    false,
+                )?;
+                let recursive = self.render_edge_constraint(
+                    text,
+                    from_ns,
+                    to_ns,
+                    &edge.from_node,
+                    &edge.to_node,
+                    from_end,
+                    last,
+                    "vp",
+                    path::END,
+                    true,
+                )?;
+                (Some(base), Some(recursive))
+            }
+        };
         let call = path::PathCall {
             var: &var,
             rel_type: &rel_type,
@@ -4945,6 +5183,8 @@ impl<'s> Lowerer<'s> {
             rel_tuples,
             key_casts: key_casts.clone(),
             ends: self.end_spellings(edge),
+            constraint_base,
+            constraint_recursive,
         };
         let (ctes, cte, edges) = match shortest {
             None => {
@@ -4954,7 +5194,7 @@ impl<'s> Lowerer<'s> {
             }
             Some(mode) => {
                 match self.shortest_relation(
-                    path::Walk::One(call),
+                    path::Walk::One(Box::new(call)),
                     mode,
                     walked,
                     at.alias(),
@@ -5640,7 +5880,7 @@ impl<'s> Lowerer<'s> {
                     .collect(),
             ));
         }
-        let rows = match self.rows_holding(v, own) {
+        let rows = match self.deseeded_rows_holding(v, own) {
             Some(rows) => Some(rows),
             None => {
                 let conjuncts: Vec<RenderExpr> =
@@ -5794,7 +6034,7 @@ impl<'s> Lowerer<'s> {
                 conds.push(realias(c, own_alias, alias));
             }
         }
-        if let Some(mut rows) = self.rows_holding(v, own) {
+        if let Some(mut rows) = self.deseeded_rows_holding(v, own) {
             let Some(id) = self.identity(v)? else {
                 return Ok(None);
             };
@@ -6249,6 +6489,69 @@ impl<'s> Lowerer<'s> {
         self.rows_holding(v, &[]).is_some()
     }
 
+    /// The CTEs built so far that read a shortest-path search (through other
+    /// CTEs): the search's own CTE, whose steps anti-join it
+    /// ([`path::anti_joins_itself`]), and every CTE over it (`vlp_{v}_path`
+    /// over `vlp_{v}_bfs`). A later recursive CTE reading one of these is
+    /// what Spark's analysis refuses (#1443); it accepts one reading a plain
+    /// walk's, which keeps its seed (without it the later walk starts from
+    /// every node and passes Spark's recursion row limit).
+    fn search_derived_ctes(&self) -> HashSet<String> {
+        let mut tainted: HashSet<String> = HashSet::new();
+        loop {
+            let mut grew = false;
+            for cte in &self.ctes {
+                if tainted.contains(&cte.cte_name) {
+                    continue;
+                }
+                let derives = path::anti_joins_itself(cte)
+                    || match &cte.content {
+                        CteContent::RawSql(sql) => tainted.iter().any(|n| sql_reads_word(sql, n)),
+                        CteContent::Structured(plan) => plan_reads_any(plan, &tainted),
+                    };
+                if derives {
+                    tainted.insert(cte.cte_name.clone());
+                    grew = true;
+                }
+            }
+            if !grew {
+                return tainted;
+            }
+        }
+    }
+
+    /// [`Self::rows_holding`], de-seeded where the dialect cannot nest
+    /// recursion (`nested_recursion: false`, #1443): a walk anchor seeded
+    /// from a predecessor search's rows (`None` here) would
+    /// make the later recursive CTE read it, which Spark refuses. The
+    /// walk then enumerates from every start-label node (its own-table
+    /// conjuncts stay) and the end ties after the walk is built join the
+    /// pairs back to the seeded node — wider, never wrong. Kept where no
+    /// identity ties the end back (the rows then also decide emptiness).
+    fn deseeded_rows_holding(&self, v: VarId, own: &[RenderExpr]) -> Option<RenderPlan> {
+        let rows = self.rows_holding(v, own)?;
+        if !matches!(
+            current_function_mapper().shortest_path_search(),
+            Some(s) if !s.nested_recursion
+        ) || !matches!(self.identity(v), Ok(Some(_)))
+        {
+            return Some(rows);
+        }
+        let tainted = self.search_derived_ctes();
+        let mut names: Vec<String> = rows
+            .from
+            .0
+            .iter()
+            .map(|t| t.name.clone())
+            .chain(rows.joins.0.iter().map(|j| j.table_name.clone()))
+            .collect();
+        names.retain(|n| tainted.contains(n));
+        match names.is_empty() {
+            true => Some(rows),
+            false => None,
+        }
+    }
+
     /// The rows so far that restrict node `v` (no SELECT yet): the relations
     /// of the join tree connected to `v`'s by ties, with the conjuncts of the
     /// segment's filters and `own` over them. Each value of `v` in the
@@ -6528,12 +6831,18 @@ impl<'s> Lowerer<'s> {
                     operator: Operator::Equal,
                     operands: vec![read, value.clone()],
                 };
+                // #1607: an unproved subscript map-key read here is a join
+                // key in waiting; guarded null-safe, as a WHERE equality is.
+                let guarded = |e: RenderExpr| match self.reads_unproved_subscript_key(value) {
+                    true => self.join_key_guard(e),
+                    false => e,
+                };
                 if let Some(e) = self.boolean_operator(&equal, &HashMap::new())? {
-                    return Ok(e);
+                    return Ok(guarded(e));
                 }
                 let lhs = self.property(v, prop)?;
                 let rhs = self.expr(value, &HashMap::new())?;
-                Ok(RenderExpr::OperatorApplicationExp(eq(lhs, rhs)))
+                Ok(guarded(RenderExpr::OperatorApplicationExp(eq(lhs, rhs))))
             })
             .collect()
     }
@@ -6682,12 +6991,24 @@ impl<'s> Lowerer<'s> {
 
     /// A physical column of an element's table, wherever the element is read.
     fn physical(&self, v: VarId, column: &str) -> Result<RenderExpr, LowerError> {
+        // An array-valued embedded end's column (#504) is read as the
+        // element its scan's ARRAY JOIN produces, bare (a table alias
+        // cannot qualify it).
+        let expanded = |alias: &str, column: &str| {
+            self.expanded
+                .get(&(alias.to_string(), column.to_string()))
+                .map(|element| RenderExpr::TableAlias(TableAlias(element.clone())))
+        };
         match self.scans.get(&v).and_then(Scan::at) {
-            Some(At::Table(alias)) => Ok(col_at(alias, column)),
+            Some(At::Table(alias)) => {
+                Ok(expanded(alias, column).unwrap_or_else(|| col_at(alias, column)))
+            }
             Some(At::Exported {
                 alias, physical, ..
             }) => match physical.get(column) {
-                Some(exported) => Ok(col_at(alias, exported)),
+                Some(exported) => {
+                    Ok(expanded(alias, exported).unwrap_or_else(|| col_at(alias, exported)))
+                }
                 None => unsupported(format!("internal: column {column} of {v} is not exported")),
             },
             None => unsupported(format!("internal: {v} has no columns")),
@@ -7271,13 +7592,28 @@ impl<'s> Lowerer<'s> {
             .position(t.a)
             .max(self.position(t.b))
             .expect("both emitted");
-        let eqs = t
+        let eqs: Vec<OperatorApplication> = t
             .eqs
             .into_iter()
-            .map(|(x, y, null_safe)| tie_condition(x, y, null_safe));
-        if later == 0 {
+            .map(|(x, y, null_safe)| tie_condition(x, y, null_safe))
+            .collect();
+        // A tie reading an ARRAY JOIN element (#504) is a WHERE: the JOIN's
+        // ON is evaluated before the ARRAY JOIN produces the element.
+        let reads_element = eqs.iter().any(|e| {
+            let mut e = RenderExpr::OperatorApplicationExp(e.clone());
+            let mut found = false;
+            visit_render_expr_mut(&mut e, &mut |x| match x {
+                RenderExpr::TableAlias(a) if self.expanded.values().any(|el| el == &a.0) => {
+                    found = true;
+                    MutVisit::Stop
+                }
+                _ => MutVisit::Recurse,
+            });
+            found
+        });
+        if later == 0 || reads_element {
             self.filters
-                .extend(eqs.map(RenderExpr::OperatorApplicationExp));
+                .extend(eqs.into_iter().map(RenderExpr::OperatorApplicationExp));
             return;
         }
         let alias = self.emitted[later].clone();
@@ -7290,7 +7626,7 @@ impl<'s> Lowerer<'s> {
             // An OPTIONAL MATCH's matches: in its ON the tie would keep the
             // row with NULLs instead of dropping it.
             self.filters
-                .extend(eqs.map(RenderExpr::OperatorApplicationExp));
+                .extend(eqs.into_iter().map(RenderExpr::OperatorApplicationExp));
             return;
         }
         join.joining_on.extend(eqs);
@@ -7309,6 +7645,165 @@ impl<'s> Lowerer<'s> {
 
     // ------------------------------------------------------------- segments
 
+    /// `e` resolved through the items it was projected from (a WITH's or
+    /// this projection's), a few steps (owned: a projected source outlives
+    /// a caller's local expression).
+    pub(super) fn resolved_projected(&self, e: &LogicalExpr) -> LogicalExpr {
+        let mut e = e.clone();
+        for _ in 0..8 {
+            let LogicalExpr::TableAlias(crate::query_planner::logical_expr::TableAlias(n)) = &e
+            else {
+                break;
+            };
+            let Some(src) = parse_var(n).and_then(|v| self.projected.get(&v).copied()) else {
+                break;
+            };
+            e = src.clone();
+        }
+        e
+    }
+
+    /// Whether `e` is an element read by index from a list of nodes or
+    /// relationships (`bs[0]`, S15b #1378), through a WITH's item alike.
+    pub(super) fn is_indexed_element(&self, e: &LogicalExpr) -> bool {
+        let r = self.resolved_projected(e);
+        matches!(&r, LogicalExpr::ArraySubscript { array, .. } if self.holds_elements(array))
+            && matches!(self.kind(&r), unwind::Kind::Element(_))
+    }
+
+    /// Whether `e` is a list of nodes or relationships of several labels
+    /// or types (S15a #1380): a mixed literal, or `collect()` of a mixed
+    /// path's nodes / relationships, through a projected item alike.
+    /// A list literal whose leaves are all element variables of one
+    /// category (nodes, or relationships), at one nesting: syntactic,
+    /// for a segment past the one that scanned them (their scans are
+    /// gone there, so their spellings cannot be told apart).
+    /// The definition (type, stored from/to labels) relationship variable
+    /// `v` is known to be by its pattern endpoints, where they pin it to
+    /// exactly one schema definition of `rel_type` (#1380 review: one
+    /// type may have several definitions, told apart only by their ends).
+    /// `None`: several definitions fit (or none is pinned here), and the
+    /// caller keys by the variable instead.
+    fn rel_definition_key(&self, v: VarId, rel_type: &str) -> Option<String> {
+        let defs = self.schema.rel_schemas_for_type(rel_type);
+        if defs.len() == 1 {
+            let s = defs[0];
+            return Some(format!("rel:{rel_type}:{}:{}", s.from_node, s.to_node));
+        }
+        let (left, right, direction) = *self.rel_ends.get(&v)?;
+        let (from_v, to_v) = match direction {
+            RelDirection::Left => (right, left),
+            _ => (left, right),
+        };
+        let labels = |x: VarId| match &self.binding(x).kind {
+            BindingKind::Node { labels } => Some(labels.clone()),
+            _ => None,
+        };
+        let (from_labels, to_labels) = (labels(from_v)?, labels(to_v)?);
+        let matching: Vec<_> = defs
+            .iter()
+            .filter(|s| {
+                let fwd = from_labels.contains(&s.from_node) && to_labels.contains(&s.to_node);
+                let rev = direction == RelDirection::Either
+                    && from_labels.contains(&s.to_node)
+                    && to_labels.contains(&s.from_node);
+                fwd || rev
+            })
+            .collect();
+        match matching.as_slice() {
+            [s] => Some(format!("rel:{rel_type}:{}:{}", s.from_node, s.to_node)),
+            _ => None,
+        }
+    }
+
+    fn syntactic_mixed(&self, e: &LogicalExpr) -> bool {
+        // (category, spelling keys): a leaf of one known label keys by it;
+        // a relationship by its one pinned definition (above), else by
+        // its variable, whose label a later segment cannot tell.
+        fn cat(lowerer: &Lowerer<'_>, e: &LogicalExpr) -> Option<(bool, Vec<String>)> {
+            match e {
+                LogicalExpr::List(xs) if !xs.is_empty() => {
+                    let mut out: Option<(bool, Vec<String>)> = None;
+                    for x in xs {
+                        let (node, mut keys) = cat(lowerer, x)?;
+                        match out {
+                            None => out = Some((node, keys)),
+                            Some((first, ref mut all)) if first == node => all.append(&mut keys),
+                            _ => return None,
+                        }
+                    }
+                    out
+                }
+                LogicalExpr::TableAlias(crate::query_planner::logical_expr::TableAlias(n)) => {
+                    let v = parse_var(n)?;
+                    match &lowerer.binding(v).kind {
+                        BindingKind::Node { labels } if labels.len() == 1 => Some((
+                            true,
+                            vec![format!("node:{}", labels.iter().next().unwrap())],
+                        )),
+                        BindingKind::Node { .. } => Some((true, vec![format!("node:?{v}")])),
+                        BindingKind::Rel {
+                            types,
+                            length: None,
+                        } if types.len() == 1 => {
+                            let t = types.iter().next().unwrap();
+                            let key = lowerer
+                                .rel_definition_key(v, t)
+                                .unwrap_or_else(|| format!("rel:?{v}"));
+                            Some((false, vec![key]))
+                        }
+                        BindingKind::Rel { length: None, .. } => {
+                            Some((false, vec![format!("rel:?{v}")]))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+        match cat(self, e) {
+            Some((_, keys)) => keys.iter().any(|k| k != &keys[0]),
+            None => false,
+        }
+    }
+
+    pub(super) fn is_mixed_element_list(&self, e: &LogicalExpr) -> bool {
+        let r = self.resolved_projected(e);
+        if matches!(&r, LogicalExpr::List(_)) {
+            return matches!(self.mixed_elements_value(&r, &HashMap::new()), Ok(Some(_)))
+                || self.syntactic_mixed(&r);
+        }
+        if let LogicalExpr::AggregateFnCall(f) = r {
+            if f.name.eq_ignore_ascii_case("collect") {
+                if let Some(arg) = f.args.first() {
+                    let inner = match arg {
+                        LogicalExpr::OperatorApplicationExp(op) | LogicalExpr::Operator(op)
+                            if op.operator
+                                == crate::query_planner::logical_expr::Operator::Distinct
+                                && op.operands.len() == 1 =>
+                        {
+                            Some(&op.operands[0])
+                        }
+                        other => Some(other),
+                    };
+                    if let Some(LogicalExpr::ScalarFnCall(g)) = inner {
+                        return self.path_elem(g).is_none() && self.graph_ref(arg).is_some();
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether `e` is an index into a mixed-label list (S15a, #1380):
+    /// a property of such an element stays loud.
+    pub(super) fn is_mixed_indexed(&self, e: &LogicalExpr) -> bool {
+        match self.resolved_projected(e) {
+            LogicalExpr::ArraySubscript { array, .. } => self.is_mixed_element_list(&array),
+            _ => false,
+        }
+    }
+
     /// `ORDER BY` keys over the current relation (and a projection's items).
     /// `of_group`: of a DISTINCT that is no aggregation, the items it groups
     /// by a key (lists, maps: `items` holds them as they are); a sort key
@@ -7322,6 +7817,11 @@ impl<'s> Lowerer<'s> {
         if keys.iter().any(|k| self.holds_elements(&k.expr)) {
             // A tuple would sort by its columns.
             return unsupported("ORDER BY a node or relationship of a list");
+        }
+        if keys.iter().any(|k| self.is_mixed_element_list(&k.expr)) {
+            return unsupported(
+                "ORDER BY a list of nodes or relationships of several labels or types",
+            );
         }
         if keys.iter().any(|k| self.holds_maps(&k.expr)) {
             // A map's values are of any type: they have no order.
@@ -7486,6 +7986,27 @@ impl<'s> Lowerer<'s> {
                     });
                 }
             }
+            // #1416: an aggregate-constant term (`CASE WHEN count(*) >= 0
+            // THEN x ELSE x END`) is `x` in every group. A dialect that
+            // cannot order by the raw CASE renders a returned one by its
+            // projection alias (`plain_select_sql`, which also drops it
+            // under a proven-impossible pattern) and orders by `x` itself
+            // where it is not returned; a constant `x` orders nothing and
+            // is dropped below.
+            let e = match &e {
+                RenderExpr::Case(case)
+                    if !self.empty
+                        && crate::sql_generator::function_mapper::aggregate_constant_order_by_for(
+                            self.options.dialect,
+                        )
+                        .render_as_projection_alias
+                        && is_aggregate_constant(&e)
+                        && !items.values().any(|v| v == &e) =>
+                {
+                    case.when_then[0].1.clone()
+                }
+                _ => e,
+            };
             sorted.push(OrderByItem {
                 expression: e,
                 order,
@@ -7630,6 +8151,27 @@ impl<'s> Lowerer<'s> {
         first_seen: Option<RenderExpr>,
     ) -> Result<(Body, Exports<'s>, Vec<ResultColumn>), LowerError> {
         let aggregating = p.aggregates();
+        // #1425: an aggregating WITH groups a non-aggregate element item by
+        // its identity (`export_element`'s keys below), so a list's tuple of
+        // it built in this projection (`collect(f) + [u]`) reads its
+        // non-identity slots as any one of their group's values
+        // (`elements.rs`). A RETURN groups every column it returns
+        // (`return_element`), so it needs no such reading; with no element
+        // item, nothing registers and the refusal path is unchanged.
+        let grouped = match (aggregating, cte) {
+            (true, Some(_)) => p
+                .items
+                .iter()
+                .filter(|it| !it.aggregate)
+                .filter_map(|it| match &it.expr {
+                    LogicalExpr::TableAlias(crate::query_planner::logical_expr::TableAlias(n)) => {
+                        parse_var(n).filter(|v| self.elem_of(*v).is_some())
+                    }
+                    _ => None,
+                })
+                .collect(),
+            _ => HashSet::new(),
+        };
         // What each item is, for this projection's ORDER BY / WHERE (and the
         // next segment's reads of a WITH's).
         for it in &p.items {
@@ -7670,6 +8212,12 @@ impl<'s> Lowerer<'s> {
         // Path elements a WITH already exports (`WITH p, p AS q`).
         let mut exported: Vec<VarId> = Vec::new();
         for it in &p.items {
+            // Only an item with an aggregate in it: any other is a grouping
+            // key, whose tuple reads its columns as they are.
+            *self.grouped_elements.borrow_mut() = match it.aggregate {
+                true => grouped.clone(),
+                false => HashSet::new(),
+            };
             if let Some(g) = self.graph_ref(&it.expr).filter(|_| !it.aggregate) {
                 let handled = self.graph_item(
                     g,
@@ -7792,9 +8340,17 @@ impl<'s> Lowerer<'s> {
                 // and the library return as Bolt's number for it.
                 let numbered = match self.rel_id_item(&it.expr)? {
                     Some(e) => Some((None, e)),
-                    None => self
+                    None => match self
                         .labeled_node_id_item(&it.expr, self.as_values.contains(&it.name))?
-                        .map(|(n, e)| (Some(n), e)),
+                        .map(|(n, e)| (Some(n), e))
+                    {
+                        Some(numbered) => Some(numbered),
+                        // `id()` of an element that matches nothing (an
+                        // impossible pattern, S15g #1383): NULL, of the
+                        // numbered kind, so a UNION arm of it still unions
+                        // with another arm's `id()`.
+                        None => self.impossible_id_item(&it.expr).map(|e| (None, e)),
+                    },
                 };
                 if let Some((node, e)) = numbered {
                     if aggregating && !it.aggregate {
@@ -7848,6 +8404,18 @@ impl<'s> Lowerer<'s> {
                 },
                 _ => None,
             };
+            // Grouping or DISTINCT by an indexed element, or by a list of
+            // nodes or relationships that may be NULL (its held `[]` would
+            // merge with the empty list): loud (S15b, #1378).
+            let grouping = (aggregating || body.distinct) && !it.aggregate;
+            if grouping && self.is_indexed_element(&it.expr) {
+                return unsupported("grouping by an element of a list of nodes or relationships");
+            }
+            if grouping && self.holds_elements(&it.expr) && matches!(list_null, Some(Some(_))) {
+                return unsupported(
+                    "grouping by a list of nodes or relationships that may be NULL",
+                );
+            }
             // The list held (its NULL as `[]`, `Lowerer::held_list`): what a
             // WITH carries beside it, and grouping / DISTINCT key on; anything
             // else reads the list as it is lowered.
@@ -7855,7 +8423,40 @@ impl<'s> Lowerer<'s> {
                 Some(Some(_)) => Some(self.held_list(&it.expr, &HashMap::new())?),
                 _ => None,
             };
-            let e = self.expr(&it.expr, &HashMap::new())?;
+            // A mixed-label list as a RETURN/WITH item (S15a, #1380): graph
+            // values, each element by its own label's map. Loud in a
+            // grouping or DISTINCT key above? No: there, refused here.
+            let mixed = self.mixed_elements_value(&it.expr, &HashMap::new())?;
+            let e = match mixed {
+                Some((ty, value)) if cte.is_none() => {
+                    if grouping {
+                        return unsupported(
+                            "a list of nodes or relationships of several labels or types \
+                             in a grouping or DISTINCT key",
+                        );
+                    }
+                    let column = body.column(RenderExpr::Raw(value.clone()), &it.name);
+                    body.determined.push(column.clone());
+                    self.identities
+                        .push((it.name.clone(), vec![RenderExpr::Raw(value)]));
+                    shape.push(ResultColumn {
+                        name: it.name.clone(),
+                        kind: ResultKind::Graph(ty),
+                        columns: vec![(it.name.clone(), column)],
+                    });
+                    continue;
+                }
+                Some((_, value)) => {
+                    if grouping {
+                        return unsupported(
+                            "a list of nodes or relationships of several labels or types \
+                             in a grouping or DISTINCT key",
+                        );
+                    }
+                    RenderExpr::Raw(value)
+                }
+                None => self.expr(&it.expr, &HashMap::new())?,
+            };
             // A map or a list of maps (of `Dynamic` values) is grouped, and
             // made distinct, by its key (`CypherUnion::distinct_key`, as a
             // UNION's): ClickHouse groups no `Dynamic`, and compares `1` and
@@ -7938,7 +8539,17 @@ impl<'s> Lowerer<'s> {
                     if body.distinct && it.aggregate {
                         return unsupported("DISTINCT of an aggregated list of nodes");
                     }
-                    let column = body.column(RenderExpr::Raw(value), &it.name);
+                    // NULL where the list is (held as `[]` in `e`): the
+                    // mapped values would read `[]` there (S15b, #1378).
+                    let value = match &list_null {
+                        Some(Some(c)) => RenderExpr::Case(RenderCase {
+                            expr: None,
+                            when_then: vec![(c.clone(), RenderExpr::Literal(Literal::Null))],
+                            else_expr: Some(Box::new(RenderExpr::Raw(value))),
+                        }),
+                        _ => RenderExpr::Raw(value),
+                    };
+                    let column = body.column(value, &it.name);
                     if !it.aggregate {
                         // Grouped (above) or made distinct by its tuples.
                         body.determined.push(column.clone());
@@ -8086,6 +8697,7 @@ impl<'s> Lowerer<'s> {
                 }
             }
         }
+        self.grouped_elements.borrow_mut().clear();
         // The ORDER BY reads a grouping projection's groups; its WHERE
         // (unless an aggregation's HAVING) the input rows.
         let set_held = |grouped: bool| {
@@ -8523,6 +9135,21 @@ impl<'s> Lowerer<'s> {
         Ok(Some(self.unless_null(&[r], RenderExpr::Raw(text))?))
     }
 
+    /// `e` as an `id()` RETURN item of an element that matches nothing
+    /// (`Scan::Impossible`): NULL, of the numbered kind (S15g, #1383).
+    /// `None`: not one.
+    fn impossible_id_item(&self, e: &LogicalExpr) -> Option<RenderExpr> {
+        let LogicalExpr::ScalarFnCall(f) = e else {
+            return None;
+        };
+        if !f.name.eq_ignore_ascii_case("id") {
+            return None;
+        }
+        let v = self.entity_arg(&f.args)?;
+        matches!(self.scans.get(&v), Some(Scan::Impossible))
+            .then(|| RenderExpr::Literal(Literal::Null))
+    }
+
     /// `e` as an `id(n)` RETURN item of a node of several labels (I5b): the
     /// node and its element id (`Lowerer::node_element_id_sql`), NULL where
     /// it is. `one`: also of a node of one label (a UNION column of `id()`s
@@ -8800,6 +9427,7 @@ impl<'s> Lowerer<'s> {
     /// (`collect_order`).
     fn order_collect(&mut self, p: &Projection) -> Result<(), LowerError> {
         self.collect_order = None;
+        self.collect_per_row = None;
         self.collect_by_any = false;
         if !p.aggregates() || !p.items.iter().any(|i| calls_aggregate(&i.expr, "collect")) {
             return Ok(());
@@ -8821,14 +9449,34 @@ impl<'s> Lowerer<'s> {
                         },
                     )),
                 };
+                // #1397: eligible shapes collect per source row and
+                // flatten once, instead of carrying the key per element.
+                self.collect_per_row = self.per_row_candidate(p, keys);
                 Ok(())
             }
             RowOrder::Keys(_) => {
-                self.number_rows()?;
+                self.number_rows(false)?;
                 let RowOrder::Keys(keys) = &self.order else {
                     return unsupported("internal: numbered rows in no order");
                 };
                 self.collect_order = keys.first().map(|k| k.expression.clone());
+                Ok(())
+            }
+            // Over a lost order a `collect()` whose order nothing reads
+            // (inside `size()` here, or a direct collect item `order_demands`
+            // proved unread) lists its values in any order (#1397 §1a).
+            RowOrder::Lost
+                if p.items.iter().all(|i| {
+                    !collect_outside_unread(&i.expr)
+                        || (i.aggregate
+                            && matches!(
+                                &i.expr,
+                                LogicalExpr::AggregateFnCall(f)
+                                    if f.name.eq_ignore_ascii_case("collect")
+                            )
+                            && self.unread_collects.contains(&i.var))
+                }) =>
+            {
                 Ok(())
             }
             RowOrder::Lost => unsupported("collect() over rows in an order the SQL does not keep"),
@@ -8847,6 +9495,117 @@ impl<'s> Lowerer<'s> {
     pub(super) fn is_unordered_number(&self, k: &OrderByItem) -> bool {
         self.unordered_numbers
             .contains(&render_expr_to_sql_plain(&k.expression))
+    }
+
+    /// `k` is a row number numbered for an UNWIND ([`Lowerer::unwind_row_numbers`]).
+    pub(super) fn is_unwind_row_number(&self, k: &OrderByItem) -> bool {
+        self.unwind_row_numbers
+            .contains(&render_expr_to_sql_plain(&k.expression))
+    }
+
+    /// `k` is an element position of that UNWIND ([`Lowerer::unwind_positions`]).
+    pub(super) fn is_unwind_position(&self, k: &OrderByItem) -> bool {
+        self.unwind_positions
+            .contains(&render_expr_to_sql_plain(&k.expression))
+    }
+
+    /// #1397 eligibility, decided here (`order_collect`): a per-row
+    /// collect-then-flatten plan for projection `p` over ordering `keys`,
+    /// or `None` (today's per-element spelling). Every condition of
+    /// PERFORMANCE_W6 §1b; failing any one falls back, never refuses.
+    fn per_row_candidate(&self, p: &Projection, keys: &[OrderByItem]) -> Option<PerRowCollect> {
+        // ClickHouse only; not over the one initial row (no numbering).
+        if !self.options.dialect.is_clickhouse() || self.one_row {
+            return None;
+        }
+        let var = self.per_row_var?;
+        // Exactly one UNWIND since the rows were numbered for it, and no
+        // filter pending between it and this projection (a filtered
+        // element is not in its source row's list; a pending filter the
+        // inner segment could not apply).
+        if self.unwind_count != 1 || !self.filters.is_empty() || p.filter.is_some() {
+            return None;
+        }
+        // Keys exactly [row] or [row, position of that UNWIND]: an
+        // ORDER BY numbering (or any other number) keeps today's spelling.
+        let (row, position) = match keys {
+            [row] if self.is_unwind_row_number(row) => (row.expression.clone(), None),
+            [row, pos] if self.is_unwind_row_number(row) && self.is_unwind_position(pos) => {
+                (row.expression.clone(), Some(pos.expression.clone()))
+            }
+            _ => return None,
+        };
+        // A demanded first-seen order renumbers for it (see
+        // `first_seen_row_number`): keep today's spelling.
+        if p.items
+            .first()
+            .is_some_and(|i| self.first_seen_projections.contains(&i.var))
+        {
+            return None;
+        }
+        let name = var.name();
+        let is_var = |e: &LogicalExpr| matches!(e, LogicalExpr::TableAlias(crate::query_planner::logical_expr::TableAlias(n)) if n == &name);
+        for item in &p.items {
+            if item.aggregate {
+                // A direct `collect(x)` / `collect(DISTINCT x)` of the
+                // UNWIND variable (the generic or the element site), and
+                // no other aggregate anywhere.
+                let LogicalExpr::AggregateFnCall(f) = &item.expr else {
+                    return None;
+                };
+                if !f.name.eq_ignore_ascii_case("collect") || f.args.len() != 1 {
+                    return None;
+                }
+                let arg = &f.args[0];
+                let arg = match arg {
+                    LogicalExpr::OperatorApplicationExp(op) | LogicalExpr::Operator(op)
+                        if op.operator
+                            == crate::query_planner::logical_expr::Operator::Distinct
+                            && op.operands.len() == 1 =>
+                    {
+                        &op.operands[0]
+                    }
+                    other => other,
+                };
+                if !is_var(arg) {
+                    return None;
+                }
+                // Of the variable itself, not of a list it holds.
+                if matches!(
+                    self.kind(arg),
+                    unwind::Kind::List(_) | unwind::Kind::Map(_) | unwind::Kind::Null
+                ) {
+                    return None;
+                }
+            } else {
+                // A grouping item: reads no UNWIND variable, collects
+                // nothing, and is a plain value (a graph value, list or
+                // map item is lowered by machinery the inner segment
+                // does not reproduce).
+                if referenced_names(&item.expr, false)
+                    .iter()
+                    .any(|n| n == &name)
+                    || calls_aggregate(&item.expr, "collect")
+                    || self.graph_ref(&item.expr).is_some()
+                    || crate::bound_plan::expr::subquery_var(&item.expr).is_some()
+                {
+                    return None;
+                }
+                if matches!(
+                    self.kind(&item.expr),
+                    unwind::Kind::List(_) | unwind::Kind::Map(_) | unwind::Kind::Element(_)
+                ) {
+                    return None;
+                }
+            }
+        }
+        Some(PerRowCollect {
+            var,
+            row,
+            position,
+            outer_row: None,
+            outer_list: None,
+        })
     }
 
     /// A DISTINCT / aggregating projection whose first-seen order a later
@@ -8870,7 +9629,7 @@ impl<'s> Lowerer<'s> {
                 return Ok(Some(one.expression.clone()));
             }
         }
-        self.number_rows()?;
+        self.number_rows(false)?;
         // A `collect()` ordered by the old numbers reads columns of the CTE
         // before this one: order it by the new number.
         self.order_collect(p)?;
@@ -8890,6 +9649,82 @@ impl<'s> Lowerer<'s> {
         Ok(Some(number))
     }
 
+    /// #1397: the inner segment of an eligible per-row collect (`order_collect`
+    /// set `collect_per_row`): close the input rows into a CTE grouped by
+    /// the grouping items and the row number, each source row's list
+    /// selected position-sorted (`__cg_list`), and return the projection
+    /// to lower over it (grouping items read their exported columns).
+    /// A failure to build it falls back to today's spelling (`None`):
+    /// the projection then re-lowers as before, surfacing any refusal
+    /// there. Coverage invariant (PERFORMANCE_W6 §0.5).
+    fn per_row_inner(&mut self, p: &Projection) -> Result<Option<Projection>, LowerError> {
+        let Some(plan) = self.collect_per_row.clone() else {
+            return Ok(None);
+        };
+        for it in &p.items {
+            let kind = self.kind(&it.expr);
+            self.record_kind(it.var, &it.expr, kind);
+            if self.never_boolean(&it.expr) {
+                self.never_boolean.insert(it.var);
+            }
+        }
+        let groups: Result<Vec<RenderExpr>, LowerError> = p
+            .items
+            .iter()
+            .filter(|i| !i.aggregate)
+            .map(|i| self.expr(&i.expr, &HashMap::new()))
+            .collect();
+        let (groups, value_present) = match (groups, self.per_row_value_present(plan.var)) {
+            (Ok(groups), vp) => (groups, vp),
+            (Err(_), _) => return Ok(None),
+        };
+        let (value, present) = match value_present {
+            Ok(vp) => vp,
+            Err(_) => return Ok(None),
+        };
+        let Some(spelling) = current_function_mapper().lists() else {
+            return Ok(None);
+        };
+        let list_sql = match &plan.position {
+            Some(pos) => {
+                (spelling.ordered_collect)(&value, &render_expr_to_sql_plain(pos), &present)
+            }
+            None => (spelling.collect_if)(&value, &present),
+        };
+        let alias = self.next_cte_alias();
+        let mut body = Body {
+            grouped: true,
+            ..Body::default()
+        };
+        let mut exports = Exports::default();
+        for (item, e) in p.items.iter().filter(|i| !i.aggregate).zip(groups.iter()) {
+            body.select.push(select(e.clone(), &item.var.name()));
+            body.group_by.push(e.clone());
+            exports
+                .values
+                .push((item.var, col_at(&alias, &item.var.name())));
+        }
+        body.select
+            .push(select(RenderExpr::Raw(list_sql), "__cg_list"));
+        body.select.push(select(plan.row.clone(), "__cg_row"));
+        body.group_by.push(plan.row.clone());
+        self.collect_per_row = Some(PerRowCollect {
+            outer_row: Some(col_at(&alias, "__cg_row")),
+            outer_list: Some(col_at(&alias, "__cg_list")),
+            ..plan
+        });
+        self.close_segment(body, exports, alias)?;
+        let mut outer = p.clone();
+        for item in outer.items.iter_mut() {
+            if !item.aggregate {
+                item.expr = LogicalExpr::TableAlias(
+                    crate::query_planner::logical_expr::TableAlias(item.var.name()),
+                );
+            }
+        }
+        Ok(Some(outer))
+    }
+
     /// A WITH: the rows so far become a CTE whose columns are the WITH's
     /// output scope, and a new segment reads from it.
     fn with(&mut self, p: &Projection) -> Result<(), LowerError> {
@@ -8898,8 +9733,10 @@ impl<'s> Lowerer<'s> {
         // After the rows are numbered for `collect` (a CTE).
         self.projection_subqueries(p)?;
         let first_seen = self.first_seen_row_number(p)?;
+        let outer = self.per_row_inner(p)?;
         let alias = self.next_cte_alias();
-        let (body, exports, _) = self.projection_body(p, Some(&alias), first_seen)?;
+        let (body, exports, _) =
+            self.projection_body(outer.as_ref().unwrap_or(p), Some(&alias), first_seen)?;
         if collects_by_any {
             self.unstable.insert(format!("with_{alias}"));
         }
@@ -9114,7 +9951,13 @@ impl<'s> Lowerer<'s> {
                 self.unordered_numbers.insert(column.clone());
             }
             if self.is_number(k) {
-                self.numbers.insert(column);
+                self.numbers.insert(column.clone());
+            }
+            if self.is_unwind_row_number(k) {
+                self.unwind_row_numbers.insert(column.clone());
+            }
+            if self.is_unwind_position(k) {
+                self.unwind_positions.insert(column);
             }
             keys.push(OrderByItem {
                 expression: col_at(&alias, &name),
@@ -9156,6 +9999,8 @@ impl<'s> Lowerer<'s> {
         self.joins = Vec::new();
         self.pending = Vec::new();
         self.filters = exports.keep.into_iter().collect();
+        self.array_joins.clear();
+        self.expanded.clear();
         self.empty = false;
         self.order = order;
         Ok(())
@@ -9194,9 +10039,10 @@ impl<'s> Lowerer<'s> {
         self.order_collect(p)?;
         self.projection_subqueries(p)?;
         let first_seen = self.first_seen_row_number(p)?;
+        let outer = self.per_row_inner(p)?;
         // The final SELECT is read once: its lists keep their order.
         self.final_items = true;
-        let projected = self.projection_body(p, None, first_seen);
+        let projected = self.projection_body(outer.as_ref().unwrap_or(p), None, first_seen);
         self.final_items = false;
         let (body, _, shape) = projected?;
         Ok((self.render(body), shape))
@@ -9310,7 +10156,13 @@ impl<'s> Lowerer<'s> {
     }
 
     /// The current relation under `body`'s SELECT.
-    fn render(&mut self, body: Body) -> RenderPlan {
+    fn render(&mut self, mut body: Body) -> RenderPlan {
+        // This segment's array-valued embedded ends (#504) ARRAY JOIN in
+        // the same SELECT, before any of the body's own (an UNWIND's list
+        // may read an element).
+        let mut array_join = std::mem::take(&mut self.array_joins);
+        array_join.append(&mut body.array_join);
+        self.expanded.clear();
         self.path_first();
         // A relation that matches nothing keeps its scans (expressions may
         // read them) and filters every row out. With no scan at all (every
@@ -9335,6 +10187,7 @@ impl<'s> Lowerer<'s> {
                 .as_ref()
                 .is_some_and(|a| body.determined.contains(&a.0))
         };
+        let mut limit_by: Vec<RenderExpr> = Vec::new();
         if distinct
             && (first_seen.is_some()
                 || !body.distinct_keys.is_empty()
@@ -9345,22 +10198,45 @@ impl<'s> Lowerer<'s> {
             // (A column that is any one of its group's values — a sort key
             // of a list item, `null_list.rs` — is no key; the first-seen
             // order key is an aggregate of the group.)
-            let any_of_group = current_function_mapper()
-                .cypher_union()
+            let union = current_function_mapper().cypher_union();
+            let any_of_group = union
+                .as_ref()
                 .map(|u| (u.any)("").trim_end_matches(')').to_string());
             let aggregate = |e: &RenderExpr| match (&any_of_group, e) {
                 (Some(prefix), RenderExpr::Raw(sql)) => sql.starts_with(prefix.as_str()),
                 _ => false,
             };
-            group_by = select
+            let keys: Vec<RenderExpr> = select
                 .iter()
                 .filter(|i| !determined(i) && !aggregate(&i.expression))
                 .filter(|i| first_seen.as_ref() != Some(&i.expression))
                 .map(|i| i.expression.clone())
                 .chain(body.distinct_keys)
+                .filter(|g| !is_constant(g))
                 .collect();
-            distinct = false;
-            grouped = true;
+            // `LIMIT 1 BY` the keys (#1335) where the dialect spells it
+            // and the projection is a plain (non-aggregating) DISTINCT:
+            // the first row of each key carries the determined values,
+            // which the key determines — the invariant `any()` already
+            // assumes. Anything else keeps the GROUP BY conversion.
+            let plain = !grouped
+                && first_seen.is_none()
+                && body.order_by.is_empty()
+                && body.skip.is_none()
+                && body.limit.is_none()
+                && group_by.is_empty()
+                && having.is_empty()
+                && !keys.is_empty()
+                && !select.iter().any(|i| aggregate(&i.expression))
+                && !select.iter().any(|i| has_aggregate(&i.expression));
+            if plain && union.as_ref().is_some_and(|u| u.limit_by.is_some()) {
+                limit_by = keys;
+                distinct = false;
+            } else {
+                group_by = keys;
+                distinct = false;
+                grouped = true;
+            }
         }
         group_by.retain(|g| !is_constant(g));
         if grouped || !group_by.is_empty() {
@@ -9399,9 +10275,11 @@ impl<'s> Lowerer<'s> {
             group_by: GroupByExpressions(group_by),
             having_clause: and_all(having),
             order_by: OrderByItems(body.order_by),
+            proven_impossible: self.empty,
             skip: SkipItem(body.skip),
             limit: LimitItem(body.limit),
-            array_join: ArrayJoinItem(body.array_join),
+            array_join: ArrayJoinItem(array_join),
+            limit_by: LimitByItems(limit_by),
             ..empty_plan()
         }
     }
@@ -9567,8 +10445,10 @@ fn empty_plan() -> RenderPlan {
         group_by: GroupByExpressions(Vec::new()),
         having_clause: None,
         order_by: OrderByItems(Vec::new()),
+        proven_impossible: false,
         skip: SkipItem(None),
         limit: LimitItem(None),
+        limit_by: LimitByItems(Vec::new()),
         union: UnionItems(None),
     }
 }
@@ -9651,6 +10531,9 @@ fn read_aliases(e: &RenderExpr) -> Option<Vec<String>> {
             read.push(t.0.clone());
             MutVisit::Stop
         }
+        // A bare name a `reduce` binds (its locals spell raw, S15h #1383)
+        // is not a read either.
+        RenderExpr::Raw(sql) if bound.contains(sql) => MutVisit::Stop,
         RenderExpr::Raw(_) | RenderExpr::Column(_) | RenderExpr::ColumnAlias(_) => {
             opaque = true;
             MutVisit::Stop
@@ -9659,6 +10542,30 @@ fn read_aliases(e: &RenderExpr) -> Option<Vec<String>> {
     });
     read.retain(|a| !bound.contains(a));
     (!opaque).then_some(read)
+}
+
+/// Whether `plan` (or a plan nested in it) reads a relation named in
+/// `names`: its own FROM/JOINs, a nested CTE's, or a UNION arm's.
+fn plan_reads_any(plan: &RenderPlan, names: &HashSet<String>) -> bool {
+    plan.from.0.iter().any(|t| names.contains(&t.name))
+        || plan.joins.0.iter().any(|j| names.contains(&j.table_name))
+        || plan.ctes.0.iter().any(|c| match &c.content {
+            CteContent::RawSql(sql) => names.iter().any(|n| sql_reads_word(sql, n)),
+            CteContent::Structured(p) => plan_reads_any(p, names),
+        })
+        || plan
+            .union
+            .0
+            .iter()
+            .any(|u| u.input.iter().any(|p| plan_reads_any(p, names)))
+}
+
+/// Whether `sql` reads the identifier `word` (not a longer one holding it).
+fn sql_reads_word(sql: &str, word: &str) -> bool {
+    let edge = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    sql.match_indices(word).any(|(i, _)| {
+        !edge(sql[..i].chars().next_back()) && !edge(sql[i + word.len()..].chars().next())
+    })
 }
 
 /// The top-level AND operands of `e`.
@@ -9985,10 +10892,27 @@ fn demand(stmt: &BoundStatement, extra: &[LogicalExpr]) -> HashMap<VarId, BTreeS
     all.extend(extra);
     // What a subquery reads of the variables it is correlated with is read
     // where it is applied.
+    // A pattern comprehension projecting a whole node or relationship
+    // (S15b, #1378): its elements' tuples read every declared property.
+    let mut subquery_elements: Vec<VarId> = Vec::new();
     for sq in &stmt.subqueries {
         op_exprs(&sq.plan, &mut all);
         match &sq.kind {
-            SubqueryKind::Collect(p) => all.push(p),
+            SubqueryKind::Collect(p) => {
+                all.push(p);
+                if let LogicalExpr::TableAlias(crate::query_planner::logical_expr::TableAlias(n)) =
+                    p
+                {
+                    if let Some(v) = parse_var(n).filter(|v| {
+                        matches!(
+                            stmt.bindings[v.0 as usize].kind,
+                            BindingKind::Node { .. } | BindingKind::Rel { length: None, .. }
+                        )
+                    }) {
+                        subquery_elements.push(v);
+                    }
+                }
+            }
             // Its list, read where it is applied (`subquery.rs`).
             SubqueryKind::Members { of: Some(of), .. } => all.push(of),
             _ => {}
@@ -10064,6 +10988,9 @@ fn demand(stmt: &BoundStatement, extra: &[LogicalExpr]) -> HashMap<VarId, BTreeS
     let mut add = |v: VarId, prop: &str| {
         demand.entry(v).or_default().insert(prop.to_string());
     };
+    for v in &subquery_elements {
+        add(*v, ALL_PROPERTIES);
+    }
     // A node or relationship a final RETURN (the statement's, or a UNION
     // arm's, including a `CALL { }` body's) returns whole: every property
     // (`v.*` is a property ref).
@@ -10397,27 +11324,105 @@ fn unwound_lists(op: &BoundOp) -> HashMap<VarId, &LogicalExpr> {
 struct OrderDemands {
     unwinds: HashSet<VarId>,
     first_seen: HashSet<VarId>,
+    /// Direct `collect()` items (by variable) whose order nothing reads
+    /// (#1397 §1a): `order_collect` accepts them over a lost order.
+    unread_collects: HashSet<VarId>,
 }
 
-fn order_demands(op: &BoundOp) -> OrderDemands {
-    fn walk(op: &BoundOp, relied: bool, out: &mut OrderDemands) {
+/// Is every occurrence of `name` in `e` inside a `size(...)` argument or
+/// a `count(...)` argument, where a list's order is unread (#1397 §1a)?
+fn only_under_unread(e: &LogicalExpr, name: &str) -> bool {
+    fn go(e: &LogicalExpr, name: &str, unread: bool) -> bool {
+        match e {
+            LogicalExpr::TableAlias(crate::query_planner::logical_expr::TableAlias(n)) => {
+                n != name || unread
+            }
+            LogicalExpr::PropertyAccessExp(pa) => pa.table_alias.0 != name || unread,
+            LogicalExpr::LabelExpression { variable, .. } => variable != name || unread,
+            LogicalExpr::ScalarFnCall(f) if f.name.eq_ignore_ascii_case("size") => {
+                f.args.iter().all(|a| go(a, name, true))
+            }
+            LogicalExpr::AggregateFnCall(f) if f.name.eq_ignore_ascii_case("count") => {
+                f.args.iter().all(|a| go(a, name, true))
+            }
+            _ => crate::bound_plan::expr::children(e)
+                .iter()
+                .all(|c| go(c, name, unread)),
+        }
+    }
+    go(e, name, false)
+}
+
+/// Does `e` call `collect()` outside a `size(...)` / `count(...)` argument?
+fn collect_outside_unread(e: &LogicalExpr) -> bool {
+    fn go(e: &LogicalExpr, unread: bool) -> bool {
+        match e {
+            LogicalExpr::AggregateFnCall(f) if f.name.eq_ignore_ascii_case("collect") => {
+                !unread || f.args.iter().any(|a| go(a, unread))
+            }
+            LogicalExpr::ScalarFnCall(f) if f.name.eq_ignore_ascii_case("size") => {
+                f.args.iter().any(|a| go(a, true))
+            }
+            LogicalExpr::AggregateFnCall(f) if f.name.eq_ignore_ascii_case("count") => {
+                f.args.iter().any(|a| go(a, true))
+            }
+            _ => crate::bound_plan::expr::children(e)
+                .iter()
+                .any(|c| go(c, unread)),
+        }
+    }
+    go(e, false)
+}
+
+fn order_demands(op: &BoundOp, subqueries: &[Subquery]) -> OrderDemands {
+    fn walk(
+        op: &BoundOp,
+        relied: bool,
+        out: &mut OrderDemands,
+        all: &[&LogicalExpr],
+        subqueries: &[Subquery],
+    ) {
         match op {
             BoundOp::Unit => {}
             BoundOp::Unwind { input, var, .. } => {
                 if relied {
                     out.unwinds.insert(*var);
                 }
-                walk(input, relied, out);
+                walk(input, relied, out, all, subqueries);
             }
             BoundOp::Project { input, projection } => {
                 // A `collect()` reads its input's order; otherwise, without
                 // an ORDER BY of its own, a projection passes its input's
                 // order on (DISTINCT and aggregation as first seen), and a
                 // SKIP / LIMIT takes it.
-                let collects = projection
-                    .items
-                    .iter()
-                    .any(|i| calls_aggregate(&i.expr, "collect"));
+                // (#1397 §1a: a `collect()` whose order nothing reads does
+                // not rely on it: inside `size()` in the same item, or a
+                // direct collect item used later only inside
+                // `size()` / `count()` arguments.)
+                let collects = projection.items.iter().any(|i| {
+                    if !collect_outside_unread(&i.expr) {
+                        return false;
+                    }
+                    let direct = i.aggregate
+                        && matches!(
+                            &i.expr,
+                            LogicalExpr::AggregateFnCall(f)
+                                if f.name.eq_ignore_ascii_case("collect")
+                        );
+                    let name = i.var.name();
+                    // A subquery body reading the variable is a later use
+                    // the scan of `op` cannot see: its correlation set is.
+                    let used_unread = direct
+                        && !subqueries.iter().any(|s| s.correlation.contains(&i.var))
+                        && all
+                            .iter()
+                            .any(|e| referenced_names(e, false).contains(&name))
+                        && all.iter().all(|e| only_under_unread(e, &name));
+                    if used_unread {
+                        out.unread_collects.insert(i.var);
+                    }
+                    !used_unread
+                });
                 let paged = projection.skip.is_some() || projection.limit.is_some();
                 let relies = collects || (projection.order_by.is_empty() && (relied || paged));
                 // This projection's own first-seen order is read by a later
@@ -10432,23 +11437,29 @@ fn order_demands(op: &BoundOp) -> OrderDemands {
                         out.first_seen.insert(first.var);
                     }
                 }
-                walk(input, relies, out);
+                walk(input, relies, out, all, subqueries);
             }
-            BoundOp::Sort { input, .. } => walk(input, false, out),
-            BoundOp::Skip { input, .. } | BoundOp::Limit { input, .. } => walk(input, true, out),
+            BoundOp::Sort { input, .. } => walk(input, false, out, all, subqueries),
+            BoundOp::Skip { input, .. } | BoundOp::Limit { input, .. } => {
+                walk(input, true, out, all, subqueries)
+            }
             // A MATCH leaves its rows in no order (`Lowerer::relation`).
-            BoundOp::Match { input, .. } => walk(input, false, out),
-            BoundOp::Filter { input, .. } => walk(input, relied, out),
+            BoundOp::Match { input, .. } => walk(input, false, out, all, subqueries),
+            BoundOp::Filter { input, .. } => walk(input, relied, out, all, subqueries),
             // Its body is evaluated once per input row; its rows are joined.
             BoundOp::Call { input, plan, .. } => {
-                walk(input, false, out);
-                walk(plan, false, out);
+                walk(input, false, out, all, subqueries);
+                walk(plan, false, out, all, subqueries);
             }
-            BoundOp::Union { arms, .. } => arms.iter().for_each(|a| walk(a, false, out)),
+            BoundOp::Union { arms, .. } => arms
+                .iter()
+                .for_each(|a| walk(a, false, out, all, subqueries)),
         }
     }
+    let mut all = Vec::new();
+    op_exprs(op, &mut all);
     let mut out = OrderDemands::default();
-    walk(op, false, &mut out);
+    walk(op, false, &mut out, &all, subqueries);
     out
 }
 
@@ -10510,6 +11521,28 @@ fn graph_demand(
                 None => {}
             }
         }
+        // `collect(nodes(p))` / `collect(relationships(p))`: their values
+        // as well as their tuples (S15a, #1380: a mixed path's are read
+        // as values; the recursion below still asks for its tuples).
+        if f.name.eq_ignore_ascii_case("collect") {
+            if let Some(arg) = f.args.first() {
+                let arg = match arg {
+                    LogicalExpr::OperatorApplicationExp(op) | LogicalExpr::Operator(op)
+                        if op.operator
+                            == crate::query_planner::logical_expr::Operator::Distinct
+                            && op.operands.len() == 1 =>
+                    {
+                        &op.operands[0]
+                    }
+                    other => other,
+                };
+                match value::graph_ref(arg, bindings) {
+                    Some(GraphRef::Nodes(p)) => out.push((p, NODE_VALUES)),
+                    Some(GraphRef::Rels(p)) => out.push((p, REL_VALUES)),
+                    _ => {}
+                }
+            }
+        }
     }
     match (value::graph_ref(e, bindings), nested) {
         (Some(GraphRef::Path(p)), _) => out.extend([(p, NODE_VALUES), (p, REL_VALUES)]),
@@ -10525,6 +11558,26 @@ fn graph_demand(
             }
         }
     }
+}
+
+/// Each pattern relationship's ends (left node, right node, direction) in
+/// `stmt` and its subqueries, by variable ([`Lowerer::rel_ends`]).
+fn rel_ends_of(stmt: &BoundStatement) -> HashMap<VarId, (VarId, VarId, RelDirection)> {
+    let mut out = HashMap::new();
+    let parts = pattern_parts(&stmt.plan).into_iter().chain(
+        stmt.subqueries
+            .iter()
+            .flat_map(|sq| pattern_parts(&sq.plan)),
+    );
+    for part in parts {
+        for (i, rel) in part.rels.iter().enumerate() {
+            out.insert(
+                rel.var,
+                (part.nodes[i].var, part.nodes[i + 1].var, rel.direction),
+            );
+        }
+    }
+    out
 }
 
 fn pattern_parts(op: &BoundOp) -> Vec<&PatternPart> {
@@ -10551,8 +11604,100 @@ fn pattern_parts(op: &BoundOp) -> Vec<&PatternPart> {
 
 use crate::query_planner::logical_expr::LogicalExpr;
 
+/// The `(end, property, physical column)` a bound edge constraint reads of
+/// its two ends (#1402), refusing a property either end does not declare as
+/// a simple column: constraints are column-only in every mechanism, so an
+/// expression-mapped or undeclared property is `Unsupported` from the
+/// binding, never read as a same-named table column.
+fn constraint_columns(
+    text: &str,
+    bound: &LogicalExpr,
+    from: VarId,
+    to: VarId,
+    from_ns: &NodeSchema,
+    to_ns: &NodeSchema,
+) -> Result<Vec<(VarId, String, String)>, LowerError> {
+    let mut refs: Vec<(VarId, String, String)> = Vec::new();
+    let mut refusal: Option<String> = None;
+    visit(bound, &mut |e| {
+        if refusal.is_some() {
+            return;
+        }
+        let LogicalExpr::PropertyAccessExp(pa) = e else {
+            return;
+        };
+        let Some(v) = parse_var(&pa.table_alias.0).filter(|v| *v == from || *v == to) else {
+            return;
+        };
+        let ns = if v == from { from_ns } else { to_ns };
+        let PropertyValue::Column(prop) = &pa.column else {
+            refusal = Some(format!(
+                "edge constraint `{text}`: a computed property of `{}`",
+                pa.table_alias.0
+            ));
+            return;
+        };
+        match ns.property_mappings.get(prop) {
+            Some(PropertyValue::Column(col)) => {
+                let read = (v, prop.clone(), col.clone());
+                if !refs.contains(&read) {
+                    refs.push(read);
+                }
+            }
+            Some(PropertyValue::Expression(_)) => {
+                refusal = Some(format!(
+                    "edge constraint `{text}`: property '{prop}' mapped to expression, \
+                     cannot use in edge constraints. \
+                     Constraints only support simple column mappings."
+                ));
+            }
+            None => {
+                refusal = Some(format!(
+                    "edge constraint `{text}`: property '{prop}' not found in node table '{}'",
+                    ns.table_name
+                ));
+            }
+        }
+    });
+    match refusal {
+        Some(why) => unsupported(why),
+        None => Ok(refs),
+    }
+}
+
 pub(crate) fn parse_var(generated: &str) -> Option<VarId> {
     generated.strip_prefix('v')?.parse().ok().map(VarId)
+}
+
+/// Whether `e` holds an aggregate call, however deep.
+fn has_aggregate(e: &RenderExpr) -> bool {
+    match e {
+        RenderExpr::AggregateFnCall(_) => true,
+        RenderExpr::ScalarFnCall(f) => f.args.iter().any(has_aggregate),
+        RenderExpr::OperatorApplicationExp(op) => op.operands.iter().any(has_aggregate),
+        RenderExpr::List(xs) => xs.iter().any(has_aggregate),
+        RenderExpr::MapLiteral(entries) => entries.iter().any(|(_, v)| has_aggregate(v)),
+        RenderExpr::Case(c) => {
+            c.expr.as_deref().is_some_and(has_aggregate)
+                || c.when_then
+                    .iter()
+                    .any(|(w, t)| has_aggregate(w) || has_aggregate(t))
+                || c.else_expr.as_deref().is_some_and(has_aggregate)
+        }
+        RenderExpr::ReduceExpr(r) => {
+            has_aggregate(&r.initial_value)
+                || has_aggregate(&r.list)
+                || has_aggregate(&r.expression)
+        }
+        RenderExpr::ArraySubscript { array, index } => has_aggregate(array) || has_aggregate(index),
+        RenderExpr::ArraySlicing { array, from, to } => {
+            has_aggregate(array)
+                || from.as_deref().is_some_and(has_aggregate)
+                || to.as_deref().is_some_and(has_aggregate)
+        }
+        RenderExpr::Cast { expr, .. } => has_aggregate(expr),
+        _ => false,
+    }
 }
 
 /// No column, variable or aggregate: the same value on every row.

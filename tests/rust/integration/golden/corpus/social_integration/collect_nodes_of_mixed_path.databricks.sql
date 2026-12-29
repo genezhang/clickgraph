@@ -1,0 +1,7 @@
+SELECT 
+      collect_list(array(to_variant_object(map('elementId', CAST(concat('User:', CAST(v0.user_id AS STRING), '-') AS VARIANT), 'labels', CAST(array('User') AS VARIANT), 'properties', CAST(to_variant_object(map_filter(map('age', CAST(v0.age AS VARIANT), 'city', CAST(v0.city AS VARIANT), 'country', CAST(v0.country AS VARIANT), 'email', CAST(v0.email_address AS VARIANT), 'is_active', CAST(v0.is_active AS VARIANT), 'name', CAST(v0.full_name AS VARIANT), 'registration_date', CAST(v0.registration_date AS VARIANT), 'user_id', CAST(v0.user_id AS VARIANT)), (__k, __v) -> __v IS NOT NULL)) AS VARIANT))), to_variant_object(map('elementId', CAST(concat('Post:', CAST(v2.post_id AS STRING), '-') AS VARIANT), 'labels', CAST(array('Post') AS VARIANT), 'properties', CAST(to_variant_object(map_filter(map('author_id', CAST(v2.author_id AS VARIANT), 'content', CAST(v2.post_content AS VARIANT), 'created_at', CAST(v2.post_date AS VARIANT), 'post_id', CAST(v2.post_id AS VARIANT), 'title', CAST(v2.post_title AS VARIANT)), (__k, __v) -> __v IS NOT NULL)) AS VARIANT))))) AS `nss`
+FROM test_integration.users_test AS v0
+JOIN test_integration.post_likes_test AS v1 ON v1.user_id = v0.user_id
+JOIN test_integration.posts_test AS v2 ON v1.post_id = v2.post_id
+
+-- column nss: Value [("nss", "nss")]

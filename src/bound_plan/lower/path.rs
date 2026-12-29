@@ -45,7 +45,9 @@ use crate::graph_catalog::pattern_schema::{
 };
 use crate::render_plan::cte_generation::CteGenerationContext;
 use crate::render_plan::cte_manager::CteManager;
-use crate::render_plan::render_expr::RenderExpr;
+use crate::render_plan::render_expr::{
+    map_render_expr, PropertyAccess, RenderExpr, RenderRewrite, TableAlias,
+};
 use crate::render_plan::variable_length::VariableLengthSpec;
 use crate::render_plan::{CategorizedFilters, Cte, CteContent};
 use crate::sql_generator::emitters::clickhouse::qualified_column;
@@ -132,12 +134,23 @@ pub(super) struct PathCall<'a> {
     /// The edge's ends' ids as their nodes spell theirs, in its values
     /// (`Lowerer::end_spellings`).
     pub ends: super::value::EndSpellings,
+    /// The edge `constraints:` bound and rendered for the generator's base
+    /// step (over [`START`]/[`END`]) and recursive step (over `vp`'s carried
+    /// columns and [`END`]), `#1402`: already-rendered predicates, emitted
+    /// verbatim by the generator.
+    pub constraint_base: Option<RenderExpr>,
+    pub constraint_recursive: Option<RenderExpr>,
 }
 
 impl PathCall<'_> {
-    /// The node / relationship element tuples a walk carries, when asked.
+    /// The node / relationship element tuples a walk carries, when asked,
+    /// over the aliases given (the generator's [`START`] / [`END`] / [`REL`]
+    /// for a walk, a search's namespaced ones, #1542).
     fn tuples(
         &self,
+        start: &str,
+        end: &str,
+        rel: &str,
     ) -> Result<
         (
             Option<super::elements::WalkTuples>,
@@ -149,8 +162,8 @@ impl PathCall<'_> {
             true => Some(super::elements::walk_tuples(
                 &super::elements::node_layout(self.label, self.node)?,
                 &self.node.full_table_name(),
-                START,
-                Some(END),
+                start,
+                Some(end),
             )?),
             false => None,
         };
@@ -158,7 +171,7 @@ impl PathCall<'_> {
             true => Some(super::elements::walk_tuples(
                 &super::elements::rel_layout(self.rel_type, self.edge)?,
                 &self.edge.full_table_name(),
-                REL,
+                rel,
                 None,
             )?),
             false => None,
@@ -223,6 +236,87 @@ fn conjunction(cs: &[RenderExpr]) -> Option<String> {
     })
 }
 
+/// A search's baked aliases (#1542): the #1515 namespacing of [`START`] /
+/// [`END`] / [`REL`], derived from the search's `var` (`v{N}`, never query
+/// text), so no table a query reads can carry the same name into the
+/// search's scope — a node table named `rel` met the edge alias `rel`.
+fn baked_aliases(var: &str) -> (String, String, String) {
+    (
+        format!("vlp_{var}_start"),
+        format!("vlp_{var}_end"),
+        format!("vlp_{var}_rel"),
+    )
+}
+
+/// `cs` with every read of `from` spelled `to` (#1542): a conjunct baked
+/// against [`START`] / [`END`] / [`REL`] for the walk generator, read by a
+/// search under its namespaced alias. Structured reads rewrite by their
+/// alias; a [`RenderExpr::Raw`] conjunct's pre-spelled reads rewrite at an
+/// identifier boundary (`from.` — the shape the walk's own spellings take).
+fn realias_conjuncts(cs: &[RenderExpr], from: &str, to: &str) -> Vec<RenderExpr> {
+    cs.iter()
+        .map(|c| {
+            map_render_expr(c, &mut |e| match e {
+                RenderExpr::PropertyAccessExp(pa) if pa.table_alias.0 == from => {
+                    RenderRewrite::Replace(RenderExpr::PropertyAccessExp(PropertyAccess {
+                        table_alias: TableAlias(to.to_string()),
+                        column: pa.column.clone(),
+                    }))
+                }
+                RenderExpr::TableAlias(a) if a.0 == from => {
+                    RenderRewrite::Replace(RenderExpr::TableAlias(TableAlias(to.to_string())))
+                }
+                RenderExpr::Raw(s) => match realias_reads(s, from, to) {
+                    Some(t) => RenderRewrite::Replace(RenderExpr::Raw(t)),
+                    None => RenderRewrite::Recurse,
+                },
+                _ => RenderRewrite::Recurse,
+            })
+        })
+        .collect()
+}
+
+/// `s` with each boundary `from.` spelled `to.`, or `None` where none reads.
+fn realias_reads(s: &str, from: &str, to: &str) -> Option<String> {
+    let needle = format!("{from}.");
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    let mut found = false;
+    while let Some(at) = rest.find(&needle) {
+        let boundary = at == 0
+            || !rest[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        if boundary {
+            found = true;
+            out.push_str(&rest[..at]);
+            out.push_str(to);
+            out.push('.');
+        } else {
+            out.push_str(&rest[..at + needle.len()]);
+        }
+        rest = &rest[at + needle.len()..];
+    }
+    found.then(|| {
+        out.push_str(rest);
+        out
+    })
+}
+
+/// A search's step reaches no node its earlier steps did: the anti-join over
+/// the search `bfs` itself.
+fn not_reached(bfs: &str) -> String {
+    format!("NOT IN (SELECT start_id, node FROM {bfs})")
+}
+
+/// `cte` is a shortest-path search: a recursive CTE whose steps anti-join it
+/// ([`not_reached`]).
+pub(super) fn anti_joins_itself(cte: &Cte) -> bool {
+    matches!(&cte.content, CteContent::RawSql(sql)
+        if cte.is_recursive && sql.contains(&not_reached(&cte.cte_name)))
+}
+
 /// Build the relation of paths of `call` (the standard layout: the nodes and
 /// the edge each in their own table, single-column identities).
 pub(super) fn path_cte(schema: &GraphSchema, call: PathCall<'_>) -> Result<PathCte, LowerError> {
@@ -246,7 +340,15 @@ pub(super) fn path_cte(schema: &GraphSchema, call: PathCall<'_>) -> Result<PathC
         .with_relationship_types(Some(vec![call.rel_type.to_string()]))
         .with_edge_id(Some(edge_identity(call.edge)));
     context.walk_relation = call.both.map(str::to_string);
-    let (node_tuple, rel_tuple) = call.tuples()?;
+    // The edge constraint's already-rendered predicates (#1402): the
+    // generator ANDs them with the step's other conditions, and the
+    // renderer's own grouping parenthesizes an `OR` (S11h review).
+    context.edge_constraint_base = call.constraint_base.as_ref().map(render_expr_to_sql_plain);
+    context.edge_constraint_recursive = call
+        .constraint_recursive
+        .as_ref()
+        .map(render_expr_to_sql_plain);
+    let (node_tuple, rel_tuple) = call.tuples(START, END, REL)?;
     context.path_values.node_tuple = node_tuple.map(|t| (t.one, t.other.unwrap_or_default()));
     context.path_values.rel_tuple = rel_tuple.map(|t| (t.one, t.empty));
     if call.node_values || call.rel_values {
@@ -291,61 +393,58 @@ pub(super) fn path_cte(schema: &GraphSchema, call: PathCall<'_>) -> Result<PathC
 /// The properties an edge constraint reads of its `from` node (S11h): the
 /// generator carries them of each path's last node (`end_<alias>`, the
 /// alias prefixed so it never meets the generator's own `end_id`), where the
-/// next step's constraint reads them. It rewrites `from.<property>` by text,
-/// so a property another referenced one starts with is refused.
+/// next step's constraint reads them. Derived from the bound expression's
+/// property references (#1402): parsed, so a literal `from.x` carries
+/// nothing and a property another's name starts carries both.
 fn constraint_carried(call: &PathCall<'_>) -> Result<Vec<NodeProperty>, LowerError> {
     let Some(text) = &call.edge.constraints else {
         return Ok(Vec::new());
     };
-    let names: Vec<&String> = call.node.property_mappings.keys().collect();
-    let read = |prefix: &str| -> Vec<&str> {
-        text.match_indices(prefix)
-            .filter(|(at, _)| {
-                !text[..*at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-            })
-            .map(|(at, _)| {
-                let rest = &text[at + prefix.len()..];
-                let end = rest
-                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                    .unwrap_or(rest.len());
-                &rest[..end]
-            })
-            .collect()
-    };
-    let mut carried = Vec::new();
-    for prefix in ["from.", "to."] {
-        for prop in read(prefix) {
-            if names
-                .iter()
-                .any(|n| n.as_str() != prop && prop.starts_with(n.as_str()))
-            {
-                return unsupported(format!(
-                    "a variable-length relationship whose edge constraint `{text}` reads \
-                     `{prefix}{prop}`, which another property's name starts"
-                ));
-            }
-            if prefix == "to." {
-                continue;
-            }
-            let Some(crate::graph_catalog::expression_parser::PropertyValue::Column(column)) =
-                call.node.property_mappings.get(prop)
-            else {
-                return unsupported(format!(
-                    "a variable-length relationship whose edge constraint `{text}` reads \
-                     `from.{prop}`, which is not a column"
-                ));
-            };
-            let alias = format!("cg_{prop}");
-            if !carried.iter().any(|p: &NodeProperty| p.alias == alias) {
-                carried.push(NodeProperty {
-                    cypher_alias: "path".to_string(),
-                    column_name: column.clone(),
-                    alias,
-                });
-            }
+    use crate::bound_plan::types::VarId;
+    use crate::graph_catalog::expression_parser::PropertyValue;
+    use crate::query_planner::logical_expr::LogicalExpr;
+    let (from, to) = (VarId(0), VarId(1));
+    let bound = crate::bound_plan::expr::bind_edge_constraint(text, from, to)
+        .map_err(|e| LowerError::Unsupported(e.to_string()))?;
+    let mut carried: Vec<NodeProperty> = Vec::new();
+    let mut refusal: Option<String> = None;
+    crate::bound_plan::expr::visit(&bound, &mut |e| {
+        if refusal.is_some() {
+            return;
         }
+        let LogicalExpr::PropertyAccessExp(pa) = e else {
+            return;
+        };
+        if pa.table_alias.0 != from.name() {
+            return;
+        }
+        let PropertyValue::Column(prop) = &pa.column else {
+            refusal = Some(format!(
+                "a variable-length relationship whose edge constraint `{text}` reads \
+                 a computed property of `from`, which is not a column"
+            ));
+            return;
+        };
+        let Some(PropertyValue::Column(column)) = call.node.property_mappings.get(prop) else {
+            refusal = Some(format!(
+                "a variable-length relationship whose edge constraint `{text}` reads \
+                 `from.{prop}`, which is not a column"
+            ));
+            return;
+        };
+        let alias = format!("cg_{prop}");
+        if !carried.iter().any(|p: &NodeProperty| p.alias == alias) {
+            carried.push(NodeProperty {
+                cypher_alias: "path".to_string(),
+                column_name: column.clone(),
+                alias,
+            });
+        }
+    });
+    match refusal {
+        Some(why) => unsupported(why),
+        None => Ok(carried),
     }
-    Ok(carried)
 }
 
 /// What a shortest-path search reads (§4.11): the relations of its nodes
@@ -357,6 +456,13 @@ fn constraint_carried(call: &PathCall<'_>) -> Result<Vec<NodeProperty>, LowerErr
 #[derive(Clone)]
 pub(super) struct Search {
     pub var: String,
+    /// The aliases of the first node, the last node and each relationship
+    /// in the search's templates (#1542): [`baked_aliases`] of `var`, the
+    /// namespaced fate of [`START`] / [`END`] / [`REL`]. Every conjunct and
+    /// value the search carries reads through them.
+    start_alias: String,
+    end_alias: String,
+    rel_alias: String,
     /// The nodes, and the columns identifying one (several: a composite id,
     /// keyed by [`composite_key`], S8d2).
     node_table: String,
@@ -371,17 +477,17 @@ pub(super) struct Search {
     to_id: Vec<String>,
     pub min: u32,
     pub max: Option<u32>,
-    /// Conjuncts over the first node, aliased [`START`].
+    /// Conjuncts over the first node, aliased `start_alias`.
     pub start: Vec<RenderExpr>,
-    /// Conjuncts over the last node, aliased [`END`].
+    /// Conjuncts over the last node, aliased `end_alias`.
     pub end: Vec<RenderExpr>,
-    /// Conjuncts every relationship satisfies, aliased [`REL`].
+    /// Conjuncts every relationship satisfies, aliased `rel_alias`.
     pub rel: Vec<RenderExpr>,
-    /// A relationship's identity as a text, over [`REL`] (`None`: not
+    /// A relationship's identity as a text, over `rel_alias` (`None`: not
     /// spelled, a path is not recovered).
     edge_text: Option<String>,
-    /// A node's value over [`START`] and over [`END`], and a relationship's
-    /// over [`REL`], when the paths carry them.
+    /// A node's value over `start_alias` and over `end_alias`, and a
+    /// relationship's over `rel_alias`, when the paths carry them.
     node_value: Option<(String, String)>,
     rel_value: Option<String>,
     /// A node's / relationship's element tuples, when the paths carry them.
@@ -456,12 +562,13 @@ impl Search {
     fn targets(&self) -> Option<String> {
         conjunction(&self.end).map(|c| {
             format!(
-                "SELECT {key} FROM {table} AS {END} WHERE {c}",
+                "SELECT {key} FROM {table} AS {alias} WHERE {c}",
                 key = match self.id.as_slice() {
-                    [_] => self.node_key(END),
-                    _ => format!("{} AS {TARGET}", self.node_key(END)),
+                    [_] => self.node_key(&self.end_alias),
+                    _ => format!("{} AS {TARGET}", self.node_key(&self.end_alias)),
                 },
-                table = self.node_table
+                table = self.node_table,
+                alias = self.end_alias,
             )
         })
     }
@@ -521,12 +628,16 @@ impl PathCall<'_> {
                 (cols.clone(), from, to)
             }
         };
+        // The baked aliases take their namespaced fate here (#1542): the
+        // conjuncts were baked against [`START`] / [`END`] / [`REL`] for
+        // the walk generator; the search reads them through its own.
+        let (start_alias, end_alias, rel_alias) = baked_aliases(self.var);
         // A row whose end has a NULL part relates no node (the tables'
         // columns join by `=`; a key's text of NULL would equal itself).
-        let mut rel = self.rel.clone();
+        let mut rel = realias_conjuncts(&self.rel, REL, &rel_alias);
         if id.len() > 1 {
             for c in from.iter().chain(&to) {
-                rel.push(RenderExpr::Raw(format!("{REL}.{c} IS NOT NULL")));
+                rel.push(RenderExpr::Raw(format!("{rel_alias}.{c} IS NOT NULL")));
             }
         }
         let g = current_function_mapper().graph_values();
@@ -539,8 +650,8 @@ impl PathCall<'_> {
         };
         let node_value = match values(self.node_values)? {
             Some(g) => Some((
-                super::value::table_node_object(g, schema, self.node, self.label, START)?,
-                super::value::table_node_object(g, schema, self.node, self.label, END)?,
+                super::value::table_node_object(g, schema, self.node, self.label, &start_alias)?,
+                super::value::table_node_object(g, schema, self.node, self.label, &end_alias)?,
             )),
             None => None,
         };
@@ -549,12 +660,12 @@ impl PathCall<'_> {
                 g,
                 self.edge,
                 self.rel_type,
-                REL,
+                &rel_alias,
                 &self.ends,
             )?),
             None => None,
         };
-        let (node_tuple, rel_tuple) = self.tuples()?;
+        let (node_tuple, rel_tuple) = self.tuples(&start_alias, &end_alias, &rel_alias)?;
         Ok(Search {
             node_tuple,
             rel_tuple,
@@ -569,17 +680,20 @@ impl PathCall<'_> {
             to_id: to,
             min: self.min,
             max: self.max,
-            start: self.start.clone(),
-            end: self.end.clone(),
+            start: realias_conjuncts(&self.start, START, &start_alias),
+            end: realias_conjuncts(&self.end, END, &end_alias),
             rel,
             edge_text: g.as_ref().map(|g| {
                 let cols: Vec<String> = edge_identity(self.edge)
                     .columns()
                     .into_iter()
-                    .map(|c| qualified_column(REL, c))
+                    .map(|c| qualified_column(&rel_alias, c))
                     .collect();
                 super::value::identity_text(g, &cols)
             }),
+            start_alias,
+            end_alias,
+            rel_alias,
             node_value,
             rel_value,
         })
@@ -646,8 +760,9 @@ pub(super) fn search_cte(call: &Search, all: bool, parents: Parents) -> Result<C
         }
     }
     let node_table = &call.node_table;
-    let (start_key, end_key) = (call.node_key("start_node"), call.node_key("end_node"));
-    let (rel_from, rel_to) = (call.rel_start_key("rel"), call.rel_end_key("rel"));
+    let (start_alias, end_alias, rel_alias) = (&call.start_alias, &call.end_alias, &call.rel_alias);
+    let (start_key, end_key) = (call.node_key(start_alias), call.node_key(end_alias));
+    let (rel_from, rel_to) = (call.rel_start_key(rel_alias), call.rel_end_key(rel_alias));
     let bfs = format!("vlp_{}_bfs", call.var);
     // The frontier is aliased the search's own name (#1515): a query's
     // table could be named the bare alias otherwise, and ClickHouse would
@@ -676,7 +791,7 @@ pub(super) fn search_cte(call: &Search, all: bool, parents: Parents) -> Result<C
         "{bfs} AS (\n    \
          SELECT DISTINCT {start_key} AS start_id, {start_key} AS node, \
          CAST(0 AS {depth}) AS depth{seed_paths}, CAST(1 AS {flag}) AS new\n    \
-         FROM {node_table} AS start_node{seed_where}"
+         FROM {node_table} AS {start_alias}{seed_where}"
     );
     // `*0..0`: the first nodes only (the edge may join other labels).
     if let (Some(edge_table), false) = (&call.edge_table, call.max == Some(0)) {
@@ -686,15 +801,16 @@ pub(super) fn search_cte(call: &Search, all: bool, parents: Parents) -> Result<C
         }
         step.extend(conjunction(&call.rel));
         step.push(format!(
-            "({frontier}.start_id, {end_key}) NOT IN (SELECT start_id, node FROM {bfs})"
+            "({frontier}.start_id, {end_key}) {}",
+            not_reached(&bfs)
         ));
         if let (Some(targets), true) = (call.targets(), spelling.stops_early) {
             step.push(format!(
                 "{frontier}.start_id NOT IN (SELECT start_id FROM {bfs} GROUP BY start_id \
                  HAVING {count_if}(node IN ({targets})) >= \
-                 (SELECT count(DISTINCT {target}) FROM ({targets}) AS {END}))",
+                 (SELECT count(DISTINCT {target}) FROM ({targets}) AS {end_alias}))",
                 count_if = current_function_mapper().count_if(),
-                target = call.target_column(END),
+                target = call.target_column(end_alias),
             ));
         }
         // `shortestPath` needs a node once; `allShortestPaths` the number of
@@ -731,8 +847,8 @@ pub(super) fn search_cte(call: &Search, all: bool, parents: Parents) -> Result<C
             "SELECT {distinct}{frontier}.start_id AS start_id, {end_key} AS node, \
              CAST({frontier}.depth + 1 AS {depth}) AS depth{step_paths}, CAST(1 AS {flag}) AS new\n    \
              FROM {bfs} AS {frontier}\n    \
-             JOIN {edge_table} AS rel ON {rel_from} = {frontier}.node\n    \
-             JOIN {node_table} AS end_node ON {end_key} = {rel_to}\n    \
+             JOIN {edge_table} AS {rel_alias} ON {rel_from} = {frontier}.node\n    \
+             JOIN {node_table} AS {end_alias} ON {end_key} = {rel_to}\n    \
              WHERE {}{reach}",
             step.join("\n      AND "),
         );
@@ -772,8 +888,9 @@ fn path_search_cte(
     };
     let (depth, flag) = (spelling.depth, spelling.flag);
     let node_table = &call.node_table;
-    let (start_key, end_key) = (call.node_key(START), call.node_key(END));
-    let (rel_from, rel_to) = (call.rel_start_key(REL), call.rel_end_key(REL));
+    let (start_alias, end_alias, rel_alias) = (&call.start_alias, &call.end_alias, &call.rel_alias);
+    let (start_key, end_key) = (call.node_key(start_alias), call.node_key(end_alias));
+    let (rel_from, rel_to) = (call.rel_start_key(rel_alias), call.rel_end_key(rel_alias));
     let bfs = format!("vlp_{}_bfs", call.var);
     // As `search_cte` (#1515): the frontier, the seed's row and the
     // kept-steps' rows are the search's own rows, aliased to its own name.
@@ -799,7 +916,7 @@ fn path_search_cte(
         "{bfs} AS (\n    \
          SELECT {seed}.start_id AS start_id, {seed}.start_id AS node, CAST(0 AS {depth}) AS depth\
          {}, CAST(1 AS {flag}) AS new\n    \
-         FROM (SELECT DISTINCT {start_key} AS start_id FROM {node_table} AS {START} \
+         FROM (SELECT DISTINCT {start_key} AS start_id FROM {node_table} AS {start_alias} \
          WHERE {seed_where}) AS {seed}",
         empty(&format!("{seed}.start_id"))?
     );
@@ -811,7 +928,8 @@ fn path_search_cte(
         }
         step.extend(conjunction(&call.rel));
         step.push(format!(
-            "({frontier}.start_id, {end_key}) NOT IN (SELECT start_id, node FROM {bfs})"
+            "({frontier}.start_id, {end_key}) {}",
+            not_reached(&bfs)
         ));
         let stepped: String = carried("node")?
             .iter()
@@ -830,8 +948,8 @@ fn path_search_cte(
              CAST({frontier}.depth + 1 AS {depth}) AS depth{},\n      \
              CAST(1 AS {flag}) AS new\n    \
              FROM {bfs} AS {frontier}\n    \
-             JOIN {edge_table} AS {REL} ON {rel_from} = {frontier}.node\n    \
-             JOIN {node_table} AS {END} ON {end_key} = {rel_to}\n    \
+             JOIN {edge_table} AS {rel_alias} ON {rel_from} = {frontier}.node\n    \
+             JOIN {node_table} AS {end_alias} ON {end_key} = {rel_to}\n    \
              WHERE {}",
             stepped,
             step.join("\n      AND "),
@@ -966,10 +1084,11 @@ pub(super) fn walk_ctes(
     };
     let (depth, flag) = (spelling.depth, spelling.flag);
     let node_table = &call.node_table;
-    let end_key = call.node_key("end_node");
+    let (end_alias, rel_alias) = (&call.end_alias, &call.rel_alias);
+    let end_key = call.node_key(end_alias);
     let (rel_from, rel_to, to_bare) = (
-        call.rel_start_key("rel"),
-        call.rel_end_key("rel"),
+        call.rel_start_key(rel_alias),
+        call.rel_end_key(rel_alias),
         call.rel_end_key(""),
     );
     let bfs = format!("vlp_{}_bfs", call.var);
@@ -1067,9 +1186,9 @@ pub(super) fn walk_ctes(
          JOIN ({levels}) AS lv\n          \
          ON lv.start_id = w.start_id AND lv.node = w.node\n        \
          JOIN (SELECT * FROM {edge_table} WHERE {to_bare} IN \
-         (SELECT node FROM {walk} WHERE frontier = 1 AND depth > 0)) AS rel\n          \
+         (SELECT node FROM {walk} WHERE frontier = 1 AND depth > 0)) AS {rel_alias}\n          \
          ON {rel_from} = lv.parent AND {rel_to} = w.node\n        \
-         JOIN {node_table} AS end_node ON {end_key} = w.node\n        \
+         JOIN {node_table} AS {end_alias} ON {end_key} = w.node\n        \
          WHERE {step}\n    \
          ){picked}\n    \
          UNION ALL\n    \
@@ -1096,8 +1215,9 @@ pub(super) fn walk_ctes(
 /// The values a recovered path carries after its first node (`walk_ctes`;
 /// a search that keeps the paths, `search_cte`), each with its value when
 /// empty (`node`: a node's key, read for its type) and one step's (over
-/// [`END`] and [`REL`]): the nodes' keys, the relationships' identities as
-/// texts, and the values and tuples `call` asks for.
+/// the search's `end_alias` and `rel_alias`): the nodes' keys, the
+/// relationships' identities as texts, and the values and tuples `call`
+/// asks for.
 fn carried_columns(
     call: &Search,
     node: &str,
@@ -1113,7 +1233,7 @@ fn carried_columns(
         (
             "path_nodes",
             m.array_slice(&m.array_literal(node), "1", Some("0")),
-            call.node_key(END),
+            call.node_key(&call.end_alias),
         ),
         ("path_edges", (g.texts)(&[]), edge_text.clone()),
     ];
@@ -1180,8 +1300,9 @@ fn walked_paths(call: &Search, name: &str, walk: &str, done: &str) -> Result<Cte
     // The first node's value / tuple read it.
     if call.node_value.is_some() || call.node_tuple.is_some() {
         from.push_str(&format!(
-            "\n    JOIN {node_table} AS {START} ON {} = w.start_id",
-            call.node_key(START)
+            "\n    JOIN {node_table} AS {start_alias} ON {} = w.start_id",
+            call.node_key(&call.start_alias),
+            start_alias = call.start_alias,
         ));
     }
     let paths_sql = format!(
@@ -1464,6 +1585,10 @@ impl UnionWalk<'_> {
     /// `REL_START_KEY` / `REL_END_KEY`).
     pub(super) fn search(&self) -> Search {
         let at = |alias: &str, column: &str| qualified_column(alias, column);
+        // As `PathCall::search` (#1542): the conjuncts were baked against
+        // [`START`] / [`END`] / [`REL`] for the union walk; the search
+        // reads them through its namespaced aliases.
+        let (start_alias, end_alias, rel_alias) = baked_aliases(self.var);
         Search {
             // A walk of several labels or types carries no element tuples
             // (they are of one type each).
@@ -1479,17 +1604,22 @@ impl UnionWalk<'_> {
             to_id: vec![super::REL_END_KEY.to_string()],
             min: self.min,
             max: self.max,
-            start: self.start.clone(),
-            end: self.end.clone(),
-            rel: self.rel.clone(),
-            edge_text: Some(at(REL, super::KEY)),
+            start: realias_conjuncts(&self.start, START, &start_alias),
+            end: realias_conjuncts(&self.end, END, &end_alias),
+            rel: realias_conjuncts(&self.rel, REL, &rel_alias),
+            edge_text: Some(at(&rel_alias, super::KEY)),
             node_value: self.node_values.then(|| {
                 (
-                    at(START, super::ELEMENT_VALUE),
-                    at(END, super::ELEMENT_VALUE),
+                    at(&start_alias, super::ELEMENT_VALUE),
+                    at(&end_alias, super::ELEMENT_VALUE),
                 )
             }),
-            rel_value: self.rel_values.then(|| at(REL, super::ELEMENT_VALUE)),
+            rel_value: self
+                .rel_values
+                .then(|| at(&rel_alias, super::ELEMENT_VALUE)),
+            start_alias,
+            end_alias,
+            rel_alias,
         }
     }
 }
@@ -1647,7 +1777,7 @@ pub(super) fn union_path_ctes(w: &UnionWalk<'_>) -> Result<(Vec<Cte>, String), L
 /// The paths a shortestPath search picks among (`Lowerer::shortest_relation`):
 /// of one table's walk, or of a union's (S7b3b, `keyed`).
 pub(super) enum Walk<'a> {
-    One(PathCall<'a>),
+    One(Box<PathCall<'a>>),
     Union(UnionWalk<'a>),
 }
 
@@ -1731,7 +1861,7 @@ impl Walk<'_> {
                         carried.push(column);
                     }
                 }
-                let built = path_cte(schema, c)?;
+                let built = path_cte(schema, *c)?;
                 let edges = match built.edges {
                     true => TrailEdges::Typed(arity),
                     false => TrailEdges::None,
@@ -1789,13 +1919,15 @@ pub(super) fn union_ends_cte(
         super::KEY,
     );
     let carried: String = columns.iter().map(|c| format!(", p.{c} AS {c}")).collect();
+    // The search's own ends (#1542), namespaced as its baked aliases are.
+    let (start_alias, end_alias, _) = baked_aliases(var);
     let sql = format!(
         "{name} AS (\n    \
-         SELECT {START}.{label} AS {START_LABEL}, {START}.{id} AS start_id, \
-         {END}.{label} AS {END_LABEL}, {END}.{id} AS end_id, p.hop_count AS hop_count{carried}\n    \
+         SELECT {start_alias}.{label} AS {START_LABEL}, {start_alias}.{id} AS start_id, \
+         {end_alias}.{label} AS {END_LABEL}, {end_alias}.{id} AS end_id, p.hop_count AS hop_count{carried}\n    \
          FROM {keyed} AS p\n    \
-         JOIN {nodes} AS {START} ON {START}.{key} = p.start_id\n    \
-         JOIN {nodes} AS {END} ON {END}.{key} = p.end_id\n)"
+         JOIN {nodes} AS {start_alias} ON {start_alias}.{key} = p.start_id\n    \
+         JOIN {nodes} AS {end_alias} ON {end_alias}.{key} = p.end_id\n)"
     );
     (Cte::new(name.clone(), CteContent::RawSql(sql), false), name)
 }

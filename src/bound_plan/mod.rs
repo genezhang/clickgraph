@@ -24,4 +24,5 @@ pub mod write;
 mod tests;
 
 pub use binder::{bind_statement, bind_write_statement};
+pub(crate) use expr::{bind_edge_constraint, visit};
 pub use types::*;

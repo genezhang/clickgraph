@@ -36,7 +36,7 @@
 //!
 //! Not lowered yet: a subquery reading a path, a variable-length
 //! relationship's list or a carried list of nodes; a pattern comprehension
-//! of nodes, relationships, paths or maps; a subquery in the ORDER BY / WHERE
+//! of paths or maps; a subquery in the ORDER BY / WHERE
 //! of a projection that reads a projected name (a WITH's WHERE that reads
 //! only projected names is bound as a `Filter` after it); a shortestPath's
 //! WHERE conjunct that reads both a subquery and the path.
@@ -352,6 +352,30 @@ impl<'s> Lowerer<'s> {
                 read_props.extend(n.props.iter().map(|(p, _)| (n.var, p.clone())));
             }
         }
+        // A comprehension projecting a whole node or relationship (S15b):
+        // its tuple reads every declared property, shared or only read
+        // in the WHERE alike.
+        if let SubqueryKind::Collect(LogicalExpr::TableAlias(lx::TableAlias(n))) = &sq.kind {
+            if let Some(v) = parse_var(n) {
+                let props: Vec<String> = match &self.binding(v).kind {
+                    BindingKind::Node { labels } if labels.len() == 1 => self
+                        .schema
+                        .node_schema_opt(labels.iter().next().unwrap())
+                        .map(|s| s.property_mappings.keys().cloned().collect())
+                        .unwrap_or_default(),
+                    BindingKind::Rel {
+                        types,
+                        length: None,
+                    } if types.len() == 1 => types
+                        .iter()
+                        .flat_map(|t| self.schema.rel_schemas_for_type(t))
+                        .flat_map(|s| s.property_mappings.keys().cloned())
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                read_props.extend(props.into_iter().map(|p| (v, p)));
+            }
+        }
         let ctes_before = self.ctes.len();
         let correlation = if anchored {
             self.anchor_correlation(pattern, &shared, &read_props, &mut q)?
@@ -604,6 +628,10 @@ impl<'s> Lowerer<'s> {
             self.joins.clone(),
             self.filters.clone(),
             self.emitted.clone(),
+            // #504: the snapshot's SELECT carries this segment's ARRAY
+            // JOINs, but the segment keeps its own (the drive is a copy).
+            self.array_joins.clone(),
+            self.expanded.clone(),
         );
         let applied: Vec<String> = self
             .joins
@@ -616,7 +644,14 @@ impl<'s> Lowerer<'s> {
         self.filters
             .retain(|f| !table_aliases(f).iter().any(|a| applied.contains(a)));
         let plan = self.render(body);
-        (self.from, self.joins, self.filters, self.emitted) = saved;
+        (
+            self.from,
+            self.joins,
+            self.filters,
+            self.emitted,
+            self.array_joins,
+            self.expanded,
+        ) = saved;
         plan
     }
 
@@ -666,16 +701,18 @@ impl<'s> Lowerer<'s> {
                 None,
             ),
             SubqueryKind::Collect(p) => {
-                if self.holds_elements(p) || self.holds_maps(p) {
-                    return unsupported(
-                        "a pattern comprehension of nodes, relationships, paths or maps",
-                    );
+                // Of nodes or relationships (S15b, #1378): element tuples,
+                // as `collect()` aggregates them; mapped to values where
+                // the comprehension is returned. Of maps: refused.
+                if self.holds_maps(p) {
+                    return unsupported("a pattern comprehension of maps");
                 }
                 let Some(spelling) = current_function_mapper().lists() else {
                     return unsupported("a pattern comprehension in this SQL dialect");
                 };
                 let kind = self.kind(p);
                 // Every match's value, NULL included (unlike collect()).
+                self.no_null_element_list(p, &HashMap::new())?;
                 let e = self.element(p, &HashMap::new())?;
                 (
                     self.in_fixed_order(RenderExpr::Raw((spelling.collect_all)(

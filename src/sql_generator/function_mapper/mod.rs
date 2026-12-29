@@ -18,6 +18,13 @@
 pub(crate) mod clickhouse;
 pub(crate) mod databricks;
 
+/// The deepest list nesting whose equality recurses (#1478): the CASE
+/// doubles per level (each level embeds the sub-equality twice), so past
+/// four levels the SQL costs more than it can answer. A comparison of
+/// deeper lists keeps the dialect's plain `=` (the named residual: a NULL
+/// element there is a value).
+pub(crate) const LIST_EQUAL_MAX_DEPTH: usize = 4;
+
 /// Returns the dialect-specific name for built-in SQL functions used by
 /// `render_plan` and downstream emission helpers.
 ///
@@ -176,6 +183,23 @@ pub(crate) trait FunctionMapper: Send + Sync {
     /// already nullable. `expr` is a pre-rendered SQL fragment.
     fn cast_bool(&self, expr: &str) -> String;
 
+    /// `count({expr})` of an element unwound from a list that may hold
+    /// it as a `Variant` (#1574): a `Variant` NULL is counted by `count`
+    /// on both ClickHouse versions, so count the rows where it is
+    /// present. CH: `countIf(NOT isNull(v))`. Spark: `count_if(NOT isnull(v))`.
+    fn count_non_null(&self, expr: &str) -> String;
+
+    /// `count(DISTINCT {expr})` of such an element (#1574): a `Variant`
+    /// NULL is one more distinct value to `count(DISTINCT …)`, so count
+    /// the distinct present values only.
+    /// CH: `uniqExactIf(v, NOT isNull(v))`.
+    fn count_distinct_non_null(&self, expr: &str) -> String;
+
+    /// `toString({expr})` of such an element (#1574): `toString` of a
+    /// `Variant` NULL is `''`, not NULL, on ClickHouse, so a NULL reads
+    /// NULL and any other value its text.
+    fn to_string_or_null(&self, expr: &str) -> String;
+
     /// `a` equals `b`, NULL equal to NULL, as one condition a hash join can
     /// key on (`a = b OR (a IS NULL AND b IS NULL)` is not, in a join of
     /// three or more relations). `a` and `b` are pre-rendered SQL.
@@ -192,6 +216,23 @@ pub(crate) trait FunctionMapper: Send + Sync {
     /// Test array membership. CH: `has`. Spark: `array_contains`.
     /// Used for cycle detection in VLP recursive CTEs.
     fn array_contains(&self) -> &'static str;
+
+    /// Three-valued equality of the lists `a` and `b` (#1478): false
+    /// where their lengths differ or a pair differs (both not NULL),
+    /// NULL where a pair is NULL and none differs, true else. `depth` is
+    /// the operands' list nesting (1: scalar elements, compared with the
+    /// dialect's `<>`; deeper: recursed), at most
+    /// [`LIST_EQUAL_MAX_DEPTH`]. The elements are of
+    /// one type each side, and no list among them is NULL. `a` and `b` are
+    /// pre-rendered SQL.
+    fn list_equal(&self, a: &str, b: &str, depth: usize) -> String;
+
+    /// Three-valued inequality of the lists `a` and `b` (#1478): the
+    /// same parts as [`list_equal`](Self::list_equal), differs-first
+    /// (true where lengths differ or a pair differs, NULL where a pair
+    /// is NULL and none differs, false else) — never the negation of
+    /// the `=` text.
+    fn list_not_equal(&self, a: &str, b: &str, depth: usize) -> String;
 
     /// Cypher `value IN list` (`negated`: `NOT IN`) for a list that is an
     /// expression, not a list of items; `None` when the dialect's `IN`
@@ -327,6 +368,18 @@ pub(crate) trait FunctionMapper: Send + Sync {
     /// verified live). `descending` is `true` for `DESC`, `false` for `ASC`.
     fn order_by_nulls_clause(&self, descending: bool) -> &'static str;
 
+    /// How the dialect treats an ORDER BY term that is an
+    /// aggregate-constant (`CASE WHEN count(*) >= 0 THEN c ELSE c END`,
+    /// #1416). The shared default emits the term as-is (ClickHouse
+    /// accepts it). A dialect that rejects ordering by that aggregate
+    /// expression (Spark: `UNSUPPORTED_EXPR_FOR_OPERATOR`) overrides it:
+    /// drop the term only under a proven-impossible pattern, otherwise
+    /// render it as its projection alias (and refuse it in lowering
+    /// when it is not returned).
+    fn aggregate_constant_order_by(&self) -> AggregateConstantOrderBy {
+        AggregateConstantOrderBy::EMIT_AS_IS
+    }
+
     /// How a single quote INSIDE a single-quoted string literal is spelled (#1217).
     ///
     /// ClickHouse reads a doubled quote (`''`) as one quote. Spark/Databricks parses `''` as two
@@ -398,6 +451,40 @@ pub(crate) trait FunctionMapper: Send + Sync {
     /// (`bound_plan::lower`, EXPLICIT_SCOPE §4.4, S7e1), or `None` when the
     /// lowering does not emit them (the query stays on the legacy path).
     fn lists(&self) -> Option<Lists>;
+}
+
+/// How a dialect treats an aggregate-constant ORDER BY term (#1416);
+/// see [`FunctionMapper::aggregate_constant_order_by`].
+pub(crate) struct AggregateConstantOrderBy {
+    /// Drop the term when the pattern is proven impossible (the result
+    /// has at most one group, so the order cannot change rows).
+    pub drop_when_proven_impossible: bool,
+    /// Render the term as its matched projection's alias (after
+    /// DISTINCT, and for a non-DISTINCT aggregate-constant term).
+    pub render_as_projection_alias: bool,
+}
+
+impl AggregateConstantOrderBy {
+    /// Emit the term as-is: ClickHouse accepts the expression.
+    pub(crate) const EMIT_AS_IS: Self = Self {
+        drop_when_proven_impossible: false,
+        render_as_projection_alias: false,
+    };
+}
+
+/// [`AggregateConstantOrderBy`] for an explicit dialect, without
+/// panicking on a dialect with no mapper (the lowering asks before any
+/// other mapper use; an unimplemented dialect keeps the default).
+pub(crate) fn aggregate_constant_order_by_for(
+    dialect: crate::sql_generator::SqlDialect,
+) -> AggregateConstantOrderBy {
+    use crate::sql_generator::SqlDialect;
+    match dialect {
+        SqlDialect::ClickHouse | SqlDialect::Databricks => {
+            for_dialect(dialect).aggregate_constant_order_by()
+        }
+        _ => AggregateConstantOrderBy::EMIT_AS_IS,
+    }
 }
 
 /// The dialect's parts of a graph value ([`FunctionMapper::graph_values`]).
@@ -495,6 +582,10 @@ pub(crate) struct CypherUnion {
     pub any: fn(&str) -> String,
     /// The number of a row in the order of the keys `{0}` (`ORDER BY` text).
     pub row_number: fn(&str) -> String,
+    /// The `LIMIT 1 BY {0}` clause keeping the first row of each key
+    /// (`{0}` joined key SQL), where the dialect spells it; `None`
+    /// elsewhere, and the lowering then keeps `GROUP BY` + `any` (#1335).
+    pub limit_by: Option<fn(&str) -> String>,
 }
 
 /// The dialect's parts of lists ([`FunctionMapper::lists`]). Every argument
@@ -570,6 +661,24 @@ pub(crate) struct Lists {
     pub aggregate_if: fn(&str, &str, &str) -> String,
     /// A 64-bit hash of the value `{0}` (a list of tuples).
     pub fingerprint: fn(&str) -> String,
+    /// An empty list of elements of the type `{0}`: ClickHouse
+    /// `CAST([], 'Array(<t>)')`, Databricks `CAST(array() AS ARRAY<<t>>)`
+    /// (#1381: a `reduce()`'s empty accumulator, typed from its list).
+    pub typed_empty: fn(&ElemType) -> String,
+    /// The boolean `{0}` false where it is NULL: keeps an equality over a
+    /// `Dynamic` value from becoming a join key (which ClickHouse refuses
+    /// on 26.7 and joins to no rows on 25.8) (#1607; #1621 shares it).
+    pub null_safe_bool: fn(&str) -> String,
+}
+
+/// The type of a list's elements, structured so each dialect spells it
+/// (`Lists::typed_empty`): a scalar column type, a list of one element
+/// type, or a tuple of slot types (a node's or relationship's).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ElemType {
+    Scalar(crate::graph_catalog::schema_types::KeyPartType),
+    Array(Box<ElemType>),
+    Tuple(Vec<ElemType>),
 }
 
 /// An entry of a map ([`Lists::map_of`]).
