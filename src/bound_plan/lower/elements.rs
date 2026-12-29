@@ -25,7 +25,7 @@ use super::value::GraphType;
 /// One mixed element's value: its graph type, its SQL, whether it is a
 /// node (else a relationship), and its leaves' spelling keys.
 type MixedValue = (GraphType, String, bool, Vec<String>);
-use super::{parse_var, unsupported, LowerError, Lowerer, Scan};
+use super::{is_constant, parse_var, unsupported, LowerError, Lowerer, Scan};
 use crate::bound_plan::types::VarId;
 use crate::query_planner::logical_expr::LogicalExpr;
 
@@ -282,6 +282,7 @@ impl<'s> Lowerer<'s> {
             );
         };
         let layout = self.layout(&elem)?;
+        let identity = layout.identity_slots();
         let mut fields = Vec::new();
         match (&elem, layout.rel) {
             (Elem::Node(_), _) => {
@@ -326,6 +327,25 @@ impl<'s> Lowerer<'s> {
         let Some(spelling) = current_function_mapper().lists() else {
             return unsupported("a list of nodes or relationships in this SQL dialect");
         };
+        // #1425: grouped by its identity in this projection
+        // (`Lowerer::grouped_elements`), its other slots follow from that
+        // identity: each reads as any one of its group's values, at the
+        // slot (a select-item wrap cannot reach inside this tuple). Its
+        // identity slots stay the GROUP BY keys.
+        if self.grouped_elements.borrow().contains(&v) {
+            let mapper = current_function_mapper();
+            let any = mapper
+                .graph_values()
+                .map(|g| g.any)
+                .or_else(|| mapper.cypher_union().map(|u| u.any));
+            if let Some(any) = any {
+                for (i, field) in fields.iter_mut().enumerate() {
+                    if !identity.contains(&i) && !is_constant(field) {
+                        *field = RenderExpr::Raw(any(&render_expr_to_sql_plain(field)));
+                    }
+                }
+            }
+        }
         let fields: Vec<String> = fields.iter().map(render_expr_to_sql_plain).collect();
         Ok(RenderExpr::Raw((spelling.tuple)(&fields)))
     }
