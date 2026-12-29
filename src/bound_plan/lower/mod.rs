@@ -78,7 +78,7 @@ mod unwind;
 mod value;
 pub mod write;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -461,6 +461,7 @@ impl Query<'_> {
             kinds_before: HashMap::new(),
             never_boolean: HashSet::new(),
             local_kinds: RefCell::new(HashMap::new()),
+            in_reduce: Cell::new(false),
             local_map_keys: RefCell::new(HashMap::new()),
             local_lists: RefCell::new(HashMap::new()),
             collect_order: None,
@@ -472,6 +473,7 @@ impl Query<'_> {
             projected: projected_items(&self.stmt.plan),
             union_outputs: union_outputs(&self.stmt.plan),
             unwound_lists: unwound_lists(&self.stmt.plan),
+            variant_unwound: HashSet::new(),
             as_values: self.as_values.clone(),
             ordered_unwinds: demands.unwinds,
             first_seen_projections: demands.first_seen,
@@ -1607,6 +1609,8 @@ struct Lowerer<'s> {
     /// in as [`Lowerer::kind`] reads the comprehension (variables are unique
     /// per query, so one map serves every scope).
     local_kinds: RefCell<HashMap<VarId, unwind::Kind>>,
+    /// Whether the body of a `reduce` is being lowered (#1478).
+    in_reduce: Cell<bool>,
     /// A comprehension parameter's map keys, each read in the type the list
     /// gives its value, as UNWIND's unwound column's are (`unwind.rs`):
     /// only where the list says what each key's value is.
@@ -1638,6 +1642,12 @@ struct Lowerer<'s> {
     union_outputs: HashSet<VarId>,
     /// Each UNWIND's variable and the list it unwinds (`scalar_list_one_class`).
     unwound_lists: HashMap<VarId, &'s LogicalExpr>,
+    /// Variables UNWIND exported from a list that may hold a `Variant`
+    /// element (#1574): `IS NULL`/`coalesce`/DISTINCT read a `Variant`
+    /// NULL as NULL, but `count`/`collect`/`toString` spell it apart on
+    /// the plain element (option 2 in `expr.rs`, where the live matrix
+    /// proved them).
+    variant_unwound: HashSet<VarId>,
     /// RETURN items returned as values ([`Query::as_values`]).
     as_values: BTreeSet<String>,
     /// The UNWINDs (by variable) whose elements a later clause takes in
@@ -6528,12 +6538,18 @@ impl<'s> Lowerer<'s> {
                     operator: Operator::Equal,
                     operands: vec![read, value.clone()],
                 };
+                // #1607: an unproved subscript map-key read here is a join
+                // key in waiting; guarded null-safe, as a WHERE equality is.
+                let guarded = |e: RenderExpr| match self.reads_unproved_subscript_key(value) {
+                    true => self.join_key_guard(e),
+                    false => e,
+                };
                 if let Some(e) = self.boolean_operator(&equal, &HashMap::new())? {
-                    return Ok(e);
+                    return Ok(guarded(e));
                 }
                 let lhs = self.property(v, prop)?;
                 let rhs = self.expr(value, &HashMap::new())?;
-                Ok(RenderExpr::OperatorApplicationExp(eq(lhs, rhs)))
+                Ok(guarded(RenderExpr::OperatorApplicationExp(eq(lhs, rhs))))
             })
             .collect()
     }

@@ -35,16 +35,40 @@ use crate::render_plan::render_expr::{
     RenderExpr, ScalarFnCall, TableAlias,
 };
 use crate::sql_generator::emitters::clickhouse::to_sql_query::render_expr_to_sql_plain;
-use crate::sql_generator::function_mapper::{current_function_mapper, MapEntry};
+use crate::sql_generator::function_mapper::{
+    current_function_mapper, MapEntry, LIST_EQUAL_MAX_DEPTH,
+};
 
 use super::elements::Elem;
 use super::null_list;
-use super::unwind::{comprehension, Comprehension, Kind};
+use super::unwind::{comprehension, Comprehension, KeyValue, Kind, Plain};
 use super::{parse_var, unsupported, At, LowerError, Lowerer, Scan};
 use crate::bound_plan::expr::subquery_var;
 use crate::bound_plan::types::{BindingKind, BindingSource, SubqueryKind, VarId};
 
 type Items = HashMap<VarId, RenderExpr>;
+
+/// Whether `e` is a literal list (recursively) (#1478): two of those
+/// compared still fold at print time (`cypher_literal_eq` in the SQL
+/// emitter), untouched here.
+fn literal_only(e: &LogicalExpr) -> bool {
+    match e {
+        LogicalExpr::Literal(_) => true,
+        LogicalExpr::List(xs) => xs.iter().all(literal_only),
+        LogicalExpr::MapLiteral(entries) => entries.iter().all(|(_, v)| literal_only(v)),
+        _ => false,
+    }
+}
+
+/// [`literal_only`] of a list already lowered.
+fn literal_list(e: &RenderExpr) -> bool {
+    match e {
+        RenderExpr::List(xs) => xs
+            .iter()
+            .all(|x| matches!(x, RenderExpr::Literal(_)) || literal_list(x)),
+        _ => false,
+    }
+}
 
 impl Lowerer<'_> {
     /// `v.prop` for a node or relationship binding.
@@ -224,6 +248,91 @@ impl Lowerer<'_> {
                 .find(|(key, _)| key == k)
                 .map_or(RenderExpr::Literal(Literal::Null), |(_, e)| e.clone()),
         )
+    }
+
+    /// A key read off a list element (`ms[0].id`, `ms[0]['id']`): `array` is
+    /// the element read, `index` the key. Where the list is written out
+    /// ([`Self::map_key_values`]) the key is read typed, as UNWIND reads it
+    /// (`typed_map_keys`, #1587): a `Dynamic` there is a join key ClickHouse
+    /// refuses (26.7) or joins to no rows (25.8) (#1607). A key no map has,
+    /// or one always NULL, is NULL. Where the list does not prove the key's
+    /// type the read keeps today's plain read (the #1612 settlement: typed
+    /// where proved, as before elsewhere; the one position where as-before
+    /// is silently wrong — a join key — is guarded at the filter, #1607).
+    /// `None`: not this shape, or unproved, read as before.
+    fn subscript_map_key(
+        &self,
+        array: &LogicalExpr,
+        index: &LogicalExpr,
+        items: &Items,
+    ) -> Result<Option<RenderExpr>, LowerError> {
+        let LogicalExpr::ArraySubscript { array: list, .. } = array else {
+            return Ok(None);
+        };
+        let LogicalExpr::Literal(lx::Literal::String(k)) = index else {
+            return Ok(None);
+        };
+        // The literal is Cypher text; a key is its value (`ms[0]['a\\b']`).
+        let key = crate::utils::sql_literal::cypher_string_value(k);
+        let values = self.map_key_values(list);
+        if matches!(self.kind(list), Kind::List(inner) if !matches!(*inner, Kind::Map(_))) {
+            return Ok(None);
+        }
+        // Unproved: today's plain read, on every dialect (#1607 review).
+        let Some(values) = values else {
+            return Ok(None);
+        };
+        match values.iter().find(|(name, _)| *name == key) {
+            None => Ok(Some(RenderExpr::Literal(Literal::Null))),
+            Some((_, None)) => Ok(None),
+            Some((_, Some(KeyValue::Null))) => Ok(Some(RenderExpr::Literal(Literal::Null))),
+            Some((name, Some(value @ KeyValue::Typed(_)))) => {
+                let element = self.held_list(array, items)?;
+                let read = self.typed_map_keys(element, vec![(name.clone(), value.clone())]);
+                Ok(Some(read.into_iter().next().expect("one key read").1))
+            }
+        }
+    }
+
+    /// Whether `e` reads a key off a list element whose type the list does
+    /// not prove ([`Self::subscript_map_key`]): the read lowers as a plain
+    /// `Dynamic` read. A proved read (typed, NULL-valued, or a key no map
+    /// has, which reads NULL) is not one.
+    pub(super) fn reads_unproved_subscript_key(&self, e: &LogicalExpr) -> bool {
+        let mut found = false;
+        crate::bound_plan::expr::visit(e, &mut |x| {
+            if found {
+                return;
+            }
+            let LogicalExpr::ArraySubscript { array, index } = x else {
+                return;
+            };
+            let (
+                LogicalExpr::ArraySubscript { array: list, .. },
+                LogicalExpr::Literal(lx::Literal::String(k)),
+            ) = (array.as_ref(), index.as_ref())
+            else {
+                return;
+            };
+            if matches!(self.kind(list), Kind::List(inner) if !matches!(*inner, Kind::Map(_))) {
+                return;
+            }
+            let key = crate::utils::sql_literal::cypher_string_value(k);
+            found = match self.map_key_values(list) {
+                None => true,
+                Some(values) => values.iter().any(|(name, v)| name == &key && v.is_none()),
+            };
+        });
+        found
+    }
+
+    /// `e` (a boolean) false where NULL, in the dialect's spelling
+    /// ([`Lists::null_safe_bool`], #1607; #1621 shares it).
+    pub(super) fn join_key_guard(&self, e: RenderExpr) -> RenderExpr {
+        match current_function_mapper().lists() {
+            Some(lists) => RenderExpr::Raw((lists.null_safe_bool)(&render_expr_to_sql_plain(&e))),
+            None => e,
+        }
     }
 
     /// `m.k.p` of a collected map `m` (S11o8): the property `p` of the
@@ -480,12 +589,15 @@ impl Lowerer<'_> {
                 self.case(c, items)?
             }
             LogicalExpr::ReduceExpr(r) => {
+                let outer = self.in_reduce.replace(true);
+                let expression = self.expr(&r.expression, items);
+                self.in_reduce.set(outer);
                 let reduce = RenderExpr::ReduceExpr(ReduceExpr {
                     accumulator: r.accumulator.clone(),
                     initial_value: Box::new(self.expr(&r.initial_value, items)?),
                     variable: r.variable.clone(),
                     list: Box::new(self.held_list(&r.list, items)?),
-                    expression: Box::new(self.expr(&r.expression, items)?),
+                    expression: Box::new(expression?),
                 });
                 // Over a NULL list (held as `[]`, `null_list.rs`): NULL.
                 match self.list_null(&r.list, items)? {
@@ -524,10 +636,15 @@ impl Lowerer<'_> {
                 }
             }
             // (Of a NULL list held as `[]`: NULL, as `[][i]`.)
-            LogicalExpr::ArraySubscript { array, index } => RenderExpr::ArraySubscript {
-                array: Box::new(self.held_list(array, items)?),
-                index: Box::new(self.expr(index, items)?),
-            },
+            LogicalExpr::ArraySubscript { array, index } => {
+                match self.subscript_map_key(array, index, items)? {
+                    Some(read) => read,
+                    None => RenderExpr::ArraySubscript {
+                        array: Box::new(self.held_list(array, items)?),
+                        index: Box::new(self.expr(index, items)?),
+                    },
+                }
+            }
             LogicalExpr::ArraySlicing { array, from, to } => RenderExpr::ArraySlicing {
                 array: Box::new(self.expr(array, items)?),
                 from: from
@@ -790,6 +907,15 @@ impl Lowerer<'_> {
                     }
                 }
                 if let null_list::ListNull::When(c) = null_list::ListNull::any(parts) {
+                    // A list `=`/`<>` the mapper spells three-valued
+                    // (`list_comparison_expr`, #1478) wraps its own NULL
+                    // lists: fall through to it rather than rebuild a
+                    // plain comparison of the held lists here.
+                    if matches!(op.operator, O::Equal | O::NotEqual)
+                        && self.list_comparison(a, b).is_some()
+                    {
+                        return self.operator_body(op, items, filter);
+                    }
                     // (What it refuses stays refused.)
                     let value = match self.operator_body(op, items, filter)? {
                         constant @ RenderExpr::Literal(_) => constant,
@@ -810,7 +936,23 @@ impl Lowerer<'_> {
             }
             _ => {}
         }
-        self.operator_body(op, items, filter)
+        let e = self.operator_body(op, items, filter)?;
+        // #1607: a filter equality/`IN` over an unproved subscript map-key
+        // read would become a join on a `Dynamic` key (refused on 26.7,
+        // silently empty on 25.8). Guarded false where NULL, the equality
+        // stays a filter and answers right on both. Projections (filter is
+        // false there) keep today's NULL semantics.
+        match (filter, op.operator) {
+            (true, O::Equal | O::In)
+                if op
+                    .operands
+                    .iter()
+                    .any(|o| self.reads_unproved_subscript_key(o)) =>
+            {
+                Ok(self.join_key_guard(e))
+            }
+            _ => Ok(e),
+        }
     }
 
     fn operator_body(
@@ -962,6 +1104,10 @@ impl Lowerer<'_> {
         if let Some(e) = self.boolean_operator(op, items)? {
             return Ok(e);
         }
+        // Lists compared: three-valued, by the mapper (#1478).
+        if let Some(e) = self.list_comparison_expr(op, items)? {
+            return Ok(e);
+        }
         // `x IN …` of values.
         if let (O::In | O::NotIn, [x, list]) = (op.operator, op.operands.as_slice()) {
             let negated = op.operator == O::NotIn;
@@ -979,10 +1125,18 @@ impl Lowerer<'_> {
                     self.expr(x, items)?;
                     return Ok(RenderExpr::Literal(Literal::Null));
                 }
+                // A list-typed `x` in a list of items: the three-valued
+                // per-element test of `in_values` (#1478), not the SQL
+                // printer's one-element equality.
+                LogicalExpr::List(_) if self.list_in_lists(x, list).is_some() => {
+                    return self.in_values(x, list, negated, items);
+                }
                 // A list of items: `x = a OR x = b …` (the SQL printer).
                 LogicalExpr::List(_) => {}
-                // A filter's: as it is (NULL and false drop the row alike).
-                _ if filter && !negated && !null(x) => {}
+                // A filter's: as it is (NULL and false drop the row alike)
+                // — except a list-typed `x` (#1478), whose dialect `IN`
+                // is true where Cypher's is NULL.
+                _ if filter && !negated && !null(x) && self.list_in_lists(x, list).is_none() => {}
                 _ => return self.in_values(x, list, negated, items),
             }
         }
@@ -1017,6 +1171,84 @@ impl Lowerer<'_> {
     pub(super) fn apart(&self, a: &LogicalExpr, b: &LogicalExpr) -> bool {
         let boolean = |e: &LogicalExpr| self.kind(e) == Kind::Boolean;
         (boolean(a) && self.never_boolean(b)) || (self.never_boolean(a) && boolean(b))
+    }
+
+    /// The depth at which `a` and `b` compare as lists (#1478): both proved
+    /// lists of the same plain values ([`Lowerer::plain_value`]), nested at
+    /// most `LIST_EQUAL_MAX_DEPTH`. `None`: anything else, which keeps
+    /// today's SQL — and in the body of a `reduce`, whose accumulator takes
+    /// its type from its first value and cannot be made NULL.
+    pub(super) fn list_comparison(&self, a: &LogicalExpr, b: &LogicalExpr) -> Option<usize> {
+        if self.in_reduce.get() || (literal_only(a) && literal_only(b)) {
+            return None;
+        }
+        let plain = self.plain_value(a)?;
+        let depth = plain.list_depth();
+        ((1..=LIST_EQUAL_MAX_DEPTH).contains(&depth) && self.plain_value(b)? == plain)
+            .then_some(depth)
+    }
+
+    /// The depth at which list `x` compares with the elements of `list`
+    /// (`x IN list`, #1478), as [`Lowerer::list_comparison`].
+    fn list_in_lists(&self, x: &LogicalExpr, list: &LogicalExpr) -> Option<usize> {
+        if self.in_reduce.get() || (literal_only(x) && literal_only(list)) {
+            return None;
+        }
+        let plain = self.plain_value(x)?;
+        let depth = plain.list_depth();
+        ((1..=LIST_EQUAL_MAX_DEPTH).contains(&depth)
+            && self.plain_value(list)? == Plain::List(Box::new(plain)))
+        .then_some(depth)
+    }
+
+    /// `a = b` / `a <> b` of lists (#1478): the mapper's three-valued
+    /// CASE, NULL where a whole list is NULL by its source condition.
+    /// `None`: not such a comparison.
+    fn list_comparison_expr(
+        &self,
+        op: &LOp,
+        items: &Items,
+    ) -> Result<Option<RenderExpr>, LowerError> {
+        use lx::Operator as O;
+        let [a, b] = op.operands.as_slice() else {
+            return Ok(None);
+        };
+        if !matches!(op.operator, O::Equal | O::NotEqual) {
+            return Ok(None);
+        }
+        let Some(depth) = self.list_comparison(a, b) else {
+            return Ok(None);
+        };
+        let (a_list, b_list) = (self.held_list(a, items)?, self.held_list(b, items)?);
+        // (A WITH item that is a literal list lowers as the list.)
+        if literal_list(&a_list) && literal_list(&b_list) {
+            return Ok(None);
+        }
+        let a_sql = render_expr_to_sql_plain(&a_list);
+        let b_sql = render_expr_to_sql_plain(&b_list);
+        let m = current_function_mapper();
+        let equal = match op.operator {
+            O::Equal => m.list_equal(&a_sql, &b_sql, depth),
+            _ => m.list_not_equal(&a_sql, &b_sql, depth),
+        };
+        // A NULL list is held as `[]` (`null_list.rs`): NULL where its
+        // source is, as `in_values` spells it.
+        let mut conds = Vec::new();
+        for (e, sql) in [(a, &a_sql), (b, &b_sql)] {
+            match self.list_null(e, items)?.condition() {
+                Some(RenderExpr::Literal(Literal::Boolean(false))) => {}
+                Some(c) => conds.push(render_expr_to_sql_plain(&c)),
+                None => conds.push(format!("({sql}) IS NULL")),
+            }
+        }
+        let value = match conds.is_empty() {
+            true => equal,
+            false => format!(
+                "CASE WHEN ({}) THEN NULL ELSE {equal} END",
+                conds.join(") OR (")
+            ),
+        };
+        Ok(Some(RenderExpr::Raw(m.cast_bool(&value))))
     }
 
     /// Whether list `e` may hold a boolean, and whether it may hold a
@@ -1588,6 +1820,30 @@ impl Lowerer<'_> {
             ))));
         }
         const T: &str = "__cg_in";
+        // A list-typed `x` (#1478): found where an element's
+        // `list_equal` is true, NULL where one's is NULL — never
+        // `has(list, x)`, whose equality takes NULL elements for equal.
+        // (Not proved to compare so: `has`, as before.)
+        if let Some(depth) = self.list_in_lists(x, list) {
+            let x_sql = render_expr_to_sql_plain(&self.held_list(x, items)?);
+            // A NULL `x` list (held as `[]`): NULL by its source, as
+            // `list_sql` above; unknown here, read as it is.
+            let x_null = match self.list_null(x, items)?.condition() {
+                Some(RenderExpr::Literal(Literal::Boolean(false))) => String::new(),
+                Some(c) => format!("WHEN ({}) THEN NULL ", render_expr_to_sql_plain(&c)),
+                None => format!("WHEN ({x_sql}) IS NULL THEN NULL "),
+            };
+            let equal = m.list_equal(T, &x_sql, depth);
+            let found_list = (spelling.filter)(T, &format!("({equal})"), &list_sql);
+            let null_elements = (spelling.filter)(T, &format!("({equal}) IS NULL"), &list_sql);
+            return Ok(RenderExpr::Raw(m.cast_bool(&format!(
+                "CASE {list_null}WHEN {} = 0 THEN {not_found} {x_null}WHEN {} > 0 THEN {found} \
+                 WHEN {} > 0 THEN NULL ELSE {not_found} END",
+                m.list_size(&list_sql),
+                m.list_size(&found_list),
+                m.list_size(&null_elements),
+            ))));
+        }
         let nulls = (spelling.filter)(T, &format!("{T} IS NULL"), &list_sql);
         Ok(RenderExpr::Raw(m.cast_bool(&format!(
             "CASE {list_null}WHEN {} = 0 THEN {not_found} \
@@ -2573,6 +2829,14 @@ impl Lowerer<'_> {
         // it as `UInt8` (`'1'`), so it is cast first, as a returned one is
         // (#1470).
         if let (true, [arg]) = (f.name.eq_ignore_ascii_case("tostring"), f.args.as_slice()) {
+            // #1574 option 2: `toString` of a `Variant` NULL is `''`, not
+            // NULL (live-proved on 25.8 and 26.7).
+            if self.is_variant_unwound(arg) {
+                let value = render_expr_to_sql_plain(&self.expr(arg, items)?);
+                return Ok(RenderExpr::Raw(
+                    current_function_mapper().to_string_or_null(&value),
+                ));
+            }
             if self.kind(arg) == Kind::Boolean
                 && !matches!(arg, LogicalExpr::Literal(lx::Literal::Boolean(_)))
             {
@@ -2763,6 +3027,44 @@ impl Lowerer<'_> {
             if matches!(self.kind(arg), Kind::List(_)) && !self.holds_elements(arg) && !case {
                 if let null_list::ListNull::When(c) = self.list_null(arg, items)? {
                     return self.aggregate_present_list(&name, arg, &c, distinct, items);
+                }
+            }
+        }
+        // #1574 option 2 (live-proved on 25.8 and 26.7): a `Variant` NULL
+        // is counted by `count`/`count(DISTINCT …)` and kept by
+        // `groupArray`, so a variant-unwound value is counted present-only
+        // and collected present-only. `coalesce`, grouping and DISTINCT
+        // read it as NULL already; an ordered `collect()` already
+        // conditions on `NOT isNull` below.
+        if let (Some(arg), "count" | "collect") = (arg, name.as_str()) {
+            if self.is_variant_unwound(arg) {
+                let m = current_function_mapper();
+                if name == "count" {
+                    let value = render_expr_to_sql_plain(&self.expr(arg, items)?);
+                    return Ok(RenderExpr::Raw(if distinct {
+                        m.count_distinct_non_null(&value)
+                    } else {
+                        m.count_non_null(&value)
+                    }));
+                }
+                if self.collect_order.is_none() {
+                    let Some(spelling) = m.lists() else {
+                        return unsupported(
+                            "collect() of a variant-unwound value in this SQL dialect",
+                        );
+                    };
+                    let value = render_expr_to_sql_plain(&self.element(arg, items)?);
+                    let present = format!("NOT {}", (spelling.is_null)(&value));
+                    let list = (spelling.collect_if)(&value, &present);
+                    let list = if distinct {
+                        (spelling.distinct)(&list)
+                    } else {
+                        list
+                    };
+                    return Ok(RenderExpr::ScalarFnCall(ScalarFnCall {
+                        name: "coalesce".to_string(),
+                        args: vec![RenderExpr::Raw(list), RenderExpr::List(Vec::new())],
+                    }));
                 }
             }
         }
