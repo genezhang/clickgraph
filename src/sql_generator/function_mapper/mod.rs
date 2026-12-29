@@ -611,10 +611,24 @@ pub(crate) struct Lists {
     pub aggregate_if: fn(&str, &str, &str) -> String,
     /// A 64-bit hash of the value `{0}` (a list of tuples).
     pub fingerprint: fn(&str) -> String,
+    /// An empty list of elements of the type `{0}`: ClickHouse
+    /// `CAST([], 'Array(<t>)')`, Databricks `CAST(array() AS ARRAY<<t>>)`
+    /// (#1381: a `reduce()`'s empty accumulator, typed from its list).
+    pub typed_empty: fn(&ElemType) -> String,
     /// The boolean `{0}` false where it is NULL: keeps an equality over a
     /// `Dynamic` value from becoming a join key (which ClickHouse refuses
     /// on 26.7 and joins to no rows on 25.8) (#1607; #1621 shares it).
     pub null_safe_bool: fn(&str) -> String,
+}
+
+/// The type of a list's elements, structured so each dialect spells it
+/// (`Lists::typed_empty`): a scalar column type, a list of one element
+/// type, or a tuple of slot types (a node's or relationship's).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ElemType {
+    Scalar(crate::graph_catalog::schema_types::KeyPartType),
+    Array(Box<ElemType>),
+    Tuple(Vec<ElemType>),
 }
 
 /// An entry of a map ([`Lists::map_of`]).

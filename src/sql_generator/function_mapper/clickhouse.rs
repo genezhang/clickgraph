@@ -3,6 +3,18 @@
 
 use super::FunctionMapper;
 
+/// An element type (`Lists::typed_empty`) spelled as ClickHouse spells it.
+fn elem_type_name(t: &super::ElemType) -> String {
+    match t {
+        super::ElemType::Scalar(k) => crate::sql_generator::SqlDialect::ClickHouse.cast_target(k),
+        super::ElemType::Array(e) => format!("Array({})", elem_type_name(e)),
+        super::ElemType::Tuple(fs) => format!(
+            "Tuple({})",
+            fs.iter().map(elem_type_name).collect::<Vec<_>>().join(", ")
+        ),
+    }
+}
+
 /// A `Dynamic` value's container type as the scalar branch of
 /// [`distinct_key`] classes its values (#1482): numbers of any width are one
 /// class, the string-like types another, `Date32` is a `Date`, and a
@@ -681,6 +693,7 @@ impl FunctionMapper for ClickhouseFunctionMapper {
             null_as_empty: true,
             aggregate_if: |f, v, c| format!("{f}If({v}, {c})"),
             fingerprint: |v| format!("cityHash64({v})"),
+            typed_empty: |t| format!("CAST([], 'Array({})')", elem_type_name(t)),
             null_safe_bool: |b| format!("ifNull({b}, false)"),
             map_keys: |m| format!("mapKeys({m})"),
             // A `Map(String, Dynamic)`, as a graph value's (S6c): each value

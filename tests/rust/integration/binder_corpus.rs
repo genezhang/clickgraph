@@ -116,13 +116,18 @@ fn the_corpus_lowers_on_databricks() {
 /// `ldbc_official/bi_bi_4` (a `UNION` body) and
 /// `social_integration/correlated_call_union_all`.
 /// #1606: four negated band-float corpus rows.
+/// #1542: a shortestPath over a node table named `rel` (edge table `f`).
+/// #1380/#1378 (S15a/S15b): five node-list corpus rows (the `min` row is
+/// refused by design).
+/// #1425: `collect_plus_grouped_node`.
+/// #1381: two `reduce()` empty-accumulator corpus rows.
 /// #1383: three UNION-of-`id()` rows and four `reduce`-element rows.
 /// #1606: four negated band-float corpus rows (+4 → 1483).
 /// #1478: three `list_equality_null_elements_*` rows (+3 → 1486).
 /// #1607: `social_integration/subscript_map_key_1607_*` (typed casts; +4 → 1487).
 /// #1574: `unwind_variant_null_literal_1574` and
 /// `unwind_variant_null_literal_count_1574` (two rows, both lower → 1485).
-const LOWERED: usize = 1499;
+const LOWERED: usize = 1508;
 
 /// The census of the corpus (not of `CENSUS_CORPUS`) lowers [`LOWERED`].
 fn locked(lowered: usize) {

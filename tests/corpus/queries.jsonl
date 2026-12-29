@@ -1558,6 +1558,16 @@
 {"cypher": "RETURN -1.8e19", "name": "negated_float_band_1_8e19", "schema": "social_integration"}
 {"cypher": "UNWIND [-9.3e18] AS x RETURN x", "name": "unwind_negated_float_band", "schema": "social_integration"}
 {"cypher": "RETURN -1e19 < 0", "name": "negated_float_band_comparison", "schema": "social_integration"}
+{"cypher": "MATCH p = shortestPath((x:U {uid: 1})-[:F*1..5]->(y:U {uid: 2})) RETURN length(p) AS l, p AS p", "name": "shortest_path_over_node_table_named_rel_1542", "schema": "node_table_named_rel_1542"}
+{"cypher": "MATCH (a:User)-[:LIKED]->(x:Post) RETURN [a, x] AS l", "name": "mixed_label_list_literal_returns_nodes", "schema": "social_integration"}
+{"cypher": "MATCH p = (a:User)-[:LIKED]->(x:Post) RETURN collect(nodes(p)) AS nss", "name": "collect_nodes_of_mixed_path", "schema": "social_integration"}
+{"cypher": "MATCH (a:User) RETURN count([(a)-[:FOLLOWS]->(b:User) | b]) AS c", "name": "count_of_pattern_comprehension_of_nodes", "schema": "social_integration"}
+{"cypher": "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN count(CASE WHEN a.age > 26 THEN bs END) AS c", "name": "count_of_case_of_list_of_nodes", "schema": "social_integration"}
+{"cypher": "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN bs[0].name AS n, count(bs[null..1]) AS c", "name": "element_and_slice_of_list_of_nodes", "schema": "social_integration"}
+{"cypher": "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN min(bs) AS m", "name": "min_of_list_of_nodes", "schema": "social_integration"}
+{"cypher": "MATCH (u:User) OPTIONAL MATCH (u)-[:FOLLOWS]->(f:User) WITH u, collect(f) + [u] AS l RETURN [x IN l | x.user_id] AS ids", "name": "collect_plus_grouped_node", "schema": "social_integration"}
+{"cypher": "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN reduce(acc = [], x IN collect(b) | acc + [x]) AS r", "name": "reduce_collect_nodes_1381", "schema": "reduce1381"}
+{"cypher": "RETURN reduce(acc = [], x IN [[1, 2], [3]] | acc + x) AS r", "name": "reduce_list_of_lists_1381", "schema": "reduce1381"}
 {"cypher": "MATCH (p:Post) WHERE p.post_id = 1 RETURN id(p) AS i UNION ALL MATCH (u:User) WHERE u.user_id = 1 RETURN id(u) AS i", "name": "union_of_ids_1383__union_all", "schema": "social_integration"}
 {"cypher": "MATCH (p:Post) WHERE p.post_id = 1 RETURN id(p) AS i UNION MATCH (u:User) WHERE u.user_id = 1 RETURN id(u) AS i", "name": "union_of_ids_1383__union", "schema": "social_integration"}
 {"cypher": "MATCH (a:User) OPTIONAL MATCH (a)-[:NOPE]->(b:User) RETURN id(b) AS i UNION ALL MATCH (u:User) RETURN id(u) AS i", "name": "union_of_ids_1383__impossible_arm", "schema": "social_integration"}

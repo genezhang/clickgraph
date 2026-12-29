@@ -18,6 +18,8 @@ use serde_json::Value;
 use super::graph_objects::{encode_packstream_list, Node, Path, Relationship};
 use super::id_mapper::IdMapper;
 use crate::bound_plan::lower::GraphType;
+use crate::graph_catalog::graph_schema::GraphSchema;
+use crate::graph_catalog::graph_value_floats::coerce_graph_value_floats;
 
 fn field<'v>(v: &'v Value, key: &str) -> Result<&'v Value, String> {
     v.get(key)
@@ -118,11 +120,23 @@ fn assign_rel(r: &mut Relationship, ids: &mut IdMapper) {
     r.end_node_id = ids.get_or_assign(&r.end_node_element_id);
 }
 
-/// The Bolt PackStream bytes of a value of type `ty`.
-pub(crate) fn packstream(v: &Value, ty: &GraphType, ids: &mut IdMapper) -> Result<Vec<u8>, String> {
+/// The Bolt PackStream bytes of a value of type `ty`. The schema is
+/// threaded explicitly (never read ambiently): it declares which
+/// whole-number properties are Floats (#1474), coerced on this clone so
+/// `node()`/`relationship()`/`path()` and the HTTP-facing `elements()`
+/// keep reading the value as returned.
+pub(crate) fn packstream(
+    v: &Value,
+    ty: &GraphType,
+    ids: &mut IdMapper,
+    schema: &GraphSchema,
+) -> Result<Vec<u8>, String> {
     if v.is_null() {
         return Ok(vec![0xC0]);
     }
+    let mut owned = v.clone();
+    coerce_graph_value_floats(&mut owned, schema);
+    let v = &owned;
     Ok(match ty {
         GraphType::Node => {
             let mut n = node(v)?;
@@ -146,7 +160,7 @@ pub(crate) fn packstream(v: &Value, ty: &GraphType, ids: &mut IdMapper) -> Resul
             };
             let encoded = items
                 .iter()
-                .map(|x| packstream(x, item, ids))
+                .map(|x| packstream(x, item, ids, schema))
                 .collect::<Result<Vec<_>, _>>()?;
             encode_packstream_list(&encoded)
         }
@@ -236,6 +250,42 @@ mod tests {
         assert!(path(&json!([n(1), r(1, 2)])).is_err());
         assert!(node(&json!({"labels": ["User"], "properties": {}})).is_err());
         assert!(relationship(&n(1)).is_err());
+    }
+
+    /// #1474: a declared-Float whole-number property packs as a Bolt
+    /// Float (`0xC1` + f64), not as an Integer.
+    #[test]
+    fn a_declared_float_property_packs_as_float() {
+        let schema = crate::graph_catalog::config::GraphSchemaConfig::from_yaml_str(
+            r#"
+name: t
+graph_schema:
+  nodes:
+    - label: Widget
+      database: test
+      table: widgets
+      node_id: id
+      property_mappings: {id: id, f: f}
+      property_types: {f: float}
+"#,
+        )
+        .expect("parse schema")
+        .to_graph_schema()
+        .expect("to graph schema");
+        let v = json!({"elementId": "Widget:1-", "labels": ["Widget"], "properties": {"f": 2}});
+        let mut ids = IdMapper::new();
+        let bytes = packstream(&v, &GraphType::Node, &mut ids, &schema).unwrap();
+        let float_2 = {
+            let mut b = vec![0xC1u8];
+            b.extend_from_slice(&2.0f64.to_be_bytes());
+            b
+        };
+        assert!(
+            bytes
+                .windows(float_2.len())
+                .any(|w| w == float_2.as_slice()),
+            "expected Float64(2.0) marker in packstream bytes: {bytes:02x?}"
+        );
     }
 
     #[test]

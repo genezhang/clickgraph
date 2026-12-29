@@ -946,9 +946,15 @@ fn what_is_not_lowered_yet() {
         "MATCH p = (a:User)-[:FOLLOWS*1..2]->(b:User) RETURN head(nodes(p)) AS n",
         "head() of nodes or relationships of a list",
     );
+    // `min`/`max` of a list of nodes stays loud (S15b, #1378): Neo4j orders
+    // by elementId, ClickHouse tuples lexicographically by property slots.
     not_lowered(
-        "MATCH (a:User)-[r:FOLLOWS*1..2]->(b:User) RETURN r[0] AS n",
-        "an element or slice of a list of nodes or relationships",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN min(bs) AS m",
+        "min() of lists of nodes or relationships",
+    );
+    not_lowered(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN max(bs) AS m",
+        "max() of lists of nodes or relationships",
     );
     not_lowered(
         "MATCH (a:User)-[r:FOLLOWS]->(b) WHERE id(r) > 1 RETURN b.name",
@@ -2428,16 +2434,16 @@ fn a_shortest_path_is_a_breadth_first_search() {
         "MATCH p = shortestPath((a:User {user_id: 1})-[:FOLLOWS*]->(b:User)) \
          RETURN b.name AS n, length(p) AS l",
         &[
-            "WITH RECURSIVE vlp_v1_bfs AS ( SELECT DISTINCT start_node.user_id AS start_id, \
-             start_node.user_id AS node, CAST(0 AS UInt32) AS depth, CAST(1 AS UInt8) AS new \
-             FROM test_integration.users_test AS start_node \
-             WHERE start_node.user_id IS NOT NULL AND (start_node.user_id = 1) \
+            "WITH RECURSIVE vlp_v1_bfs AS ( SELECT DISTINCT vlp_v1_start.user_id AS start_id, \
+             vlp_v1_start.user_id AS node, CAST(0 AS UInt32) AS depth, CAST(1 AS UInt8) AS new \
+             FROM test_integration.users_test AS vlp_v1_start \
+             WHERE vlp_v1_start.user_id IS NOT NULL AND (vlp_v1_start.user_id = 1) \
              UNION ALL",
             "FROM vlp_v1_bfs AS vlp_v1_frontier \
-             JOIN test_integration.user_follows_test AS rel ON rel.follower_id = vlp_v1_frontier.node \
-             JOIN test_integration.users_test AS end_node ON end_node.user_id = rel.followed_id \
+             JOIN test_integration.user_follows_test AS vlp_v1_rel ON vlp_v1_rel.follower_id = vlp_v1_frontier.node \
+             JOIN test_integration.users_test AS vlp_v1_end ON vlp_v1_end.user_id = vlp_v1_rel.followed_id \
              WHERE vlp_v1_frontier.new = 1 \
-             AND (vlp_v1_frontier.start_id, end_node.user_id) NOT IN (SELECT start_id, node FROM vlp_v1_bfs) \
+             AND (vlp_v1_frontier.start_id, vlp_v1_end.user_id) NOT IN (SELECT start_id, node FROM vlp_v1_bfs) \
              UNION ALL SELECT start_id, node, depth, CAST(0 AS UInt8) AS new FROM vlp_v1_bfs \
              WHERE start_id IN (SELECT start_id FROM vlp_v1_bfs WHERE new = 1) )",
             "vlp_v1_path AS ( SELECT start_id, node AS end_id, depth AS hop_count \
@@ -2457,9 +2463,9 @@ fn a_shortest_path_is_a_breadth_first_search() {
     has(
         "MATCH p = shortestPath((a:User {user_id: 1})<-[:FOLLOWS*]-(b:User)) RETURN b.name AS n",
         &[
-            "WHERE start_node.user_id IS NOT NULL AND (start_node.user_id = 1)",
-            "ON rel.followed_id = vlp_v1_frontier.node",
-            "ON end_node.user_id = rel.follower_id",
+            "WHERE vlp_v1_start.user_id IS NOT NULL AND (vlp_v1_start.user_id = 1)",
+            "ON vlp_v1_rel.followed_id = vlp_v1_frontier.node",
+            "ON vlp_v1_end.user_id = vlp_v1_rel.follower_id",
             "JOIN test_integration.users_test AS v0 ON v1.start_id = v0.user_id",
             "JOIN test_integration.users_test AS v2 ON v1.end_id = v2.user_id",
         ],
@@ -2476,15 +2482,15 @@ fn all_shortest_paths_are_counted_by_the_search() {
          RETURN count(*) AS c",
         &[
             "CAST(0 AS UInt32) AS depth, CAST(1 AS UInt256) AS paths, CAST(1 AS UInt8) AS new",
-            "SELECT vlp_v1_frontier.start_id AS start_id, end_node.user_id AS node, \
+            "SELECT vlp_v1_frontier.start_id AS start_id, vlp_v1_end.user_id AS node, \
              CAST(vlp_v1_frontier.depth + 1 AS UInt32) AS depth, CAST(sum(vlp_v1_frontier.paths) AS UInt256) AS paths, \
              CAST(1 AS UInt8) AS new",
-            "GROUP BY vlp_v1_frontier.start_id, end_node.user_id, vlp_v1_frontier.depth UNION ALL \
+            "GROUP BY vlp_v1_frontier.start_id, vlp_v1_end.user_id, vlp_v1_frontier.depth UNION ALL \
              SELECT start_id, node, depth, paths, CAST(0 AS UInt8) AS new",
             "vlp_v1_path AS ( SELECT start_id, node AS end_id, depth AS hop_count FROM vlp_v1_bfs \
              ARRAY JOIN range(accurateCast(paths, 'UInt64')) AS copy \
-             WHERE new = 1 AND depth >= 1 AND node IN (SELECT end_node.user_id \
-             FROM test_integration.users_test AS end_node WHERE (end_node.user_id = 2)) )",
+             WHERE new = 1 AND depth >= 1 AND node IN (SELECT vlp_v1_end.user_id \
+             FROM test_integration.users_test AS vlp_v1_end WHERE (vlp_v1_end.user_id = 2)) )",
         ],
     );
 }
@@ -2603,11 +2609,11 @@ fn a_shortest_path_search_stops_at_its_ends() {
          RETURN length(p) AS l",
         &[
             "AND vlp_v1_frontier.start_id NOT IN (SELECT start_id FROM vlp_v1_bfs GROUP BY start_id \
-             HAVING countIf(node IN (SELECT end_node.user_id FROM test_integration.users_test \
-             AS end_node WHERE (end_node.user_id = 3))) >= (SELECT count(DISTINCT end_node.user_id) \
-             FROM (SELECT end_node.user_id FROM test_integration.users_test AS end_node \
-             WHERE (end_node.user_id = 3)) AS end_node))",
-            "WHERE new = 1 AND depth >= 1 AND node IN (SELECT end_node.user_id",
+             HAVING countIf(node IN (SELECT vlp_v1_end.user_id FROM test_integration.users_test \
+             AS vlp_v1_end WHERE (vlp_v1_end.user_id = 3))) >= (SELECT count(DISTINCT vlp_v1_end.user_id) \
+             FROM (SELECT vlp_v1_end.user_id FROM test_integration.users_test AS vlp_v1_end \
+             WHERE (vlp_v1_end.user_id = 3)) AS vlp_v1_end))",
+            "WHERE new = 1 AND depth >= 1 AND node IN (SELECT vlp_v1_end.user_id",
         ],
     );
     // `*0..0`: the first nodes only.
@@ -2623,8 +2629,8 @@ fn a_shortest_path_starts_at_an_end_pinned_by_its_identity() {
         "MATCH p = shortestPath((a:User)-[:FOLLOWS*]->(b:User {user_id: 5})) \
          WHERE a.city = 'Paris' RETURN count(*) AS c",
         &[
-            "WHERE start_node.user_id IS NOT NULL AND (start_node.user_id = 5)",
-            "ON rel.followed_id = vlp_v1_frontier.node",
+            "WHERE vlp_v1_start.user_id IS NOT NULL AND (vlp_v1_start.user_id = 5)",
+            "ON vlp_v1_rel.followed_id = vlp_v1_frontier.node",
             "JOIN test_integration.users_test AS v2 ON v1.start_id = v2.user_id",
         ],
     );
@@ -2725,7 +2731,7 @@ fn a_shortest_path_follows_relationships_its_property_map_allows() {
     has(
         "MATCH p = shortestPath((a:User {user_id: 1})-[:FOLLOWS*1.. {follow_date: '2024-01-01'}]->(b:User)) \
          RETURN count(*) AS c",
-        &["WHERE vlp_v1_frontier.new = 1 AND (rel.follow_date = '2024-01-01') AND (vlp_v1_frontier.start_id, end_node.user_id)"],
+        &["WHERE vlp_v1_frontier.new = 1 AND (vlp_v1_rel.follow_date = '2024-01-01') AND (vlp_v1_frontier.start_id, vlp_v1_end.user_id)"],
     );
     // Walked back by the relationships it allows.
     for f in ["shortestPath", "allShortestPaths"] {
@@ -2734,7 +2740,7 @@ fn a_shortest_path_follows_relationships_its_property_map_allows() {
                 "MATCH p = {f}((a:User {{user_id: 1}})-[:FOLLOWS*1.. {{follow_date: '2024-01-01'}}]->(b:User)) \
                  RETURN p"
             ),
-            &["WHERE w.frontier = 1 AND w.depth > 0 AND (rel.follow_date = '2024-01-01') )"],
+            &["WHERE w.frontier = 1 AND w.depth > 0 AND (vlp_v1_rel.follow_date = '2024-01-01') )"],
         );
     }
 }
@@ -2987,10 +2993,6 @@ fn what_path_values_are_not_lowered() {
         "a path other than",
     );
     not_lowered(
-        "MATCH p = (a:User)-[:FOLLOWS*1..2]->(b:User) WITH nodes(p) AS ns RETURN ns[0] AS n",
-        "an element or slice of a list of nodes or relationships",
-    );
-    not_lowered(
         // (A walk of one type carries its nodes as tuples, S7e2b, which the
         // OPTIONAL MATCH reads; one of several types carries values.)
         "MATCH p = (a:User)-[:FOLLOWS|LIKED*1..2]->(b) WITH nodes(p) AS ns MATCH (x:User) \
@@ -3168,10 +3170,10 @@ fn a_shortest_path_is_walked_back_through_its_parents() {
         "MATCH p = shortestPath((a:User {user_id: 1})-[:FOLLOWS*]->(b:User {user_id: 2})) \
          RETURN p",
         &[
-            "CAST(0 AS UInt32) AS depth, start_node.user_id AS parent, CAST(1 AS UInt8) AS new",
-            "SELECT vlp_v1_frontier.start_id AS start_id, end_node.user_id AS node, \
+            "CAST(0 AS UInt32) AS depth, vlp_v1_start.user_id AS parent, CAST(1 AS UInt8) AS new",
+            "SELECT vlp_v1_frontier.start_id AS start_id, vlp_v1_end.user_id AS node, \
              CAST(vlp_v1_frontier.depth + 1 AS UInt32) AS depth, min(vlp_v1_frontier.node) AS parent, CAST(1 AS UInt8) AS new",
-            "GROUP BY vlp_v1_frontier.start_id, end_node.user_id, vlp_v1_frontier.depth UNION ALL \
+            "GROUP BY vlp_v1_frontier.start_id, vlp_v1_end.user_id, vlp_v1_frontier.depth UNION ALL \
              SELECT start_id, node, depth, parent, CAST(0 AS UInt8) AS new",
             // The search's rows are the walk's levels; it starts at the
             // paths' last nodes.
@@ -3179,24 +3181,24 @@ fn a_shortest_path_is_walked_back_through_its_parents() {
              arraySlice([node], 1, 0) AS path_nodes, CAST([], 'Array(String)') AS path_edges, \
              CAST([], 'Array(Map(String, Dynamic))') AS path_node_values, \
              CAST([], 'Array(Map(String, Dynamic))') AS path_rel_values, parent, \
-             CAST(1 AS UInt8) AS level, CAST(depth >= 1 AND node IN (SELECT end_node.user_id \
-             FROM test_integration.users_test AS end_node WHERE (end_node.user_id = 2)) AS UInt8) \
+             CAST(1 AS UInt8) AS level, CAST(depth >= 1 AND node IN (SELECT vlp_v1_end.user_id \
+             FROM test_integration.users_test AS vlp_v1_end WHERE (vlp_v1_end.user_id = 2)) AS UInt8) \
              AS frontier FROM vlp_v1_bfs WHERE new = 1 UNION ALL",
             // Each step goes back to the node's parent by one relationship.
             "SELECT w.start_id AS start_id, lv.parent AS node, CAST(w.depth - 1 AS UInt32) AS depth, \
              w.end_id AS end_id, w.hop_count AS hop_count, \
-             arrayConcat([end_node.user_id], w.path_nodes) AS path_nodes, \
-             arrayConcat([toString(rel.follow_id)], w.path_edges) AS path_edges, \
-             arrayConcat([map('elementId', CAST(concat('User:', toString(end_node.user_id), '-')",
+             arrayConcat([vlp_v1_end.user_id], w.path_nodes) AS path_nodes, \
+             arrayConcat([toString(vlp_v1_rel.follow_id)], w.path_edges) AS path_edges, \
+             arrayConcat([map('elementId', CAST(concat('User:', toString(vlp_v1_end.user_id), '-')",
             "w.parent AS parent, CAST(0 AS UInt8) AS level, CAST(1 AS UInt8) AS frontier, \
-             ROW_NUMBER() OVER (PARTITION BY w.start_id, w.end_id ORDER BY toString(rel.follow_id)) \
+             ROW_NUMBER() OVER (PARTITION BY w.start_id, w.end_id ORDER BY toString(vlp_v1_rel.follow_id)) \
              AS pick FROM vlp_v1_walk AS w \
              JOIN (SELECT start_id, node, parent FROM vlp_v1_walk WHERE level = 1) AS lv \
              ON lv.start_id = w.start_id AND lv.node = w.node \
              JOIN (SELECT * FROM test_integration.user_follows_test WHERE followed_id IN \
-             (SELECT node FROM vlp_v1_walk WHERE frontier = 1 AND depth > 0)) AS rel \
-             ON rel.follower_id = lv.parent AND rel.followed_id = w.node \
-             JOIN test_integration.users_test AS end_node ON end_node.user_id = w.node \
+             (SELECT node FROM vlp_v1_walk WHERE frontier = 1 AND depth > 0)) AS vlp_v1_rel \
+             ON vlp_v1_rel.follower_id = lv.parent AND vlp_v1_rel.followed_id = w.node \
+             JOIN test_integration.users_test AS vlp_v1_end ON vlp_v1_end.user_id = w.node \
              WHERE w.frontier = 1 AND w.depth > 0 ) WHERE pick = 1 UNION ALL",
             // The levels are carried while a path has steps left.
             "level, CAST(0 AS UInt8) AS frontier FROM vlp_v1_walk WHERE level = 1 AND start_id IN \
@@ -3205,9 +3207,9 @@ fn a_shortest_path_is_walked_back_through_its_parents() {
             "vlp_v1_path AS ( SELECT w.start_id AS start_id, w.end_id AS end_id, \
              w.hop_count AS hop_count, arrayConcat([w.start_id], w.path_nodes) AS path_nodes, \
              w.path_edges AS path_edges, arrayConcat([map('elementId', \
-             CAST(concat('User:', toString(start_node.user_id), '-')",
+             CAST(concat('User:', toString(vlp_v1_start.user_id), '-')",
             "w.path_rel_values AS path_rel_values FROM vlp_v1_walk AS w \
-             JOIN test_integration.users_test AS start_node ON start_node.user_id = w.start_id \
+             JOIN test_integration.users_test AS vlp_v1_start ON vlp_v1_start.user_id = w.start_id \
              WHERE w.frontier = 1 AND w.depth = 0 )",
             "FROM vlp_v1_path AS v1",
         ],
@@ -3223,7 +3225,7 @@ fn all_shortest_paths_are_walked_through_every_parent() {
     has(
         q,
         &[
-            "CAST(0 AS UInt32) AS depth, [start_node.user_id] AS parents, CAST(1 AS UInt8) AS new",
+            "CAST(0 AS UInt32) AS depth, [vlp_v1_start.user_id] AS parents, CAST(1 AS UInt8) AS new",
             "CAST(vlp_v1_frontier.depth + 1 AS UInt32) AS depth, groupUniqArray(vlp_v1_frontier.node) AS parents, \
              CAST(1 AS UInt8) AS new",
             "SELECT w.start_id AS start_id, lv.parent AS node, CAST(w.depth - 1 AS UInt32) AS depth",
@@ -3232,9 +3234,9 @@ fn all_shortest_paths_are_walked_through_every_parent() {
              JOIN (SELECT start_id, node, parent FROM vlp_v1_walk ARRAY JOIN parents AS parent \
              WHERE level = 1) AS lv ON lv.start_id = w.start_id AND lv.node = w.node \
              JOIN (SELECT * FROM test_integration.user_follows_test WHERE followed_id IN \
-             (SELECT node FROM vlp_v1_walk WHERE frontier = 1 AND depth > 0)) AS rel \
-             ON rel.follower_id = lv.parent AND rel.followed_id = w.node \
-             JOIN test_integration.users_test AS end_node ON end_node.user_id = w.node \
+             (SELECT node FROM vlp_v1_walk WHERE frontier = 1 AND depth > 0)) AS vlp_v1_rel \
+             ON vlp_v1_rel.follower_id = lv.parent AND vlp_v1_rel.followed_id = w.node \
+             JOIN test_integration.users_test AS vlp_v1_end ON vlp_v1_end.user_id = w.node \
              WHERE w.frontier = 1 AND w.depth > 0 ) UNION ALL",
         ],
     );
@@ -3329,7 +3331,7 @@ fn a_shortest_path_value_follows_the_pattern() {
     has(
         "MATCH p = shortestPath((a:User)<-[:FOLLOWS*]-(b:User {user_id: 1})) RETURN nodes(p) AS ns",
         &[
-            "ON rel.follower_id = lv.parent AND rel.followed_id = w.node",
+            "ON vlp_v1_rel.follower_id = lv.parent AND vlp_v1_rel.followed_id = w.node",
             "arrayReverse(v1.path_node_values)",
         ],
     );
@@ -3338,7 +3340,7 @@ fn a_shortest_path_value_follows_the_pattern() {
         "MATCH p = shortestPath((a:User {user_id: 1})<-[:FOLLOWS*]-(b:User)) RETURN nodes(p) AS ns";
     has(
         q,
-        &["ON rel.followed_id = lv.parent AND rel.follower_id = w.node"],
+        &["ON vlp_v1_rel.followed_id = lv.parent AND vlp_v1_rel.follower_id = w.node"],
     );
     assert!(!sql(q).contains("arrayReverse"));
 }
@@ -3530,9 +3532,9 @@ fn an_undirected_shortest_path_searches_and_walks_both_directions() {
     has(
         "MATCH p = shortestPath((a:User {user_id: 1})-[:FOLLOWS*]-(b:User {user_id: 2})) RETURN p",
         &[
-            "JOIN v1_both AS rel ON rel.__cg_start_0 = vlp_v1_frontier.node",
+            "JOIN v1_both AS vlp_v1_rel ON vlp_v1_rel.__cg_start_0 = vlp_v1_frontier.node",
             "JOIN (SELECT * FROM v1_both WHERE __cg_end_0 IN",
-            "ON rel.__cg_start_0 = lv.parent AND rel.__cg_end_0 = w.node",
+            "ON vlp_v1_rel.__cg_start_0 = lv.parent AND vlp_v1_rel.__cg_end_0 = w.node",
         ],
     );
 }
@@ -4219,6 +4221,165 @@ graph_schema:
     );
 }
 
+/// #1360 / S15i (S7b3b): a multi-definition shortest path keys its nodes by
+/// the walk CTEs' identity texts, and `UnionWalk::search` spells no cast of
+/// its own (`Search.casts` empty by design) because both CTEs arrive cast.
+/// This pins that claim end to end: the nodes CTE's `KEY` and every rels
+/// arm's `__cg_start_key` / `__cg_end_key` carry the fold, and the search
+/// only reads those columns -- it builds no raw `toString(id)` key of its
+/// own. Fixture: `Day` ids are `Date`, E1's ends are `DateTime`, E2's are
+/// `Date`, over two edge tables; the fold across all arms widens every
+/// part to `DateTime64(3)` on both sides.
+#[test]
+fn a_union_shortest_path_casts_mixed_type_keys_1360() {
+    use crate::graph_catalog::column_info::{ColumnInfo, DiscoveredColumns};
+    let config = crate::graph_catalog::config::GraphSchemaConfig::from_yaml_str(
+        r#"
+name: lower_union_shortest_keys
+graph_schema:
+  nodes:
+    - label: Day
+      database: db
+      table: days
+      node_id: d
+      auto_discover_columns: true
+      property_mappings: {}
+  edges:
+    - type: E1
+      database: db
+      table: e1
+      from_id: d1
+      to_id: d2
+      from_node: Day
+      to_node: Day
+      auto_discover_columns: true
+      property_mappings: {}
+    - type: E2
+      database: db
+      table: e2
+      from_id: d1
+      to_id: d2
+      from_node: Day
+      to_node: Day
+      auto_discover_columns: true
+      property_mappings: {}
+"#,
+    )
+    .unwrap();
+    let col = |n: &str, t: &str| ColumnInfo::new(n.to_string(), t.to_string());
+    let mut columns = DiscoveredColumns::default();
+    columns.insert("db", "days", vec![col("d", "Date"), col("nm", "String")]);
+    columns.insert(
+        "db",
+        "e1",
+        vec![col("d1", "DateTime"), col("d2", "DateTime")],
+    );
+    columns.insert("db", "e2", vec![col("d1", "Date"), col("d2", "Date")]);
+    let schema = config.to_graph_schema_with_columns(&columns).unwrap();
+    let q = "MATCH p = shortestPath((a:Day)-[:E1|E2*1..]->(b:Day)) RETURN count(*)";
+    let options = crate::bound_plan::lower::LowerOptions::default();
+    let got = lowered(q, &schema, &options);
+
+    let seg = |from: &str, to: &str| {
+        let a = got
+            .find(from)
+            .unwrap_or_else(|| panic!("{from} in:\n{got}"));
+        let b = got[a..]
+            .find(to)
+            .map(|i| a + i)
+            .unwrap_or_else(|| panic!("{to} after {from} in:\n{got}"));
+        &got[a..b]
+    };
+    // The nodes CTE's key is folded.
+    let nodes = seg("vlp_v1_nodes AS (", "v1_rels AS (");
+    assert!(
+        nodes.contains("toString(CAST(e.d AS DateTime64(3)))") && nodes.contains("\"__cg_key\""),
+        "the node CTE key carries the fold:\n{nodes}"
+    );
+    // Every rels arm's end keys carry the same fold (two arms, two casts
+    // per end column: `__cg_start_key` from `d1`, `__cg_end_key` from `d2`).
+    let rels = seg("v1_rels AS (", "vlp_v1_bfs AS (");
+    for end in ["e.d1", "e.d2"] {
+        let cast = format!("toString(CAST({end} AS DateTime64(3)))");
+        assert_eq!(
+            rels.matches(&cast).count(),
+            2,
+            "both arms spell {cast}:\n{rels}"
+        );
+    }
+    assert!(
+        rels.contains("\"__cg_start_key\"") && rels.contains("\"__cg_end_key\""),
+        "the rels CTE carries the end keys:\n{rels}"
+    );
+    // The search reads the CTEs' keys and builds no raw key of its own.
+    let bfs = seg("vlp_v1_bfs AS (", "vlp_v1_path AS (");
+    assert!(
+        bfs.contains("vlp_v1_start.__cg_key AS node")
+            && bfs.contains("vlp_v1_rel.__cg_start_key = vlp_v1_frontier.node")
+            && bfs.contains("vlp_v1_end.__cg_key = vlp_v1_rel.__cg_end_key"),
+        "the search joins the pre-cast CTE keys:\n{bfs}"
+    );
+    assert!(
+        !bfs.contains("toString("),
+        "the search spells no raw text key:\n{bfs}"
+    );
+    assert!(
+        !got.contains("CAST(e.d1 AS Date)") && !got.contains("CAST(e.d AS Date)"),
+        "nothing is cast down to Date:\n{got}"
+    );
+
+    // The carve-out's pin (S15i, spec-internal decision, not yet
+    // maintainer-ratified): with no type knowledge on a part the text key
+    // stands raw -- no cast can be invented without a type.
+    let raw_config = crate::graph_catalog::config::GraphSchemaConfig::from_yaml_str(
+        r#"
+name: lower_union_shortest_keys_raw
+graph_schema:
+  nodes:
+    - label: Day
+      database: db
+      table: days
+      node_id: d
+      property_mappings: {d: d, nm: nm}
+  edges:
+    - type: E1
+      database: db
+      table: e1
+      from_id: d1
+      to_id: d2
+      from_node: Day
+      to_node: Day
+      property_mappings: {}
+    - type: E2
+      database: db
+      table: e2
+      from_id: d1
+      to_id: d2
+      from_node: Day
+      to_node: Day
+      property_mappings: {}
+"#,
+    )
+    .unwrap();
+    let raw = lowered(q, &raw_config.to_graph_schema().unwrap(), &options);
+    for key in [
+        "toString(e.d)) AS \"__cg_key\"",
+        "toString(e.d1)) AS \"__cg_start_key\"",
+        "toString(e.d2)) AS \"__cg_end_key\"",
+    ] {
+        assert!(
+            raw.contains(key),
+            "schema-only key stays raw ({key}):\n{raw}"
+        );
+    }
+    assert!(
+        !raw.contains("CAST(e.d AS")
+            && !raw.contains("CAST(e.d1 AS")
+            && !raw.contains("CAST(e.d2 AS"),
+        "no fold without types:\n{raw}"
+    );
+}
+
 /// #1360: a Nullable key column must not be cast to a non-nullable type —
 /// that is `Code: 349 Cannot convert NULL value to non-Nullable type`, the
 /// regression the first version introduced.
@@ -4530,34 +4691,35 @@ graph_schema:
     );
     // Part 0 is String on both sides: no cast (the parts already agree).
     assert!(
-        !got.contains("CAST(start_node.k AS") && !got.contains("CAST(rel.kk AS"),
+        !got.contains("CAST(vlp_v1_start.k AS") && !got.contains("CAST(vlp_v1_rel.kk AS"),
         "an agreeing part is not cast:\n{got}"
     );
     // Part 1 folds the node's Date with the edge's DateTime and the other
     // end's Date to one target, and every key spells it -- the seed, the
     // relationship's both ends, and the reached join.
     assert!(
-        got.contains("toString(tuple(start_node.k, CAST(start_node.v AS DateTime64(3))))"),
+        got.contains("toString(tuple(vlp_v1_start.k, CAST(vlp_v1_start.v AS DateTime64(3))))"),
         "the seed spells the folded part:\n{got}"
     );
     assert!(
         got.contains(
-            "JOIN db.ce1 AS rel ON \
-                      toString(tuple(rel.kk, CAST(rel.vv AS DateTime64(3)))) = vlp_v1_frontier.node"
+            "JOIN db.ce1 AS vlp_v1_rel ON \
+                      toString(tuple(vlp_v1_rel.kk, CAST(vlp_v1_rel.vv AS DateTime64(3)))) = vlp_v1_frontier.node"
         ),
         "the step joins the relationship's casted from key:\n{got}"
     );
     assert!(
         got.contains(
-            "JOIN db.pairs AS end_node ON \
-             toString(tuple(end_node.k, CAST(end_node.v AS DateTime64(3)))) = \
-             toString(tuple(rel.kk2, CAST(rel.vv2 AS DateTime64(3))))"
+            "JOIN db.pairs AS vlp_v1_end ON \
+             toString(tuple(vlp_v1_end.k, CAST(vlp_v1_end.v AS DateTime64(3)))) = \
+             toString(tuple(vlp_v1_rel.kk2, CAST(vlp_v1_rel.vv2 AS DateTime64(3))))"
         ),
         "the reached join casts both its sides:\n{got}"
     );
     // Never narrowed to the node's own Date.
     assert!(
-        !got.contains("CAST(start_node.v AS Date)") && !got.contains("CAST(rel.vv AS Date)"),
+        !got.contains("CAST(vlp_v1_start.v AS Date)")
+            && !got.contains("CAST(vlp_v1_rel.vv AS Date)"),
         "never narrow to the node's own type:\n{got}"
     );
 }
@@ -5432,15 +5594,15 @@ fn a_shortest_path_over_several_types_searches_their_union() {
     for part in [
         "concat('Person', ':', toString(e.pid)) AS \"__cg_start_key\", \
          concat('Company', ':', toString(e.cid)) AS \"__cg_end_key\" FROM db.likes_co AS e FINAL",
-        "SELECT DISTINCT start_node.__cg_key AS start_id, start_node.__cg_key AS node",
-        "JOIN v1_rels AS rel ON rel.__cg_start_key = vlp_v1_frontier.node \
-         JOIN vlp_v1_nodes AS end_node ON end_node.__cg_key = rel.__cg_end_key",
+        "SELECT DISTINCT vlp_v1_start.__cg_key AS start_id, vlp_v1_start.__cg_key AS node",
+        "JOIN v1_rels AS vlp_v1_rel ON vlp_v1_rel.__cg_start_key = vlp_v1_frontier.node \
+         JOIN vlp_v1_nodes AS vlp_v1_end ON vlp_v1_end.__cg_key = vlp_v1_rel.__cg_end_key",
         // The pairs' ends: the nodes of those identities.
-        "vlp_v1_ends AS ( SELECT start_node.__cg_label AS start_label, \
-         start_node.__cg_id_0 AS start_id, end_node.__cg_label AS end_label, \
-         end_node.__cg_id_0 AS end_id, p.hop_count AS hop_count FROM vlp_v1_path AS p \
-         JOIN vlp_v1_nodes AS start_node ON start_node.__cg_key = p.start_id \
-         JOIN vlp_v1_nodes AS end_node ON end_node.__cg_key = p.end_id )",
+        "vlp_v1_ends AS ( SELECT vlp_v1_start.__cg_label AS start_label, \
+         vlp_v1_start.__cg_id_0 AS start_id, vlp_v1_end.__cg_label AS end_label, \
+         vlp_v1_end.__cg_id_0 AS end_id, p.hop_count AS hop_count FROM vlp_v1_path AS p \
+         JOIN vlp_v1_nodes AS vlp_v1_start ON vlp_v1_start.__cg_key = p.start_id \
+         JOIN vlp_v1_nodes AS vlp_v1_end ON vlp_v1_end.__cg_key = p.end_id )",
         "FROM vlp_v1_ends AS v1",
         "v1.end_label = v2.__cg_label AND v1.end_id = v2.__cg_id_0",
     ] {
@@ -5454,14 +5616,14 @@ fn a_shortest_path_over_several_types_searches_their_union() {
          WHERE a.id = 1 RETURN p",
     );
     for part in [
-        "HAVING countIf(node IN (SELECT end_node.__cg_key FROM vlp_v1_nodes AS end_node \
-         WHERE (end_node.__cg_label = 'Post') AND ((end_node.__cg_label, end_node.__cg_id_0) \
+        "HAVING countIf(node IN (SELECT vlp_v1_end.__cg_key FROM vlp_v1_nodes AS vlp_v1_end \
+         WHERE (vlp_v1_end.__cg_label = 'Post') AND ((vlp_v1_end.__cg_label, vlp_v1_end.__cg_id_0) \
          IN (SELECT DISTINCT 'Post' AS \"label\", v2.id AS \"id\" FROM db.posts AS v2 \
          WHERE v2.id = 2))))",
         "groupUniqArray(vlp_v1_frontier.node) AS parents",
-        "arrayConcat([rel.__cg_key], w.path_edges) AS path_edges",
-        "arrayConcat([end_node.__cg_value], w.path_node_values) AS path_node_values",
-        "JOIN vlp_v1_nodes AS start_node ON start_node.__cg_key = w.start_id",
+        "arrayConcat([vlp_v1_rel.__cg_key], w.path_edges) AS path_edges",
+        "arrayConcat([vlp_v1_end.__cg_value], w.path_node_values) AS path_node_values",
+        "JOIN vlp_v1_nodes AS vlp_v1_start ON vlp_v1_start.__cg_key = w.start_id",
         "p.path_nodes AS path_nodes, p.path_edges AS path_edges",
     ] {
         assert!(got.contains(part), "missing `{part}` in\n{got}");
@@ -6382,7 +6544,7 @@ fn databricks_shortest_path_search() {
     // A NULL id starts no search: Spark's `(a, b) NOT IN` of a row holding
     // NULL rejects every pair (review: 0 rows for 98).
     assert!(
-        got.contains("WHERE start_node.user_id IS NOT NULL AND"),
+        got.contains("WHERE vlp_v1_start.user_id IS NOT NULL AND"),
         "{got}"
     );
     // Counted: a row per path, without their columns.
@@ -6416,7 +6578,7 @@ fn databricks_shortest_path_search() {
         .unwrap(),
     );
     assert!(
-        got.contains("concat(vlp_v1_frontier.path_nodes, array(end_node.user_id)) AS path_nodes"),
+        got.contains("concat(vlp_v1_frontier.path_nodes, array(vlp_v1_end.user_id)) AS path_nodes"),
         "{got}"
     );
     assert!(!got.contains("GROUP BY vlp_v1_frontier.start_id"), "{got}");
@@ -7095,15 +7257,10 @@ fn a_list_of_nodes_holds_tuples_of_their_columns() {
     );
 }
 
-/// S7e2a refusals: an element out of a list's range would be a tuple of
-/// defaults; the tuples carry declared properties only; a list's elements
-/// are of one label.
+/// S7e2a refusals: the tuples carry declared properties only. (An element
+/// out of a list's range is NULL since S15b, #1378.)
 #[test]
 fn what_a_list_of_nodes_does_not_lower_yet() {
-    not_lowered(
-        "MATCH (a:User) WITH collect(a) AS l RETURN l[0] AS f",
-        "an element or slice of a list of nodes or relationships",
-    );
     not_lowered(
         "MATCH (a:User) WITH collect(a) AS l UNWIND l AS x RETURN x.nope AS n",
         "an undeclared property of a list's node or relationship",
@@ -7129,19 +7286,22 @@ fn what_a_list_of_nodes_does_not_lower_yet() {
     );
 }
 
-/// S7e2a review: a list's tuples are of one type: a list mixing labels,
-/// types or values is not lowered (the tuples would be returned raw), nor
-/// is `+` of such lists, nor ORDER BY an element.
+/// S7e2a review, updated by S15a (#1380): a list mixing labels (or types)
+/// as a RETURN/WITH item lowers as graph values (below); mixing a node
+/// with a relationship or with a value, and the loud contexts (grouping /
+/// DISTINCT key, ORDER BY, `+`, IN, a property of a mixed element), stay
+/// refused by name.
 #[test]
 fn a_list_mixing_labels_or_values_is_not_lowered() {
     for q in [
         "MATCH (a:User)-[r:FOLLOWS]->(b:User) RETURN [a, r] AS l",
-        "MATCH (a:User), (p:Post) RETURN [a, p] AS l",
         "MATCH (a:User) RETURN [a, 1] AS l",
         "MATCH (a:User) RETURN [a.name, a] AS l",
-        "MATCH (a:User), (p:Post) RETURN collect([a, p]) AS l",
-        "MATCH (a:User), (p:Post) RETURN [[a], [p]] AS l",
         "MATCH (a:User), (p:Post) RETURN size([a, p]) AS n",
+        "MATCH (a:User), (p:Post) RETURN DISTINCT [a, p] AS l",
+        "MATCH (a:User), (p:Post) RETURN [a, p] AS l, count(*) AS c",
+        "MATCH (a:User), (p:Post) RETURN [a, p] AS l ORDER BY l",
+        "MATCH (a:User), (p:Post) WITH [a, p] AS l RETURN l[0].name AS n",
     ] {
         not_lowered(
             q,
@@ -7149,12 +7309,128 @@ fn a_list_mixing_labels_or_values_is_not_lowered() {
         );
     }
     not_lowered(
+        "MATCH (a:User), (p:Post) WITH a, [a, p] AS l RETURN a IN l AS x",
+        "IN of a list of nodes or relationships of several labels",
+    );
+    not_lowered(
         "MATCH (a:User), (p:Post) RETURN size(collect(a) + collect(p)) AS n",
         "`+` of lists of nodes or relationships of different labels or types",
     );
     not_lowered(
         "MATCH (a:User) WITH collect(a) AS l UNWIND l AS x RETURN x.name AS n ORDER BY x",
         "ORDER BY a node or relationship of a list",
+    );
+}
+
+/// S15a review (#1380): relationships of one type but several definitions
+/// (`R` from A to B and from A to C) in a list carried by a WITH: a
+/// property of an element and ORDER BY the list stay refused by name in
+/// the later segment (their scans are gone there). The same definition
+/// twice keeps the tuple spelling and its property read.
+#[test]
+fn mixed_definitions_of_one_rel_type_stay_loud_after_a_with_1380() {
+    let schema = GraphSchemaConfig::from_yaml_str(
+        r#"
+name: multi_def_rel
+graph_schema:
+  nodes:
+    - label: A
+      database: db
+      table: a
+      node_id: id
+      property_mappings: {id: id}
+    - label: B
+      database: db
+      table: b
+      node_id: id
+      property_mappings: {id: id}
+    - label: C
+      database: db
+      table: c
+      node_id: id
+      property_mappings: {id: id}
+  edges:
+    - type: R
+      database: db
+      table: r_ab
+      from_id: from_id
+      to_id: to_id
+      from_node: A
+      to_node: B
+      property_mappings: {since: since}
+    - type: R
+      database: db
+      table: r_ac
+      from_id: from_id
+      to_id: to_id
+      from_node: A
+      to_node: C
+      property_mappings: {since: since}
+"#,
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap();
+    let lowered = |q: &str| {
+        translate_bound_plan(q, &schema, &ReadOptions::default())
+            .map(|t| t.sql)
+            .map_err(|e| e.to_string())
+    };
+    for q in [
+        "MATCH (a:A)-[r1:R]->(b:B), (a)-[r2:R]->(c:C) WITH [r1, r2] AS l RETURN l[0].since AS s",
+        "MATCH (a:A)-[r1:R]->(b:B), (a)-[r2:R]->(c:C) WITH [r1, r2] AS l RETURN l ORDER BY l",
+    ] {
+        match lowered(q) {
+            Err(e) if e.contains("several labels or types") => {}
+            other => panic!("{q}: expected refused by name, got {other:?}"),
+        }
+    }
+    // One definition twice: the tuple list and its property lower.
+    assert!(lowered(
+        "MATCH (a:A)-[r1:R]->(b:B), (a)-[r2:R]->(b2:B) WITH [r1, r2] AS l \
+             RETURN l[0].since AS s"
+    )
+    .is_ok());
+}
+
+/// S15a (#1380): a list of nodes of several labels returned (or carried by
+/// a WITH) is spelled as graph values, each element by its own label's
+/// map; a list of one label's spellings is unchanged.
+#[test]
+fn a_list_of_nodes_of_several_labels_returns_their_values_1380() {
+    has(
+        "MATCH (a:User), (p:Post) RETURN [a, p] AS l",
+        &["'User:'", "'Post:'"],
+    );
+    has(
+        "MATCH (a:User)-[:LIKED]->(x:Post) RETURN [a, x] AS l",
+        &["'User:'", "'Post:'"],
+    );
+    sql("MATCH (a:User), (p:Post) WITH [a, p] AS l RETURN l");
+    sql("MATCH (a:User), (p:Post) RETURN [[a], [p]] AS l");
+    sql("MATCH (a:User), (p:Post) RETURN collect([a, p]) AS l");
+    // One label's list keeps the tuple spelling, mapped to values.
+    has(
+        "MATCH (a:User), (b:User) RETURN [a, b] AS l",
+        &["arrayMap(__cg_e ->"],
+    );
+}
+
+/// S15a (#1380): `collect(nodes(p))` of a mixed path collects the path's
+/// values (lists of maps), never tuples.
+#[test]
+fn collect_nodes_of_a_mixed_path_returns_their_values_1380() {
+    has(
+        "MATCH p = (a:User)-[:LIKED]->(x:Post) RETURN collect(nodes(p)) AS nss",
+        &["'User:'", "'Post:'"],
+    );
+    sql("MATCH p = (a:User)-[:LIKED]->(x:Post) WITH collect(nodes(p)) AS nss RETURN nss");
+    sql("MATCH p = (a:User)-[:FOLLOWS|AUTHORED*1..2]->(b) RETURN collect(nodes(p)) AS nss");
+    sql("MATCH p = (a:User)-[:LIKED]->(x:Post) RETURN collect(relationships(p)) AS rss");
+    // One label's path keeps the tuple spelling.
+    has(
+        "MATCH p = (a:User)-[:FOLLOWS]->(b:User) RETURN collect(nodes(p)) AS nss",
+        &["arrayMap(__cg_e -> arrayMap(__cg_e1 ->"],
     );
 }
 
@@ -7763,13 +8039,13 @@ fn a_shortest_path_between_composite_ids_keys_nodes_by_their_tuples() {
         .sql,
     );
     for p in [
-        "toString(tuple(start_node.bank, start_node.num)) AS start_id",
-        "JOIN db.sent AS rel ON toString(tuple(rel.fb, rel.fnum)) = vlp_v2_frontier.node \
-         JOIN db.acct AS end_node ON toString(tuple(end_node.bank, end_node.num)) = \
-         toString(tuple(rel.tb, rel.tnum))",
+        "toString(tuple(vlp_v2_start.bank, vlp_v2_start.num)) AS start_id",
+        "JOIN db.sent AS vlp_v2_rel ON toString(tuple(vlp_v2_rel.fb, vlp_v2_rel.fnum)) = vlp_v2_frontier.node \
+         JOIN db.acct AS vlp_v2_end ON toString(tuple(vlp_v2_end.bank, vlp_v2_end.num)) = \
+         toString(tuple(vlp_v2_rel.tb, vlp_v2_rel.tnum))",
         // A row with a NULL end part relates no node (a key's text of NULL
         // would equal itself; review).
-        "(rel.fb IS NOT NULL) AND (rel.fnum IS NOT NULL)",
+        "(vlp_v2_rel.fb IS NOT NULL) AND (vlp_v2_rel.fnum IS NOT NULL)",
         "v2.start_id = toString(tuple(v0.bank, v0.num))",
         "v2.end_id = toString(tuple(v1.bank, v1.num))",
     ] {
@@ -8080,10 +8356,6 @@ fn subquery_shapes_not_lowered() {
          AS l",
         "inside a list comprehension",
     );
-    not_lowered(
-        "MATCH (a:User) RETURN [(a)-[:FOLLOWS]->(b) | b] AS l",
-        "a pattern comprehension of nodes",
-    );
     // An ORDER BY reading a projected name.
     not_lowered(
         "MATCH (a:User) RETURN a ORDER BY size((a)-[:FOLLOWS]->())",
@@ -8150,17 +8422,124 @@ fn counts_of_lists_of_nodes_and_relationships() {
         sql(q);
     }
     // A list built over a list that may be NULL (`split(NULL)` is an array
-    // here, NULL in Cypher) is not counted: it falls back (review, #1377).
-    not_lowered(
+    // here, NULL in Cypher) is counted over the rows where it is not NULL:
+    // the WITH carries its NULL condition (`__null`, #1377 review updated
+    // by S15b's present-list counting).
+    sql(
         "MATCH (a:User) WITH [x IN split(CASE WHEN a.age > 26 THEN 'x' END, ',') | a] AS l \
          RETURN count(l) AS d",
-        "count() of lists of nodes or relationships",
     );
     // Distinct by whole tuples: parallel relationships of a type without
     // `edge_id` (same ends) are told apart by their properties (review).
     has(
         "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN count(DISTINCT bs) AS c",
         &["count(DISTINCT w1.v4)"],
+    );
+    // `collect(DISTINCT bs)` already lowered (S11b); pinned here (S15b).
+    sql(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
+         RETURN collect(DISTINCT bs) AS l",
+    );
+}
+
+/// S15b (#1378): a pattern comprehension of nodes or relationships lowers
+/// collecting element tuples; `count()` of it counts its matches, and
+/// returned it maps the tuples to values.
+#[test]
+fn count_of_a_pattern_comprehension_of_nodes_1378() {
+    sql("MATCH (a:User) RETURN count([(a)-[:FOLLOWS]->(b:User) | b]) AS c");
+    sql("MATCH (a:User) RETURN count(DISTINCT [(a)-[:FOLLOWS]->(b:User) | b]) AS c");
+    sql("MATCH (a:User) RETURN count([(a)-[r:FOLLOWS]->(b:User) | r]) AS c");
+    has(
+        "MATCH (a:User) RETURN [(a)-[:FOLLOWS]->(b:User) | b] AS l",
+        &["arrayMap(__cg_e ->"],
+    );
+    sql("MATCH (a:User) WITH [(a)-[:FOLLOWS]->(b:User) | b] AS bs \
+         RETURN count(bs) AS c, size(bs) AS n");
+    sql("MATCH (a:User) RETURN [(a)-[:FOLLOWS]->(b:User) | b.name] AS l");
+}
+
+/// S15b (#1378): a CASE of element lists of one kind lowers over held
+/// lists; `count()` counts the rows where it is not NULL. Mixing element
+/// kinds stays refused.
+#[test]
+fn count_of_a_case_of_a_list_of_nodes_1378() {
+    sql(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
+         RETURN count(CASE WHEN a.age > 26 THEN bs END) AS c",
+    );
+    sql(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
+         RETURN CASE WHEN a.age > 26 THEN bs END AS l",
+    );
+    sql(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
+         RETURN count(CASE WHEN a.age > 26 THEN bs ELSE bs END) AS c",
+    );
+    sql(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
+         RETURN collect(CASE WHEN a.age > 26 THEN bs END) AS l",
+    );
+    sql(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
+         WITH CASE WHEN a.age > 26 THEN bs END AS l RETURN count(l) AS c",
+    );
+    sql(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
+         WITH a, CASE WHEN a.age > 26 THEN bs END AS l RETURN a.name, l",
+    );
+    not_lowered(
+        "MATCH (a:User)-[r:FOLLOWS]->(b:User) WITH a, collect(b) AS bs, collect(r) AS rs \
+         RETURN count(CASE WHEN a.age > 26 THEN bs ELSE rs END) AS c",
+        "CASE of nodes or relationships of a list",
+    );
+}
+
+/// S15b (#1378): an index or slice of a list of nodes lowers: the element
+/// (NULL out of range, or of a NULL bound), a list slice, a property of
+/// the element. Grouping, DISTINCT and ORDER BY by an indexed element
+/// stay loud.
+#[test]
+fn element_and_slice_of_a_list_of_nodes_1378() {
+    for q in [
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN bs[0] AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN bs[-1] AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN bs[0].name AS n",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN bs[0..1] AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN bs[null..1] AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs, collect(a.age) AS ages \
+         RETURN bs[ages[5]..] AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
+         RETURN count(bs[0]) AS c, count(bs[0..1]) AS d, count(bs[null..1]) AS e, \
+         size(bs[null..1]) AS n",
+        "MATCH p = (a:User)-[:FOLLOWS*1..2]->(b:User) WITH nodes(p) AS ns RETURN ns[0] AS n",
+        "MATCH (a:User)-[r:FOLLOWS*1..2]->(b:User) RETURN r[0] AS n",
+    ] {
+        sql(q);
+    }
+    not_lowered(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
+         RETURN bs[0] AS x, count(*) AS c",
+        "grouping by an element of a list of nodes or relationships",
+    );
+    not_lowered(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
+         RETURN DISTINCT bs[0] AS x",
+        "grouping by an element of a list of nodes or relationships",
+    );
+    not_lowered(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
+         RETURN bs[0].name AS n ORDER BY bs[0]",
+        "ORDER BY a node or relationship of a list",
+    );
+}
+
+#[test]
+fn min_of_a_list_of_nodes_is_refused_1378() {
+    // Also pinned in `what_is_not_lowered_yet`.
+    not_lowered(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN min(bs) AS m",
+        "min() of lists of nodes or relationships",
     );
 }
 
@@ -9277,6 +9656,98 @@ fn an_optional_match_after_a_grouping_with_joins_on_the_keys() {
     );
 }
 
+/// #1425: `collect(f) + [u]` in an aggregating WITH: `u` is grouped by its
+/// identity alone, so the non-identity slots of `[u]`'s tuple are read as
+/// any one of their group's values (slot-level `any()` at the tuple build,
+/// not a select-item wrap), on both dialects. A tuple built inside an
+/// aggregate (`collect(u)`) keeps its bare slots (no nested aggregate), and
+/// with no grouping item for `u` nothing is wrapped (today's refusal path).
+#[test]
+fn collect_plus_a_grouped_node_in_an_aggregation_1425() {
+    let q = "MATCH (u:User) OPTIONAL MATCH (u)-[:FOLLOWS]->(f:User) \
+             WITH u, collect(f) + [u] AS l RETURN [x IN l | x.user_id] AS ids";
+    let got = squash(&sql(q));
+    assert!(
+        got.contains(
+            "[tuple(v0.user_id, any(v0.age), any(v0.city), any(v0.country), \
+                      any(v0.email_address), any(v0.is_active), any(v0.full_name), \
+                      any(v0.registration_date), any(v0.user_id))])"
+        ),
+        "grouped node's tuple slots any()-wrapped: {got}"
+    );
+    assert!(got.contains("GROUP BY v0.user_id"), "{got}");
+    assert!(!got.contains("GROUP BY v0.user_id, v0.age"), "{got}");
+    // A tuple inside the aggregate itself: no nested `any()`.
+    let got = squash(&sql(
+        "MATCH (u:User) OPTIONAL MATCH (u)-[:FOLLOWS]->(f:User) \
+         WITH u, collect(u) AS all, collect(f) + [u] AS l RETURN size(all) AS n",
+    ));
+    assert!(
+        got.contains("collect_if") || got.contains("groupArrayIf"),
+        "{got}"
+    );
+    assert!(
+        !got.contains("tuple(any(v0.user_id), any(v0.age)"),
+        "collect(u) tuple wrapped: {got}"
+    );
+    // No grouping item for `u`: refused (as before, at binding), never wrapped.
+    let err = translate_bound_plan(
+        "MATCH (u:User) OPTIONAL MATCH (u)-[:FOLLOWS]->(f:User) \
+         WITH collect(f) + [u] AS l RETURN [x IN l | x.user_id] AS ids",
+        &social(),
+        &ReadOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("neither aggregated nor a grouping key"),
+        "{err}"
+    );
+    // The Databricks twin: `any_value` slots, grouped by the identity alone.
+    let got = squash(&databricks_sql(q, &social()).unwrap());
+    assert!(
+        got.contains("any_value(v0.age, true)"),
+        "databricks slots unwrapped: {got}"
+    );
+    assert!(got.contains("GROUP BY v0.user_id"), "{got}");
+    assert!(!got.contains("GROUP BY v0.user_id, v0.age"), "{got}");
+}
+
+/// #1425 review: an item with no aggregate in it is a grouping key, so the
+/// grouped node's tuple in it (`[u] AS s`) reads its columns as they are, in
+/// the SELECT and in the GROUP BY alike; only the item with an aggregate
+/// (`collect(f) + [u]`) reads `any()` of them.
+#[test]
+fn a_list_of_a_grouped_node_without_an_aggregate_reads_its_columns_1425() {
+    for item in [
+        "[u]",
+        "[x IN [u] | x]",
+        "[x IN [u] | x.name]",
+        "{a: [x IN [u] | x.city]}",
+    ] {
+        let q = format!(
+            "MATCH (u:User) OPTIONAL MATCH (u)-[:FOLLOWS]->(f:User) \
+             WITH u, {item} AS s, count(f) AS c RETURN u.user_id AS id, c"
+        );
+        for got in [sql(&q), databricks_sql(&q, &social()).unwrap()] {
+            let got = squash(&got);
+            let at = got.find("GROUP BY").expect("a GROUP BY");
+            assert!(!got[at..].contains("any"), "an aggregate key in\n{got}");
+            assert!(
+                !got.contains("tuple(v0.user_id, any(v0.age)")
+                    && !got.contains("any_value(v0.age, true), any_value(v0.city, true)"),
+                "slots read of the group in\n{got}"
+            );
+        }
+    }
+    // Beside one that has: each its own way.
+    let got = squash(&sql(
+        "MATCH (u:User)-[:FOLLOWS]->(f:User) WITH u, [u] AS s, collect(f) + [u] AS l \
+         RETURN size(s) AS a, size(l) AS b",
+    ));
+    assert!(got.contains("[tuple(v0.user_id, v0.age,"), "{got}");
+    assert!(got.contains("[tuple(v0.user_id, any(v0.age)"), "{got}");
+}
+
 /// S11o6: `collect(CASE … THEN null ELSE [..] END)` collects the lists only
 /// (ClickHouse holds no NULL array: the NULL read `[]`, which it kept), and
 /// a list of values grouped by is grouped by its key (its items may be of
@@ -10066,7 +10537,7 @@ graph_schema:
         "the Bool part is not cast:\n{got}"
     );
     assert!(
-        got.contains("CAST(start_node.d AS DateTime64(3))"),
+        got.contains("CAST(vlp_v1_start.d AS DateTime64(3))"),
         "the Date part is folded with the DateTime ends:\n{got}"
     );
 }
@@ -10495,10 +10966,142 @@ fn a_property_of_any_value_1381() {
         sql("MATCH (a:User) RETURN (a).name AS n"),
         sql("MATCH (a:User) RETURN a.name AS n"),
     );
-    // Of a list of nodes: not lowered (#1378), as `bs[0]` is not.
-    not_lowered(
+    // Of a list of nodes (#1378, S15b): its element's property slot.
+    has(
         "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN bs[0].name AS f",
-        "an element or slice of a list of nodes or relationships",
+        &["tupleElement(CASE WHEN (0) IS NULL THEN tuple(NULL,"],
+    );
+}
+
+/// A schema whose every slot column of `User` has a declared type (#1381).
+fn typed_user_schema() -> GraphSchema {
+    GraphSchemaConfig::from_yaml_str(
+        r#"
+name: reduce1381
+graph_schema:
+  nodes:
+    - label: User
+      database: db
+      table: users
+      node_id: user_id
+      column_types: {user_id: UInt64, name: String, age: UInt64}
+      property_mappings: {user_id: user_id, name: name, age: age}
+  edges:
+    - type: FOLLOWS
+      database: db
+      table: follows
+      from_id: follower_id
+      to_id: followed_id
+      from_node: User
+      to_node: User
+      column_types: {follower_id: UInt64, followed_id: UInt64}
+      property_mappings: {}
+"#,
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap()
+}
+
+/// `reduce(acc = [], …)`: the empty accumulator is spelled as a typed
+/// empty array of the folded list's element type (#1381).
+#[test]
+fn reduce_with_an_empty_list_accumulator_1381() {
+    // A scalar list of literals: the meeting type of its elements.
+    has(
+        "RETURN reduce(acc = [], x IN [1, 2, 3] | acc + [x]) AS r",
+        &["CAST([], 'Array(Int64)')"],
+    );
+    has(
+        "RETURN reduce(acc = [], x IN ['a', 'b'] | acc + [x]) AS r",
+        &["CAST([], 'Array(String)')"],
+    );
+    // A list of lists folded with `acc + x`: the accumulator's elements
+    // are the inner list's elements.
+    has(
+        "RETURN reduce(acc = [], x IN [[1, 2], [3]] | acc + x) AS r",
+        &["CAST([], 'Array(Int64)')"],
+    );
+    // The canonical forms through a CASE's branches.
+    has(
+        "RETURN reduce(acc = [], x IN [1, 2] | CASE WHEN x > 1 THEN acc + [x] ELSE acc END) AS r",
+        &["CAST([], 'Array(Int64)')"],
+    );
+    // An element list (`collect(b)`): slots are the id column, then the
+    // declared properties in name order.
+    let schema = typed_user_schema();
+    let got = squash(&lowered(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH collect(b) AS bs \
+         RETURN reduce(acc = [], x IN bs | acc + [x]) AS r",
+        &schema,
+        &LowerOptions::default(),
+    ));
+    assert!(
+        got.contains("CAST([], 'Array(Tuple(UInt64, UInt64, String, UInt64))')"),
+        "{got}"
+    );
+    // The element variable is registered: `x.name` in the body is the
+    // tuple's slot read, and the accumulator is of that slot's type.
+    let got = squash(&lowered(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH collect(b) AS bs \
+         RETURN reduce(acc = [], x IN bs | acc + [x.name]) AS r",
+        &schema,
+        &LowerOptions::default(),
+    ));
+    assert!(
+        got.contains("CAST([], 'Array(String)')") && got.contains("tupleElement(v"),
+        "{got}"
+    );
+    // Databricks spells the same initial in its own cast.
+    let got = squash(
+        &databricks_sql(
+            "RETURN reduce(acc = [], x IN [1, 2, 3] | acc + [x]) AS r",
+            &social(),
+        )
+        .unwrap(),
+    );
+    assert!(got.contains("CAST(array() AS ARRAY<BIGINT>)"), "{got}");
+    let got = squash(
+        &databricks_sql(
+            "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH collect(b) AS bs \
+             RETURN reduce(acc = [], x IN bs | acc + [x]) AS r",
+            &schema,
+        )
+        .unwrap(),
+    );
+    assert!(
+        got.contains(
+            "CAST(array() AS ARRAY<STRUCT<_1: BIGINT, _2: BIGINT, _3: STRING, _4: BIGINT>>)"
+        ) || got.contains("ARRAY<STRUCT<"),
+        "{got}"
+    );
+}
+
+/// `reduce(acc = [], …)` whose accumulator's element type is not provable
+/// keeps the bare `[]` it had (#1381 review): the server answers where
+/// nothing is appended, and refuses the rest. Typing it from the list alone
+/// would silently coerce a transformed element.
+#[test]
+fn reduce_with_an_unproved_empty_accumulator_is_as_before_1381() {
+    for q in [
+        "RETURN reduce(acc = [], x IN $l | acc + [x]) AS r",
+        "RETURN reduce(acc = [], x IN [] | acc + [x]) AS r",
+        "WITH [] AS l RETURN reduce(acc = [], x IN l | acc + [x]) AS r",
+        "RETURN reduce(acc = [], x IN [1, 2] | []) AS r",
+        // A transformed element's type is not the list's.
+        "RETURN reduce(acc = [], x IN ['1', '2'] | acc + [toInteger(x)]) AS r",
+        "RETURN reduce(acc = [], x IN [1, 2] | acc + [toString(x)]) AS r",
+        "RETURN reduce(acc = [], x IN ['1'] | CASE WHEN true THEN acc + [toInteger(x)] ELSE acc END) AS r",
+    ] {
+        let got = squash(&sql(q));
+        assert!(!got.contains("CAST([]"), "{q}: a typed `[]` in\n{got}");
+    }
+    // The social schema declares no column types: a node's tuple slots are
+    // of unknown type there, which no server appends to `[]` (Code 53).
+    not_lowered(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH collect(b) AS bs \
+         RETURN reduce(acc = [], x IN bs | acc + [x]) AS r",
+        "`+` of lists of nodes or relationships",
     );
 }
 
@@ -12248,7 +12851,7 @@ fn an_edge_table_named_f_does_not_shadow_the_bfs_frontier() {
     );
     assert!(got.contains("vlp_v1_bfs AS vlp_v1_frontier"), "{got}");
     assert!(
-        got.contains(" JOIN db.f AS rel ON rel.from_id = vlp_v1_frontier.node"),
+        got.contains(" JOIN db.f AS vlp_v1_rel ON vlp_v1_rel.from_id = vlp_v1_frontier.node"),
         "{got}"
     );
     assert!(!got.contains("vlp_v1_bfs AS f"), "{got}");
@@ -12305,6 +12908,115 @@ fn a_rowwise_bfs_names_its_seed_and_kept_steps() {
         !got.contains(" AS s ") && !got.contains(" AS reached"),
         "{got}"
     );
+}
+
+/// #1542: the repro schema — its node table is named `rel`, the search's
+/// baked relationship alias.
+fn rel_schema() -> GraphSchema {
+    GraphSchemaConfig::from_yaml_str(
+        r"
+name: lower_default_rel
+graph_schema:
+  nodes:
+    - label: U
+      database: db
+      table: rel
+      node_id: uid
+      property_mappings: { uid: uid, name: name }
+  edges:
+    - type: F
+      database: db
+      table: f
+      from_id: from_id
+      to_id: to_id
+      from_node: U
+      to_node: U
+      property_mappings: {}
+",
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap()
+}
+
+/// #1542: a search over a node table named `rel` — the #1515 mechanism
+/// reversed. The baked aliases (`start_node` / `end_node` / `rel`) take the
+/// namespaced fate at `Search` construction (`vlp_{var}_start` /
+/// `_end` / `_rel`), and every conjunct and value reads through them: the
+/// edge join no longer spells the node table's own name into the step's
+/// scope, so ClickHouse cannot bind `rel.` reads to `db.rel`.
+#[test]
+fn a_search_over_a_node_table_named_rel_1542() {
+    let schema = rel_schema();
+    let q =
+        "MATCH p = shortestPath((x:U {uid: 1})-[:F*1..5]->(y:U {uid: 2})) RETURN length(p) AS l";
+    let got = squash(
+        &translate_bound_plan(q, &schema, &ReadOptions::default())
+            .unwrap()
+            .sql,
+    );
+    assert!(got.contains("FROM db.rel AS vlp_v1_start"), "{got}");
+    assert!(
+        got.contains(" JOIN db.f AS vlp_v1_rel ON vlp_v1_rel.from_id = vlp_v1_frontier.node"),
+        "{got}"
+    );
+    assert!(
+        got.contains(" JOIN db.rel AS vlp_v1_end ON vlp_v1_end.uid = vlp_v1_rel.to_id"),
+        "{got}"
+    );
+    // The start conjunct reads through the namespaced alias too.
+    assert!(got.contains("vlp_v1_start.uid = 1"), "{got}");
+    assert!(!got.contains("AS start_node"), "{got}");
+    assert!(!got.contains("AS end_node"), "{got}");
+    assert!(!got.contains("AS rel ON"), "{got}");
+    // Carried path: the walk back's edge subquery, its node join, the
+    // first-node tie-back and the parallel-edge pick agree with the
+    // namespaced aliases.
+    let q = "MATCH p = shortestPath((x:U {uid: 1})-[:F*1..5]->(y:U {uid: 2})) RETURN p";
+    let got = squash(
+        &translate_bound_plan(q, &schema, &ReadOptions::default())
+            .unwrap()
+            .sql,
+    );
+    assert!(
+        got.contains(" JOIN db.rel AS vlp_v1_end ON vlp_v1_end.uid = w.node"),
+        "{got}"
+    );
+    assert!(
+        got.contains(" AS vlp_v1_rel ON vlp_v1_rel.from_id = lv.parent"),
+        "{got}"
+    );
+    assert!(
+        got.contains(" JOIN db.rel AS vlp_v1_start ON vlp_v1_start.uid = w.start_id"),
+        "{got}"
+    );
+    assert!(
+        got.contains("toString(tuple(vlp_v1_rel.from_id, vlp_v1_rel.to_id))"),
+        "{got}"
+    );
+    assert!(!got.contains("AS start_node"), "{got}");
+    assert!(!got.contains("AS end_node"), "{got}");
+    assert!(!got.contains("AS rel ON"), "{got}");
+    assert!(!got.contains(" rel.from_id"), "{got}");
+    assert!(!got.contains(" rel.to_id"), "{got}");
+    // Databricks twin: the row-wise step carries the same names.
+    for q in [
+        "MATCH p = shortestPath((x:U {uid: 1})-[:F*1..5]->(y:U {uid: 2})) RETURN length(p) AS l",
+        "MATCH p = shortestPath((x:U {uid: 1})-[:F*1..5]->(y:U {uid: 2})) RETURN p",
+    ] {
+        let got = squash(&databricks_sql(q, &schema).unwrap());
+        assert!(
+            got.contains(" AS vlp_v1_rel ON vlp_v1_rel.from_id ="),
+            "{q}: {got}"
+        );
+        assert!(
+            got.contains(" JOIN db.rel AS vlp_v1_end ON vlp_v1_end.uid = vlp_v1_rel.to_id"),
+            "{q}: {got}"
+        );
+        assert!(!got.contains("AS start_node"), "{q}: {got}");
+        assert!(!got.contains("AS end_node"), "{q}: {got}");
+        assert!(!got.contains("AS rel ON"), "{q}: {got}");
+    }
 }
 
 /// #1418 review: non-ASCII text split by an empty delimiter slices code
@@ -12862,4 +13574,62 @@ fn unproved_subscript_map_key_reads_fall_back_1607() {
         "WITH [{id: 2}] AS ms MATCH (u:User) WHERE u.user_id = ms[0].id RETURN u.name",
     ));
     assert!(!got.contains("ifNull("), "proved read guarded\n{got}");
+}
+
+/// #1640 review: an index into a list of lists of nodes keeps their kind,
+/// so what it gives is returned as nodes (it was the columns' values), NULL
+/// out of range; a list of nodes that can be NULL is no element of a list
+/// (it would be read back as `[]`).
+#[test]
+fn an_indexed_list_of_node_lists_is_nodes_1378() {
+    for q in [
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN [[a, b], [b]][0] AS l",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH [[a, b], [b]] AS n RETURN n[0] AS l",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a.age AS i, collect([a, b]) AS n \
+         RETURN i, n[0] AS l",
+        "MATCH p = (a:User)-[:FOLLOWS]->(b:User) RETURN [nodes(p)][0] AS l",
+    ] {
+        let got = squash(&sql(q));
+        assert!(
+            got.contains("arrayMap(__cg_e -> "),
+            "{q}: not nodes in\n{got}"
+        );
+        assert!(
+            got.contains("CASE WHEN"),
+            "{q}: NULL out of range in\n{got}"
+        );
+    }
+    // `IN` of a list that is NULL is NULL, not false; `IS NULL` a boolean.
+    has(
+        "MATCH (a:User) WITH a, CASE WHEN a.age > 2 THEN [a] END AS l WHERE NOT a IN l \
+         RETURN a.name AS n",
+        &["CAST(CASE WHEN CASE WHEN v0.age > 2 THEN false ELSE true END THEN NULL WHEN"],
+    );
+    has(
+        "MATCH (a:User) RETURN [a, a][0..a.age] IS NULL AS l",
+        &["CAST(v0.age IS NULL AS Nullable(Bool))"],
+    );
+    // Of a path nothing matches: the empty list, not NULL.
+    has(
+        "MATCH p = (a:User)-[:FOLLOWS]->(x:Post) RETURN collect(nodes(p)) AS l",
+        &["THEN [] ELSE [] END AS \"l\""],
+    );
+    let nullable = "CASE WHEN a.age > 2 THEN [a] END";
+    for list in [
+        format!("[[a], {nullable}]"),
+        "[[a], [a][null..1]]".to_string(),
+        "[[a], [[a]][a.age]]".to_string(),
+        format!("[x IN [1, 2] | {nullable}]"),
+        "[x IN [[a], [a, a]] | x[null..]]".to_string(),
+        "[(a)-[:FOLLOWS]->(b:User) | CASE WHEN b.age > 3 THEN [b] END]".to_string(),
+    ] {
+        not_lowered(
+            &format!("MATCH (a:User) RETURN {list} AS l"),
+            "a list of nodes or relationships that may be NULL in a list",
+        );
+    }
+    not_lowered(
+        &format!("MATCH (a:User) WITH a, {nullable} AS c RETURN [[a], c] AS l"),
+        "a list of nodes or relationships that may be NULL in a list",
+    );
 }
