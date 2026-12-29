@@ -57,9 +57,8 @@ impl<'s> Lowerer<'s> {
     /// relation's `column_types`) instead expands at this scan: the scan
     /// ARRAY JOINs it (one row per element; none for an empty or NULL
     /// array) and the element is read thereafter, so a count over the end
-    /// sums array lengths and `collect` flattens by construction. Types
-    /// known but not covering an identity column refuse (see below); no
-    /// types at all keep the scalar embed.
+    /// sums array lengths and `collect` flattens by construction. An
+    /// identity column of unknown type keeps the scalar embed.
     pub(super) fn embed_end(
         &mut self,
         r: VarId,
@@ -117,8 +116,9 @@ impl<'s> Lowerer<'s> {
         // merged over its definitions by physical column; `ns` is the
         // relation's synthesized schema, whose are empty). No types at
         // all (a YAML-only schema): scalar embed, exactly as before.
-        // Types known but not covering an identity column: scalar-vs-array
-        // is genuinely unknown, never a silent 1:1. An `Array(…)` identity
+        // The same where some types are known, not an identity column's: an
+        // unknown type keeps its SQL (`VALUE_TYPES.md` §1). An `Array(…)`
+        // identity
         // column expands at this scan (an ARRAY JOIN), and the element is
         // read thereafter (`Lowerer::physical`).
         //
@@ -134,17 +134,6 @@ impl<'s> Lowerer<'s> {
                 .or_else(|| ns.column_types.get(c))
                 .or_else(|| ns.column_types.get(p))
         };
-        if !relation.column_types.is_empty() || !ns.column_types.is_empty() {
-            for (p, c) in relation.id.iter().zip(&end) {
-                if type_of(p, c).is_none() {
-                    return unsupported(format!(
-                        "an array-valued end whose type is not declared: column {c} of :{} \
-                         is an identity column with no declared column type",
-                        relation.label
-                    ));
-                }
-            }
-        }
         let array_ids: Vec<(
             String,
             String,
@@ -347,24 +336,15 @@ impl<'s> Lowerer<'s> {
             };
             // #504 (fix round 1): an identity column whose type is known
             // to be an array expands in this arm (one row per element, so
-            // the relation groups by the element, not the whole array);
-            // types known but not covering it refuse, as at `embed_end`.
+            // the relation groups by the element, not the whole array).
             let mut arm_joins: Vec<ArrayJoin> = Vec::new();
             let mut element_of: std::collections::HashMap<String, String> = Default::default();
             for p in &relation.id {
                 let Some(c) = physical_of(p) else {
                     return unsupported(format!("internal: a source of {name} without its id"));
                 };
-                let ty = relation.column_types.get(&c);
-                if relation.column_types.is_empty() {
+                let Some(ty) = relation.column_types.get(&c) else {
                     continue;
-                }
-                let Some(ty) = ty else {
-                    return unsupported(format!(
-                        "an array-valued end whose type is not declared: column {c} of :{} \
-                         is an identity column with no declared column type",
-                        relation.label
-                    ));
                 };
                 if ty.array_element().is_some() {
                     if current_function_mapper().unwind().is_none() {

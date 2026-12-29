@@ -710,18 +710,17 @@ fn coupled_match_count_counts_array_elements() {
     assert!(!got.contains("groupArray(v3.answers)"), "{got}");
 }
 
-/// #504: `column_types` populated but the identity column absent from it:
-/// scalar-vs-array is genuinely unknown, so both shapes refuse rather
-/// than silently count 1:1.
+/// #504: `column_types` populated but the identity column absent from it: an
+/// unknown type keeps its SQL (`VALUE_TYPES.md` §1), so a scalar identity
+/// whose type is not written down is never refused for its neighbours'.
 #[test]
-fn coupled_count_refuses_when_identity_type_undeclared() {
-    let schema = coupled_schema("      column_types: {query: String}\n");
+fn coupled_count_unchanged_when_identity_type_undeclared() {
+    let untyped = coupled_schema("");
+    let partial = coupled_schema("      column_types: {query: String}\n");
     for q in [COUPLED_OPTIONAL, COUPLED_PLAIN] {
-        let err = translate_bound_plan(q, &schema, &ReadOptions::default()).unwrap_err();
-        assert!(
-            err.contains("an array-valued end whose type is not declared"),
-            "{q}: {err}"
-        );
+        let got = lowered(q, &partial, &LowerOptions::default());
+        assert!(!got.contains("ARRAY JOIN"), "{got}");
+        assert_eq!(got, lowered(q, &untyped, &LowerOptions::default()), "{q}");
     }
 }
 
@@ -839,12 +838,12 @@ fn coupled_standalone_rip_reads_array_elements() {
     assert!(!got.contains("e.answers AS \"ip\""), "{got}");
 }
 
-/// #504 (fix round 1): whole-node demand must not bypass the decision:
-/// with types populated but the identity absent, every whole-node shape
-/// refuses, in both MATCH shapes and standalone.
+/// #504 (fix round 1): the same for whole-node reads, in both MATCH shapes
+/// and standalone: types populated but the identity absent change nothing.
 #[test]
-fn coupled_whole_node_refuses_when_identity_type_undeclared() {
-    let schema = coupled_schema("      column_types: {query: String}\n");
+fn coupled_whole_node_unchanged_when_identity_type_undeclared() {
+    let untyped = coupled_schema("");
+    let partial = coupled_schema("      column_types: {query: String}\n");
     for q in [
         "MATCH (a:IP)-[:REQUESTED]->(d:Domain) OPTIONAL MATCH (d)-[:RESOLVED_TO]->(rip) RETURN rip",
         "MATCH (a:IP)-[:REQUESTED]->(d:Domain)-[:RESOLVED_TO]->(rip:ResolvedIP) RETURN rip",
@@ -854,11 +853,9 @@ fn coupled_whole_node_refuses_when_identity_type_undeclared() {
          RETURN rip, count(rip)",
         "MATCH (rip:ResolvedIP) RETURN rip",
     ] {
-        let err = translate_bound_plan(q, &schema, &ReadOptions::default()).unwrap_err();
-        assert!(
-            err.contains("an array-valued end whose type is not declared"),
-            "{q}: {err}"
-        );
+        let got = lowered(q, &partial, &LowerOptions::default());
+        assert!(!got.contains("ARRAY JOIN"), "{got}");
+        assert_eq!(got, lowered(q, &untyped, &LowerOptions::default()), "{q}");
     }
 }
 
