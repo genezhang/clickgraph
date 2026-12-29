@@ -6080,6 +6080,142 @@ graph_schema:
     );
 }
 
+/// #1574: an element of a mixed-type list is a `Variant` on ClickHouse
+/// (`use_variant_as_common_type`), whose NULL `count`/`toString` treat as a
+/// value. The element is exported plain (a cast to `Dynamic` breaks
+/// `IN`, joins and ordering — review); only count/count(DISTINCT)/
+/// collect/toString spell present-only. A one-shape list is
+/// byte-identical (untracked, no present-only spelling).
+#[test]
+fn unwound_variant_element_spells_present_only_1574() {
+    let plain = sql("MATCH (x:User) UNWIND [x.name, x.age] AS e RETURN e");
+    assert!(
+        plain.contains(r#"__cg_element AS "v1""#),
+        "element must export plain: {plain}"
+    );
+    assert!(
+        !plain.contains("CAST(__cg_element AS"),
+        "element must not be cast: {plain}"
+    );
+    // `IN` over the plain element (the reviewer's regression shape).
+    let in_list =
+        sql("MATCH (x:User) UNWIND [x.name, x.age] AS e WITH e WHERE e IN ['a', 'c'] RETURN e");
+    assert!(
+        !in_list.contains("CAST(__cg_element AS"),
+        "IN shape must not cast the element: {in_list}"
+    );
+    // A one-type list unwound (SQL-only shape: no column types known, so
+    // tracked): RETURN / ORDER BY / min spell as before, no cast.
+    for q in [
+        "MATCH (u:User) UNWIND [u.name, u.city] AS v RETURN v, count(*) AS c",
+        "MATCH (u:User) UNWIND [u.name, u.city] AS v RETURN v ORDER BY v",
+        "MATCH (u:User) UNWIND [u.name, u.city] AS v RETURN min(v) AS m",
+    ] {
+        let got = sql(q);
+        assert!(
+            !got.contains("CAST(__cg_element AS"),
+            "{q}: element must not be cast: {got}"
+        );
+    }
+    // Option 2 (#1574, live-proved): count/count(DISTINCT)/collect/toString
+    // of a Variant NULL spell apart from every other consumer.
+    has(
+        "MATCH (x:User) UNWIND [x.name, x.age] AS e RETURN count(e) AS c",
+        &["countIf(NOT isNull(w1.v1))"],
+    );
+    has(
+        "MATCH (x:User) UNWIND [x.name, x.age] AS e RETURN count(DISTINCT e) AS c",
+        &["uniqExactIf(w1.v1, NOT isNull(w1.v1))"],
+    );
+    // Over unwound rows `collect` is the ordered form, already
+    // conditioned on `NOT isNull` (spec check); the unordered scalar form
+    // spells `groupArrayIf(v, NOT isNull(v))` in `aggregate_value`.
+    has(
+        "MATCH (x:User) UNWIND [x.name, x.age] AS e RETURN collect(e) AS c",
+        &["groupArrayIf((tuple(w2.__o0, w2.__o1), w2.v1), NOT isNull(w2.v1))"],
+    );
+    has(
+        "MATCH (x:User) UNWIND [x.name, x.age] AS e RETURN toString(e) AS t",
+        &["if(isNull(w1.v1), NULL, toString(w1.v1))"],
+    );
+    let one_shape = sql("UNWIND [1, 2] AS x RETURN count(x) AS c");
+    assert!(
+        !one_shape.contains("CAST(__cg_element AS"),
+        "one-shape list must not be cast: {one_shape}"
+    );
+    assert!(
+        !one_shape.contains("countIf(NOT isNull"),
+        "one-shape count must stay plain: {one_shape}"
+    );
+    assert!(one_shape.contains("__cg_element AS"), "{one_shape}");
+    let got = squash(
+        &databricks_sql(
+            "MATCH (x:User) UNWIND [x.name, x.age] AS e RETURN count(e) AS c",
+            &social(),
+        )
+        .unwrap(),
+    );
+    assert!(
+        !got.contains("CAST(__cg_element AS"),
+        "Databricks export must not cast the element: {got}"
+    );
+    assert!(
+        got.contains("count_if(NOT isnull("),
+        "Databricks count must spell present-only: {got}"
+    );
+}
+
+/// #1574 review: `UNWIND x.v` over several labels is tracked when *some*
+/// label's column is an `Array(Variant)` — `shape` classes differing
+/// column types (or an undeclared one) `Mixed`, and that label's Variant
+/// NULLs would otherwise be counted and printed. The element exports
+/// plain; only the count spells present-only.
+#[test]
+fn unwound_variant_any_label_column_tracks_1574() {
+    let schema = GraphSchemaConfig::from_yaml_str(
+        r#"
+name: variant_any_label
+graph_schema:
+  nodes:
+    - label: A
+      database: db
+      table: a
+      node_id: id
+      property_mappings: {id: id, v: v}
+      column_types: {id: UInt64, v: 'Array(Variant(Int64, String))'}
+    - label: B
+      database: db
+      table: b
+      node_id: id
+      property_mappings: {id: id, v: v}
+      column_types: {id: UInt64, v: 'Array(String)'}
+    - label: C
+      database: db
+      table: c
+      node_id: id
+      property_mappings: {id: id, v: v}
+  edges: []
+"#,
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap();
+    for q in [
+        "MATCH (x:A|B) UNWIND x.v AS e RETURN count(e) AS c",
+        "MATCH (x:A|C) UNWIND x.v AS e RETURN count(e) AS c",
+    ] {
+        let got = lowered(q, &schema, &LowerOptions::default());
+        assert!(
+            !got.contains("CAST(__cg_element AS"),
+            "{q}: element must not be cast in\n{got}"
+        );
+        assert!(
+            got.contains("countIf(NOT isNull("),
+            "{q}: no present-only count in\n{got}"
+        );
+    }
+}
+
 /// S7c: a list of nodes, relationships or paths, and a property of an
 /// element, are lists S7e lowers.
 #[test]
@@ -9486,6 +9622,231 @@ fn a_boolean_compared_with_a_number_is_a_boolean() {
     );
 }
 
+/// #1478: `=` / `<>` of lists holding NULL elements is three-valued (NULL
+/// where a pair is NULL and none differs), spelled by the mapper's
+/// `arrayZip` CASE, never a plain `=` between the lists. Literal-literal
+/// lists still fold in the binder; bool/number element lists stay refused.
+#[test]
+fn list_equality_with_null_elements_1478() {
+    let q = "UNWIND [1] AS u WITH [y IN [1,null] | y] AS a, [y IN [1,2] | y] AS b \
+             RETURN a = [y IN [1,null] | y] AS e1, a = b AS e2, a IN [b] AS e3, \
+             [1,3] IN [y IN [[1,2],[1,null]] | y] AS e6";
+    let got = squash(&sql(q));
+    assert!(
+        got.contains("arrayZip(w2.v3, arrayResize(w2.v4, length(w2.v3)))"),
+        "no arrayZip CASE in\n{got}"
+    );
+    // The different-length arm, on the two list columns.
+    assert!(
+        got.contains("length(w2.v3) <> length(w2.v4)"),
+        "no length arm in\n{got}"
+    );
+    // No plain `=` between the two list columns (`e1`, `e2`, or `e3`'s
+    // one-element list).
+    for plain in ["w2.v3 = w2.v4", "w2.v3 = arrayMap("] {
+        assert!(!got.contains(plain), "plain `{plain}` in\n{got}");
+    }
+    // Regression pins: a literal fold stays a fold, and a scalar `IN`
+    // keeps its `has()` spelling.
+    let folded = squash(&sql("RETURN [1, null] = [1, null] AS e"));
+    assert!(
+        folded.contains("CAST(null AS Nullable(Bool))") && !folded.contains("arrayZip"),
+        "literal fold changed:\n{folded}"
+    );
+    let scalar_in = squash(&sql(
+        "UNWIND [2] AS x RETURN x IN [y IN [1, null] | y] AS a",
+    ));
+    assert!(
+        scalar_in.contains("has(arrayMap(") && !scalar_in.contains("arrayZip"),
+        "scalar IN spelling changed:\n{scalar_in}"
+    );
+    // Bool/number element lists stay loudly refused, reversed included.
+    not_lowered(
+        "RETURN [true, 1] = [1, true] AS e",
+        "a list of booleans compared with a list of other values",
+    );
+    not_lowered(
+        "WITH 1 < 2 AS b RETURN [true, b] = [1, true] AS e",
+        "a list of booleans compared with a list of other values",
+    );
+}
+
+/// #1478: `<>` of lists is the differs-first CASE (true where a pair
+/// differs or lengths do, NULL where a pair is NULL and none differs),
+/// never a negated plain `<>` and never the negation of the `=` text.
+#[test]
+fn list_not_equal_with_null_elements_1478() {
+    let q = "WITH [y IN [1,null] | y] AS a RETURN a <> [1,2] AS e";
+    let got = squash(&sql(q));
+    assert!(
+        got.contains("arrayZip(w1.v1, arrayResize([1, 2], length(w1.v1)))"),
+        "no arrayZip CASE in\n{got}"
+    );
+    assert!(
+        got.contains("length(w1.v1) <> length([1, 2]) THEN true"),
+        "no differs-first length arm in\n{got}"
+    );
+    assert!(
+        got.contains("p.1 IS NOT NULL AND p.2 IS NOT NULL AND p.1 <> p.2"),
+        "no differs predicate in\n{got}"
+    );
+    assert!(
+        got.contains("p.1 IS NULL OR p.2 IS NULL"),
+        "no NULL-pair predicate in\n{got}"
+    );
+    assert!(!got.contains("<> [1, 2] AS"), "plain `<>` in\n{got}");
+}
+
+/// #1478: `x IN l` of a list-typed `x` (a searched list in a list of lists,
+/// and `a IN [b]`) is the three-valued per-element `list_equal` test: no
+/// bare `has(` / `array_contains` around the list-typed `x`.
+#[test]
+fn in_list_of_lists_with_null_elements_1478() {
+    let q = "WITH [y IN [1,null] | y] AS a, [y IN [1,2] | y] AS b \
+             RETURN a IN [b] AS e3, [1,3] IN [y IN [[1,2],[1,null]] | y] AS e6";
+    let got = squash(&sql(q));
+    assert!(
+        got.contains("arrayZip(__cg_in, arrayResize("),
+        "no per-element arrayZip test in\n{got}"
+    );
+    assert!(!got.contains("has("), "bare `has(` in\n{got}");
+    // Found ⇔ an element's list_equal is true; NULL ⇔ one's is NULL.
+    assert!(
+        got.contains("length(arrayFilter(__cg_in -> (CASE WHEN length("),
+        "no found filter in\n{got}"
+    );
+    assert!(
+        got.contains("IS NULL, [w1.v3])"),
+        "no NULL-element filter in\n{got}"
+    );
+}
+
+/// #1478: list equality recurses to the operands' nesting depth: a
+/// depth-2 pair compares its sublists by the same CASE.
+#[test]
+fn nested_list_equality_recurses_1478() {
+    let q = "UNWIND [[[1, null]]] AS a RETURN a = [[1, 2]] AS e";
+    let got = squash(&sql(q));
+    // At every level the other side is resized to this side's length, so
+    // the zip cannot throw.
+    assert!(
+        got.contains("arrayZip(w1.v0, arrayResize([[1, 2]], length(w1.v0)))"),
+        "no resized recursed zip in\n{got}"
+    );
+    assert!(
+        got.contains("arrayZip(p.1, arrayResize(p.2, length(p.1)))"),
+        "no recursed arrayZip in\n{got}"
+    );
+    assert!(
+        got.contains("length(p.1) <> length(p.2)"),
+        "no recursed length arm in\n{got}"
+    );
+    assert!(!got.contains("= [[1, 2]] AS"), "plain `=` in\n{got}");
+}
+
+/// #1478 review: lists of different lengths compare by the length arm —
+/// the zip must not throw (Code 190 on `arrayZip`): the other side is
+/// resized, at every level.
+#[test]
+fn list_equality_different_lengths_1478() {
+    for q in [
+        "RETURN [y IN [1, 2] | y] = [1] AS e",
+        "UNWIND [[1, 2]] AS a RETURN a = [1] AS e, a <> [1] AS f",
+        "RETURN range(1, 3) = [1, 2, 3] AS e, range(1, 3) <> [1, 2] AS f",
+    ] {
+        let got = squash(&sql(q));
+        assert!(
+            got.contains("arrayResize("),
+            "{q}: no resized zip in\n{got}"
+        );
+        assert!(got.contains("<> length("), "{q}: no length arm in\n{got}");
+    }
+    // Nested lists.
+    let got = squash(&sql("UNWIND [[[1, 2]]] AS a RETURN a = [[1]] AS e"));
+    assert!(
+        got.contains("arrayResize([[1]], length(w1.v0))"),
+        "no resized zip in\n{got}"
+    );
+}
+
+/// #1478 review: only two lists proved to hold the same plain values pair
+/// their elements. Everything else keeps the SQL it had (`VALUE_TYPES.md`
+/// §1): what the zips cannot take (`[]`, a parameter, values or sublists of
+/// several types, a NULL list, a map's key) and what they would compare as
+/// something else (a date as a number).
+#[test]
+fn list_equality_not_proved_is_as_before_1478() {
+    for q in [
+        "UNWIND [[]] AS a RETURN a = [] AS e",
+        "UNWIND [[1]] AS a RETURN [] <> a AS e, a IN [[]] AS f",
+        "UNWIND [[1]] AS a RETURN a = $l AS e, a IN $l AS f, [1, 2] = $l AS g",
+        "WITH {a: ''} AS m RETURN m.a = [] AS e, [m.a] = ['b'] AS f",
+        "WITH [x IN [1, 'a'] | x] AS a RETURN a = [1, 'a'] AS e",
+        "UNWIND [[1, 'a'], ['a', 1]] AS a RETURN a = ['a', 1] AS e",
+        "UNWIND [1] AS u RETURN [[u], ['a']] = [[1], ['a']] AS e",
+        "UNWIND [1] AS u RETURN [u] = ['a'] AS e, [u] = [true] AS f",
+        "UNWIND [1] AS u RETURN [u] IN [null] AS e, [u] IN [null, [1]] AS f",
+        "UNWIND [1] AS u RETURN [u] = [datetime('1970-01-01T00:00:01')] AS e",
+        "UNWIND [1] AS u RETURN [u] = [null] AS e",
+    ] {
+        let got = squash(&sql(q));
+        assert!(!got.contains("arrayZip"), "{q}: a zip in\n{got}");
+    }
+}
+
+/// #1478 review: a `reduce` takes its accumulator's type from the initial
+/// value, which a comparison that may be NULL does not fit (Code 53): its
+/// body compares as before, and what surrounds it does not.
+#[test]
+fn list_equality_in_reduce_is_as_before_1478() {
+    let q = "UNWIND [[1]] AS a RETURN reduce(s = false, x IN [1, 2] | s OR a = [1]) AS e";
+    let got = squash(&sql(q));
+    assert!(!got.contains("arrayZip"), "a zip in\n{got}");
+    let q = "UNWIND [[1]] AS a RETURN reduce(s = 0, x IN a | s + x) = 1 AND a = [1] AS e";
+    let got = squash(&sql(q));
+    assert!(got.contains("arrayZip"), "no zip in\n{got}");
+}
+
+/// #1478 review: a WITH item that is a literal list lowers as the list, so
+/// two of them fold as two literals do.
+#[test]
+fn list_equality_of_literal_with_items_1478() {
+    let got = squash(&sql(
+        "WITH [[1], null] AS a RETURN a = [[1], [2]] AS e, a = [[2], [2]] AS f",
+    ));
+    assert!(!got.contains("arrayZip"), "not folded in\n{got}");
+}
+
+/// #1478 review: a NULL element of a list of lists is a NULL pair at the
+/// outer level too — above the last level the pair itself is tested
+/// NULL, not only its recursed equality.
+#[test]
+fn nested_null_pair_is_null_1478() {
+    let q = "UNWIND [[[1], [2]]] AS a RETURN a = [[1], [2]] AS e";
+    let got = squash(&sql(q));
+    assert!(
+        got.contains("p.1 IS NULL OR p.2 IS NULL OR (CASE WHEN length(p.1)"),
+        "no NULL-pair guard above the last level in\n{got}"
+    );
+}
+
+/// #1478 review: the CASE recurses to four levels; deeper lists keep the
+/// plain `=` (the named residual: a NULL element there is a value).
+#[test]
+fn list_equality_depth_cap_1478() {
+    let depth4 = squash(&sql(
+        "UNWIND [[[[[1, 2]]]]] AS a RETURN a = [[[[1, 2]]]] AS e",
+    ));
+    assert!(depth4.contains("arrayResize("), "no CASE in\n{depth4}");
+    let depth5 = squash(&sql(
+        "UNWIND [[[[[[1, 2]]]]]] AS a RETURN a = [[[[[1, 2]]]]] AS e, a IN [[[[[[1, 2]]]]]] AS f",
+    ));
+    assert!(
+        depth5.contains("w1.v0 = [[[[[1, 2]]]]]") && !depth5.contains("arrayZip"),
+        "not the plain `=` in\n{depth5}"
+    );
+}
+
 /// #1412: a simple CASE compares with `=`, three-valued: a NULL input or
 /// `WHEN` value never matches (ClickHouse's `caseWithExpression` takes NULL
 /// for equal to NULL).
@@ -12431,4 +12792,113 @@ fn negated_float_literal_in_wrapped_band_1606() {
         !div.contains("intDiv"),
         "float division became intDiv in\n{div}"
     );
+}
+
+/// #1607: a key read off a list element of maps is typed where the list
+/// says the key's type, so it is no `Dynamic` join key (which ClickHouse
+/// refuses on 26.7 and joins to no rows on 25.8).
+#[test]
+fn subscript_map_key_reads_cast_typed_1607() {
+    for (q, cast) in [
+        (
+            "WITH [{id: 2}] AS ms MATCH (u:User) WHERE u.user_id = ms[0].id RETURN u.name",
+            "['id'] AS Nullable(Int64)",
+        ),
+        (
+            "WITH [{id: 2}] AS ms MATCH (u:User {user_id: ms[0].id}) RETURN u.name",
+            "['id'] AS Nullable(Int64)",
+        ),
+        (
+            "WITH [{id: 2}] AS ms MATCH (u:User) WHERE u.user_id IN [ms[0].id] RETURN u.name",
+            "['id'] AS Nullable(Int64)",
+        ),
+        (
+            "WITH collect({k: 2}) AS ks MATCH (u:User) WHERE u.user_id = ks[0].k RETURN u.name",
+            "['k'] AS Nullable(Int64)",
+        ),
+    ] {
+        let got = squash(&sql(q));
+        assert!(got.contains("CAST(arrayElementOrNull("), "{q}\n{got}");
+        assert!(got.contains(cast), "{q}\nmissing `{cast}` in\n{got}");
+        assert!(
+            !got.contains("= arrayElementOrNull(w1.v0, 1)['id']")
+                && !got.contains("= arrayElementOrNull(w1.v0, 1)['k']"),
+            "{q}\nbare Dynamic read in filter position\n{got}"
+        );
+    }
+}
+
+/// #1607 (review settlement): where the list does not prove the key's type
+/// the read keeps today's plain read, in projection, order, group and filter
+/// positions alike; only a filter equality/`IN` that would become a join on
+/// the `Dynamic` key is guarded null-safe, so it answers instead of joining
+/// to no rows on ClickHouse 25.8.
+#[test]
+fn unproved_subscript_map_key_reads_fall_back_1607() {
+    // Unproved shapes lower with the plain read (no CAST): mixed key types,
+    // a parameter list, an unwound value, a computed collected value, and a
+    // list-valued key.
+    for (q, read) in [
+        (
+            "WITH [{id: 1}, {id: 'a'}] AS ms RETURN ms[0].id AS a, ms[1].id AS b",
+            "['id']",
+        ),
+        ("WITH $ms AS ms RETURN ms[0].id AS a", "['id']"),
+        (
+            "UNWIND [1, 2] AS x WITH collect({k: x}) AS ms RETURN ms[0].k AS k",
+            "['k']",
+        ),
+        (
+            "MATCH (u:User) WITH collect({n: toUpper(u.name)}) AS ms RETURN ms[0].n AS n",
+            "['n']",
+        ),
+        ("WITH [{d: [1, 2]}] AS ms RETURN ms[0].d AS d", "['d']"),
+    ] {
+        let got = squash(&sql(q));
+        assert!(got.contains("arrayElementOrNull("), "{q}\n{got}");
+        assert!(got.contains(read), "{q}\nmissing `{read}` in\n{got}");
+        assert!(
+            !got.contains(" AS Nullable("),
+            "{q}\ntyped cast on unproved read\n{got}"
+        );
+    }
+    // Proved through a comprehension filter: still the typed cast.
+    let got = squash(&sql(
+        "WITH [{a: 1}, {a: 2}] AS ms RETURN [m IN ms WHERE m.a > 1 | m][0].a AS a",
+    ));
+    assert!(
+        got.contains("['a'] AS Nullable(Int64)"),
+        "filtered-list key read not cast\n{got}"
+    );
+    // The join-key position: guarded null-safe, so the equality stays a
+    // filter (right rows on 25.8 and 26.7 alike).
+    let got = squash(&sql("UNWIND [1, 2] AS x WITH collect({k: x}) AS ms \
+         MATCH (u:User) WHERE u.user_id = ms[1].k RETURN u.name"));
+    assert!(
+        got.contains("ifNull("),
+        "unproved join key not guarded\n{got}"
+    );
+    assert!(got.contains("false)"), "guard not false-on-NULL\n{got}");
+    // The same read as a pattern property: the same guard.
+    let got = squash(&sql(
+        "WITH [{id: 1}, {id: 'a'}] AS ms MATCH (u:User {user_id: ms[0].id}) RETURN u.name",
+    ));
+    assert!(
+        got.contains("ifNull("),
+        "pattern-map join key not guarded\n{got}"
+    );
+    // A projection equality over the same read keeps today's NULL semantics:
+    // no guard.
+    let got = squash(&sql(
+        "WITH [{id: 1}, {id: 'a'}] AS ms RETURN ms[0].id = 1 AS e",
+    ));
+    assert!(
+        !got.contains("ifNull("),
+        "projection equality guarded\n{got}"
+    );
+    // A proved read in filter position needs no guard.
+    let got = squash(&sql(
+        "WITH [{id: 2}] AS ms MATCH (u:User) WHERE u.user_id = ms[0].id RETURN u.name",
+    ));
+    assert!(!got.contains("ifNull("), "proved read guarded\n{got}");
 }
