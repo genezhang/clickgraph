@@ -97,18 +97,18 @@ FROM brahmand.interactions AS e
 WHERE ((((e."interaction_type" = 'AUTHORED') AND (e."from_type" = 'User')) AND (e."to_type" = 'User')))
 ), 
 vlp_v1_bfs AS (
-    SELECT DISTINCT start_node.__cg_key AS start_id, start_node.__cg_key AS node, CAST(0 AS UInt32) AS depth, CAST(1 AS UInt8) AS new
-    FROM vlp_v1_nodes AS start_node
-    WHERE start_node.__cg_key IS NOT NULL AND (start_node.__cg_label = 'User')
+    SELECT DISTINCT vlp_v1_start.__cg_key AS start_id, vlp_v1_start.__cg_key AS node, CAST(0 AS UInt32) AS depth, CAST(1 AS UInt8) AS new
+    FROM vlp_v1_nodes AS vlp_v1_start
+    WHERE vlp_v1_start.__cg_key IS NOT NULL AND (vlp_v1_start.__cg_label = 'User')
     UNION ALL
-    SELECT DISTINCT vlp_v1_frontier.start_id AS start_id, end_node.__cg_key AS node, CAST(vlp_v1_frontier.depth + 1 AS UInt32) AS depth, CAST(1 AS UInt8) AS new
+    SELECT DISTINCT vlp_v1_frontier.start_id AS start_id, vlp_v1_end.__cg_key AS node, CAST(vlp_v1_frontier.depth + 1 AS UInt32) AS depth, CAST(1 AS UInt8) AS new
     FROM vlp_v1_bfs AS vlp_v1_frontier
-    JOIN v1_rels AS rel ON rel.__cg_start_key = vlp_v1_frontier.node
-    JOIN vlp_v1_nodes AS end_node ON end_node.__cg_key = rel.__cg_end_key
+    JOIN v1_rels AS vlp_v1_rel ON vlp_v1_rel.__cg_start_key = vlp_v1_frontier.node
+    JOIN vlp_v1_nodes AS vlp_v1_end ON vlp_v1_end.__cg_key = vlp_v1_rel.__cg_end_key
     WHERE vlp_v1_frontier.new = 1
       AND vlp_v1_frontier.depth < 5
-      AND (vlp_v1_frontier.start_id, end_node.__cg_key) NOT IN (SELECT start_id, node FROM vlp_v1_bfs)
-      AND vlp_v1_frontier.start_id NOT IN (SELECT start_id FROM vlp_v1_bfs GROUP BY start_id HAVING countIf(node IN (SELECT end_node.__cg_key FROM vlp_v1_nodes AS end_node WHERE (end_node.__cg_label = 'User'))) >= (SELECT count(DISTINCT end_node.__cg_key) FROM (SELECT end_node.__cg_key FROM vlp_v1_nodes AS end_node WHERE (end_node.__cg_label = 'User')) AS end_node))
+      AND (vlp_v1_frontier.start_id, vlp_v1_end.__cg_key) NOT IN (SELECT start_id, node FROM vlp_v1_bfs)
+      AND vlp_v1_frontier.start_id NOT IN (SELECT start_id FROM vlp_v1_bfs GROUP BY start_id HAVING countIf(node IN (SELECT vlp_v1_end.__cg_key FROM vlp_v1_nodes AS vlp_v1_end WHERE (vlp_v1_end.__cg_label = 'User'))) >= (SELECT count(DISTINCT vlp_v1_end.__cg_key) FROM (SELECT vlp_v1_end.__cg_key FROM vlp_v1_nodes AS vlp_v1_end WHERE (vlp_v1_end.__cg_label = 'User')) AS vlp_v1_end))
     UNION ALL
     SELECT start_id, node, depth, CAST(0 AS UInt8) AS new
     FROM vlp_v1_bfs
@@ -117,13 +117,13 @@ vlp_v1_bfs AS (
 vlp_v1_path AS (
     SELECT start_id, node AS end_id, depth AS hop_count FROM vlp_v1_bfs
     WHERE new = 1 AND depth >= 1
-      AND node IN (SELECT end_node.__cg_key FROM vlp_v1_nodes AS end_node WHERE (end_node.__cg_label = 'User'))
+      AND node IN (SELECT vlp_v1_end.__cg_key FROM vlp_v1_nodes AS vlp_v1_end WHERE (vlp_v1_end.__cg_label = 'User'))
 ), 
 vlp_v1_ends AS (
-    SELECT start_node.__cg_label AS start_label, start_node.__cg_id_0 AS start_id, end_node.__cg_label AS end_label, end_node.__cg_id_0 AS end_id, p.hop_count AS hop_count
+    SELECT vlp_v1_start.__cg_label AS start_label, vlp_v1_start.__cg_id_0 AS start_id, vlp_v1_end.__cg_label AS end_label, vlp_v1_end.__cg_id_0 AS end_id, p.hop_count AS hop_count
     FROM vlp_v1_path AS p
-    JOIN vlp_v1_nodes AS start_node ON start_node.__cg_key = p.start_id
-    JOIN vlp_v1_nodes AS end_node ON end_node.__cg_key = p.end_id
+    JOIN vlp_v1_nodes AS vlp_v1_start ON vlp_v1_start.__cg_key = p.start_id
+    JOIN vlp_v1_nodes AS vlp_v1_end ON vlp_v1_end.__cg_key = p.end_id
 )
 SELECT 
       v1.hop_count AS "length(p)"

@@ -79,6 +79,10 @@
     "subschema": null,
     "yaml": "schemas/test/mt_multitype_uniqueness.yaml"
   },
+  "node_table_named_rel_1542": {
+    "subschema": null,
+    "yaml": "schemas/test/node_table_named_rel_1542.yaml"
+  },
   "ontime_flights": {
     "subschema": null,
     "yaml": "schemas/examples/ontime_denormalized.yaml"
