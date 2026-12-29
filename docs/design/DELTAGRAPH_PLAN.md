@@ -473,11 +473,15 @@ steps anti-join itself (`path.rs:689`, grouped form at `path.rs:635`).
 Spark, generalizing the existing `nested_recursion: false` precedent
 (`mod.rs:6081`, where trails already start at every first node and the
 pick keeps the pairs). When the mapper reports `nested_recursion: false`,
-anchor seed conjuncts that read a predecessor recursive relation are
+anchor seed conjuncts that read a predecessor shortest-path search are
 deferred: the walk enumerates from all start-label nodes (start-node-only
 conjuncts stay in the anchor), and the seed identity tie is applied as a
 post-recursion join in the consuming segment. This applies to a later
-variable-length hop and to a second `shortestPath` search alike.
+variable-length hop and to a second `shortestPath` search alike. A walk
+after a plain walk keeps its seed: Spark accepts a recursion reading one
+(it refuses only the search, whose steps anti-join it), and started from
+every node such a walk passes Spark's recursion row limit on graphs the
+seeded one answers (20K users, 60K edges: 1.8 s seeded, an error without).
 ClickHouse keeps its seeded shape (`nested_recursion: true`,
 `clickhouse.rs:485`); the gate is the mapper flag, never a dialect `if`
 in lowering. Cost is stated honestly: de-seeded enumeration is wider and
@@ -557,12 +561,12 @@ rendering the matched projection's quoted alias (:1801) — is
 dialect-shape-independent and covers non-DISTINCT aggregate terms
 mechanically once the gate is generalized to aggregate-constant terms on
 Databricks (mapper hook, ratchet canon `sql_generator/`); the DISTINCT
-path keeps today's behavior. No-alias-match fallback (picked): when a
-non-impossible aggregate-constant order term matches no projection
-expression/alias, lowering refuses loudly at `sort_keys`
-(`src/bound_plan/lower/mod.rs:7316`) with `unsupported(...)` naming the
-unreturned aggregate-constant order term — never dropped, never emitted
-as a raw `CASE` to Spark. ClickHouse SQL for the repro is unchanged (it
+path keeps today's behavior. No-alias-match fallback (picked): a
+non-impossible aggregate-constant order term `CASE WHEN count(*) >= 0
+THEN x ELSE x END` that matches no projection expression/alias is ordered
+by as `x`, which it equals in every group (`sort_keys`); a constant `x`
+orders nothing and is dropped as any constant key is. Never emitted as a
+raw `CASE` to Spark, and never refused: `main` answers these. ClickHouse SQL for the repro is unchanged (it
 accepts the expression). Under proven impossibility the result has at
 most one group, so dropping the order term cannot change rows.
 
@@ -583,9 +587,8 @@ ordering for non-impossible aggregate-constant terms and any user
   rejected shape-only drop Databricks would emit no `ORDER BY` at all,
   while the picked decision renders ``ORDER BY `c` DESC`` via the
   projection alias; ClickHouse spelling unchanged. Companion pin: the
-  same term ordered without being returned (`… RETURN a.name AS name
-  ORDER BY count(b)`) is loud `Unsupported` on Databricks (no-alias
-  fallback above), not dropped.
+  same term ordered without being returned is ordered by as its value on
+  Databricks (no-alias fallback above).
 - Corpus: the existing corpus row's ClickHouse golden is byte-identical;
   its `.databricks.sql` golden regenerates with the drop and the diff is
   ORDER-BY-only, reviewed line-by-line.
