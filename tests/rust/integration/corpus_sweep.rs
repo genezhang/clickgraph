@@ -459,6 +459,29 @@ fn slash_normalizes_windows_separators() {
     assert_eq!(slash(&golden), golden);
 }
 
+#[cfg(unix)]
+#[test]
+fn collect_files_normalizes_windows_separators_1546() {
+    // Pin the call site `slash_normalizes_windows_separators` cannot reach:
+    // `collect_files` must run every collected path through `slash`. On
+    // POSIX a backslash is a valid filename character, so a file named
+    // `x\y.sql` collects with a literal `\` that only the `slash` call in
+    // `collect_files` turns into `/` — remove that call and this fails on
+    // Linux too. On Windows the separator itself is `\`, covered by the
+    // `slash` unit test above.
+    let dir = std::env::temp_dir().join(format!("cg1546_collect_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("sub").join(r"x\y.sql"), b"SELECT 1\n").unwrap();
+    std::fs::write(dir.join("plain.sql"), b"SELECT 1\n").unwrap();
+    let mut out = Vec::new();
+    collect_files(&dir, &mut out);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.iter().all(|p| !p.contains('\\')), "{out:?}");
+    assert!(out.iter().any(|p| p.ends_with("/sub/x/y.sql")), "{out:?}");
+    assert!(out.iter().any(|p| p.ends_with("/plain.sql")), "{out:?}");
+}
+
 #[test]
 fn normalizes_golden_line_endings_without_changing_content() {
     assert_eq!(
