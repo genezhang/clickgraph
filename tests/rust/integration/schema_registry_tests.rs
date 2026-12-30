@@ -528,6 +528,51 @@ async fn store_round_trips_against_live_clickhouse() {
     );
 }
 
+/// ClickHouse can acknowledge a delete it never ran when several reach the
+/// table at the same moment (ClickHouse#124167), as two servers sharing a
+/// registry can send them. No acknowledged delete may leave its row.
+#[tokio::test]
+async fn parallel_deletes_all_take_effect_on_live_clickhouse() {
+    let Some(client) = live_client().await else {
+        println!("skipping: CLICKHOUSE_URL not set (offline suite)");
+        return;
+    };
+
+    let store = SchemaStore::Clickhouse(Box::new(ClickhouseSchemaStore::new(client)));
+    let names: Vec<String> = (0..48).map(|_| unique_name()).collect();
+    let saved = futures_util::future::join_all(
+        names
+            .iter()
+            .map(|name| store.save_yaml(name, "name: parallel\nnodes: {}", None)),
+    )
+    .await;
+    assert!(saved.iter().all(Result::is_ok), "save: {saved:?}");
+
+    for batch in names.chunks(8) {
+        let deleted =
+            futures_util::future::join_all(batch.iter().map(|name| store.delete(name, None))).await;
+        assert!(
+            deleted.iter().all(|d| matches!(d, Ok(true))),
+            "delete: {deleted:?}"
+        );
+    }
+
+    let fetch = store
+        .load_replay_rows(usize::MAX, u64::MAX)
+        .await
+        .expect("read");
+    let left: Vec<&String> = fetch
+        .restorable
+        .iter()
+        .map(|r| &r.name)
+        .filter(|name| names.contains(name))
+        .collect();
+    assert!(
+        left.is_empty(),
+        "acknowledged deletes left their rows: {left:?}"
+    );
+}
+
 /// The row-budget contract replay assumes: a fetch capped below the table's
 /// row count returns the cap and states the overage exactly.
 #[tokio::test]
