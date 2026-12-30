@@ -173,20 +173,24 @@ LOWERED count is recorded in the PR and any drop is justified line-by-line.
   unwound from a list that may hold a Variant keeps its plain Variant
   export, and only the consumers that miscount its NULL (`count`,
   `count(DISTINCT)`, `collect`, `toString`) spell present-only (§3a).
-- [ ] **T4e — three-valued list equality** (#1478): `=`/`<>`/`IN` of lists
+  #1574 merged (#1624); #1573 is open (PR #1621).
+- [x] **T4e — three-valued list equality** (#1478): `=`/`<>`/`IN` of lists
   holding NULL elements answer NULL where Neo4j does, through the mapper's
-  `list_equal`/`list_not_equal` (§3a; implementation PR #1622).
+  `list_equal`/`list_not_equal` (§3a; #1622, merged 2026-12-29).
+  A NULL inside a list parameter still compares as a value (#1664).
 - [ ] **T4f — proved operands spell typed; unproved keep today's SQL**
   (#1605): a lowering-side operand classifier types integer division and
   cross-type equality where *both* sides are proved, and leaves today's
   SQL everywhere else (§1, §3a; implementation PR #1627).
-- [ ] **T4g — a key read off a list element of maps** (#1607): the read is
+- [x] **T4g — a key read off a list element of maps** (#1607): the read is
   typed where the list proves the key's type, plain where it does not,
   and guarded null-safe only where it would become a join key (§3a;
-  implementation PR #1623).
+  #1623, merged 2026-12-29).
 - [ ] **T5 — output fidelity.** A float keeps its decimal point inside a graph
-  value (#1474, §3a; still open); typed NULL predicates on Databricks (#1414);
-  embedded writes create typed columns (#1436, decision pending there).
+  value (#1474, §3a; #1628, merged 2026-12-29); typed NULL predicates on Databricks (#1414);
+  embedded writes create typed columns (#1436; user 2026-12-29: the
+  first value written sets an undeclared property's type, a later value of
+  another type is an error).
   Done on this row: a negated whole-number float in `[2^63, 2^64)` spells
   in scientific form so it does not wrap as UInt64 (#1606, PR #1620).
 

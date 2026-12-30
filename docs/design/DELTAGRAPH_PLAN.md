@@ -353,6 +353,11 @@ fine. The mapper already encodes the Spark limits
 
 ### #1445 — shortestPath over several relationship types with a length condition fails on Spark
 
+**Status: done** (#1661, merged 2026-12-29). Trails are listed in two levels: a
+bounded one, then the unbounded one only for the pairs the first reached but
+did not satisfy, so no pair is dropped. The text below is the plan as written
+before it.
+
 **Problem.** On Databricks/Spark this fails at runtime (Py4J
 `collectToPython`); ClickHouse returns 28 (schema `standard`):
 
@@ -454,6 +459,8 @@ the recursive-reads-recursive edge Spark refuses.
 
 ### #1443 — a shortest path together with another recursive relation fails on Spark
 
+**Status: done** (#1642, merged 2026-12-29).
+
 **Problem.** A shortest-path search plus a second recursive relation
 fails Spark analysis with `INVALID_RECURSIVE_REFERENCE.PLACE`;
 ClickHouse returns 49 (schema `standard`):
@@ -511,6 +518,8 @@ composition edge that de-seeding already removes.
   Databricks warehouse row is owner-credentialed as in #1445.
 
 ### #1416 — ORDER BY an aggregate of an impossible pattern fails on Spark
+
+**Status: done** (#1643, merged 2026-12-29).
 
 **Problem.** A pattern that can match nothing lowers FROM-less with
 `WHERE false … ORDER BY CASE WHEN count(*) >= 0 THEN 0 ELSE 0 END DESC`;

@@ -1,6 +1,7 @@
 # Edge constraints: one Cypher binding for every mechanism
 
-Status: **proposed** (2026-12-28), Wave 5 of the 37-issue programme
+Status: **implemented** (#1649, merged 2026-12-29; proposed
+2026-12-28), Wave 5 of the 37-issue programme
 (`docs/superpowers/specs/2026-12-24-clickgraph-open-issues-37-design.md`, W5
 row). Issue: #1402. Implements nothing itself; the implementation PR follows
 this spec. S11h (`EXPLICIT_SCOPE.md` §10) landed the current split; this spec

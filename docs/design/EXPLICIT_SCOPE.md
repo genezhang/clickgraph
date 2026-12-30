@@ -5349,7 +5349,7 @@ slice that will handle it.
       - Kept: the recursive arm's pipe-joined join for an edge `from_id`
         of another arity than the node's id, which the lowering refuses
         first (`standard_edge`), unreachable.
-- [ ] **S16: coupled OPTIONAL MATCH over an array-valued end (#504, Wave 5).**
+- [x] **S16: coupled OPTIONAL MATCH over an array-valued end (#504, Wave 5).** *(#1650, merged 2026-12-29)*
   Spec: this entry (2026-12-28, verified at upstream `1d1c4557` by grep and
   sql-only probes on `tests/integration/fixtures/schemas/zeek_merged_test.yaml`).
   - **Problem.** The structural half of #504 is fixed (drift from the issue
@@ -5486,8 +5486,7 @@ One recorded exception, and only one: S15i's undiscovered-types text
 keys keep today's behaviour where no type was ever supplied for an id
 part (the discovered-types path is proved live there). That carve-out
 is a spec-internal decision recorded by this section (2026-12-26, spec
-author; not yet maintainer-ratified — implementation PRs cite it as
-such), made because a cast target cannot be invented without type
+author; accepted by the maintainer 2026-12-29), made because a cast target cannot be invented without type
 knowledge and refusing would drop the corpus census on schemas that
 declare no column types. It extends to no other slice.
 Implementation lands one PR per shape family, each citing its S15 slice,
@@ -5498,8 +5497,8 @@ Dialect spellings enter through `FunctionMapper` only; no proposal here
 nests a CTE, resolves a name backwards, or reads the schema outside
 `QueryContext`.
 
-- [ ] **S15a: lists of nodes or relationships of several labels or types
-  (#1380).**
+- [x] **S15a: lists of nodes or relationships of several labels or types
+  (#1380).** *(#1640, merged 2026-12-29)*
   - Problem: a list whose elements are nodes of different labels (or
     relationships of different types) is refused, and pre-S11j the legacy
     pipeline answered it with bare ids. Oracle (Neo4j, `social_integration`):
@@ -5537,7 +5536,9 @@ nests a CTE, resolves a name backwards, or reads the schema outside
     25.8 and 26.7 (both repro queries, plus the same lists through a WITH),
     compared as node values, not ids.
 - [ ] **S15b: `count` / `CASE` / slice / `min` of lists of nodes, and
-  pattern comprehensions of nodes (#1378).**
+  pattern comprehensions of nodes (#1378).** *(partly: #1640, merged 2026-12-29; left:
+  `min`, `head` / `last` / `tail` of a list of node lists, three levels of
+  nesting, a map holding a node list)*
   - Problem (oracle table in #1378, Neo4j 5.26 on a Person/KNOWS graph;
     re-probed at `1d1c4557` on the benchmark schema, refusals verbatim):
     `count([(a)-[:KNOWS]->(b) | b])` refuses at `lower/subquery.rs:671`
@@ -5668,8 +5669,10 @@ nests a CTE, resolves a name backwards, or reads the schema outside
     arms, so the final `GROUP BY __cg_k{m}` dedups it), `UNION ALL`
     keeps both rows, the `relationships(p)` sibling likewise, against
     the Neo4j oracle.
-- [ ] **S15d: `collect(x) + [n]` grouping a list's node by identity
-  (#1425).**
+- [x] **S15d: `collect(x) + [n]` grouping a list's node by identity
+  (#1425).** *(#1636, merged 2026-12-29;
+  `any()` only in an item that itself has an aggregate, any other item being
+  a grouping key)*
   - Problem (both dialects, loud): `MATCH (u:User) OPTIONAL MATCH
     (u)-[:FOLLOWS]->(f:User) WITH u, collect(f) + [u] AS l RETURN
     [x IN l | x.user_id]` fails because the grouping CTE groups `u` by its
@@ -5763,8 +5766,10 @@ nests a CTE, resolves a name backwards, or reads the schema outside
     ClickHouse 25.8/26.7; with `Array`/`Dynamic` columns the elements
     still spread (existing units pin the SQL); the unknown-type shape
     keeps its loud ClickHouse error, asserted as such.
-- [ ] **S15f: `reduce()` accumulator typing; parser shapes pinned
-  (#1381).**
+- [x] **S15f: `reduce()` accumulator typing; parser shapes pinned
+  (#1381).** *(#1635, merged 2026-12-29;
+  where the type is not proved the bare `[]` stays, instead of the refusal
+  below: main answers a fold that appends nothing)*
   - Problem: `reduce(acc = [], x IN collect(b) | acc + [x])` (and
     `acc + x` over lists of lists) lowers with the accumulator spelled
     bare `[]` (`arrayFold(…, [])` at `1d1c4557`), typed `Array(Nothing)`
@@ -5803,7 +5808,7 @@ nests a CTE, resolves a name backwards, or reads the schema outside
     Parser shapes: no new lowering; the two existing units are the pins,
     and the corpus gains no row (their shapes ride `reachable` regressions
     in S15h's acceptance).
-- [ ] **S15g: Bolt `UNION` `id()`, and the impossible-arm facet (#1383).**
+- [x] **S15g: Bolt `UNION` `id()`, and the impossible-arm facet (#1383).** *(#1639, merged 2026-12-29)*
   - Problem: over Bolt, `MATCH (p:Post) WHERE p.post_id = 1 RETURN id(p)
     AS i UNION ALL MATCH (u:User) WHERE u.user_id = 1 RETURN id(u) AS i`
     returns the raw keys `[1], [1]` — a Post and a User collide, neither
@@ -5845,8 +5850,8 @@ nests a CTE, resolves a name backwards, or reads the schema outside
     ≠ User, under plain `UNION` and `UNION ALL`, and the impossible-arm
     UNION answers (NULL ids) over Bolt as over HTTP; ClickHouse 25.8
     and 26.7 rows for the SQL half.
-- [ ] **S15h: functions of a `reduce` element; `label()` of a non-node
-  (#1383, lower-priority facet).**
+- [x] **S15h: functions of a `reduce` element; `label()` of a non-node
+  (#1383, lower-priority facet).** *(#1639, merged 2026-12-29)*
   - Problem: `reduce(s = '', x IN bs | s + label(x))` (likewise `type(x)`,
     `labels(x)[0]`, `x.name` over a list of nodes) spells `label(v5)`
     into `arrayFold` — ClickHouse "unknown function", loud. And
@@ -5890,7 +5895,7 @@ nests a CTE, resolves a name backwards, or reads the schema outside
     (`label(null)`, `label(a.name)`, `label(1)`; `type`/`labels` of a
     scalar likewise), corpus rows accepted + error goldens; live rows
     on 25.8/26.7 against Neo4j's `labels(x)[0]`/`type(x)` readings.
-- [ ] **S15i: canonical typed key fold with discovered types (#1360).**
+- [x] **S15i: canonical typed key fold with discovered types (#1360).** *(#1638, merged 2026-12-29)*
   - Problem: three text-keyed relations join a relationship's end to a
     node by comparing **texts** of id parts — the multi-definition
     shortest-path search (S7b3b: `concat(label, ':', toString(id))`), the
@@ -5927,8 +5932,8 @@ nests a CTE, resolves a name backwards, or reads the schema outside
     **no** type knowledge on a part (schema-only, undiscovered),
     today's text key stands, and a silent miss remains possible only
     in that case. Provenance, recorded honestly: a spec-internal
-    decision of this Wave 2 spec (2026-12-26, spec author; not yet
-    maintainer-ratified — the implementation PR cites it as such), on
+    decision of this Wave 2 spec (2026-12-26, spec author;
+    accepted by the maintainer 2026-12-29), on
     the stated rationale that a cast target cannot be invented without
     type knowledge and refusing would drop the corpus census on the
     benchmark schema (which declares no column types). The carve-out
@@ -5945,7 +5950,7 @@ nests a CTE, resolves a name backwards, or reads the schema outside
     (S8d2a), and the S7b3b multi-definition shortest path — each equal
     to the single-definition typed walk's rows; schema-only SQL asserted
     unchanged (the carve-out's pin).
-- [ ] **S15j: namespace the search's baked aliases (#1542).**
+- [x] **S15j: namespace the search's baked aliases (#1542).** *(#1633, merged 2026-12-29)*
   - Problem: the #1515 device namespaced the search templates' own
     aliases (`vlp_{var}_frontier`, `vlp_{var}_seed`, `vlp_{var}_reached`),
     but the baked conjunct aliases are still the fixed words `START`
