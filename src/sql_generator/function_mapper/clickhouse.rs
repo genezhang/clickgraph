@@ -541,6 +541,22 @@ impl FunctionMapper for ClickhouseFunctionMapper {
         Some(format!("array({elems})"))
     }
 
+    fn cast_dynamic(&self, expr: &str) -> String {
+        // #1573: a `Dynamic` holds a bool or a number as itself, where
+        // their common type coerces one to the other. `materialize`:
+        // two constant `Dynamic` columns share a type tag without it
+        // (#1573 review, both ClickHouse versions).
+        format!("CAST(materialize({expr}) AS Dynamic)")
+    }
+
+    fn materialize_name(&self) -> Option<&'static str> {
+        Some("materialize")
+    }
+
+    fn dynamic_type(&self) -> &'static str {
+        "Dynamic"
+    }
+
     fn tuple_constructor(&self) -> &'static str {
         "tuple"
     }
@@ -724,6 +740,7 @@ impl FunctionMapper for ClickhouseFunctionMapper {
             fingerprint: |v| format!("cityHash64({v})"),
             typed_empty: |t| format!("CAST([], 'Array({})')", elem_type_name(t)),
             null_safe_bool: |b| format!("ifNull({b}, false)"),
+            dynamic_is_bool: |v| format!("dynamicType({v}) = 'Bool'"),
             map_keys: |m| format!("mapKeys({m})"),
             // A `Map(String, Dynamic)`, as a graph value's (S6c): each value
             // keeps its type, maps of any keys are of one type, and the

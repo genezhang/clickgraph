@@ -97,6 +97,17 @@ fn duration_map_entries(e: &LogicalExpr) -> Option<&Vec<(String, LogicalExpr)>> 
     }
 }
 
+/// The depth of written-out list `e` where every value in it is as deep:
+/// `[[1], [2]]` is 2, `[[1], 2]` and `[]` have none.
+fn regular_list_depth(e: &LogicalExpr) -> Option<usize> {
+    let LogicalExpr::List(xs) = e else {
+        return Some(0);
+    };
+    let mut depths = xs.iter().map(regular_list_depth);
+    let first = depths.next()??;
+    depths.all(|d| d == Some(first)).then_some(first + 1)
+}
+
 /// A binder name that may be emitted bare as a SQL lambda parameter
 /// (`arrayFold(acc, x -> …)`, `arrayMap(p -> …)`): a plain identifier
 /// and nothing else. Names reaching those spellings are the query's
@@ -603,6 +614,16 @@ impl Lowerer<'_> {
                 for x in xs {
                     self.no_null_element_list(x, items)?;
                 }
+                // #1573: a bool beside a number (a predicate, a typed
+                // property) meets in the wrong common type: spell every
+                // element the any-type value instead. A meeting type
+                // above never holds a boolean, so the two never contend.
+                // A list of literals only is the printer's (`list_sql`).
+                let bool_number = target.is_none()
+                    && xs
+                        .iter()
+                        .any(|x| !matches!(x, LogicalExpr::Literal(_) | LogicalExpr::List(_)))
+                    && self.list_is_bool_and_number(xs);
                 let elements: Vec<RenderExpr> = xs
                     .iter()
                     .map(|x| {
@@ -611,6 +632,22 @@ impl Lowerer<'_> {
                                 expr: Box::new(e),
                                 target: t.clone(),
                             },
+                            None if bool_number => {
+                                // #1573 review: materialized where the
+                                // dialect has it, so two constant
+                                // `Dynamic` columns share no type tag.
+                                let e = match current_function_mapper().materialize_name() {
+                                    Some(name) => RenderExpr::ScalarFnCall(ScalarFnCall {
+                                        name: name.to_string(),
+                                        args: vec![e],
+                                    }),
+                                    None => e,
+                                };
+                                RenderExpr::Cast {
+                                    expr: Box::new(e),
+                                    target: current_function_mapper().dynamic_type().to_string(),
+                                }
+                            }
                             None => e,
                         })
                     })
@@ -887,10 +924,23 @@ impl Lowerer<'_> {
             LogicalExpr::ArraySubscript { array, index } => {
                 match self.subscript_map_key(array, index, items)? {
                     Some(read) => read,
-                    None => RenderExpr::ArraySubscript {
-                        array: Box::new(self.held_list(array, items)?),
-                        index: Box::new(self.expr(index, items)?),
-                    },
+                    None => {
+                        let read = RenderExpr::ArraySubscript {
+                            array: Box::new(self.held_list(array, items)?),
+                            index: Box::new(self.expr(index, items)?),
+                        };
+                        // #1573 review: off a bool-and-number list the read is a
+                        // `Dynamic` (`sum`/`AND`/a filter refuse it, Codes
+                        // 43/59); where the index picks an element of a known
+                        // type, cast back to it. Else the `Dynamic` read stands.
+                        match self.bool_number_subscript_target(array, index) {
+                            Some(t) => RenderExpr::Cast {
+                                expr: Box::new(read),
+                                target: self.nullable_target(&t),
+                            },
+                            None => read,
+                        }
+                    }
                 }
             }
             LogicalExpr::ArraySlicing { array, from, to } => RenderExpr::ArraySlicing {
@@ -2083,8 +2133,67 @@ impl Lowerer<'_> {
         }
     }
 
+    /// Whether `e` reads an element of a bool-and-number list spelled
+    /// `Dynamic` (#1573 review): an unwound element of such a list, a
+    /// subscript of one whose element type the index does not prove
+    /// (a proved read casts back, [`Self::bool_number_subscript_target`])
+    /// — containment, at any depth. A list parameter's element is never
+    /// one (round 2: parameters keep main's spelling).
+    pub(super) fn reads_dynamic_bool_number_element(&self, e: &LogicalExpr) -> bool {
+        self.dynamic_bool_number_read(e).is_some()
+    }
+
+    /// Whether variable `v` is an unwound element of a bool-and-number
+    /// list, following `WITH` carryings to the unwound variable
+    /// (`WITH DISTINCT x`, `WITH x AS y`): the guard must see through
+    /// the alias chain or the read becomes a join on a `Dynamic` key.
+    fn unwound_dynamic_bool_number(&self, mut v: crate::bound_plan::types::VarId) -> bool {
+        loop {
+            if let Some(list) = self.unwound_lists.get(&v) {
+                return self.is_dynamic_bool_number_list(list);
+            }
+            match self.projected.get(&v) {
+                Some(LogicalExpr::TableAlias(lx::TableAlias(n))) => match parse_var(n) {
+                    Some(next) => v = next,
+                    None => return false,
+                },
+                _ => return false,
+            }
+        }
+    }
+
+    /// The `Dynamic` bool-and-number element read contained in `e`, if
+    /// any (see [`Self::reads_dynamic_bool_number_element`]).
+    fn dynamic_bool_number_read(&self, e: &LogicalExpr) -> Option<LogicalExpr> {
+        let mut found: Option<LogicalExpr> = None;
+        crate::bound_plan::expr::visit(e, &mut |x| {
+            if found.is_some() {
+                return;
+            }
+            let hit = match x {
+                LogicalExpr::TableAlias(lx::TableAlias(n)) => {
+                    parse_var(n).is_some_and(|v| self.unwound_dynamic_bool_number(v))
+                }
+                LogicalExpr::ArraySubscript { array, index } => {
+                    self.is_dynamic_bool_number_list(array)
+                        && self.bool_number_subscript_target(array, index).is_none()
+                }
+                _ => false,
+            };
+            if hit {
+                found = Some(x.clone());
+            }
+        });
+        found
+    }
+
     /// `filter`: of a condition ([`Self::condition`]).
-    fn operator(&self, op: &LOp, items: &Items, filter: bool) -> Result<RenderExpr, LowerError> {
+    pub(super) fn operator(
+        &self,
+        op: &LOp,
+        items: &Items,
+        filter: bool,
+    ) -> Result<RenderExpr, LowerError> {
         use lx::Operator as O;
         let list = |e: &LogicalExpr| matches!(self.kind(e), Kind::List(_));
         match (op.operator, op.operands.as_slice()) {
@@ -2183,21 +2292,85 @@ impl Lowerer<'_> {
             _ => {}
         }
         let e = self.operator_body(op, items, filter)?;
-        // #1607: a filter equality/`IN` over an unproved subscript map-key
-        // read would become a join on a `Dynamic` key (refused on 26.7,
-        // silently empty on 25.8). Guarded false where NULL, the equality
-        // stays a filter and answers right on both. Projections (filter is
-        // false there) keep today's NULL semantics.
+        // #1607/#1573 review: a filter equality/`IN` over a `Dynamic`
+        // read (an unproved subscript map-key, or a bool-and-number
+        // element) would become a join on that key (no rows on 25.8,
+        // Code 44 on 26.7). Guarded false where NULL, it stays a filter
+        // and answers right on both. Projections keep plain semantics.
         match (filter, op.operator) {
-            (true, O::Equal | O::In)
-                if op.operands.iter().any(|o| {
-                    self.reads_unproved_subscript_key(o) || self.reads_dynamic_spread_element(o)
-                }) =>
-            {
-                Ok(self.join_key_guard(e))
+            (true, O::Equal | O::In) => {
+                // The read and its partner, where the partner is proved
+                // boolean or number: a `Dynamic` boolean is never equal
+                // to a number (or the reverse), which the guard's
+                // equality alone would read as `1` in ClickHouse.
+                let exclusion = (op.operands.len() == 2)
+                    .then(|| {
+                        op.operands.iter().enumerate().find_map(|(i, o)| {
+                            let read = self.dynamic_bool_number_read(o)?;
+                            let other_bool = self.element_bool_or_number(&op.operands[1 - i])?;
+                            let read_sql = render_expr_to_sql_plain(&self.expr(&read, items).ok()?);
+                            Some((read_sql, other_bool))
+                        })
+                    })
+                    .flatten();
+                match exclusion {
+                    Some((read_sql, other_bool)) => {
+                        let Some(lists) = current_function_mapper().lists() else {
+                            return Ok(e);
+                        };
+                        let is_bool = (lists.dynamic_is_bool)(&read_sql);
+                        // Partner proved boolean: equality holds only
+                        // for a boolean read; proved number: only for a
+                        // non-boolean read.
+                        let holds = match other_bool {
+                            true => is_bool.clone(),
+                            false => format!("NOT ({is_bool})"),
+                        };
+                        Ok(self.join_key_guard(RenderExpr::Raw(format!(
+                            "({}) AND ({holds})",
+                            render_expr_to_sql_plain(&e)
+                        ))))
+                    }
+                    None if op.operands.iter().any(|o| {
+                        self.reads_dynamic_bool_number_element(o)
+                            || self.reads_unproved_subscript_key(o)
+                            || self.reads_dynamic_spread_element(o)
+                    }) =>
+                    {
+                        Ok(self.join_key_guard(e))
+                    }
+                    _ => Ok(e),
+                }
             }
             _ => Ok(e),
         }
+    }
+
+    /// A written-out list as arrays of any-type values, at every depth.
+    fn dynamic_list(&self, e: &LogicalExpr, items: &Items) -> Result<String, LowerError> {
+        let LogicalExpr::List(xs) = e else {
+            let sql = render_expr_to_sql_plain(&self.expr(e, items)?);
+            return Ok(current_function_mapper().cast_dynamic(&sql));
+        };
+        let elements = xs
+            .iter()
+            .map(|x| self.dynamic_list(x, items))
+            .collect::<Result<Vec<_>, LowerError>>()?;
+        Ok(current_function_mapper().array_literal(&elements.join(", ")))
+    }
+
+    /// A written-out list in the dialect's plain array spelling, at every depth.
+    fn plain_list(&self, e: &LogicalExpr, items: &Items) -> Result<RenderExpr, LowerError> {
+        let LogicalExpr::List(xs) = e else {
+            return self.expr(e, items);
+        };
+        let elements = xs
+            .iter()
+            .map(|x| Ok(render_expr_to_sql_plain(&self.plain_list(x, items)?)))
+            .collect::<Result<Vec<_>, LowerError>>()?;
+        Ok(RenderExpr::Raw(
+            current_function_mapper().array_literal(&elements.join(", ")),
+        ))
     }
 
     fn operator_body(
@@ -2420,6 +2593,73 @@ impl Lowerer<'_> {
                 }
                 _ => unsupported("a node or relationship as an operand (needs its value)"),
             };
+        }
+        // Written-out lists where one is, or holds, a bool-and-number list
+        // (#1573): spelled `Dynamic`, which in an array equals only a value of
+        // its own ClickHouse type (an `Int64` column's `1` is no `UInt8` `1`).
+        if let (O::Equal | O::NotEqual, [a, b]) = (op.operator, op.operands.as_slice()) {
+            let written = |e: &LogicalExpr| matches!(e, LogicalExpr::List(_));
+            let dynamic = |e: &LogicalExpr| self.holds_dynamic_bool_number_list(e);
+            let sides = match (dynamic(a), dynamic(b)) {
+                // Two of them by their keys (`CypherUnion::distinct_key`).
+                (true, true) => match current_function_mapper().cypher_union() {
+                    Some(union) => {
+                        let key = |e: &LogicalExpr| {
+                            let sql = match regular_list_depth(e) {
+                                Some(1..) => self.dynamic_list(e, items)?,
+                                _ => render_expr_to_sql_plain(&self.expr(e, items)?),
+                            };
+                            Ok::<_, LowerError>(RenderExpr::Raw((union.distinct_key)(&sql)))
+                        };
+                        Some((key(a)?, key(b)?))
+                    }
+                    None => None,
+                },
+                // Beside a list of unproved element types the pair keeps the
+                // plain spelling: the other list is not spelled `Dynamic`.
+                (true, false) if written(a) && self.holds_unproved_element(b) => {
+                    Some((self.plain_list(a, items)?, self.expr(b, items)?))
+                }
+                (false, true) if written(b) && self.holds_unproved_element(a) => {
+                    Some((self.expr(a, items)?, self.plain_list(b, items)?))
+                }
+                _ => None,
+            };
+            if let Some((left, right)) = sides {
+                return Ok(RenderExpr::OperatorApplicationExp(OperatorApplication {
+                    operator: op.operator,
+                    operands: vec![left, right],
+                }));
+            }
+        }
+        // `IN` of written-out lists, one of them such a list: the equality
+        // above, over each.
+        if let (O::In | O::NotIn, [x, LogicalExpr::List(ys)]) =
+            (op.operator, op.operands.as_slice())
+        {
+            if !ys.is_empty()
+                && ys.iter().all(|y| matches!(y, LogicalExpr::List(_)))
+                && std::iter::once(x)
+                    .chain(ys)
+                    .any(|e| self.holds_dynamic_bool_number_list(e))
+            {
+                let op_of = |operator, operands| {
+                    LogicalExpr::OperatorApplicationExp(LOp { operator, operands })
+                };
+                let any = ys
+                    .iter()
+                    .map(|y| op_of(O::Equal, vec![x.clone(), y.clone()]))
+                    .reduce(|a, b| op_of(O::Or, vec![a, b]));
+                if let Some(any) = any {
+                    return self.expr(
+                        &match op.operator {
+                            O::NotIn => op_of(O::Not, vec![any]),
+                            _ => any,
+                        },
+                        items,
+                    );
+                }
+            }
         }
         if let (O::Addition, [a, b]) = (op.operator, op.operands.as_slice()) {
             if let Some(e) = self.list_addition(a, b, items, false)? {

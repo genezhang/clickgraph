@@ -274,6 +274,21 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// #1573 round 2: a list parameter keeps main's spelling (a
+    /// boolean among numbers is `1`/`0`); only lists the lowering
+    /// proves bool-and-number spell `Dynamic` elements, so a
+    /// parameter can never meet a `dynamicType` guard (Code 43).
+    #[test]
+    fn bool_number_parameter_keeps_main_spelling_1573_round2() {
+        assert_eq!(format_parameter(&json!([true, 1])).unwrap(), "[1, 1]");
+        assert_eq!(
+            format_parameter(&json!([true, null, 1])).unwrap(),
+            "[1, NULL, 1]"
+        );
+        assert_eq!(format_parameter(&json!([true, false])).unwrap(), "[1, 0]");
+        assert_eq!(format_parameter(&json!([1, 2])).unwrap(), "[1, 2]");
+    }
+
     #[test]
     fn test_escape_string() {
         assert_eq!(escape_string("hello"), "hello");

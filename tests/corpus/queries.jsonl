@@ -1634,3 +1634,7 @@
 {"cypher": "UNWIND [[1, 2], [3], null] AS l RETURN l", "name": "unwind_a_list_literal_with_a_null_list_element_1419", "schema": "social_integration"}
 {"cypher": "RETURN [[1, 2], [3], null] AS l", "name": "a_list_literal_with_a_null_list_element_1419", "schema": "social_integration"}
 {"cypher": "UNWIND ['héllo'] AS s RETURN size(s) AS n", "name": "size_of_an_unwound_string_element_1419", "schema": "social_integration"}
+{"cypher": "RETURN [true, 1] AS l", "name": "return_bool_number_list", "schema": "social_integration"}
+{"cypher": "RETURN [1, true] AS l", "name": "return_number_bool_list", "schema": "social_integration"}
+{"cypher": "UNWIND [true, 1] AS x RETURN x", "name": "unwind_bool_number_list", "schema": "social_integration"}
+{"cypher": "RETURN [true, 1][1] AS second", "name": "bool_number_list_subscript", "schema": "social_integration"}
