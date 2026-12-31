@@ -477,6 +477,7 @@ fn make_query_semaphore(config: &ServerConfig) -> Option<Arc<Semaphore>> {
 /// Extracted from `run_server` so it can be exercised directly in tests via
 /// `tower::ServiceExt::oneshot` without binding a real listener.
 pub fn build_router(app_state: AppState, config: &ServerConfig) -> Router {
+    let state = Arc::new(app_state);
     let mut app = Router::new()
         .route("/health", get(health_check))
         .route("/query", post(query_handler))
@@ -492,7 +493,14 @@ pub fn build_router(app_state: AppState, config: &ServerConfig) -> Router {
         .route("/metrics", get(handlers::metrics_handler))
         .route("/stats", get(handlers::stats_handler))
         .route("/stats/queries", get(handlers::stats_queries_handler))
-        .with_state(Arc::new(app_state))
+        .with_state(state.clone())
+        // RBAC (#1562, §3.2): stamp the request's HTTP principal (gateway
+        // header, read only when RBAC is on) into a task-local the
+        // handlers read. With RBAC off this resolves to `anonymous`.
+        .layer(axum::middleware::from_fn_with_state(
+            state,
+            handlers::http_principal_middleware,
+        ))
         // Body size limit (default 1 MB, configurable via CLICKGRAPH_MAX_REQUEST_BODY_BYTES)
         .layer(DefaultBodyLimit::max(config.max_request_body_bytes))
         // Catch panics in handlers — return 500 instead of dropping the connection
@@ -518,7 +526,7 @@ async fn run_server(mut app_state: AppState, config: ServerConfig) {
     app_state.security = match security::build_security_services(&config) {
         Ok(services) => services,
         Err(e) => {
-            log::error!("✗ FATAL: audit configuration error: {e}");
+            log::error!("✗ FATAL: server security configuration error: {e}");
             std::process::exit(1);
         }
     };
@@ -632,11 +640,21 @@ async fn run_server(mut app_state: AppState, config: ServerConfig) {
         let bolt_bind_address = format!("{}:{}", config.bolt_host, config.bolt_port);
         println!("Starting Bolt server on {}", bolt_bind_address);
 
+        // RBAC on (§3.2/§3.5): force Bolt auth on with no default user,
+        // so no unauthenticated path can mint an identity; passwords
+        // are provisioned from the secret provider into the shared
+        // authenticator `BoltServer::new` builds. RBAC off: today's
+        // exact construction.
+        let rbac_on = app_state.security.rbac_on();
         let bolt_config = BoltConfig {
             max_message_size: 65536,
             connection_timeout: 300,
-            enable_auth: false,
-            default_user: Some("neo4j".to_string()),
+            enable_auth: rbac_on,
+            default_user: if rbac_on {
+                None
+            } else {
+                Some("neo4j".to_string())
+            },
             server_agent: if config.neo4j_compat_mode {
                 "Neo4j/5.8.0".to_string() // Masquerade as Neo4j for tool compatibility
             } else {
@@ -648,11 +666,19 @@ async fn run_server(mut app_state: AppState, config: ServerConfig) {
 
         // Clone the executor from app_state for Bolt server
         let bolt_executor = app_state.executor.clone();
-        let bolt_server = Arc::new(BoltServer::new(
-            bolt_config,
-            bolt_executor,
-            app_state.security.clone(),
-        ));
+        let bolt_server = Arc::new(
+            match BoltServer::new(bolt_config, bolt_executor, app_state.security.clone()) {
+                Ok(server) => server,
+                Err(e) => {
+                    // RBAC Bolt provisioning (§3.5): a mapped principal
+                    // without a resolvable `bolt_password:<name>` secret is
+                    // a startup error naming the principal — never a
+                    // plaintext/dev-user fallback.
+                    log::error!("✗ FATAL: Bolt RBAC provisioning error: {e}");
+                    std::process::exit(1);
+                }
+            },
+        );
         let bolt_listener = match TcpListener::bind(&bolt_bind_address).await {
             Ok(listener) => {
                 println!("Successfully bound Bolt listener to {}", bolt_bind_address);
