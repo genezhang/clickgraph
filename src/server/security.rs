@@ -323,6 +323,7 @@ pub enum Action {
     Export,
     SqlGeneration,
     SchemaRead,
+    SchemaIntrospect,
     SchemaLoad,
     SchemaDelete,
     MetricsRead,
@@ -378,6 +379,7 @@ impl Action {
             Action::Export => "export",
             Action::SqlGeneration => "sql_generation",
             Action::SchemaRead => "schema_read",
+            Action::SchemaIntrospect => "schema_introspect",
             Action::SchemaLoad => "schema_load",
             Action::SchemaDelete => "schema_delete",
             Action::MetricsRead => "metrics_read",
@@ -391,17 +393,20 @@ impl Action {
             Action::Health => 0,
             Action::QueryRead | Action::SqlGeneration | Action::SchemaRead => 1,
             Action::QueryWrite | Action::Export => 2,
-            Action::SchemaLoad | Action::SchemaDelete | Action::MetricsRead | Action::StatsRead => {
-                3
-            }
+            Action::SchemaIntrospect
+            | Action::SchemaLoad
+            | Action::SchemaDelete
+            | Action::MetricsRead
+            | Action::StatsRead => 3,
         }
     }
 }
 
 /// The only v1 RBAC policy (§3.1): an in-process name→role map parsed from
 /// `CLICKGRAPH_RBAC_PRINCIPALS` (`alice=admin,bob=write,carol=read`).
-/// Strict parse: an unknown role, a duplicate principal, an empty name, or
-/// a malformed entry is a startup error, never a silent skip.
+/// Strict parse: an unknown role, a duplicate principal, an empty name,
+/// a malformed entry, or two principals colliding on one Bolt password
+/// env var (`bob`/`BOB`) is a startup error, never a silent skip.
 #[derive(Clone, Debug)]
 pub struct StaticRolePolicy {
     map: HashMap<String, ServerRole>,
@@ -417,6 +422,11 @@ impl StaticRolePolicy {
             ));
         }
         let mut map: HashMap<String, ServerRole> = HashMap::new();
+        // env var -> first principal claiming it. The Bolt password var
+        // is derived deterministically from the name (`munge`), so a
+        // collision here (`bob`/`BOB`) would share one password — reject
+        // at parse, the sole production construction path.
+        let mut bolt_password_vars: HashMap<String, String> = HashMap::new();
         for entry in spec.split(',') {
             let entry = entry.trim();
             let Some((name, role)) = entry.split_once('=') else {
@@ -446,6 +456,13 @@ impl StaticRolePolicy {
                     )))
                 }
             };
+            let bolt_var = derived_env_var(&format!("bolt_password:{name}"));
+            if let Some(other) = bolt_password_vars.get(&bolt_var) {
+                return Err(err(format!(
+                    "CLICKGRAPH_RBAC_PRINCIPALS principals '{other}' and '{name}' collide on Bolt password env var {bolt_var} (distinct principals must not share a Bolt password)"
+                )));
+            }
+            bolt_password_vars.insert(bolt_var, name.to_string());
             map.insert(name.to_string(), role);
         }
         if map.is_empty() {
@@ -857,6 +874,10 @@ pub struct SecurityServices {
     /// `Some` only when RBAC is enabled (§3.1); `None` = no policy calls
     /// anywhere and payload `role` fields honoured as before (§3.5).
     pub authz: Option<Arc<dyn AuthzPolicy>>,
+    /// Whether the HTTP principal header is trusted (§3.2, default
+    /// false). Only consulted when RBAC is on; without it the header
+    /// is ignored entirely and every HTTP caller is `anonymous`.
+    pub http_header_trust: bool,
     #[cfg(feature = "tls")]
     pub tls: Option<Arc<dyn TlsConfig>>,
 }
@@ -868,6 +889,7 @@ impl SecurityServices {
             secrets: Arc::new(EnvSecretProvider),
             audit: None,
             authz: None,
+            http_header_trust: false,
             #[cfg(feature = "tls")]
             tls: None,
         }
@@ -893,6 +915,12 @@ impl SecurityServices {
         self.authz.is_some()
     }
 
+    /// Whether the HTTP principal header is read at all: RBAC on AND
+    /// header trust on (§3.2). Otherwise the header is ignored entirely.
+    pub fn http_header_trust_on(&self) -> bool {
+        self.rbac_on() && self.http_header_trust
+    }
+
     /// Resolve `id` to a principal with its server-side role (§0.3):
     /// the role comes from the policy map by name, never from the client.
     pub fn resolve_principal(&self, id: String, source: PrincipalSource) -> Principal {
@@ -904,10 +932,13 @@ impl SecurityServices {
     /// `X-ClickGraph-Principal` header is only honest behind a
     /// gateway/proxy that strips and sets it, or on a trusted network —
     /// v1 has no HTTP credential verification (no JWT exists). The
-    /// header is read ONLY when RBAC is on; absent/empty = `anonymous`.
-    /// The role is resolved server-side from the principals map by name.
+    /// header is read ONLY when RBAC is on AND
+    /// `CLICKGRAPH_RBAC_HTTP_HEADER_TRUST` is set; otherwise it is
+    /// ignored entirely and every HTTP caller is `anonymous`.
+    /// Absent/empty (when trusted) = `anonymous`. The role is resolved
+    /// server-side from the principals map by name.
     pub fn http_principal(&self, headers: &axum::http::HeaderMap) -> Principal {
-        if !self.rbac_on() {
+        if !self.http_header_trust_on() {
             return Principal {
                 id: "anonymous".to_string(),
                 source: PrincipalSource::HttpGateway,
@@ -941,7 +972,8 @@ impl SecurityServices {
 }
 
 /// The gateway-asserted HTTP principal header (§3.2), honoured only
-/// when RBAC is on (see [`SecurityServices::http_principal`]).
+/// when RBAC is on and header trust is set (see
+/// [`SecurityServices::http_principal`]).
 pub const HTTP_PRINCIPAL_HEADER: &str = "X-ClickGraph-Principal";
 
 /// Build the RBAC policy from config (§3.1): `None` unless RBAC is
@@ -975,6 +1007,7 @@ pub fn build_security_services(
         secrets: build_secret_provider(config)?,
         audit: build_audit_sink(config)?,
         authz: build_authz_policy(config)?,
+        http_header_trust: config.rbac_http_header_trust,
         #[cfg(feature = "tls")]
         tls: if config.tls_enabled {
             Some(Arc::new(FileTlsConfig::from_server_config(config)) as Arc<dyn TlsConfig>)
@@ -2088,13 +2121,14 @@ apGlr17NmpYLvucKsUqjKN130/UH66RGkuyyFB/ufddkYJILmEtGvdOaRAy89Uuw
     fn rbac_decision_matrix() {
         let policy = rbac_policy();
         // (anonymous/unmapped, read, write, admin) per §3.3 row.
-        let rows: [(Action, [bool; 4]); 10] = [
+        let rows: [(Action, [bool; 4]); 11] = [
             (Action::Health, [true, true, true, true]),
             (Action::QueryRead, [false, true, true, true]),
             (Action::QueryWrite, [false, false, true, true]),
             (Action::Export, [false, false, true, true]),
             (Action::SqlGeneration, [false, true, true, true]),
             (Action::SchemaRead, [false, true, true, true]),
+            (Action::SchemaIntrospect, [false, false, false, true]),
             (Action::SchemaLoad, [false, false, false, true]),
             (Action::SchemaDelete, [false, false, false, true]),
             (Action::MetricsRead, [false, false, false, true]),
@@ -2153,6 +2187,32 @@ apGlr17NmpYLvucKsUqjKN130/UH66RGkuyyFB/ufddkYJILmEtGvdOaRAy89Uuw
     }
 
     #[test]
+    fn rbac_principals_parse_rejects_bolt_password_env_collisions() {
+        // `bob`/`BOB` and `a-b`/`a_b` are distinct principals but munge to
+        // the same Bolt password env var — they would share a password.
+        for (spec, var, first, second) in [
+            (
+                "bob=read,BOB=admin",
+                "CLICKGRAPH_BOLT_PASSWORD_BOB",
+                "bob",
+                "BOB",
+            ),
+            (
+                "a-b=read,a_b=admin",
+                "CLICKGRAPH_BOLT_PASSWORD_A_B",
+                "a-b",
+                "a_b",
+            ),
+        ] {
+            let err = StaticRolePolicy::parse(spec).expect_err("collision must fail");
+            let text = err.to_string();
+            assert!(text.contains(var), "{text}");
+            assert!(text.contains(first), "{text}");
+            assert!(text.contains(second), "{text}");
+        }
+    }
+
+    #[test]
     fn rbac_unmapped_and_anonymous_deny_except_health() {
         let policy = rbac_policy();
         for id in ["anonymous", "mallory"] {
@@ -2163,6 +2223,7 @@ apGlr17NmpYLvucKsUqjKN130/UH66RGkuyyFB/ufddkYJILmEtGvdOaRAy89Uuw
                 Action::Export,
                 Action::SqlGeneration,
                 Action::SchemaRead,
+                Action::SchemaIntrospect,
                 Action::SchemaLoad,
                 Action::SchemaDelete,
                 Action::MetricsRead,
@@ -2448,6 +2509,29 @@ apGlr17NmpYLvucKsUqjKN130/UH66RGkuyyFB/ufddkYJILmEtGvdOaRAy89Uuw
         let value = serde_json::to_value(&event).expect("serializes");
         assert_eq!(value["attempted_ch_role"], "ch_role_x");
     }
+
+    #[test]
+    fn rbac_http_header_trust_gates_http_principal() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(HTTP_PRINCIPAL_HEADER, "alice".parse().unwrap());
+        for (trust, expected_id, expected_role) in [
+            (false, "anonymous", None),
+            (true, "alice", Some(ServerRole::Admin)),
+        ] {
+            let config = ServerConfig {
+                rbac_enabled: true,
+                rbac_principals: Some("alice=admin".to_string()),
+                rbac_http_header_trust: trust,
+                ..ServerConfig::default()
+            };
+            // Startup does not error either way (§3.2: header ignored).
+            let services = build_security_services(&config).expect("bundle builds");
+            let principal = services.http_principal(&headers);
+            assert_eq!(principal.id, expected_id, "trust={trust}");
+            assert_eq!(principal.role, expected_role, "trust={trust}");
+        }
+    }
+
     /// Review round 2 (#1655): one silent TCP client must not block HTTPS
     /// for everyone. The silent socket is connected first and held open
     /// with nothing sent; a normal HTTPS request must still complete.

@@ -35,8 +35,8 @@ tokio::task_local! {
 }
 
 /// The current request's HTTP principal: the gateway header
-/// `X-ClickGraph-Principal` read only when RBAC is on (ignored entirely
-/// when off), role resolved server-side from the principals map by
+/// `X-ClickGraph-Principal` read only when RBAC is on and header trust
+/// is set (ignored entirely otherwise), role resolved server-side from the principals map by
 /// name — never taken from the client. Outside the middleware (direct
 /// handler calls in tests) this is the anonymous principal, exactly
 /// the pre-RBAC identity. See
@@ -52,11 +52,31 @@ pub fn current_http_principal() -> security::Principal {
 }
 
 /// Stamp the request's principal for its task (`build_router` layer).
+/// More than one principal header is refused (400) before any handler —
+/// only when the header is read at all (RBAC on + trust on); otherwise
+/// the header is ignored entirely, duplicates included.
 pub async fn http_principal_middleware(
     State(app_state): State<Arc<AppState>>,
     req: Request,
     next: Next,
 ) -> Response {
+    if app_state.security.http_header_trust_on()
+        && req
+            .headers()
+            .get_all(security::HTTP_PRINCIPAL_HEADER)
+            .iter()
+            .count()
+            > 1
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "bad_request",
+                "reason": format!("multiple {} headers", security::HTTP_PRINCIPAL_HEADER)
+            })),
+        )
+            .into_response();
+    }
     let principal = app_state.security.http_principal(req.headers());
     HTTP_PRINCIPAL.scope(principal, next.run(req)).await
 }
@@ -3362,11 +3382,12 @@ pub async fn introspect_handler(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let start = Instant::now();
     let principal = current_http_principal();
+    // Admin-only (§3.3): enumeration+sample rows of any database.
     if let Some(deny) = rbac_deny_json(
         &app_state,
         &principal,
         security::AuditKind::SchemaRead,
-        security::Action::SchemaRead,
+        security::Action::SchemaIntrospect,
         None,
         None,
         start,
@@ -3381,7 +3402,7 @@ pub async fn introspect_handler(
     audit_schema(
         &app_state,
         security::AuditKind::SchemaRead,
-        security::Action::SchemaRead,
+        security::Action::SchemaIntrospect,
         None,
         None,
         start,
@@ -3429,11 +3450,12 @@ pub async fn discover_prompt_handler(
     Json(payload): Json<DiscoverPromptRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let principal = current_http_principal();
+    // Admin-only (§3.3): same enumeration as introspect.
     if let Some(deny) = rbac_deny_json(
         &app_state,
         &principal,
         security::AuditKind::SchemaRead,
-        security::Action::SchemaRead,
+        security::Action::SchemaIntrospect,
         None,
         None,
         Instant::now(),

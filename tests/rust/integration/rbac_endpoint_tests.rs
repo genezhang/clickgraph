@@ -52,11 +52,15 @@ impl AuditSink for CaptureSink {
     }
 }
 
-fn rbac_security(events: Arc<Mutex<Vec<AuditEvent>>>) -> Arc<SecurityServices> {
+fn rbac_security_trust(
+    events: Arc<Mutex<Vec<AuditEvent>>>,
+    http_header_trust: bool,
+) -> Arc<SecurityServices> {
     let mut services = SecurityServices::env_default();
     services.authz = Some(Arc::new(
         StaticRolePolicy::parse("alice=admin,bob=write,carol=read").expect("policy parses"),
     ));
+    services.http_header_trust = http_header_trust;
     services.audit = Some(Arc::new(CaptureSink(events)) as Arc<dyn AuditSink>);
     Arc::new(services)
 }
@@ -94,10 +98,18 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
+        Self::with_trust(true)
+    }
+
+    fn untrusted() -> Self {
+        Self::with_trust(false)
+    }
+
+    fn with_trust(http_header_trust: bool) -> Self {
         let events = Arc::new(Mutex::new(Vec::new()));
         let executor = RecordingExecutor::default();
         Self {
-            security: rbac_security(events.clone()),
+            security: rbac_security_trust(events.clone(), http_header_trust),
             executor,
             events,
         }
@@ -117,6 +129,40 @@ impl Harness {
         let mut builder = Request::builder().method(method).uri(uri);
         if let Some(p) = principal {
             builder = builder.header("X-ClickGraph-Principal", p);
+        }
+        let req = if let Some(body) = body {
+            builder
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        } else {
+            builder.body(Body::empty()).unwrap()
+        };
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn request_with_headers(
+        &self,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let app = build_router(
+            test_state(self.security.clone(), self.executor.clone()),
+            &ServerConfig::default(),
+        );
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
         }
         let req = if let Some(body) = body {
             builder
@@ -263,6 +309,63 @@ async fn rbac_http_rows() {
         let (status, _) = h.request("GET", uri, Some("alice"), None).await;
         assert_ne!(status, StatusCode::FORBIDDEN, "{uri} as alice");
     }
+    // Introspection/discovery: admin-only (§3.3) — they enumerate any
+    // database the service user can see, not just graph schemas.
+    for uri in ["/schemas/introspect", "/schemas/discover-prompt"] {
+        for principal in ["carol", "bob"] {
+            let (status, body) = h
+                .request(
+                    "POST",
+                    uri,
+                    Some(principal),
+                    Some(json!({ "database": "other_db" })),
+                )
+                .await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "{uri} as {principal}: {status} {body}"
+            );
+            assert_eq!(body["error"], "forbidden", "{body}");
+            assert_eq!(
+                body["reason"],
+                format!("principal '{principal}' may not schema_introspect"),
+                "{body}"
+            );
+        }
+        let (status, body) = h
+            .request(
+                "POST",
+                uri,
+                Some("alice"),
+                Some(json!({ "database": "other_db" })),
+            )
+            .await;
+        assert_ne!(
+            status,
+            StatusCode::FORBIDDEN,
+            "{uri} as alice: {status} {body}"
+        );
+    }
+    // Draft stays read-tier.
+    let (status, body) = h
+        .request(
+            "POST",
+            "/schemas/draft",
+            Some("carol"),
+            Some(json!({
+                "database": "other_db",
+                "schema_name": "drafty",
+                "nodes": []
+            })),
+        )
+        .await;
+    assert_ne!(
+        status,
+        StatusCode::FORBIDDEN,
+        "draft as carol: {status} {body}"
+    );
+
     // /query/sql: read tier.
     let (status, _) = h
         .request(
@@ -331,7 +434,85 @@ async fn rbac_on_ignores_payload_ch_role_and_audits_attempt() {
     );
 }
 
-const RBAC_ENV_VARS: &[&str] = &["CLICKGRAPH_RBAC_ENABLED", "CLICKGRAPH_RBAC_PRINCIPALS"];
+#[tokio::test]
+async fn rbac_http_header_ignored_without_trust() {
+    ensure_default_schema().await;
+    let h = Harness::untrusted();
+    // Admin header without trust: caller is anonymous, so 403 everywhere
+    // except /health (which passes for anonymous too).
+    let (status, body) = h
+        .request(
+            "POST",
+            "/query",
+            Some("alice"),
+            Some(json!({ "query": "MATCH (u:User) RETURN u.name", "sql_only": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        body["reason"], "principal 'anonymous' may not query_read",
+        "{body}"
+    );
+    let (status, _) = h.request("GET", "/health", Some("alice"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = h
+        .request(
+            "POST",
+            "/schemas/introspect",
+            Some("alice"),
+            Some(json!({ "database": "other_db" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        body["reason"], "principal 'anonymous' may not schema_introspect",
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn rbac_duplicate_principal_header_refused() {
+    ensure_default_schema().await;
+    let h = Harness::new();
+    let (status, body) = h
+        .request_with_headers(
+            "POST",
+            "/query",
+            &[
+                ("X-ClickGraph-Principal", "alice"),
+                ("X-ClickGraph-Principal", "carol"),
+            ],
+            Some(json!({ "query": "MATCH (u:User) RETURN u.name", "sql_only": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    // Refused before handlers: the executor never ran.
+    assert!(
+        h.executor.roles.lock().unwrap().is_empty(),
+        "duplicate header must be refused before execution"
+    );
+    // Without trust the header is not read at all, so duplicates are not
+    // a 400 — the caller is just anonymous (403 on /query).
+    let h = Harness::untrusted();
+    let (status, body) = h
+        .request_with_headers(
+            "POST",
+            "/query",
+            &[
+                ("X-ClickGraph-Principal", "alice"),
+                ("X-ClickGraph-Principal", "carol"),
+            ],
+            Some(json!({ "query": "MATCH (u:User) RETURN u.name", "sql_only": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
+const RBAC_ENV_VARS: &[&str] = &[
+    "CLICKGRAPH_RBAC_ENABLED",
+    "CLICKGRAPH_RBAC_PRINCIPALS",
+    "CLICKGRAPH_RBAC_HTTP_HEADER_TRUST",
+];
 
 fn clear_rbac_env() {
     // SAFETY: the test below is `#[serial]`.
@@ -367,6 +548,7 @@ fn rbac_env_parses_in_from_cli_and_from_env() {
     clear_rbac_env();
     for cfg in [ServerConfig::from_env().unwrap(), ServerConfig::default()] {
         assert!(!cfg.rbac_enabled);
+        assert!(!cfg.rbac_http_header_trust);
         assert_eq!(cfg.rbac_principals, None);
     }
     // SAFETY: still inside the serialized test.
@@ -376,11 +558,13 @@ fn rbac_env_parses_in_from_cli_and_from_env() {
             "CLICKGRAPH_RBAC_PRINCIPALS",
             "alice=admin,bob=write,carol=read",
         );
+        std::env::set_var("CLICKGRAPH_RBAC_HTTP_HEADER_TRUST", "true");
     }
     let from_env = ServerConfig::from_env().expect("from_env parses RBAC");
     let from_cli = ServerConfig::from_cli(test_cli_config()).expect("from_cli parses RBAC");
     for cfg in [&from_env, &from_cli] {
         assert!(cfg.rbac_enabled);
+        assert!(cfg.rbac_http_header_trust);
         assert_eq!(
             cfg.rbac_principals.as_deref(),
             Some("alice=admin,bob=write,carol=read")
@@ -389,6 +573,7 @@ fn rbac_env_parses_in_from_cli_and_from_env() {
     let mut merged = ServerConfig::default();
     merged.merge(from_env);
     assert!(merged.rbac_enabled);
+    assert!(merged.rbac_http_header_trust);
     assert_eq!(
         merged.rbac_principals.as_deref(),
         Some("alice=admin,bob=write,carol=read")
