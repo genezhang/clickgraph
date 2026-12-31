@@ -554,6 +554,8 @@ impl Query<'_> {
             text_parts: RefCell::new(None),
             kinds: HashMap::new(),
             kinds_before: HashMap::new(),
+            segment_types: HashMap::new(),
+            id_list_elems: RefCell::new(HashSet::new()),
             never_boolean: HashSet::new(),
             local_kinds: RefCell::new(HashMap::new()),
             in_reduce: Cell::new(false),
@@ -1719,6 +1721,15 @@ struct Lowerer<'s> {
     /// What each projected, unwound, subquery or collected-map value is
     /// (`unwind.rs`, set by `set_kind` only).
     kinds: HashMap<VarId, unwind::Kind>,
+    /// The declared type a host-segment output carries across an
+    /// `Input` (#1585 slice 2): a collected map's key proof reads its
+    /// scalar spelling where no projection item spells the type
+    /// (`key_value_at`), and `nodes()` reads a re-exported node-id list
+    /// (`unwind.rs`).
+    segment_types: HashMap<VarId, SegType>,
+    /// Comprehension parameters over a segment node-id list (#1585
+    /// slice 2): their `.id` is the element itself.
+    id_list_elems: RefCell<HashSet<VarId>>,
     /// [`Self::kinds`] as it was with properties' column types left
     /// unread, where it differs: what `kind_before_column_types` reads of a
     /// variable. Both are set together, by `set_kind` only.
@@ -2271,6 +2282,18 @@ impl<'s> Lowerer<'s> {
                 self.filters.push(e);
                 Ok(())
             }
+            // Host segments generate no SQL: the segmented executor runs
+            // them between SQL stages; a whole-plan lowering refuses.
+            BoundOp::ProjectGraph { .. } => {
+                unsupported("gds.graph.project.cypher (host segment, #1585 slice 2)")
+            }
+            BoundOp::DropGraph { .. } => {
+                unsupported("gds.graph.drop (host segment, #1585 slice 2)")
+            }
+            BoundOp::Dijkstra { .. } => {
+                unsupported("gds.shortestPath.dijkstra.stream (host segment, #1585 slice 2)")
+            }
+            BoundOp::Input { vars } => self.input_rows(vars),
             BoundOp::Union {
                 arms,
                 arm_columns,
@@ -2356,6 +2379,74 @@ impl<'s> Lowerer<'s> {
                 Ok(())
             }
         }
+    }
+
+    /// Materialized rows an executor stage hands this stage (#1585 slice
+    /// 2): the `__cg_in` CTE the executor splices into the SQL. A value
+    /// variable reads its column (typed as the segment declared it); a
+    /// node variable scans as its label's node at the CTE, its identity
+    /// columns exported, other properties refused where read.
+    fn input_rows(&mut self, vars: &[(VarId, SegType)]) -> Result<(), LowerError> {
+        self.from = Some(table_ref("__cg_in".to_string(), "__cg_in"));
+        self.emitted = vec!["__cg_in".to_string()];
+        self.order = RowOrder::Unordered;
+        self.one_row = false;
+        for (var, ty) in vars {
+            match self.binding(*var).kind.clone() {
+                BindingKind::Node { labels } => {
+                    if labels.len() != 1 {
+                        return unsupported(
+                            "a node carried across a host segment with several possible labels",
+                        );
+                    }
+                    let label = labels.iter().next().unwrap();
+                    let Some(schema) = self.schema.node_schema_opt(label) else {
+                        return unsupported(format!("label {label} has no node schema"));
+                    };
+                    let id_cols = schema.id_physical_columns();
+                    // The executor's `__cg_in` names id parts by index.
+                    let mut physical = HashMap::new();
+                    for (i, col) in id_cols.iter().enumerate() {
+                        physical.insert(col.clone(), format!("{}__{}", var.name(), i));
+                    }
+                    // The identity's logical properties read their columns.
+                    let mut props = HashMap::new();
+                    for (prop, pv) in &schema.property_mappings {
+                        if let PropertyValue::Column(col) = pv {
+                            if let Some(i) = id_cols.iter().position(|c| c == col) {
+                                props.insert(
+                                    prop.clone(),
+                                    col_at("__cg_in", &format!("{}__{}", var.name(), i)),
+                                );
+                            }
+                        }
+                    }
+                    self.scans.insert(
+                        *var,
+                        Scan::Node {
+                            schema,
+                            label: label.clone(),
+                            at: At::Exported {
+                                alias: "__cg_in".to_string(),
+                                physical,
+                                props,
+                            },
+                        },
+                    );
+                    // Its identity rides typed (#1585 slice 2): a map
+                    // key proof reads it where the schema declares no
+                    // column type (`key_value_at`).
+                    self.segment_types.insert(*var, ty.clone());
+                }
+                _ => {
+                    self.values.insert(*var, col_at("__cg_in", &var.name()));
+                    let kind = seg_kind(ty);
+                    self.set_kind(*var, kind.clone(), kind);
+                    self.segment_types.insert(*var, ty.clone());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// A UNION in the middle of a plan: a `CALL { }` body's arms. Each arm
@@ -11057,13 +11148,16 @@ fn constraint_reads(stmt: &BoundStatement, schema: &GraphSchema) -> Vec<LogicalE
             | BoundOp::Sort { input, .. }
             | BoundOp::Filter { input, .. }
             | BoundOp::Skip { input, .. }
-            | BoundOp::Limit { input, .. } => walk(input, out),
+            | BoundOp::Limit { input, .. }
+            | BoundOp::ProjectGraph { input, .. }
+            | BoundOp::DropGraph { input, .. }
+            | BoundOp::Dijkstra { input, .. } => walk(input, out),
             BoundOp::Call { input, plan, .. } => {
                 walk(input, out);
                 walk(plan, out);
             }
             BoundOp::Union { arms, .. } => arms.iter().for_each(|a| walk(a, out)),
-            BoundOp::Unit => {}
+            BoundOp::Unit | BoundOp::Input { .. } => {}
         }
     }
     let mut rels = Vec::new();
@@ -11180,6 +11274,36 @@ pub(crate) fn op_exprs<'a>(op: &'a BoundOp, out: &mut Vec<&'a LogicalExpr>) {
             op_exprs(input, out);
             op_exprs(plan, out);
         }
+        // A host segment's own expressions read the input scope; its
+        // projection subqueries are statements of their own (lowered
+        // standalone, demanding for themselves).
+        BoundOp::ProjectGraph { input, name, .. } => {
+            op_exprs(input, out);
+            out.push(name);
+        }
+        BoundOp::DropGraph {
+            input,
+            name,
+            require,
+            ..
+        } => {
+            op_exprs(input, out);
+            out.push(name);
+            out.push(require);
+        }
+        BoundOp::Dijkstra {
+            input,
+            graph,
+            source,
+            target,
+            ..
+        } => {
+            op_exprs(input, out);
+            out.push(graph);
+            out.push(source);
+            out.push(target);
+        }
+        BoundOp::Input { .. } => {}
         BoundOp::Union { arms, .. } => arms.iter().for_each(|a| op_exprs(a, out)),
     }
 }
@@ -11238,13 +11362,16 @@ fn demand(stmt: &BoundStatement, extra: &[LogicalExpr]) -> HashMap<VarId, BTreeS
             | BoundOp::Sort { input, .. }
             | BoundOp::Filter { input, .. }
             | BoundOp::Skip { input, .. }
-            | BoundOp::Limit { input, .. } => pass_through(input, out),
+            | BoundOp::Limit { input, .. }
+            | BoundOp::ProjectGraph { input, .. }
+            | BoundOp::DropGraph { input, .. }
+            | BoundOp::Dijkstra { input, .. } => pass_through(input, out),
             BoundOp::Call { input, plan, .. } => {
                 pass_through(input, out);
                 pass_through(plan, out);
             }
             BoundOp::Union { arms, .. } => arms.iter().for_each(|a| pass_through(a, out)),
-            BoundOp::Unit => {}
+            BoundOp::Unit | BoundOp::Input { .. } => {}
         }
     }
     let mut passed = Vec::new();
@@ -11272,13 +11399,16 @@ fn demand(stmt: &BoundStatement, extra: &[LogicalExpr]) -> HashMap<VarId, BTreeS
             | BoundOp::Sort { input, .. }
             | BoundOp::Filter { input, .. }
             | BoundOp::Skip { input, .. }
-            | BoundOp::Limit { input, .. } => keyed(input, out),
+            | BoundOp::Limit { input, .. }
+            | BoundOp::ProjectGraph { input, .. }
+            | BoundOp::DropGraph { input, .. }
+            | BoundOp::Dijkstra { input, .. } => keyed(input, out),
             BoundOp::Call { input, plan, .. } => {
                 keyed(input, out);
                 keyed(plan, out);
             }
             BoundOp::Union { arms, .. } => arms.iter().for_each(|a| keyed(a, out)),
-            BoundOp::Unit => {}
+            BoundOp::Unit | BoundOp::Input { .. } => {}
         }
     }
     let mut grouped = Vec::new();
@@ -11307,12 +11437,15 @@ fn demand(stmt: &BoundStatement, extra: &[LogicalExpr]) -> HashMap<VarId, BTreeS
             | BoundOp::Sort { input, .. }
             | BoundOp::Filter { input, .. }
             | BoundOp::Skip { input, .. }
-            | BoundOp::Limit { input, .. } => union_arms(input, out),
+            | BoundOp::Limit { input, .. }
+            | BoundOp::ProjectGraph { input, .. }
+            | BoundOp::DropGraph { input, .. }
+            | BoundOp::Dijkstra { input, .. } => union_arms(input, out),
             BoundOp::Call { input, plan, .. } => {
                 union_arms(input, out);
                 union_arms(plan, out);
             }
-            BoundOp::Unit => {}
+            BoundOp::Unit | BoundOp::Input { .. } => {}
         }
     }
     let mut finals: Vec<&BoundOp> = Vec::new();
@@ -11514,7 +11647,11 @@ fn element_contexts(op: &BoundOp) -> Vec<&LogicalExpr> {
         | BoundOp::Sort { input, .. }
         | BoundOp::Filter { input, .. }
         | BoundOp::Skip { input, .. }
-        | BoundOp::Limit { input, .. } => element_contexts(input),
+        | BoundOp::Limit { input, .. }
+        | BoundOp::ProjectGraph { input, .. }
+        | BoundOp::DropGraph { input, .. }
+        | BoundOp::Dijkstra { input, .. } => element_contexts(input),
+        BoundOp::Input { .. } => Vec::new(),
         BoundOp::Call { input, plan, .. } => element_contexts(input)
             .into_iter()
             .chain(element_contexts(plan))
@@ -11540,12 +11677,16 @@ fn projected_items(op: &BoundOp) -> HashMap<VarId, &LogicalExpr> {
             | BoundOp::Sort { input, .. }
             | BoundOp::Filter { input, .. }
             | BoundOp::Skip { input, .. }
-            | BoundOp::Limit { input, .. } => walk(input, out),
+            | BoundOp::Limit { input, .. }
+            | BoundOp::ProjectGraph { input, .. }
+            | BoundOp::DropGraph { input, .. }
+            | BoundOp::Dijkstra { input, .. } => walk(input, out),
             BoundOp::Call { input, plan, .. } => {
                 walk(input, out);
                 walk(plan, out);
             }
             BoundOp::Union { arms, .. } => arms.iter().for_each(|a| walk(a, out)),
+            BoundOp::Input { .. } => {}
         }
     }
     walk(op, &mut out);
@@ -11564,11 +11705,15 @@ fn union_outputs(op: &BoundOp) -> HashSet<VarId> {
             | BoundOp::Sort { input, .. }
             | BoundOp::Filter { input, .. }
             | BoundOp::Skip { input, .. }
-            | BoundOp::Limit { input, .. } => walk(input, out),
+            | BoundOp::Limit { input, .. }
+            | BoundOp::ProjectGraph { input, .. }
+            | BoundOp::DropGraph { input, .. }
+            | BoundOp::Dijkstra { input, .. } => walk(input, out),
             BoundOp::Call { input, plan, .. } => {
                 walk(input, out);
                 walk(plan, out);
             }
+            BoundOp::Input { .. } => {}
             BoundOp::Union {
                 arms, arm_columns, ..
             } => {
@@ -11596,12 +11741,16 @@ fn unwound_lists(op: &BoundOp) -> HashMap<VarId, &LogicalExpr> {
             | BoundOp::Sort { input, .. }
             | BoundOp::Filter { input, .. }
             | BoundOp::Skip { input, .. }
-            | BoundOp::Limit { input, .. } => walk(input, out),
+            | BoundOp::Limit { input, .. }
+            | BoundOp::ProjectGraph { input, .. }
+            | BoundOp::DropGraph { input, .. }
+            | BoundOp::Dijkstra { input, .. } => walk(input, out),
             BoundOp::Call { input, plan, .. } => {
                 walk(input, out);
                 walk(plan, out);
             }
             BoundOp::Union { arms, .. } => arms.iter().for_each(|a| walk(a, out)),
+            BoundOp::Input { .. } => {}
         }
     }
     walk(op, &mut out);
@@ -11742,6 +11891,10 @@ fn order_demands(op: &BoundOp, subqueries: &[Subquery]) -> OrderDemands {
             BoundOp::Skip { input, .. } | BoundOp::Limit { input, .. } => {
                 walk(input, true, out, all, subqueries)
             }
+            BoundOp::ProjectGraph { input, .. }
+            | BoundOp::DropGraph { input, .. }
+            | BoundOp::Dijkstra { input, .. } => walk(input, relied, out, all, subqueries),
+            BoundOp::Input { .. } => {}
             // A MATCH leaves its rows in no order (`Lowerer::relation`).
             BoundOp::Match { input, .. } => walk(input, false, out, all, subqueries),
             BoundOp::Filter { input, .. } => walk(input, relied, out, all, subqueries),
@@ -11892,7 +12045,11 @@ fn pattern_parts(op: &BoundOp) -> Vec<&PatternPart> {
         | BoundOp::Sort { input, .. }
         | BoundOp::Filter { input, .. }
         | BoundOp::Skip { input, .. }
-        | BoundOp::Limit { input, .. } => pattern_parts(input),
+        | BoundOp::Limit { input, .. }
+        | BoundOp::ProjectGraph { input, .. }
+        | BoundOp::DropGraph { input, .. }
+        | BoundOp::Dijkstra { input, .. } => pattern_parts(input),
+        BoundOp::Input { .. } => Vec::new(),
         BoundOp::Call { input, plan, .. } => pattern_parts(input)
             .into_iter()
             .chain(pattern_parts(plan))
@@ -11962,6 +12119,28 @@ fn constraint_columns(
         Some(why) => unsupported(why),
         None => Ok(refs),
     }
+}
+
+/// The kind a host-segment output's declared type gives it.
+fn seg_kind(ty: &SegType) -> unwind::Kind {
+    match ty {
+        SegType::Bool => unwind::Kind::Boolean,
+        SegType::List(inner) => unwind::Kind::List(Box::new(seg_kind(inner))),
+        _ => unwind::Kind::Scalar,
+    }
+}
+
+/// The plain scalar column type a declared segment type spells, for a
+/// collected map's key proof (`key_value_at`); a list declares none here.
+fn seg_key_part(ty: &SegType) -> Option<KeyPartType> {
+    let t = match ty {
+        SegType::Int => "Int64",
+        SegType::Float => "Float64",
+        SegType::Str => "String",
+        SegType::Bool => "Bool",
+        SegType::List(_) => return None,
+    };
+    Some(KeyPartType::parse(t))
 }
 
 pub(crate) fn parse_var(generated: &str) -> Option<VarId> {

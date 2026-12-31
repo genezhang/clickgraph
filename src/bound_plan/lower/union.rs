@@ -520,7 +520,10 @@ fn arm_bindings(arm: &BoundOp) -> (HashMap<VarId, &LogicalExpr>, HashMap<VarId, 
             | BoundOp::Skip { input, .. }
             | BoundOp::Limit { input, .. }
             | BoundOp::Filter { input, .. } => op = Some(input.as_ref()),
-            BoundOp::Unit | BoundOp::Union { .. } => op = None,
+            BoundOp::ProjectGraph { input, .. }
+            | BoundOp::DropGraph { input, .. }
+            | BoundOp::Dijkstra { input, .. } => op = Some(input.as_ref()),
+            BoundOp::Unit | BoundOp::Union { .. } | BoundOp::Input { .. } => op = None,
         }
     }
     (binds, walks)

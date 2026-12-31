@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 pub mod errors;
+pub mod host_segment;
 pub mod remote;
 pub use errors::ExecutorError;
 

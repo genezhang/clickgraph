@@ -16763,6 +16763,16 @@ fn databricks_subgraph_nodes_walk_spellings() {
     );
 }
 
+/// #1585 slice 2: a host segment generates no SQL — a whole-plan
+/// lowering refuses it by name (the segmented executor runs it).
+#[test]
+fn a_host_segment_is_not_lowered_to_sql() {
+    not_lowered(
+        "MATCH (a:User) CALL gds.graph.drop('g', false) YIELD graphName RETURN graphName",
+        "gds.graph.drop (host segment",
+    );
+}
+
 /// #1585 slice 1: `apoc.create.uuidBase64()` is a string literal in the
 /// SQL (drawn once per binding), never a function call the dialect must
 /// resolve.

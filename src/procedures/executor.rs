@@ -255,16 +255,24 @@ pub async fn execute_procedure_query(
     apply_query_tail(raw_results, query)
 }
 
-/// The procedure a statement calls and the columns it yields.
-pub fn called<'s, 'a>(
-    stmt: &'s CypherStatement<'a>,
-) -> Option<(&'a str, Option<&'s Vec<&'a str>>)> {
+/// The procedure a statement calls and the columns it yields (by the
+/// names they bind under: a `YIELD` alias where one is written).
+pub fn called<'a>(stmt: &CypherStatement<'a>) -> Option<(&'a str, Option<Vec<String>>)> {
     match stmt {
-        CypherStatement::ProcedureCall(pc) => Some((pc.procedure_name, pc.yield_items.as_ref())),
-        CypherStatement::Query { query, .. } => query
-            .call_clause
-            .as_ref()
-            .map(|c| (c.procedure_name, c.yield_items.as_ref())),
+        CypherStatement::ProcedureCall(pc) => Some((
+            pc.procedure_name,
+            pc.yield_items
+                .as_ref()
+                .map(|y| y.iter().map(|c| c.to_string()).collect()),
+        )),
+        CypherStatement::Query { query, .. } => query.call_clause.as_ref().map(|c| {
+            (
+                c.procedure_name,
+                c.yield_items
+                    .as_ref()
+                    .map(|y| y.iter().map(|i| i.output_name().to_string()).collect()),
+            )
+        }),
         CypherStatement::CopyTo(_) => None,
     }
 }
@@ -311,7 +319,7 @@ pub fn fixed_procedure_tail_refused(
     }
     if let Some(yielded) = yielded {
         let whole = outputs.is_some_and(|outputs| {
-            let mut a: Vec<&str> = yielded.clone();
+            let mut a: Vec<&str> = yielded.iter().map(String::as_str).collect();
             let mut b: Vec<&str> = outputs.to_vec();
             a.sort_unstable();
             b.sort_unstable();
@@ -374,7 +382,7 @@ fn output_columns(
             .call_clause
             .as_ref()
             .and_then(|c| c.yield_items.as_ref())
-            .map(|y| y.iter().map(|c| c.to_string()).collect()),
+            .map(|y| y.iter().map(|i| i.output_name().to_string()).collect()),
     }
 }
 
@@ -425,41 +433,48 @@ pub fn apply_statement_tail(
             apply_query_tail(rows, query)
         }
         CypherStatement::ProcedureCall(pc) => match &pc.yield_items {
-            Some(columns) => project_yield(rows, columns),
+            Some(columns) => project_yield(
+                rows,
+                &columns
+                    .iter()
+                    .map(|c| (c.to_string(), c.to_string()))
+                    .collect::<Vec<_>>(),
+            ),
             None => Ok(rows),
         },
         CypherStatement::CopyTo(_) => Ok(rows),
     }
 }
 
-/// Narrow the procedure's rows to the YIELD's columns.
+/// Narrow the procedure's rows to the YIELD's columns: `(source, output)`
+/// pairs, the output being the source under its `AS` alias where written.
 fn project_yield(
     rows: Vec<HashMap<String, serde_json::Value>>,
-    columns: &[&str],
+    columns: &[(String, String)],
 ) -> ProcedureResult {
     if let Some((_, c)) = columns
         .iter()
         .enumerate()
-        .find(|(i, x)| columns[..*i].contains(x))
+        .find(|(i, x)| columns[..*i].iter().any(|(_, o)| o == &x.1))
     {
-        return Err(format!("Variable `{c}` already declared"));
+        return Err(format!("Variable `{}` already declared", c.1));
     }
     // A column no row has is not one of the procedure's; one some rows
     // lack is NULL there.
     if let Some(unknown) = columns
         .iter()
-        .find(|c| !rows.is_empty() && rows.iter().all(|row| !row.contains_key(**c)))
+        .find(|(src, _)| !rows.is_empty() && rows.iter().all(|row| !row.contains_key(src)))
     {
-        return Err(format!("Unknown procedure output: `{unknown}`"));
+        return Err(format!("Unknown procedure output: `{}`", unknown.0));
     }
     Ok(rows
         .into_iter()
         .map(|mut row| {
             columns
                 .iter()
-                .map(|c| {
-                    let value = row.remove(*c).unwrap_or(serde_json::Value::Null);
-                    (c.to_string(), value)
+                .map(|(src, out)| {
+                    let value = row.remove(src).unwrap_or(serde_json::Value::Null);
+                    (out.clone(), value)
                 })
                 .collect()
         })
@@ -502,7 +517,15 @@ pub fn apply_query_tail(
         .as_ref()
         .and_then(|c| c.yield_items.as_ref())
     {
-        Some(columns) => rows = project_yield(rows, columns)?,
+        Some(columns) => {
+            rows = project_yield(
+                rows,
+                &columns
+                    .iter()
+                    .map(|i| (i.name.to_string(), i.output_name().to_string()))
+                    .collect::<Vec<_>>(),
+            )?
+        }
         None => {
             if query.where_clause.is_some()
                 || !query.unwind_clauses.is_empty()

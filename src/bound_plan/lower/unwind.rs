@@ -1765,6 +1765,23 @@ impl<'s> Lowerer<'s> {
                     return Kind::Unknown;
                 };
                 self.seed_binder_class(x, list);
+                // Over `nodes()` of a segment node-id list (#1585 slice
+                // 2): the parameter's `.id` is the element itself.
+                if let LogicalExpr::ScalarFnCall(inner) = list {
+                    if inner.name.eq_ignore_ascii_case("nodes") {
+                        if let Some(LogicalExpr::TableAlias(lx::TableAlias(n))) = inner.args.first()
+                        {
+                            if parse_var(n).is_some_and(|v| {
+                                self.segment_types.get(&v)
+                                    == Some(&crate::bound_plan::types::SegType::List(Box::new(
+                                        crate::bound_plan::types::SegType::Int,
+                                    )))
+                            }) {
+                                self.id_list_elems.borrow_mut().insert(x);
+                            }
+                        }
+                    }
+                }
                 let list = self.kind(list);
                 self.local_kinds.borrow_mut().insert(x, list.element());
                 // A list (or an error, when the list is not one).
@@ -1781,7 +1798,25 @@ impl<'s> Lowerer<'s> {
             LogicalExpr::ScalarFnCall(f) => {
                 let arg = |i: usize| f.args.get(i).map_or(Kind::Unknown, |a| self.kind(a));
                 match f.name.to_ascii_lowercase().as_str() {
-                    "nodes" | "relationships" => self.path_elem(f).map_or(Kind::Unknown, |elem| {
+                    "nodes" => match self.path_elem(f) {
+                        Some(elem) => Kind::List(Box::new(Kind::Element(elem))),
+                        // A host segment's re-exported node-id list
+                        // (#1585 slice 2): its elements are ids.
+                        None => match f.args.first() {
+                            Some(LogicalExpr::TableAlias(lx::TableAlias(n)))
+                                if parse_var(n).is_some_and(|v| {
+                                    self.segment_types.get(&v)
+                                        == Some(&crate::bound_plan::types::SegType::List(Box::new(
+                                            crate::bound_plan::types::SegType::Int,
+                                        )))
+                                }) =>
+                            {
+                                Kind::List(Box::new(Kind::Scalar))
+                            }
+                            _ => Kind::Unknown,
+                        },
+                    },
+                    "relationships" => self.path_elem(f).map_or(Kind::Unknown, |elem| {
                         Kind::List(Box::new(Kind::Element(elem)))
                     }),
                     "range" | "split" | "keys" => Kind::List(Box::new(Kind::Scalar)),
@@ -2637,7 +2672,15 @@ impl<'s> Lowerer<'s> {
                 if self.union_outputs.contains(&v) {
                     return None;
                 }
-                let source = self.projected.get(&v)?;
+                // A host-segment output carried across an `Input` (#1585
+                // slice 2): its declared type is the proof.
+                let Some(source) = self.projected.get(&v) else {
+                    return self
+                        .segment_types
+                        .get(&v)
+                        .and_then(super::seg_key_part)
+                        .map(KeyValue::Typed);
+                };
                 // A projection of the variable itself (`RETURN x`) says
                 // nothing more of it.
                 if matches!(source, LogicalExpr::TableAlias(lx::TableAlias(m)) if m == n) {
@@ -2708,7 +2751,31 @@ impl<'s> Lowerer<'s> {
                     };
                 }
                 let columns = self.property_columns(v, p);
-                let first = columns.first().copied().flatten()?;
+                let first = match columns.first().copied().flatten() {
+                    Some(t) => t,
+                    // A node carried across a host segment (#1585 slice
+                    // 2): its identity rides the segment typed, and the
+                    // id property's proof is that declared type.
+                    None => {
+                        let is_id_prop = matches!(&self.binding(v).kind, BindingKind::Node { labels }
+                        if labels.iter().any(|l| {
+                            self.schema.node_schema_opt(l).is_some_and(|ns| {
+                                let id_cols = ns.id_physical_columns();
+                                ns.property_mappings.get(p).is_some_and(|pv| {
+                                    matches!(pv, PropertyValue::Column(c) if id_cols.contains(c))
+                                })
+                            })
+                        }));
+                        if is_id_prop {
+                            if let Some(ty) =
+                                self.segment_types.get(&v).and_then(super::seg_key_part)
+                            {
+                                return Some(KeyValue::Typed(ty));
+                            }
+                        }
+                        return None;
+                    }
+                };
                 let raw = first.raw.to_ascii_lowercase();
                 // One type (nullable or not) in every label / type.
                 if !columns

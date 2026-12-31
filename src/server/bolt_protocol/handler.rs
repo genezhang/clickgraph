@@ -3311,7 +3311,36 @@ impl BoltHandler {
         // into the SQL below, so translation spells a list comparison
         // NULL-aware exactly for the values this RUN substitutes.
         let parameter_kinds = crate::bound_plan::lower::param_kinds_of(&parameters);
-        let translated = if let Some(parse_error) = legacy_parse_error {
+        let segmented = match crate::executor::host_segment::plan_if_segmented(query, &graph_schema)
+        {
+            Some(bound) => {
+                let options = crate::executor::host_segment::segment_options(
+                    Some(id_mapper_snapshot.clone()),
+                    view_parameters.clone(),
+                    tenant_id.as_deref(),
+                );
+                Some(
+                    crate::executor::host_segment::execute_statement(
+                        &bound,
+                        &graph_schema,
+                        &*self.executor,
+                        &parameters,
+                        &options,
+                    )
+                    .await
+                    .map_err(BoltError::execution_failed)?,
+                )
+            }
+            None => None,
+        };
+        let translated = if let Some(seg) = &segmented {
+            Ok(crate::translate::ReadTranslation {
+                sql: String::new(),
+                shape: seg.shape.clone(),
+                timings: Default::default(),
+                session_ids: false,
+            })
+        } else if let Some(parse_error) = legacy_parse_error {
             match crate::translate::translate_text_read(
                 query,
                 &graph_schema,
@@ -3382,8 +3411,13 @@ impl BoltHandler {
 
         // Substitute parameters in SQL (for non-id() parameters like $name, $age, etc.)
         // Note: id() parameters were already handled in Cypher query substitution (line 741)
-        let final_sql =
-            match parameter_substitution::substitute_parameters(&translation.sql, &parameters) {
+        let rows_values = if let Some(seg) = &segmented {
+            seg.rows.clone()
+        } else {
+            let final_sql = match parameter_substitution::substitute_parameters(
+                &translation.sql,
+                &parameters,
+            ) {
                 Ok(sql) => sql,
                 Err(e) => {
                     let kind = match e {
@@ -3398,15 +3432,15 @@ impl BoltHandler {
                     ));
                 }
             };
-
-        log::info!("📊 Executing SQL: {}", final_sql);
-
-        // Execute the query using the backend-agnostic executor
-        let rows_values = self
-            .executor
-            .execute_json(&final_sql, role.as_deref())
-            .await
-            .map_err(|e| BoltError::execution_failed(format!("Query execution failed: {}", e)))?;
+            log::info!("📊 Executing SQL: {}", final_sql);
+            // Execute the query using the backend-agnostic executor
+            self.executor
+                .execute_json(&final_sql, role.as_deref())
+                .await
+                .map_err(|e| {
+                    BoltError::execution_failed(format!("Query execution failed: {}", e))
+                })?
+        };
 
         // Parse JSON results into field_names + row vectors
         let mut rows = Vec::new();
