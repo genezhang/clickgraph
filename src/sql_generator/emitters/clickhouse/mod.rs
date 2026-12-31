@@ -3,7 +3,7 @@ mod common;
 mod edge_uniqueness_tests;
 mod errors;
 pub(crate) mod function_registry; // dropped to the lower tests' spelling tie (#1539)
-mod function_translator;
+pub(crate) mod function_translator; // the lowering reads its temporal helper (#1487)
 pub mod id_gen;
 pub mod pagerank;
 pub mod to_sql_query; // Made public for EXISTS subquery generation with WITH clauses

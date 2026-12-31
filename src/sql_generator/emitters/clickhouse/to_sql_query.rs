@@ -597,6 +597,27 @@ fn duration_interval_render(
     })
 }
 
+/// What `sql` formats as a time of day, where it is one `time()`/`localtime()`
+/// spelling and nothing else (#1629): `formatDateTime({inner}, '%H:%i:%S')`.
+fn formatted_time_of_day(sql: &str) -> Option<&str> {
+    let inner = sql
+        .strip_prefix("formatDateTime(")?
+        .strip_suffix(", '%H:%i:%S')")?;
+    // One call, not two joined by an operator.
+    let mut depth = 0i32;
+    for c in inner.chars() {
+        depth += match c {
+            '(' => 1,
+            ')' => -1,
+            _ => 0,
+        };
+        if depth < 0 {
+            return None;
+        }
+    }
+    Some(inner)
+}
+
 /// Interval arithmetic on epoch-millis: wrap non-interval operands as a
 /// timestamp, do the `+`/`-`, and convert the result back to epoch-millis.
 /// Dialect-aware via the function mapper — ClickHouse:
@@ -656,6 +677,37 @@ fn render_interval_arithmetic(op: &OperatorApplication, rendered: &[String]) -> 
         && rendered.len() == 2
         && rendered.iter().any(|r| is_interval(r))
     {
+        // #1629: a `time()`/`localtime()` operand spells as a formatted String,
+        // so `{time} +/- {interval}` verbatim adds the interval to the text and
+        // answers a date (`2026-01-01 11:30:15.000`). Splice the arithmetic
+        // inside the format instead: the interval applies to the parsed
+        // time-of-day (wrapping past midnight) and the formatted result stays a
+        // time. Read off the spelling, not the operand's inferred type, so that
+        // the sum of a time and a duration is a time to the next duration
+        // (`localtime(…) + d1 + d2`). ClickHouse only: the spelling never occurs
+        // on Databricks (refused there).
+        if !matches!(dialect, SqlDialect::Databricks) {
+            let sql_op = match op.operator {
+                Operator::Addition => "+",
+                _ => "-",
+            };
+            for (time, interval) in [(0, 1), (1, 0)] {
+                let Some(inner) = formatted_time_of_day(&rendered[time]) else {
+                    continue;
+                };
+                if !is_interval(&rendered[interval])
+                    || formatted_time_of_day(&rendered[interval]).is_some()
+                {
+                    continue;
+                }
+                let spliced = match time {
+                    0 => format!("{inner} {sql_op} {}", rendered[interval]),
+                    _ => format!("{} {sql_op} {inner}", rendered[interval]),
+                };
+                return Some(format!("formatDateTime({spliced}, '%H:%i:%S')"));
+            }
+        }
+
         // #854: when the non-interval operand is a native Date/DateTime (a
         // `date(…)`/`datetime(…)` constructor or a declared Date/DateTime column),
         // there is no epoch-millis round-trip to do — CH/Spark add an interval to
@@ -2335,6 +2387,39 @@ impl RenderExpr {
                     return millis.to_sql();
                 }
 
+                // #1487: component-map temporal constructors
+                // (`date({year: …})`, `datetime({…})`, `localdatetime({…})`)
+                // spell from their components via the dialect helper beside
+                // the `duration({map})` arm above — never a map fed to a
+                // parse function. The epochmillis identity path above takes
+                // precedence. The lowering refuses a `None` spelling as
+                // unsupported before this renderer runs; reaching it here
+                // means a caller bypassed the lowering.
+                if matches!(
+                    fn_name_lower.as_str(),
+                    "date" | "datetime" | "localdatetime"
+                ) && fn_call.args.len() == 1
+                {
+                    if let RenderExpr::MapLiteral(entries) = &fn_call.args[0] {
+                        let pairs: Vec<(String, String)> = entries
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.to_sql()))
+                            .collect();
+                        let dialect = crate::server::query_context::get_current_dialect();
+                        return match super::function_translator::temporal_component_expr(
+                            &fn_name_lower,
+                            &pairs,
+                            dialect,
+                        ) {
+                            Some(sql) => sql,
+                            None => panic!(
+                                "unsupported: {}() of a temporal map in this SQL dialect (#1487)",
+                                fn_call.name
+                            ),
+                        };
+                    }
+                }
+
                 // Native-function pass-through, keyed by the active dialect
                 // (`ch.` for ClickHouse, `dbx.` for Databricks). This arm returns
                 // `String`, not `Result`, so a foreign-backend prefix can't be
@@ -2426,7 +2511,30 @@ impl RenderExpr {
                         ) {
                             if let Some(mapping) = get_function_mapping(&fn_name_lower) {
                                 let dialect = crate::server::query_context::get_current_dialect();
-                                let arg_sql = fn_call.args[0].to_sql();
+                                // #1487: a component of `time()`/`localtime()`
+                                // reads the typed parse — the value spelling
+                                // is a formatted String, which `toHour` &c.
+                                // reject, and 26.7's Time type they reject
+                                // too. The `OrNull` parse keeps a NULL time's
+                                // component NULL (#1629 round 2).
+                                let arg_sql = match &fn_call.args[0] {
+                                    RenderExpr::ScalarFnCall(inner)
+                                        if matches!(
+                                            inner.name.to_lowercase().as_str(),
+                                            "time" | "localtime"
+                                        ) =>
+                                    {
+                                        match inner.args.as_slice() {
+                                            [] => "CAST(toTime(now()) AS DateTime)".to_string(),
+                                            [a] => format!(
+                                                "parseDateTime64BestEffortOrNull(toString({}), 3)",
+                                                a.to_sql()
+                                            ),
+                                            _ => fn_call.args[0].to_sql(),
+                                        }
+                                    }
+                                    other => other.to_sql(),
+                                };
                                 return format!("{}({})", mapping.name_for(dialect), arg_sql);
                             }
                         }

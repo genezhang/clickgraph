@@ -33,6 +33,8 @@ mod secrets_provider_tests;
 mod shortest_union_live_tests;
 mod sql_generation_handler_comment_tests;
 mod subscript_map_key_live_tests;
+mod temporal_constructors_live_tests;
+#[cfg(feature = "tls")]
 mod tls_config_tests;
 mod translate_seam_endpoint_tests;
 mod unwind_facets_live_tests;
