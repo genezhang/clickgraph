@@ -47,6 +47,7 @@ graph_schema:
         person_id: person_id
         name: full_name
         age: age
+        score: score
   edges:
     - type: KNOWS
       database: default
@@ -307,6 +308,67 @@ fn mismatched_property_type_writes_nothing() {
         result.next().unwrap().get("a.age").unwrap().as_i64(),
         Some(30)
     );
+}
+
+/// #1665: a computed SET value is typed before writing — a string
+/// column into the integer `age`, or the float `score` into it, is
+/// an error and writes nothing; a computed integer into `age` is
+/// fine, and into the float `score` it widens. (`score`'s first
+/// value, in-thread below, is the float 1.5 that sets its type;
+/// no other test writes `score`.)
+#[test]
+fn computed_set_values_are_type_checked() {
+    let Some(conn) = conn() else { return };
+    person(&conn, "ct1", 30);
+    conn.query("CREATE (a:Person {person_id: 'ct2', name: 'ct2', age: 40, score: 1.5})")
+        .expect("CREATE with a float score");
+
+    let err = conn
+        .query("MATCH (a:Person) WHERE a.person_id = 'ct1' SET a.age = a.name")
+        .expect_err("a computed string into the integer age column");
+    assert!(err.to_string().contains("property type mismatch"), "{err}");
+    assert!(err.to_string().contains("has string"), "{err}");
+
+    let err = conn
+        .query("MATCH (a:Person) WHERE a.person_id = 'ct2' SET a.age = a.score")
+        .expect_err("a computed float into the integer age column");
+    assert!(err.to_string().contains("property type mismatch"), "{err}");
+    assert!(err.to_string().contains("has float"), "{err}");
+
+    // The refused computed writes changed nothing.
+    assert_eq!(
+        count(
+            &conn,
+            "MATCH (a:Person) WHERE a.person_id = 'ct1' AND a.age = 30 RETURN count(a) AS c"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &conn,
+            "MATCH (a:Person) WHERE a.person_id = 'ct2' AND a.age = 40 RETURN count(a) AS c"
+        ),
+        1
+    );
+
+    conn.query("MATCH (a:Person) WHERE a.person_id = 'ct1' SET a.age = a.age + 1")
+        .expect("a computed integer into the integer age column");
+    conn.query("MATCH (a:Person) WHERE a.person_id = 'ct2' SET a.score = a.age + 1")
+        .expect("a computed integer widens into the float score column");
+
+    let mut result = conn
+        .query("MATCH (a:Person) WHERE a.person_id = 'ct1' RETURN a.age AS v")
+        .expect("read back age");
+    assert_eq!(result.next().unwrap().get("v").unwrap().as_i64(), Some(31));
+    let mut result = conn
+        .query("MATCH (a:Person) WHERE a.person_id = 'ct2' RETURN a.score AS v")
+        .expect("read back score");
+    let score = result.next().unwrap().get("v").unwrap().clone();
+    let score = score
+        .as_f64()
+        .or_else(|| score.as_i64().map(|v| v as f64))
+        .expect("score is numeric");
+    assert_eq!(score, 41.0);
 }
 
 /// A node with relationships is not deleted without DETACH (Neo4j's rule):

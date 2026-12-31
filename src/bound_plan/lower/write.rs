@@ -65,6 +65,8 @@ fn identities_over(
         as_values: std::collections::BTreeSet::new(),
         unstable: &unstable,
         stable: false,
+        text_columns: Default::default(),
+        refuse_columns: Default::default(),
     };
     let mut ctes = Vec::new();
     let mut l = query.lowerer(&stmt.plan, &mut ctes);
@@ -138,6 +140,8 @@ fn records_over(
         as_values: std::collections::BTreeSet::new(),
         unstable: &unstable,
         stable: false,
+        text_columns: Default::default(),
+        refuse_columns: Default::default(),
     };
     let mut ctes = Vec::new();
     let mut l = query.lowerer(&stmt.plan, &mut ctes);
@@ -255,6 +259,8 @@ pub fn lower_write_value(
         as_values: std::collections::BTreeSet::new(),
         unstable: &unstable,
         stable: false,
+        text_columns: Default::default(),
+        refuse_columns: Default::default(),
     };
     let mut ctes = Vec::new();
     let mut l = query.lowerer(&stmt.plan, &mut ctes);

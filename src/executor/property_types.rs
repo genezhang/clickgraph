@@ -23,9 +23,12 @@
 //! | date                    | temporal | `Date32`                 |
 //! | datetime / timestamp    | temporal | `DateTime64(3)`          |
 //!
-//! Strict matching: an integer into a float-set column is a mismatch,
-//! as is a string into a date-set column. Date and datetime share the
-//! temporal category, so each accepts the other (ClickHouse casts).
+//! Strict matching, with one widening (#1665): an integer into a
+//! float-set column widens and is allowed, but a float into an
+//! int-set column is a mismatch, as is a string into a date-set
+//! column. Bool is distinct from integer both ways. Date and
+//! datetime share the temporal category, so each accepts the other
+//! (ClickHouse casts).
 //! The same check serves columns whose type a schema declares
 //! (`property_types` / Decision 0.5, gap #1665): a declared column
 //! starts out set to its declared type, so a mismatched first write
@@ -62,6 +65,27 @@ pub enum PropertyCategory {
     Boolean,
     String,
     Temporal,
+    /// Text that spells a date or a datetime ([`text_category`]): a string
+    /// everywhere, but one a temporal column takes, as ClickHouse reads it.
+    /// Of a value only: a column is never of this category.
+    TemporalText,
+}
+
+/// The category of a text value: JSON, and a caller with no date type, can
+/// only spell a date as text (`"2024-01-02"`), and a date column accepts it.
+/// Text that spells no date stays a mismatch there: ClickHouse would store
+/// NULL or a wrong date for it.
+pub fn text_category(text: &str) -> PropertyCategory {
+    use chrono::{DateTime, NaiveDate, NaiveDateTime};
+    let datetime = |f| NaiveDateTime::parse_from_str(text, f).is_ok();
+    match NaiveDate::parse_from_str(text, "%Y-%m-%d").is_ok()
+        || datetime("%Y-%m-%d %H:%M:%S%.f")
+        || datetime("%Y-%m-%dT%H:%M:%S%.f")
+        || DateTime::parse_from_rfc3339(text).is_ok()
+    {
+        true => PropertyCategory::TemporalText,
+        false => PropertyCategory::String,
+    }
 }
 
 impl PropertyCategory {
@@ -72,6 +96,7 @@ impl PropertyCategory {
             PropertyCategory::Boolean => "boolean",
             PropertyCategory::String => "string",
             PropertyCategory::Temporal => "temporal",
+            PropertyCategory::TemporalText => "string",
         }
     }
 
@@ -309,6 +334,13 @@ pub fn plan_writes(
             .or_else(|| registry.get(&key).cloned())
             .or_else(|| declared.get(&key).cloned())
             .unwrap_or(ColumnTypeState::Unset);
+        // Text that spells a date is the date to a temporal column, and a
+        // string to any other.
+        let category = match (category, state.category()) {
+            (PropertyCategory::TemporalText, Some(PropertyCategory::Temporal)) => continue,
+            (PropertyCategory::TemporalText, _) => PropertyCategory::String,
+            (category, _) => category,
+        };
         match state {
             ColumnTypeState::Unset => {
                 let ch_type = write
@@ -328,7 +360,11 @@ pub fn plan_writes(
                 category: have,
                 ch_type,
             } => {
-                if have != category {
+                // #1665 widening: an integer into a float column is
+                // allowed; every other category change is a mismatch.
+                let widens =
+                    have == PropertyCategory::Float && category == PropertyCategory::Integer;
+                if have != category && !widens {
                     return Err(format!(
                         "property type mismatch: `{}`.`{}`.`{}` is {} ({}) but the write \
                          has {}: nothing was written",
@@ -601,8 +637,9 @@ mod tests {
             "age",
             ColumnTypeState::set(PropertyCategory::Integer, "Int64"),
         );
-        // Strict: int into a float-set column and float into an
-        // int-set column are both mismatches.
+        // Strict except widening (#1665): float into an int-set
+        // column is a mismatch; an integer into a float-set column
+        // widens and is allowed.
         let err =
             plan_writes(&set_int, &TypeRegistry::new(), &[write("db", "age", FLOAT)]).unwrap_err();
         assert!(err.contains("type mismatch"), "{err}");
@@ -616,7 +653,14 @@ mod tests {
             &TypeRegistry::new(),
             &[write("db", "score", INT)]
         )
-        .is_err());
+        .is_ok());
+        // Bool is distinct from int both ways (#1665).
+        let set_bool = registry_with(
+            "flag",
+            ColumnTypeState::set(PropertyCategory::Boolean, "UInt8"),
+        );
+        assert!(plan_writes(&set_bool, &TypeRegistry::new(), &[write("db", "flag", INT)]).is_err());
+        assert!(plan_writes(&set_int, &TypeRegistry::new(), &[write("db", "age", BOOL)]).is_err());
         // Within one write: int then string errors (the whole write
         // is validated before anything runs).
         let unset = registry_with("age", ColumnTypeState::Unset);
@@ -634,6 +678,46 @@ mod tests {
             &[write("db", "age", INT), write("db", "age", INT)]
         )
         .is_ok());
+    }
+
+    #[test]
+    fn text_that_spells_a_date_is_accepted_by_a_date_column_only() {
+        for text in [
+            "2024-01-02",
+            "2024-01-02 10:00:00",
+            "2024-01-02T10:00:00.5Z",
+        ] {
+            assert_eq!(
+                text_category(text),
+                PropertyCategory::TemporalText,
+                "{text}"
+            );
+        }
+        for text in ["", "x", "2024-13-02", "2024", "10:00:00"] {
+            assert_eq!(text_category(text), PropertyCategory::String, "{text}");
+        }
+        let date = (PropertyCategory::TemporalText, "String");
+        let born = registry_with(
+            "born",
+            ColumnTypeState::set(PropertyCategory::Temporal, "Date32"),
+        );
+        let none = TypeRegistry::new();
+        assert_eq!(
+            plan_writes(&born, &none, &[write("db", "born", date)]),
+            Ok(vec![])
+        );
+        assert!(plan_writes(&born, &none, &[write("db", "born", STR)]).is_err());
+        let age = registry_with(
+            "age",
+            ColumnTypeState::set(PropertyCategory::Integer, "Int64"),
+        );
+        assert!(plan_writes(&age, &none, &[write("db", "age", date)]).is_err());
+        // It sets an unset column to text, as any string does.
+        let set = plan_writes(&none, &none, &[write("db", "born", date)]).unwrap();
+        assert_eq!(
+            (set[0].category, set[0].ch_type.as_str()),
+            (PropertyCategory::String, "String")
+        );
     }
 
     #[test]
