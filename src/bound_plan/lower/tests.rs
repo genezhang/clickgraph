@@ -16017,6 +16017,8 @@ fn an_element_of_a_spread_dynamic_list_is_a_guarded_join_key_1419() {
     let q = "UNWIND [[1, 2], [3]] AS l MATCH (u:User) WHERE u.user_id = l[0] RETURN u.name";
     let got = squash(&sql(q));
     assert!(!got.contains("ifNull("), "{q}: {got}");
+}
+
 /// #1605: a `User` schema whose `user_id` is declared an integer when
 /// `typed`, undeclared otherwise.
 fn user_schema_1605(typed: bool) -> GraphSchema {
