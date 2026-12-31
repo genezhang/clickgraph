@@ -180,3 +180,55 @@ async fn stats_queries_endpoint_serves_ring() {
     assert!(json["recent"].is_array());
     assert!(json["slowest"].is_array());
 }
+
+/// `/query/sql` shares the `/query` concurrency permit: with every
+/// permit held, SQL generation is refused 503 instead of running
+/// unbounded parallel parse/plan work.
+#[tokio::test]
+async fn sql_generation_shares_query_semaphore() {
+    let mut state = test_state();
+    let sem = Arc::new(tokio::sync::Semaphore::new(1));
+    let _held = sem.clone().try_acquire_owned().expect("permit");
+    state.query_semaphore = Some(sem);
+    let app = build_router(state, &ServerConfig::default());
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/query/sql")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"query":"RETURN 1"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+/// Every API response carries the baseline security headers: bodies are
+/// never sniffed as another content type, and query results/metrics are
+/// never stored by shared caches between the client and this server.
+#[tokio::test]
+async fn security_headers_on_all_responses() {
+    let _ = ensure_metrics();
+    for uri in ["/health", "/metrics"] {
+        let app = build_router(test_state(), &ServerConfig::default());
+        let resp = app
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let headers = resp.headers();
+        assert_eq!(
+            headers
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff"),
+            "{uri} x-content-type-options"
+        );
+        assert_eq!(
+            headers.get("cache-control").and_then(|v| v.to_str().ok()),
+            Some("no-store"),
+            "{uri} cache-control"
+        );
+    }
+}

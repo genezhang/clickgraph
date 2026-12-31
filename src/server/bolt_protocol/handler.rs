@@ -731,8 +731,9 @@ pub struct BoltHandler {
     context: Arc<Mutex<BoltContext>>,
     /// Server configuration
     config: Arc<BoltConfig>,
-    /// Authenticator
-    authenticator: Authenticator,
+    /// The shared authenticator (§3.2): built once by `BoltServer`
+    /// (RBAC-provisioned under RBAC, today's construction otherwise).
+    authenticator: Arc<Authenticator>,
     /// Current authenticated user
     authenticated_user: Option<AuthenticatedUser>,
     /// SQL executor for query execution
@@ -755,12 +756,13 @@ impl BoltHandler {
         config: Arc<BoltConfig>,
         executor: Arc<dyn QueryExecutor>,
         security: Arc<crate::server::security::SecurityServices>,
+        authenticator: Arc<Authenticator>,
         peer_addr: String,
     ) -> Self {
         BoltHandler {
             context,
             config: config.clone(),
-            authenticator: Authenticator::new(config.enable_auth, config.default_user.clone()),
+            authenticator,
             authenticated_user: None,
             executor,
             security,
@@ -793,6 +795,9 @@ impl BoltHandler {
             return;
         }
         let mut event = AuditEvent::new(AuditKind::Auth, principal, PrincipalSource::Bolt);
+        // RBAC (§2.2): the attempted principal's resolved server role
+        // (null while RBAC is off — `bolt_principal` resolves `None`).
+        event.server_role = self.security.bolt_principal(principal).role;
         event.peer = self.peer.clone();
         if !ok {
             event.failed(error_class.unwrap_or_else(|| "internal".to_string()));
@@ -1335,6 +1340,71 @@ impl BoltHandler {
     async fn handle_run(&mut self, message: BoltMessage) -> BoltResult<Vec<BoltMessage>> {
         let audit_on = self.security.audit.is_some();
         let reg = GLOBAL_SERVER_METRICS.get();
+        // RBAC (#1562, §3.3/§3.4, §2.4): classify → authorize → on deny,
+        // audit the denial BEFORE the FAILURE response. COPY/export
+        // intercept as Export by name in `classify_query_action`, ahead
+        // of the transports' own intercepts below. RBAC off: none of
+        // this runs and the path is byte-identical to before.
+        let audit_principal = self
+            .authenticated_user
+            .as_ref()
+            .map(|u| u.username.clone())
+            .or_else(|| self.context.lock().ok().and_then(|c| c.user.clone()))
+            .unwrap_or_else(|| "anonymous".to_string());
+        let rbac_on = self.security.rbac_on();
+        let rbac_principal = self.security.bolt_principal(&audit_principal);
+        let attempted_ch_role = if rbac_on {
+            message.extract_run_role()
+        } else {
+            None
+        };
+        let deny_start = std::time::Instant::now();
+        let classified_action = if rbac_on {
+            Some(crate::server::security::classify_query_action(
+                message.extract_query().unwrap_or_default(),
+            ))
+        } else {
+            None
+        };
+        if let Some(action) = classified_action {
+            if let crate::server::security::Authorization::Deny { .. } =
+                self.security.authorize(&rbac_principal, &action)
+            {
+                let err = BoltError::AuthorizationFailed {
+                    user: rbac_principal.id.clone(),
+                    action: action.name().to_string(),
+                };
+                if audit_on {
+                    use crate::server::security::{
+                        AuditDecision, AuditEvent, AuditKind, PrincipalSource,
+                    };
+                    let mut event = AuditEvent::new(
+                        if action == crate::server::security::Action::Export {
+                            AuditKind::Export
+                        } else {
+                            AuditKind::Query
+                        },
+                        rbac_principal.id.as_str(),
+                        PrincipalSource::Bolt,
+                    );
+                    event.action = Some(action);
+                    event.stamp_rbac(&rbac_principal, true, attempted_ch_role.clone());
+                    event.decision = Some(AuditDecision::Deny);
+                    event.peer = self.peer.clone();
+                    if let Some(params) = message.extract_parameters() {
+                        event.set_param_keys(params.keys().cloned());
+                    }
+                    event.failed(err.error_code().to_string());
+                    event.duration_ms = deny_start.elapsed().as_secs_f64() * 1000.0;
+                    self.security.record_audit(&event);
+                }
+                return Ok(vec![BoltMessage::failure(
+                    err.error_code().to_string(),
+                    err.to_string(),
+                    self.negotiated_version(),
+                )]);
+            }
+        }
         if reg.is_none() && !audit_on {
             return self.answer_run(message).await;
         }
@@ -1349,12 +1419,6 @@ impl BoltHandler {
         } else {
             Vec::new()
         };
-        let audit_principal = self
-            .authenticated_user
-            .as_ref()
-            .map(|u| u.username.clone())
-            .or_else(|| self.context.lock().ok().and_then(|c| c.user.clone()))
-            .unwrap_or_else(|| "anonymous".to_string());
         self.run_graph = None;
         metrics::with_ch_stats_scope(async {
             let result = self.answer_run(message).await;
@@ -1450,6 +1514,11 @@ impl BoltHandler {
                 };
                 event.with_query_text(&text, self.security.audit_include_query());
                 event.param_keys = audit_param_keys;
+                // RBAC (§3.5): allow stamp (principal/role/decision/attempt).
+                event.stamp_rbac(&rbac_principal, rbac_on, attempted_ch_role.clone());
+                if let Some(action) = classified_action {
+                    event.action = Some(action);
+                }
                 event.peer = self.peer.clone();
                 if let Outcome::Err(class) = outcome {
                     let error_class = match &result {
@@ -1601,8 +1670,15 @@ impl BoltHandler {
                 log::debug!("✅ Using tenant_id: {}", tid);
             }
 
-            // Extract role from RUN message metadata (Phase 2 RBAC)
-            let role = message.extract_run_role();
+            // Extract role from RUN message metadata (Phase 2 RBAC).
+            // RBAC on (§3.5): the client-presented CH role is ignored —
+            // not passed to the executor/pool below (the attempt is
+            // audited in `handle_run`). RBAC off: honoured as before.
+            let role = if self.security.rbac_on() {
+                None
+            } else {
+                message.extract_run_role()
+            };
             if let Some(ref r) = role {
                 log::debug!("✅ RUN message contains role: {}", r);
             }
@@ -3477,6 +3553,15 @@ mod tests {
         }
     }
 
+    /// Capturing audit sink for the RBAC deny-event assertions.
+    struct CaptureAuditSink(Arc<Mutex<Vec<crate::server::security::AuditEvent>>>);
+
+    impl crate::server::security::AuditSink for CaptureAuditSink {
+        fn record(&self, event: &crate::server::security::AuditEvent) {
+            self.0.lock().unwrap().push(event.clone());
+        }
+    }
+
     #[test]
     fn browser_count_union_pattern_matcher() {
         // Browser 5.x bundled form — should match
@@ -3713,13 +3798,143 @@ mod tests {
         let context = Arc::new(Mutex::new(BoltContext::new()));
         let config = Arc::new(BoltConfig::default());
         let executor: Arc<dyn QueryExecutor> = Arc::new(StubExecutor);
+        // The old per-connection construction for the default config.
+        let authenticator = Arc::new(Authenticator::new(
+            config.enable_auth,
+            config.default_user.clone(),
+        ));
         BoltHandler::new(
             context,
             config,
             executor,
             Arc::new(crate::server::security::SecurityServices::env_default()),
+            authenticator,
             "127.0.0.1:0".to_string(),
         )
+    }
+
+    /// RBAC on Bolt RUNs (#1562, §3.3): a read principal reads, but
+    /// CREATE, COPY TO and `apoc.export.*` are `Forbidden` before any
+    /// execution; a write principal is not forbidden. The
+    /// export-procedure denial lands although `StatementTargets`
+    /// reports the call `is_write: false` (spec-unit pin in
+    /// `security::tests::rbac_bolt_export_procedure_…`).
+    #[tokio::test]
+    async fn rbac_bolt_run_authorizes_by_principal_role() {
+        use crate::server::bolt_protocol::auth::AuthScheme;
+        use crate::server::security::{SecurityServices, StaticRolePolicy};
+
+        fn rbac_handler(
+            user: &str,
+            events: Arc<Mutex<Vec<crate::server::security::AuditEvent>>>,
+        ) -> BoltHandler {
+            let context = Arc::new(Mutex::new(BoltContext::new()));
+            {
+                let mut ctx = context.lock().unwrap();
+                ctx.set_user(user.to_string());
+            }
+            let mut security = SecurityServices::env_default();
+            security.audit =
+                Some(Arc::new(CaptureAuditSink(events))
+                    as Arc<dyn crate::server::security::AuditSink>);
+            security.authz = Some(Arc::new(
+                StaticRolePolicy::parse("bob=write,carol=read").unwrap(),
+            ));
+            let mut handler = BoltHandler::new(
+                context,
+                Arc::new(BoltConfig::default()),
+                Arc::new(StubExecutor),
+                Arc::new(security),
+                Arc::new(Authenticator::new(true, None)),
+                "127.0.0.1:0".to_string(),
+            );
+            handler.authenticated_user =
+                Some(AuthenticatedUser::new(user.to_string(), AuthScheme::Basic));
+            handler
+        }
+
+        async fn run_code(handler: &mut BoltHandler, text: &str) -> Option<String> {
+            let r = handler
+                .handle_message(BoltMessage::run(text.to_string(), HashMap::new(), None))
+                .await
+                .unwrap();
+            if r[0].signature == signatures::SUCCESS {
+                let _ = handler.handle_message(BoltMessage::pull(-1, None)).await;
+                return None;
+            }
+            let _ = handler.handle_message(BoltMessage::reset()).await;
+            match &r[0].fields[0] {
+                BoltValue::Json(Value::Object(m)) => {
+                    m.get("code").and_then(|c| c.as_str()).map(String::from)
+                }
+                _ => Some(String::new()),
+            }
+        }
+
+        const FORBIDDEN: &str = "Neo.ClientError.Security.Forbidden";
+        let carol_events = Arc::new(Mutex::new(Vec::new()));
+        let mut carol = rbac_handler("carol", carol_events.clone());
+        assert_eq!(
+            run_code(&mut carol, "CREATE (u:User {name: 'x'})")
+                .await
+                .as_deref(),
+            Some(FORBIDDEN),
+            "read principal CREATE"
+        );
+        assert_eq!(
+            run_code(
+                &mut carol,
+                "COPY (MATCH (u:User) RETURN u.name) TO '/tmp/rbac_out.csv'"
+            )
+            .await
+            .as_deref(),
+            Some(FORBIDDEN),
+            "read principal COPY"
+        );
+        assert_eq!(
+            run_code(
+                &mut carol,
+                "CALL apoc.export.csv.query(\"MATCH (u:User) RETURN u.name\", '/tmp/rbac_out.csv', {})"
+            )
+            .await
+            .as_deref(),
+            Some(FORBIDDEN),
+            "read principal apoc.export (StatementTargets default is_write=false)"
+        );
+        assert_ne!(
+            run_code(&mut carol, "MATCH (u:User) RETURN u.name")
+                .await
+                .as_deref(),
+            Some(FORBIDDEN),
+            "read principal read query is authorized (downstream may still fail \
+             without a loaded schema)"
+        );
+
+        // The CREATE denial carries a measured duration, not a
+        // hardcoded zero (#1562 minor).
+        {
+            let events = carol_events.lock().unwrap();
+            let deny = events
+                .iter()
+                .find(|e| e.decision == Some(crate::server::security::AuditDecision::Deny))
+                .expect("deny event recorded");
+            assert!(
+                deny.duration_ms > 0.0,
+                "deny duration: {}",
+                deny.duration_ms
+            );
+        }
+
+        let bob_events = Arc::new(Mutex::new(Vec::new()));
+        let mut bob = rbac_handler("bob", bob_events.clone());
+        assert_ne!(
+            run_code(&mut bob, "CREATE (u:User {name: 'x'})")
+                .await
+                .as_deref(),
+            Some(FORBIDDEN),
+            "write principal CREATE is authorized (today's downstream refusal \
+             is not a Forbidden)"
+        );
     }
 
     #[tokio::test]

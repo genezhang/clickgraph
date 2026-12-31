@@ -1399,6 +1399,17 @@ pub async fn replay(app_state: &super::AppState, config: &ServerConfig) {
                 super::security::PrincipalSource::System,
             );
             event.action = Some(super::security::Action::SchemaLoad);
+            // RBAC (§3.2): `system` bypasses the policy; the stamp records
+            // the allow decision (null decision while RBAC is off).
+            event.stamp_rbac(
+                &super::security::Principal {
+                    id: "system".to_string(),
+                    source: super::security::PrincipalSource::System,
+                    role: None,
+                },
+                app_state.security.rbac_on(),
+                None,
+            );
             event.schema = Some(row.name.clone());
             event.schema_content_hash = super::security::schema_content_hash(&row.name).await;
             if !restored_ok {

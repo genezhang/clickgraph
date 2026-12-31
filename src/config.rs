@@ -90,6 +90,13 @@ pub struct ServerConfig {
     /// Maximum concurrent queries. 0 = unlimited. Default: 64.
     pub max_concurrent_queries: usize,
 
+    /// Maximum Bolt connections held at once (idle or busy). Separate
+    /// from `max_concurrent_queries`: a Neo4j driver pools up to ~100
+    /// connections, most of them idle, and idle connections must not
+    /// consume the query budget. 0 = unlimited. Default: 256.
+    #[serde(default = "default_max_bolt_connections")]
+    pub max_bolt_connections: usize,
+
     /// Whether the observability registry and `/metrics` /`/stats` endpoints
     /// are enabled. When false the endpoints return 404 and recording is a
     /// cheap no-op. Default: true.
@@ -234,11 +241,21 @@ pub struct ServerConfig {
     #[serde(default)]
     pub tls_client_ca_file: Option<String>,
 
-    /// Secret provider selection (`CLICKGRAPH_SECRETS_PROVIDER`, §4). In
-    /// the TLS slice only `env` resolves (§4 ships file/kms later); kind-1
-    /// `*_FILE` paths bypass the provider under every setting.
+    /// Secret provider selection (`CLICKGRAPH_SECRETS_PROVIDER`, §4):
+    /// strict enum `env|file|kms` (a typo fails startup). `env` is the
+    /// default (today's behaviour); `file` resolves from `secrets_dir`;
+    /// `kms` is a seam only and fails startup loudly. Kind-1 `*_FILE`
+    /// paths bypass the provider under every setting. This is a path
+    /// selector, never a credential store: no secret values in config.
     #[serde(default)]
     pub secrets_provider: SecretsProviderKind,
+
+    /// Directory of `<logical-name>` secret files for the file provider
+    /// (`CLICKGRAPH_SECRETS_DIR`, §4.2). Required when
+    /// `secrets_provider` is `file` (missing = startup error); ignored
+    /// otherwise. Files are operator-owned `0600` files (§4.3).
+    #[serde(default)]
+    pub secrets_dir: Option<String>,
 
     /// Audit logging of queries, schema changes and auth events
     /// (`CLICKGRAPH_AUDIT_ENABLED`, #1561, SERVER_SECURITY §2.1). Default
@@ -257,6 +274,29 @@ pub struct ServerConfig {
     /// query text at all. Parameter values are never recorded either way.
     #[serde(default)]
     pub audit_include_query: bool,
+
+    /// Role-based access control (`CLICKGRAPH_RBAC_ENABLED`, #1562,
+    /// SERVER_SECURITY §3.1). Default off: no policy is built, payload
+    /// `role` fields are honoured exactly as before, and behaviour is
+    /// byte-identical. When on, unmapped/absent principals are denied
+    /// everything except health (there is no anonymous-role knob).
+    #[serde(default)]
+    pub rbac_enabled: bool,
+
+    /// Honour `X-ClickGraph-Principal` on HTTP
+    /// (`CLICKGRAPH_RBAC_HTTP_HEADER_TRUST`, #1562, SERVER_SECURITY
+    /// §3.2). Default false: with RBAC on, the header is ignored
+    /// entirely and every HTTP caller is `anonymous` (only `/health`
+    /// passes). Never a startup error either way.
+    #[serde(default)]
+    pub rbac_http_header_trust: bool,
+
+    /// Principal→role map (`CLICKGRAPH_RBAC_PRINCIPALS`):
+    /// `alice=admin,bob=write,carol=read`. Strictly parsed when RBAC is
+    /// enabled (unknown role/duplicate/empty name = startup error).
+    /// Ignored while RBAC is disabled.
+    #[serde(default)]
+    pub rbac_principals: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -276,6 +316,7 @@ impl Default for ServerConfig {
             query_timeout_secs: 300,
             max_request_body_bytes: 1_048_576, // 1 MB
             max_concurrent_queries: 64,
+            max_bolt_connections: 256,
             metrics_enabled: true,
             slow_query_capacity: 128,
             slow_query_threshold_ms: 0,
@@ -299,9 +340,13 @@ impl Default for ServerConfig {
             tls_key_secret: None,
             tls_client_ca_file: None,
             secrets_provider: SecretsProviderKind::Env,
+            secrets_dir: None,
             audit_enabled: false,
             audit_file: None,
             audit_include_query: false,
+            rbac_enabled: false,
+            rbac_http_header_trust: false,
+            rbac_principals: None,
         }
     }
 }
@@ -324,6 +369,7 @@ impl ServerConfig {
             query_timeout_secs: parse_env_var("CLICKGRAPH_QUERY_TIMEOUT_SECS", "300")?,
             max_request_body_bytes: parse_env_var("CLICKGRAPH_MAX_REQUEST_BODY_BYTES", "1048576")?,
             max_concurrent_queries: parse_env_var("CLICKGRAPH_MAX_CONCURRENT_QUERIES", "64")?,
+            max_bolt_connections: parse_env_var("CLICKGRAPH_MAX_BOLT_CONNECTIONS", "256")?,
             metrics_enabled: parse_env_var("CLICKGRAPH_METRICS_ENABLED", "true")?,
             slow_query_capacity: parse_env_var("CLICKGRAPH_SLOW_QUERY_CAPACITY", "128")?,
             slow_query_threshold_ms: parse_env_var("CLICKGRAPH_SLOW_QUERY_THRESHOLD_MS", "0")?,
@@ -355,14 +401,21 @@ impl ServerConfig {
             tls_key_secret: parse_env_opt("CLICKGRAPH_TLS_KEY_SECRET"),
             tls_client_ca_file: parse_env_opt("CLICKGRAPH_TLS_CLIENT_CA_FILE"),
             secrets_provider: parse_env_var("CLICKGRAPH_SECRETS_PROVIDER", "env")?,
+            // Secrets knobs are operational and env-only (no CLI flag).
+            secrets_dir: parse_env_opt("CLICKGRAPH_SECRETS_DIR"),
             // Audit knobs are operational and env-only, like the metrics knobs.
             audit_enabled: parse_env_flag("CLICKGRAPH_AUDIT_ENABLED", false)?,
             audit_file: parse_env_opt("CLICKGRAPH_AUDIT_FILE"),
             audit_include_query: parse_env_flag("CLICKGRAPH_AUDIT_INCLUDE_QUERY", false)?,
+            // RBAC knobs are operational and env-only, like the audit knobs.
+            rbac_enabled: parse_env_flag("CLICKGRAPH_RBAC_ENABLED", false)?,
+            rbac_http_header_trust: parse_env_flag("CLICKGRAPH_RBAC_HTTP_HEADER_TRUST", false)?,
+            rbac_principals: parse_env_opt("CLICKGRAPH_RBAC_PRINCIPALS"),
         };
 
         config.validate()?;
         config.validate_tls()?;
+        config.validate_secrets()?;
         Ok(config)
     }
 
@@ -383,6 +436,7 @@ impl ServerConfig {
             query_timeout_secs: cli.query_timeout_secs,
             max_request_body_bytes: cli.max_request_body_bytes,
             max_concurrent_queries: cli.max_concurrent_queries,
+            max_bolt_connections: cli.max_bolt_connections,
             // Metrics knobs are operational and env-only (no CLI flag); read
             // them from the environment so `from_cli` (the live startup path)
             // still honors CLICKGRAPH_METRICS_* / CLICKGRAPH_SLOW_QUERY_*.
@@ -420,14 +474,21 @@ impl ServerConfig {
             tls_key_secret: parse_env_opt("CLICKGRAPH_TLS_KEY_SECRET"),
             tls_client_ca_file: parse_env_opt("CLICKGRAPH_TLS_CLIENT_CA_FILE"),
             secrets_provider: parse_env_var("CLICKGRAPH_SECRETS_PROVIDER", "env")?,
+            // Secrets knobs are operational and env-only (no CLI flag).
+            secrets_dir: parse_env_opt("CLICKGRAPH_SECRETS_DIR"),
             // Audit knobs are operational and env-only, like the metrics knobs.
             audit_enabled: parse_env_flag("CLICKGRAPH_AUDIT_ENABLED", false)?,
             audit_file: parse_env_opt("CLICKGRAPH_AUDIT_FILE"),
             audit_include_query: parse_env_flag("CLICKGRAPH_AUDIT_INCLUDE_QUERY", false)?,
+            // RBAC knobs are operational and env-only, like the audit knobs.
+            rbac_enabled: parse_env_flag("CLICKGRAPH_RBAC_ENABLED", false)?,
+            rbac_http_header_trust: parse_env_flag("CLICKGRAPH_RBAC_HTTP_HEADER_TRUST", false)?,
+            rbac_principals: parse_env_opt("CLICKGRAPH_RBAC_PRINCIPALS"),
         };
 
         config.validate()?;
         config.validate_tls()?;
+        config.validate_secrets()?;
         Ok(config)
     }
 
@@ -447,6 +508,7 @@ impl ServerConfig {
 
         config.validate()?;
         config.validate_tls()?;
+        config.validate_secrets()?;
         Ok(config)
     }
 
@@ -466,6 +528,7 @@ impl ServerConfig {
         self.query_timeout_secs = other.query_timeout_secs;
         self.max_request_body_bytes = other.max_request_body_bytes;
         self.max_concurrent_queries = other.max_concurrent_queries;
+        self.max_bolt_connections = other.max_bolt_connections;
         self.metrics_enabled = other.metrics_enabled;
         self.slow_query_capacity = other.slow_query_capacity;
         self.slow_query_threshold_ms = other.slow_query_threshold_ms;
@@ -486,9 +549,13 @@ impl ServerConfig {
         self.tls_key_secret = other.tls_key_secret;
         self.tls_client_ca_file = other.tls_client_ca_file;
         self.secrets_provider = other.secrets_provider;
+        self.secrets_dir = other.secrets_dir;
         self.audit_enabled = other.audit_enabled;
         self.audit_file = other.audit_file;
         self.audit_include_query = other.audit_include_query;
+        self.rbac_enabled = other.rbac_enabled;
+        self.rbac_http_header_trust = other.rbac_http_header_trust;
+        self.rbac_principals = other.rbac_principals;
     }
 
     /// TLS material-source rules (SERVER_SECURITY §1.1): a client CA
@@ -533,6 +600,31 @@ impl ServerConfig {
         }
         Ok(())
     }
+
+    /// Secrets-provider rules (SERVER_SECURITY §4.2): the file provider
+    /// requires `CLICKGRAPH_SECRETS_DIR`. `kms` parses here and fails
+    /// loudly at provider build (`build_secret_provider`) so the error
+    /// names the seam, not this parser. Startup errors only.
+    fn validate_secrets(&self) -> Result<(), ConfigError> {
+        if self.secrets_provider == SecretsProviderKind::File
+            && self
+                .secrets_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+        {
+            return Err(ConfigError::Parse {
+                field: "CLICKGRAPH_SECRETS_DIR".to_string(),
+                value: String::new(),
+                source: Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "required when CLICKGRAPH_SECRETS_PROVIDER=file",
+                )),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Optional env var: trimmed, empty/unset = `None`.
@@ -560,11 +652,19 @@ pub struct CliConfig {
     pub query_timeout_secs: u64,
     pub max_request_body_bytes: usize,
     pub max_concurrent_queries: usize,
+    pub max_bolt_connections: usize,
 }
 
 /// serde default for `ServerConfig::stats_ttl_secs` (YAML-file config path).
 fn default_stats_ttl_secs() -> u64 {
     300
+}
+
+/// serde default for `ServerConfig::max_bolt_connections` (YAML-file
+/// config path): YAML configs written before the setting existed
+/// keep the shipped default rather than failing to deserialize.
+fn default_max_bolt_connections() -> usize {
+    256
 }
 
 /// Parse an environment variable with a default value
@@ -645,11 +745,12 @@ pub enum SchemaPersistenceMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SecretsProviderKind {
-    /// Mapped environment variables (the default; the only provider the
-    /// TLS slice ships — file/kms arrive with the §4 slice).
+    /// Mapped environment variables (the default, today's behaviour).
     #[default]
     Env,
+    /// `<CLICKGRAPH_SECRETS_DIR>/<logical-name>` files (§4.2).
     File,
+    /// Seam only in v1: selecting it is a loud startup error (§4.2).
     Kms,
 }
 
@@ -696,9 +797,37 @@ mod tests {
         assert_eq!(config.http_port, 7475);
         assert_eq!(config.bolt_port, 7687);
         assert!(config.bolt_enabled);
+        assert_eq!(config.max_bolt_connections, 256);
         assert!(!config.audit_enabled);
         assert_eq!(config.audit_file, None);
         assert!(!config.audit_include_query);
+    }
+
+    #[test]
+    fn max_bolt_connections_is_separate_from_query_cap_and_merges() {
+        // The Bolt cap defaults independently of the query cap, and
+        // `merge` carries it like every other operational knob.
+        let mut base = ServerConfig::default();
+        assert_eq!(base.max_bolt_connections, 256);
+        base.merge(ServerConfig {
+            max_concurrent_queries: 4,
+            max_bolt_connections: 7,
+            ..ServerConfig::default()
+        });
+        assert_eq!(base.max_concurrent_queries, 4);
+        assert_eq!(base.max_bolt_connections, 7);
+        // YAML configs predating the setting deserialize with the
+        // default: serialize a default config, drop the new key (the
+        // legacy shape), and read it back.
+        let mut v = serde_yaml::to_value(ServerConfig::default()).expect("serializes");
+        v.as_mapping_mut()
+            .expect("mapping")
+            .remove(serde_yaml::Value::String(
+                "max_bolt_connections".to_string(),
+            ));
+        let legacy: ServerConfig =
+            serde_yaml::from_value(v).expect("legacy YAML without the setting parses");
+        assert_eq!(legacy.max_bolt_connections, 256);
     }
 
     #[test]
@@ -870,6 +999,7 @@ mod tests {
         "CLICKGRAPH_TLS_KEY_SECRET",
         "CLICKGRAPH_TLS_CLIENT_CA_FILE",
         "CLICKGRAPH_SECRETS_PROVIDER",
+        "CLICKGRAPH_SECRETS_DIR",
     ];
 
     fn clear_tls_env() {
@@ -903,6 +1033,7 @@ mod tests {
         assert_eq!(config.tls_key_secret, None);
         assert_eq!(config.tls_client_ca_file, None);
         assert_eq!(config.secrets_provider, SecretsProviderKind::Env);
+        assert_eq!(config.secrets_dir, None);
         let default = ServerConfig::default();
         assert!(!default.tls_enabled);
         assert_eq!(default.tls_cert_file, None);
@@ -976,6 +1107,53 @@ mod tests {
     fn tls_client_ca_without_enabled_fails() {
         set_tls_env(&[("CLICKGRAPH_TLS_CLIENT_CA_FILE", "/tmp/ca.pem")]);
         assert!(ServerConfig::from_env().is_err());
+        clear_tls_env();
+    }
+
+    #[test]
+    fn secrets_provider_name_parses_strictly() {
+        // Exact parse `parse_env_var` delegates to (env-mutating tests race
+        // each other; see schema_persistence_parses_strictly).
+        for (raw, expected) in [
+            ("env", SecretsProviderKind::Env),
+            ("file", SecretsProviderKind::File),
+            ("kms", SecretsProviderKind::Kms),
+            ("FILE", SecretsProviderKind::File),
+            (" Kms ", SecretsProviderKind::Kms),
+        ] {
+            assert_eq!(
+                raw.parse::<SecretsProviderKind>().expect("parses"),
+                expected,
+                "{raw:?}"
+            );
+        }
+        for bad in ["vault", "", "true", "environment", "files"] {
+            assert!(
+                bad.parse::<SecretsProviderKind>().is_err(),
+                "{bad:?} must fail startup rather than guess a provider"
+            );
+        }
+        assert_eq!(SecretsProviderKind::default(), SecretsProviderKind::Env);
+    }
+
+    #[test]
+    #[serial]
+    fn secrets_dir_required_for_file_provider() {
+        set_tls_env(&[("CLICKGRAPH_SECRETS_PROVIDER", "file")]);
+        assert!(
+            ServerConfig::from_env().is_err(),
+            "provider=file without CLICKGRAPH_SECRETS_DIR must fail startup"
+        );
+        set_tls_env(&[
+            ("CLICKGRAPH_SECRETS_PROVIDER", "file"),
+            ("CLICKGRAPH_SECRETS_DIR", "/tmp/cg-secrets"),
+        ]);
+        let config = ServerConfig::from_env().expect("file with dir parses");
+        assert_eq!(config.secrets_provider, SecretsProviderKind::File);
+        assert_eq!(config.secrets_dir.as_deref(), Some("/tmp/cg-secrets"));
+        set_tls_env(&[]);
+        let config = ServerConfig::from_env().expect("env default parses");
+        assert_eq!(config.secrets_dir, None);
         clear_tls_env();
     }
 }

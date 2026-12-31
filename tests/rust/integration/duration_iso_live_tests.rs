@@ -121,6 +121,7 @@ fn test_state() -> AppState {
         pool: None,
         schema_store: Arc::new(clickgraph::server::schema_registry::SchemaStore::Off),
         schema_registry_gate: Arc::new(tokio::sync::Mutex::new(())),
+        security: Arc::new(clickgraph::server::security::SecurityServices::env_default()),
     }
 }
 
@@ -254,10 +255,18 @@ async fn duration_and_datetime_iso_values_on_live_clickhouse_1068() {
     // Bolt transport: RUN/PULL over the real handler, live executor.
     let context = Arc::new(std::sync::Mutex::new(BoltContext::new()));
     context.lock().unwrap().set_version(BOLT_VERSION_5_1);
+    let config = Arc::new(BoltConfig::default());
+    let authenticator = Arc::new(clickgraph::server::bolt_protocol::auth::Authenticator::new(
+        config.enable_auth,
+        config.default_user.clone(),
+    ));
     let mut handler = BoltHandler::new(
         context,
-        Arc::new(BoltConfig::default()),
+        config,
         Arc::new(PostingExecutor),
+        Arc::new(clickgraph::server::security::SecurityServices::env_default()),
+        authenticator,
+        "127.0.0.1:0".to_string(),
     );
     let hello = BoltMessage::new(
         signatures::HELLO,

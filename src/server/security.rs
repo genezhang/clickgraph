@@ -2,18 +2,19 @@
 //! under the default-off `tls` feature, TLS termination material for the
 //! HTTP/Bolt listeners (#1560, §1).
 //!
-//! Slice 1 ships [`EnvSecretProvider`] + [`FileTlsConfig`] only. Audit (§2)
-//! and RBAC (§3) add their traits and fields to [`SecurityServices`] in
-//! later slices; the file/KMS providers (§4) join this module then.
+//! Slice 1 shipped [`EnvSecretProvider`] + [`FileTlsConfig`]; audit (§2),
+//! RBAC (§3) and the file secret provider (§4, [`FileSecretProvider`])
+//! joined in their slices. KMS remains a seam only (§4.2): selecting it
+//! is a loud startup error until a future slice compiles a provider in.
 //! Failures here are startup errors ([`SecurityError`]) — misconfigured
 //! TLS/secrets must never silently fall back to plaintext or env sources.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::config::ServerConfig;
 
-#[cfg(feature = "tls")]
 use crate::config::SecretsProviderKind;
 
 /// Security misconfiguration. Startup-only in this slice.
@@ -56,9 +57,26 @@ impl std::fmt::Debug for SecretString {
 
 /// Logical-name → value resolution (SERVER_SECURITY §0.3/§4.1). Synchronous:
 /// no in-scope implementation does network I/O (a future KMS provider
-/// prefetches at startup, §4.2).
+/// prefetches at startup, §4.2). Secrets are boot-time material in v1:
+/// rotation = restart.
 pub trait SecretProvider: Send + Sync {
     fn get(&self, name: &str) -> Result<SecretString, SecurityError>;
+
+    /// Legacy local-dev allowance (today's pool behaviour): under the env
+    /// provider an unset `CLICKHOUSE_PASSWORD` means an empty password.
+    /// Every other provider (file) treats a missing `clickhouse_password`
+    /// as a startup error — no silent cross-provider fallback (§4.2).
+    fn allows_missing_clickhouse_password(&self) -> bool {
+        false
+    }
+
+    /// Whether this provider serves secrets from the process
+    /// environment (§4.3 deprecation warnings key off the call site —
+    /// TLS kind-2 material — not only the logical name, so an
+    /// operator TLS secret colliding with an exempt name still warns).
+    fn env_sourced(&self) -> bool {
+        false
+    }
 }
 
 /// `name` munged for an env-var suffix: uppercased, non-alphanumerics → `_`.
@@ -85,13 +103,79 @@ pub fn derived_env_var(name: &str) -> String {
     if let Some(principal) = name.strip_prefix("bolt_password:") {
         return format!("CLICKGRAPH_BOLT_PASSWORD_{}", munge(principal));
     }
+    if name == "jwt_signing_key" {
+        // Reserved name (§4.1): resolves if set, nothing consumes it in Wave 7.
+        return "CLICKGRAPH_JWT_SIGNING_KEY".to_string();
+    }
     format!("CLICKGRAPH_SECRET_{}", munge(name))
+}
+
+/// The file [`FileSecretProvider`] reads for a logical name (§4.2):
+/// `<logical-name with non-alnum→_>` (`bolt_password:alice` →
+/// `bolt_password_alice`). Case is preserved (file names, unlike env
+/// vars, are not uppercased).
+pub fn derived_secret_file_name(name: &str) -> String {
+    name.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
 }
 
 /// Logical name of the env-only warehouse PAT (SERVER_SECURITY §4.1).
 /// Split literal: the dialect-axis ratchet counts the joined token per
 /// file, and this is a refused-name check, not dialect branching.
 const WAREHOUSE_PAT_NAME: &str = concat!("data", "bricks", "_token");
+
+/// Refuse a logical name no provider may resolve (§4.1): the warehouse
+/// PAT stays env-only by direct read at its own call site.
+fn refused_provider_name(name: &str) -> Result<(), SecurityError> {
+    if name == WAREHOUSE_PAT_NAME {
+        return Err(SecurityError::Misconfigured(format!(
+            "{WAREHOUSE_PAT_NAME} is env-only and must not be resolved via a secret provider"
+        )));
+    }
+    Ok(())
+}
+
+/// Whether supplying `name` from the env provider earns the §4.3
+/// deprecation warning: any kind-2 TLS material (a generic
+/// `*_SECRET`-named cert/key) or any `bolt_password:*`. The legacy
+/// `clickhouse_password` mapping is fully supported (no warning) and
+/// the reserved `jwt_signing_key` has no warning specified.
+fn env_sourced_secret_warns(name: &str) -> bool {
+    name.starts_with("bolt_password:")
+        || (name != "clickhouse_password" && name != "jwt_signing_key")
+}
+
+/// Log the §4.3 warning once per logical name per process, naming the
+/// logical secret only — never the value.
+fn warn_env_sourced_secret(name: &str) {
+    if !env_sourced_secret_warns(name) {
+        return;
+    }
+    warn_env_sourced_secret_once(name);
+}
+
+/// The §4.3 warning for a secret the call site itself knows is env-
+/// sourced TLS material (kind 2), whatever its logical name — the
+/// name-based predicate above cannot see that a TLS secret named
+/// e.g. `clickhouse_password` is not the pool's legacy mapping.
+#[cfg(feature = "tls")]
+fn warn_env_sourced_secret_tls(name: &str) {
+    warn_env_sourced_secret_once(name);
+}
+
+fn warn_env_sourced_secret_once(name: &str) {
+    static WARNED: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    let warned = WARNED.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    let fresh = warned
+        .lock()
+        .map(|mut set| set.insert(name.to_string()))
+        .unwrap_or(false);
+    if fresh {
+        log::warn!("env-sourced secret '{name}'; prefer file/kms provider");
+    }
+}
 
 /// Dev-grade provider (today's behaviour): mapped process env vars (§4.1).
 /// Refuses the warehouse PAT name outright — it stays env-only by direct
@@ -100,17 +184,163 @@ pub struct EnvSecretProvider;
 
 impl SecretProvider for EnvSecretProvider {
     fn get(&self, name: &str) -> Result<SecretString, SecurityError> {
-        if name == WAREHOUSE_PAT_NAME {
-            return Err(SecurityError::Misconfigured(format!(
-                "{WAREHOUSE_PAT_NAME} is env-only and must not be resolved via a secret provider"
-            )));
-        }
+        refused_provider_name(name)?;
         let var = derived_env_var(name);
-        std::env::var(&var)
-            .map(SecretString::new)
-            .map_err(|_| SecurityError::SecretNotFound {
+        let value = std::env::var(&var).map_err(|_| SecurityError::SecretNotFound {
+            name: name.to_string(),
+        })?;
+        warn_env_sourced_secret(name);
+        Ok(SecretString::new(value))
+    }
+
+    fn allows_missing_clickhouse_password(&self) -> bool {
+        true
+    }
+
+    fn env_sourced(&self) -> bool {
+        true
+    }
+}
+
+/// File-backed provider (§4.2): reads `<dir>/<logical-name non-alnum→_>`
+/// (see [`derived_secret_file_name`]), trailing newline trimmed. An
+/// absent file is [`SecurityError::SecretNotFound`] even if the mapped
+/// env var is set — never a silent cross-provider fallback. Operators
+/// keep these files `0600`, owned by the service user (§4.3).
+pub struct FileSecretProvider {
+    dir: std::path::PathBuf,
+}
+
+impl FileSecretProvider {
+    pub fn new(dir: impl AsRef<std::path::Path>) -> Self {
+        Self {
+            dir: dir.as_ref().to_path_buf(),
+        }
+    }
+}
+
+impl SecretProvider for FileSecretProvider {
+    fn get(&self, name: &str) -> Result<SecretString, SecurityError> {
+        refused_provider_name(name)?;
+        let path = self.dir.join(derived_secret_file_name(name));
+        match std::fs::read_to_string(&path) {
+            Ok(content) => {
+                let value = content.trim_end_matches(['\n', '\r']);
+                // A present-but-empty file is a misconfiguration, not an
+                // empty password: the file provider has no legacy empty
+                // allowance (absent files error above; empty must too).
+                if value.is_empty() {
+                    return Err(SecurityError::Misconfigured(format!(
+                        "secret file for '{name}' is empty"
+                    )));
+                }
+                Ok(SecretString::new(value.to_string()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(SecurityError::SecretNotFound {
+                    name: name.to_string(),
+                })
+            }
+            Err(e) => Err(SecurityError::Provider {
                 name: name.to_string(),
-            })
+                source: Box::new(e),
+            }),
+        }
+    }
+}
+
+/// Logical secret names the configuration actually consumes: the
+/// always-configured `clickhouse_password`, one `bolt_password:<principal>`
+/// per `CLICKGRAPH_RBAC_PRINCIPALS` entry (only while RBAC is enabled —
+/// the string is ignored otherwise, mirroring [`build_authz_policy`]),
+/// and the TLS kind-2 cert/key secret names when set (the client-CA
+/// source is file-only in v1, so it names no logical secret). The
+/// reserved `jwt_signing_key` is excluded: no config field can name it
+/// and nothing consumes it yet, so it is not a configured name — a TLS
+/// secret called `jwt-signing-key` must not fail startup over a secret
+/// that cannot be read. Principal names are split leniently here (no
+/// role/duplicate/env-var validation): strict parsing stays the sole
+/// job of [`StaticRolePolicy::parse`], and this seam runs before it at
+/// startup, so a file-derived clash is reported as itself.
+fn configured_secret_names(config: &ServerConfig) -> Vec<String> {
+    let mut names = vec!["clickhouse_password".to_string()];
+    if config.rbac_enabled {
+        if let Some(spec) = &config.rbac_principals {
+            for entry in spec.split(',') {
+                let principal = entry.split('=').next().unwrap_or("").trim();
+                if !principal.is_empty() {
+                    names.push(format!("bolt_password:{principal}"));
+                }
+            }
+        }
+    }
+    for secret in [&config.tls_cert_secret, &config.tls_key_secret] {
+        if let Some(name) = secret.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+/// Refuse two distinct configured logical names deriving the same
+/// secret file (`derived_secret_file_name` maps every non-alphanumeric
+/// to `_`, so `bolt_password:a-b` and `bolt_password:a_b` read one
+/// file). The error names both logical names and the shared file —
+/// never a value. The same name repeated is one secret, not a clash.
+fn check_secret_file_name_clashes(names: &[String]) -> Result<(), SecurityError> {
+    let mut seen: HashMap<String, &str> = HashMap::new();
+    for name in names {
+        let file = derived_secret_file_name(name);
+        if let Some(other) = seen.get(&file) {
+            if *other != name.as_str() {
+                return Err(SecurityError::Misconfigured(format!(
+                    "secret names '{other}' and '{name}' derive the same secret file \
+                     '{file}' under CLICKGRAPH_SECRETS_DIR (distinct configured secrets \
+                     must not share one file; rename one secret)"
+                )));
+            }
+        } else {
+            seen.insert(file, name.as_str());
+        }
+    }
+    Ok(())
+}
+
+/// Build the secret provider selected by `CLICKGRAPH_SECRETS_PROVIDER`
+/// (§4.2). `file` requires `CLICKGRAPH_SECRETS_DIR`; `kms` is a seam
+/// only in v1 — selecting it is a loud startup error (an AWS/Azure SDK
+/// is a new dependency class not covered by §0.5's TLS-only exception;
+/// a future KMS provider prefetches at startup behind the same sync
+/// trait, and rotation = restart).
+pub fn build_secret_provider(
+    config: &ServerConfig,
+) -> Result<Arc<dyn SecretProvider>, SecurityError> {
+    match config.secrets_provider {
+        SecretsProviderKind::Env => Ok(Arc::new(EnvSecretProvider)),
+        SecretsProviderKind::File => {
+            let dir = config
+                .secrets_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    SecurityError::Misconfigured(
+                        "CLICKGRAPH_SECRETS_PROVIDER=file requires CLICKGRAPH_SECRETS_DIR \
+                         (directory of <logical-name> secret files, 0600)"
+                            .to_string(),
+                    )
+                })?;
+            // File-derived name clash = startup error (review round 2):
+            // checked here, in the provider build path both startup
+            // seams funnel through, before any secret is read.
+            check_secret_file_name_clashes(&configured_secret_names(config))?;
+            Ok(Arc::new(FileSecretProvider::new(dir)))
+        }
+        SecretsProviderKind::Kms => Err(SecurityError::Misconfigured(
+            "kms provider not compiled in this build \
+             (CLICKGRAPH_SECRETS_PROVIDER=kms; secrets are boot-time material, rotation = restart)"
+                .to_string(),
+        )),
     }
 }
 
@@ -154,14 +384,16 @@ pub enum Action {
     Export,
     SqlGeneration,
     SchemaRead,
+    SchemaIntrospect,
     SchemaLoad,
     SchemaDelete,
     MetricsRead,
     StatsRead,
 }
 
-/// An established identity (§0.3). Role resolution happens once at auth
-/// time in the RBAC slice; this slice only carries id + source.
+/// An established identity (§0.3). `role` is resolved once at auth time
+/// from the policy map (`role_for`) and stored here; `authorize` only
+/// compares that resolved role to the action tier. `None` = unmapped.
 #[derive(Clone, Debug)]
 pub struct Principal {
     pub id: String,
@@ -175,14 +407,208 @@ pub enum Authorization {
     Deny { reason: String },
 }
 
-/// The RBAC decision (§0.3). No implementation in this slice: the bundle
-/// field stays `None` until §3 ships `StaticRolePolicy`.
+/// The RBAC decision (§0.3/§3). In-scope impl: [`StaticRolePolicy`].
 pub trait AuthzPolicy: Send + Sync {
     fn role_for(&self, principal_id: &str) -> Option<ServerRole> {
         let _ = principal_id;
         None
     }
+    /// Every mapped principal name (Bolt password provisioning, §3.5).
+    fn principal_names(&self) -> Vec<String> {
+        Vec::new()
+    }
     fn authorize(&self, principal: &Principal, action: &Action) -> Authorization;
+}
+
+impl ServerRole {
+    fn level(self) -> u8 {
+        match self {
+            ServerRole::Read => 1,
+            ServerRole::Write => 2,
+            ServerRole::Admin => 3,
+        }
+    }
+}
+
+impl Action {
+    /// The §0.3 snake_case spelling, used in deny reasons and audit.
+    pub fn name(self) -> &'static str {
+        match self {
+            Action::Health => "health",
+            Action::QueryRead => "query_read",
+            Action::QueryWrite => "query_write",
+            Action::Export => "export",
+            Action::SqlGeneration => "sql_generation",
+            Action::SchemaRead => "schema_read",
+            Action::SchemaIntrospect => "schema_introspect",
+            Action::SchemaLoad => "schema_load",
+            Action::SchemaDelete => "schema_delete",
+            Action::MetricsRead => "metrics_read",
+            Action::StatsRead => "stats_read",
+        }
+    }
+
+    fn required_level(self) -> u8 {
+        // §3.3 tiers. Health is allowed to everyone, unmapped included.
+        match self {
+            Action::Health => 0,
+            Action::QueryRead | Action::SqlGeneration | Action::SchemaRead => 1,
+            Action::QueryWrite | Action::Export => 2,
+            Action::SchemaIntrospect
+            | Action::SchemaLoad
+            | Action::SchemaDelete
+            | Action::MetricsRead
+            | Action::StatsRead => 3,
+        }
+    }
+}
+
+/// The only v1 RBAC policy (§3.1): an in-process name→role map parsed from
+/// `CLICKGRAPH_RBAC_PRINCIPALS` (`alice=admin,bob=write,carol=read`).
+/// Strict parse: an unknown role, a duplicate principal, an empty name,
+/// a malformed entry, or two principals colliding on one Bolt password
+/// env var (`bob`/`BOB`) is a startup error, never a silent skip.
+#[derive(Clone, Debug)]
+pub struct StaticRolePolicy {
+    map: HashMap<String, ServerRole>,
+}
+
+impl StaticRolePolicy {
+    pub fn parse(spec: &str) -> Result<Self, SecurityError> {
+        let err = |msg: String| SecurityError::Misconfigured(msg);
+        if spec.trim().is_empty() {
+            return Err(err(
+                "CLICKGRAPH_RBAC_PRINCIPALS is empty (expected e.g. alice=admin,bob=write)"
+                    .to_string(),
+            ));
+        }
+        let mut map: HashMap<String, ServerRole> = HashMap::new();
+        // env var -> first principal claiming it. The Bolt password var
+        // is derived deterministically from the name (`munge`), so a
+        // collision here (`bob`/`BOB`) would share one password — reject
+        // at parse, the sole production construction path.
+        let mut bolt_password_vars: HashMap<String, String> = HashMap::new();
+        for entry in spec.split(',') {
+            let entry = entry.trim();
+            let Some((name, role)) = entry.split_once('=') else {
+                return Err(err(format!(
+                    "CLICKGRAPH_RBAC_PRINCIPALS entry '{entry}' is not name=role"
+                )));
+            };
+            let name = name.trim();
+            let role = role.trim();
+            if name.is_empty() {
+                return Err(err(format!(
+                    "CLICKGRAPH_RBAC_PRINCIPALS entry '{entry}' has an empty principal name"
+                )));
+            }
+            if map.contains_key(name) {
+                return Err(err(format!(
+                    "CLICKGRAPH_RBAC_PRINCIPALS names principal '{name}' twice"
+                )));
+            }
+            let role = match role {
+                "read" => ServerRole::Read,
+                "write" => ServerRole::Write,
+                "admin" => ServerRole::Admin,
+                other => {
+                    return Err(err(format!(
+                        "CLICKGRAPH_RBAC_PRINCIPALS gives principal '{name}' unknown role '{other}' (expected read|write|admin)"
+                    )))
+                }
+            };
+            let bolt_var = derived_env_var(&format!("bolt_password:{name}"));
+            if let Some(other) = bolt_password_vars.get(&bolt_var) {
+                return Err(err(format!(
+                    "CLICKGRAPH_RBAC_PRINCIPALS principals '{other}' and '{name}' collide on Bolt password env var {bolt_var} (distinct principals must not share a Bolt password)"
+                )));
+            }
+            bolt_password_vars.insert(bolt_var, name.to_string());
+            map.insert(name.to_string(), role);
+        }
+        if map.is_empty() {
+            return Err(err(
+                "CLICKGRAPH_RBAC_PRINCIPALS names no principals".to_string()
+            ));
+        }
+        Ok(Self { map })
+    }
+}
+
+impl AuthzPolicy for StaticRolePolicy {
+    fn role_for(&self, principal_id: &str) -> Option<ServerRole> {
+        self.map.get(principal_id).copied()
+    }
+
+    fn principal_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.map.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    fn authorize(&self, principal: &Principal, action: &Action) -> Authorization {
+        // System (boot replay/internal) bypasses the policy (§3.2);
+        // Health is allowed to everyone (§3.3).
+        if principal.source == PrincipalSource::System || *action == Action::Health {
+            return Authorization::Allow;
+        }
+        let have = principal.role.map(|r| r.level()).unwrap_or(0);
+        if have >= action.required_level() {
+            Authorization::Allow
+        } else {
+            Authorization::Deny {
+                reason: format!("principal '{}' may not {}", principal.id, action.name()),
+            }
+        }
+    }
+}
+
+/// Classify a statement for RBAC (§3.4), in the binding order:
+/// (1) COPY TO intercept, (2) export-procedure intercept by name,
+/// (3) `StatementTargets::of` write/read, (4) unparseable or
+/// unclassifiable ⇒ write-tier (fail-closed).
+pub fn classify_query_action(text: &str) -> Action {
+    let stripped = crate::translate::Prelude::parse(text)
+        .map(|p| p.text)
+        .unwrap_or_else(|_| text.to_string());
+    let upper = stripped.trim().to_uppercase();
+    if upper.starts_with("COPY") {
+        return Action::Export;
+    }
+    if upper == "SHOW DATABASES" || upper.starts_with("SHOW DATABASES ") {
+        return Action::QueryRead;
+    }
+    // (2) Export procedures by name, whatever the inner query or
+    // `StatementTargets` say (both report `is_write: false` for them).
+    if let Ok((_, stmt)) = crate::open_cypher_parser::parse_cypher_statement(&stripped) {
+        if let Some((name, _)) = crate::procedures::executor::called(&stmt) {
+            if crate::procedures::apoc_export::is_export_procedure(name) {
+                return Action::Export;
+            }
+        }
+        if crate::procedures::is_procedure_union_query(&stmt) {
+            if let Ok(names) = crate::procedures::extract_procedure_names_from_union(&stripped) {
+                if names
+                    .iter()
+                    .any(|n| crate::procedures::apoc_export::is_export_procedure(n))
+                {
+                    return Action::Export;
+                }
+            }
+        }
+    }
+    // (4) Text neither parser reads is not a read: `StatementTargets`
+    // reports it `is_write: false`, which must not inherit read tier.
+    let legacy_ok = crate::open_cypher_parser::parse_cypher_statement(&stripped).is_ok();
+    if !legacy_ok && !crate::translate::clause_list_parses(&stripped) {
+        return Action::QueryWrite;
+    }
+    // (3) The shared classifier.
+    match crate::translate::StatementTargets::of(&stripped) {
+        Ok(targets) if targets.is_write() => Action::QueryWrite,
+        Ok(_) => Action::QueryRead,
+        Err(_) => Action::QueryWrite,
+    }
 }
 
 /// Audit event kinds (§2.2).
@@ -236,6 +662,11 @@ pub struct AuditEvent {
     pub query_sanitized: Option<String>,
     pub param_keys: Vec<String>,
     pub decision: Option<AuditDecision>,
+    /// The payload/Bolt `role` a client presented that RBAC-on ignored
+    /// instead of passing to the executor/pool (§3.5). Omitted when no
+    /// such role was presented (keeps RBAC-off events byte-identical).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempted_ch_role: Option<String>,
     pub outcome: AuditOutcome,
     pub error_class: Option<String>,
     pub duration_ms: f64,
@@ -281,6 +712,7 @@ impl AuditEvent {
             query_sanitized: None,
             param_keys: Vec::new(),
             decision: None,
+            attempted_ch_role: None,
             outcome: AuditOutcome::Ok,
             error_class: None,
             duration_ms: 0.0,
@@ -301,6 +733,27 @@ impl AuditEvent {
         S: AsRef<str>,
     {
         self.param_keys = sorted_param_keys(keys);
+        self
+    }
+
+    /// Stamp the RBAC fields (§3.5): principal, resolved server role,
+    /// the allow decision, and any present-but-ignored CH role. With
+    /// RBAC off the decision stays `None` and no attempt is recorded, so
+    /// the event is byte-identical to the pre-RBAC shape; a deny site
+    /// overrides `decision` with `Deny` after stamping, before replying.
+    pub fn stamp_rbac(
+        &mut self,
+        principal: &Principal,
+        rbac_on: bool,
+        attempted_ch_role: Option<String>,
+    ) -> &mut Self {
+        self.principal.clone_from(&principal.id);
+        self.principal_source = principal.source;
+        self.server_role = principal.role;
+        if rbac_on {
+            self.decision = Some(AuditDecision::Allow);
+            self.attempted_ch_role = attempted_ch_role.filter(|r| !r.trim().is_empty());
+        }
         self
     }
 
@@ -479,8 +932,13 @@ pub async fn schema_content_hash(name: &str) -> Option<u64> {
 pub struct SecurityServices {
     pub secrets: Arc<dyn SecretProvider>,
     pub audit: Option<Arc<dyn AuditSink>>,
-    /// Always `None` in this slice; RBAC (§3) fills it.
+    /// `Some` only when RBAC is enabled (§3.1); `None` = no policy calls
+    /// anywhere and payload `role` fields honoured as before (§3.5).
     pub authz: Option<Arc<dyn AuthzPolicy>>,
+    /// Whether the HTTP principal header is trusted (§3.2, default
+    /// false). Only consulted when RBAC is on; without it the header
+    /// is ignored entirely and every HTTP caller is `anonymous`.
+    pub http_header_trust: bool,
     #[cfg(feature = "tls")]
     pub tls: Option<Arc<dyn TlsConfig>>,
 }
@@ -492,6 +950,7 @@ impl SecurityServices {
             secrets: Arc::new(EnvSecretProvider),
             audit: None,
             authz: None,
+            http_header_trust: false,
             #[cfg(feature = "tls")]
             tls: None,
         }
@@ -511,6 +970,92 @@ impl SecurityServices {
             .map(|sink| sink.include_query())
             .unwrap_or(false)
     }
+
+    /// Whether RBAC is on (a policy exists).
+    pub fn rbac_on(&self) -> bool {
+        self.authz.is_some()
+    }
+
+    /// Whether the HTTP principal header is read at all: RBAC on AND
+    /// header trust on (§3.2). Otherwise the header is ignored entirely.
+    pub fn http_header_trust_on(&self) -> bool {
+        self.rbac_on() && self.http_header_trust
+    }
+
+    /// Resolve `id` to a principal with its server-side role (§0.3):
+    /// the role comes from the policy map by name, never from the client.
+    pub fn resolve_principal(&self, id: String, source: PrincipalSource) -> Principal {
+        let role = self.authz.as_ref().and_then(|policy| policy.role_for(&id));
+        Principal { id, source, role }
+    }
+
+    /// The HTTP principal for a request (§3.2). TRUST BOUNDARY: the
+    /// `X-ClickGraph-Principal` header is only honest behind a
+    /// gateway/proxy that strips and sets it, or on a trusted network —
+    /// v1 has no HTTP credential verification (no JWT exists). The
+    /// header is read ONLY when RBAC is on AND
+    /// `CLICKGRAPH_RBAC_HTTP_HEADER_TRUST` is set; otherwise it is
+    /// ignored entirely and every HTTP caller is `anonymous`.
+    /// Absent/empty (when trusted) = `anonymous`. The role is resolved
+    /// server-side from the principals map by name.
+    pub fn http_principal(&self, headers: &axum::http::HeaderMap) -> Principal {
+        if !self.http_header_trust_on() {
+            return Principal {
+                id: "anonymous".to_string(),
+                source: PrincipalSource::HttpGateway,
+                role: None,
+            };
+        }
+        let id = headers
+            .get(HTTP_PRINCIPAL_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("anonymous")
+            .to_string();
+        self.resolve_principal(id, PrincipalSource::HttpGateway)
+    }
+
+    /// The Bolt principal for an authenticated username (§3.2).
+    pub fn bolt_principal(&self, id: &str) -> Principal {
+        self.resolve_principal(id.to_string(), PrincipalSource::Bolt)
+    }
+
+    /// Authorize against the configured policy; RBAC off allows (no
+    /// policy object exists, §0.2). Callers gate on `rbac_on()` first
+    /// when they need the off/on distinction for audit stamping.
+    pub fn authorize(&self, principal: &Principal, action: &Action) -> Authorization {
+        match &self.authz {
+            None => Authorization::Allow,
+            Some(policy) => policy.authorize(principal, action),
+        }
+    }
+}
+
+/// The gateway-asserted HTTP principal header (§3.2), honoured only
+/// when RBAC is on and header trust is set (see
+/// [`SecurityServices::http_principal`]).
+pub const HTTP_PRINCIPAL_HEADER: &str = "X-ClickGraph-Principal";
+
+/// Build the RBAC policy from config (§3.1): `None` unless RBAC is
+/// enabled (a principals string alone, with RBAC off, is ignored like
+/// `audit_file` while audit is off). Enabled with no principals, or a
+/// principals string that fails the strict parse, is a startup error.
+pub fn build_authz_policy(
+    config: &ServerConfig,
+) -> Result<Option<Arc<dyn AuthzPolicy>>, SecurityError> {
+    if !config.rbac_enabled {
+        return Ok(None);
+    }
+    let spec = config.rbac_principals.as_deref().ok_or_else(|| {
+        SecurityError::Misconfigured(
+            "CLICKGRAPH_RBAC_ENABLED=true requires CLICKGRAPH_RBAC_PRINCIPALS (e.g. alice=admin,bob=write,carol=read)"
+                .to_string(),
+        )
+    })?;
+    Ok(Some(
+        Arc::new(StaticRolePolicy::parse(spec)?) as Arc<dyn AuthzPolicy>
+    ))
 }
 
 /// Build the bundle from server config (§2.1). Opening a configured
@@ -520,9 +1065,10 @@ pub fn build_security_services(
     config: &ServerConfig,
 ) -> Result<Arc<SecurityServices>, SecurityError> {
     Ok(Arc::new(SecurityServices {
-        secrets: Arc::new(EnvSecretProvider),
+        secrets: build_secret_provider(config)?,
         audit: build_audit_sink(config)?,
-        authz: None,
+        authz: build_authz_policy(config)?,
+        http_header_trust: config.rbac_http_header_trust,
         #[cfg(feature = "tls")]
         tls: if config.tls_enabled {
             Some(Arc::new(FileTlsConfig::from_server_config(config)) as Arc<dyn TlsConfig>)
@@ -578,12 +1124,17 @@ impl FileTlsConfig {
         match (file, secret) {
             (Some(path), None) => std::fs::read(path)
                 .map_err(|e| SecurityError::Tls(format!("failed to read {what} file {path}: {e}"))),
-            (None, Some(name)) => secrets
-                .get(name)
-                .map(|s| s.as_str().as_bytes().to_vec())
-                .map_err(|e| {
+            (None, Some(name)) => {
+                let value = secrets.get(name).map_err(|e| {
                     SecurityError::Tls(format!("failed to resolve {what} secret '{name}': {e}"))
-                }),
+                })?;
+                // §4.3: kind-2 TLS material from the env provider warns
+                // by call site, even under a colliding logical name.
+                if secrets.env_sourced() {
+                    warn_env_sourced_secret_tls(name);
+                }
+                Ok(value.as_str().as_bytes().to_vec())
+            }
             (Some(_), Some(_)) => Err(SecurityError::Misconfigured(format!(
                 "{what}: both file and secret sources are set (exactly one required)"
             ))),
@@ -667,10 +1218,10 @@ impl TlsConfig for FileTlsConfig {
 }
 
 /// Startup glue for `run_server` (§1.1/§1.3): `None` when TLS is disabled.
-/// A kind-2 (`*_SECRET`) source under a `file`/`kms` provider selection is
-/// the loud slice-1 error — those providers are not in this binary yet, and
-/// there is never a silent env fallback. Kind-1 (`*_FILE`) paths bypass the
-/// provider entirely (§4.2), so they build under any selection.
+/// Kind-2 (`*_SECRET`) names resolve through the provider selected in
+/// config (`env` by default, `file` since the §4 slice); `kms` stays a
+/// loud startup error. Kind-1 (`*_FILE`) paths bypass the provider
+/// entirely (§4.2) — `FileTlsConfig::resolve` reads them directly.
 #[cfg(feature = "tls")]
 pub fn build_tls_server_config(
     config: &ServerConfig,
@@ -678,20 +1229,9 @@ pub fn build_tls_server_config(
     if !config.tls_enabled {
         return Ok(None);
     }
-    let uses_secret = config.tls_cert_secret.is_some() || config.tls_key_secret.is_some();
-    if uses_secret && config.secrets_provider != SecretsProviderKind::Env {
-        let selected = match config.secrets_provider {
-            SecretsProviderKind::Env => "env",
-            SecretsProviderKind::File => "file",
-            SecretsProviderKind::Kms => "kms",
-        };
-        return Err(SecurityError::Misconfigured(format!(
-            "secrets provider '{selected}' is not available in this build \
-             (only 'env' resolves kind-2 TLS secrets until the secrets slice lands)"
-        )));
-    }
+    let provider = build_secret_provider(config)?;
     let tls_config = FileTlsConfig::from_server_config(config);
-    tls_config.build(&EnvSecretProvider).map(Some)
+    tls_config.build(provider.as_ref()).map(Some)
 }
 
 /// Replays a consumed prefix (the 4 protocol-detection bytes) before
@@ -1165,27 +1705,82 @@ apGlr17NmpYLvucKsUqjKN130/UH66RGkuyyFB/ufddkYJILmEtGvdOaRAy89Uuw
 
     #[cfg(feature = "tls")]
     #[test]
-    #[serial]
-    fn tls_file_kms_provider_selection_errors_loudly_for_secret_refs() {
-        // Slice-1 providers: kind-2 material under a file/kms selection is
-        // a loud startup error, never a silent env fallback (§1.1/§4.2).
-        for (kind, selected) in [
-            (crate::config::SecretsProviderKind::File, "file"),
-            (crate::config::SecretsProviderKind::Kms, "kms"),
+    fn tls_file_provider_resolves_secret_refs_and_kms_errors_loudly() {
+        use std::io::Write as _;
+        // KMS selection stays a loud startup error (seam only, §4.2).
+        let kms_config = ServerConfig {
+            tls_enabled: true,
+            tls_cert_secret: Some("tls_cert_chain".to_string()),
+            tls_key_secret: Some("tls_private_key".to_string()),
+            secrets_provider: crate::config::SecretsProviderKind::Kms,
+            ..Default::default()
+        };
+        let err = build_tls_server_config(&kms_config).expect_err("kms must fail loudly");
+        assert!(
+            err.to_string()
+                .contains("kms provider not compiled in this build"),
+            "error names the kms seam: {err}"
+        );
+        // File selection without a secrets dir is a startup error.
+        let no_dir_config = ServerConfig {
+            tls_enabled: true,
+            tls_cert_secret: Some("tls_cert_chain".to_string()),
+            tls_key_secret: Some("tls_private_key".to_string()),
+            secrets_provider: crate::config::SecretsProviderKind::File,
+            ..Default::default()
+        };
+        let err = build_tls_server_config(&no_dir_config).expect_err("file needs a dir");
+        assert!(
+            err.to_string().contains("CLICKGRAPH_SECRETS_DIR"),
+            "error names the missing knob: {err}"
+        );
+        // File provider is real (§4 slice 4): kind-2 names resolve from
+        // <dir>/<logical-name>, never from env.
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (name, content) in [
+            ("tls_cert_chain", TEST_SERVER_CERT),
+            ("tls_private_key", TEST_SERVER_KEY),
         ] {
-            let config = ServerConfig {
-                tls_enabled: true,
-                tls_cert_secret: Some("tls_cert_chain".to_string()),
-                tls_key_secret: Some("tls_private_key".to_string()),
-                secrets_provider: kind,
-                ..Default::default()
-            };
-            let err = build_tls_server_config(&config).expect_err("must fail loudly");
-            assert!(
-                err.to_string().contains(selected),
-                "error names the selected provider: {err}"
-            );
+            let mut f = std::fs::File::create(dir.path().join(name)).expect("create secret file");
+            writeln!(f, "{content}").expect("write secret file");
         }
+        let file_config = ServerConfig {
+            tls_enabled: true,
+            tls_cert_secret: Some("tls_cert_chain".to_string()),
+            tls_key_secret: Some("tls_private_key".to_string()),
+            secrets_provider: crate::config::SecretsProviderKind::File,
+            secrets_dir: Some(dir.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        assert!(
+            build_tls_server_config(&file_config)
+                .expect("file provider builds TLS")
+                .is_some(),
+            "kind-2 material resolves through the file provider"
+        );
+        // Kind-1 *_FILE paths bypass the provider under provider=file:
+        // the (empty) secrets dir is irrelevant, files read directly.
+        let empty_dir = tempfile::tempdir().expect("tempdir");
+        let write = |name: &str, content: &str| {
+            let path = dir.path().join(name);
+            let mut f = std::fs::File::create(&path).expect("create");
+            f.write_all(content.as_bytes()).expect("write");
+            path.to_string_lossy().into_owned()
+        };
+        let kind1_config = ServerConfig {
+            tls_enabled: true,
+            tls_cert_file: Some(write("cert.pem", TEST_SERVER_CERT)),
+            tls_key_file: Some(write("key.pem", TEST_SERVER_KEY)),
+            secrets_provider: crate::config::SecretsProviderKind::File,
+            secrets_dir: Some(empty_dir.path().to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        assert!(
+            build_tls_server_config(&kind1_config)
+                .expect("kind-1 builds under file provider")
+                .is_some(),
+            "*_FILE paths are not provider-resolved (§1.1/§4.2)"
+        );
     }
 
     #[cfg(feature = "tls")]
@@ -1560,6 +2155,553 @@ apGlr17NmpYLvucKsUqjKN130/UH66RGkuyyFB/ufddkYJILmEtGvdOaRAy89Uuw
         let services = build_security_services(&config).expect("disabled bundle builds");
         assert!(services.audit.is_none());
         assert!(!path.exists(), "disabled audit must not create the file");
+    }
+
+    // ── RBAC (#1562, SERVER_SECURITY §3) ────────────────────────────────────
+
+    fn rbac_policy() -> StaticRolePolicy {
+        StaticRolePolicy::parse("alice=admin,bob=write,carol=read").expect("policy parses")
+    }
+
+    fn resolved(policy: &StaticRolePolicy, id: &str) -> Principal {
+        Principal {
+            id: id.to_string(),
+            source: PrincipalSource::HttpGateway,
+            role: policy.role_for(id),
+        }
+    }
+
+    fn allows(policy: &StaticRolePolicy, id: &str, action: &Action) -> bool {
+        matches!(
+            policy.authorize(&resolved(policy, id), action),
+            Authorization::Allow
+        )
+    }
+
+    #[test]
+    fn rbac_decision_matrix() {
+        let policy = rbac_policy();
+        // (anonymous/unmapped, read, write, admin) per §3.3 row.
+        let rows: [(Action, [bool; 4]); 11] = [
+            (Action::Health, [true, true, true, true]),
+            (Action::QueryRead, [false, true, true, true]),
+            (Action::QueryWrite, [false, false, true, true]),
+            (Action::Export, [false, false, true, true]),
+            (Action::SqlGeneration, [false, true, true, true]),
+            (Action::SchemaRead, [false, true, true, true]),
+            (Action::SchemaIntrospect, [false, false, false, true]),
+            (Action::SchemaLoad, [false, false, false, true]),
+            (Action::SchemaDelete, [false, false, false, true]),
+            (Action::MetricsRead, [false, false, false, true]),
+            (Action::StatsRead, [false, false, false, true]),
+        ];
+        for (action, expected) in rows {
+            let got = [
+                allows(&policy, "anonymous", &action),
+                allows(&policy, "carol", &action),
+                allows(&policy, "bob", &action),
+                allows(&policy, "alice", &action),
+            ];
+            assert_eq!(got, expected, "{action:?}");
+        }
+        // System bypasses the policy (§3.2).
+        let system = Principal {
+            id: "system".to_string(),
+            source: PrincipalSource::System,
+            role: None,
+        };
+        for (action, _) in rows.iter() {
+            assert!(matches!(
+                policy.authorize(&system, action),
+                Authorization::Allow
+            ));
+        }
+        match policy.authorize(&resolved(&policy, "carol"), &Action::QueryWrite) {
+            Authorization::Deny { reason } => {
+                assert_eq!(reason, "principal 'carol' may not query_write");
+            }
+            Authorization::Allow => panic!("read principal must not write"),
+        }
+    }
+
+    #[test]
+    fn rbac_principals_parse_rejects_unknown_role_and_duplicates() {
+        for bad in [
+            "alice=superuser",
+            "alice=admin,alice=read",
+            "=admin",
+            "alice=",
+            "alice",
+            "alice=admin,,bob=write",
+            "",
+            "alice=admin,=read",
+        ] {
+            assert!(StaticRolePolicy::parse(bad).is_err(), "{bad:?} must fail");
+        }
+        let policy = StaticRolePolicy::parse(" alice = admin , bob=write ").expect("trims entries");
+        assert_eq!(policy.role_for("alice"), Some(ServerRole::Admin));
+        assert_eq!(policy.role_for("bob"), Some(ServerRole::Write));
+        assert_eq!(policy.role_for("carol"), None);
+        let mut names = policy.principal_names();
+        names.sort();
+        assert_eq!(names, ["alice", "bob"]);
+    }
+
+    #[test]
+    fn rbac_principals_parse_rejects_bolt_password_env_collisions() {
+        // `bob`/`BOB` and `a-b`/`a_b` are distinct principals but munge to
+        // the same Bolt password env var — they would share a password.
+        for (spec, var, first, second) in [
+            (
+                "bob=read,BOB=admin",
+                "CLICKGRAPH_BOLT_PASSWORD_BOB",
+                "bob",
+                "BOB",
+            ),
+            (
+                "a-b=read,a_b=admin",
+                "CLICKGRAPH_BOLT_PASSWORD_A_B",
+                "a-b",
+                "a_b",
+            ),
+        ] {
+            let err = StaticRolePolicy::parse(spec).expect_err("collision must fail");
+            let text = err.to_string();
+            assert!(text.contains(var), "{text}");
+            assert!(text.contains(first), "{text}");
+            assert!(text.contains(second), "{text}");
+        }
+    }
+
+    #[test]
+    fn rbac_unmapped_and_anonymous_deny_except_health() {
+        let policy = rbac_policy();
+        for id in ["anonymous", "mallory"] {
+            assert!(allows(&policy, id, &Action::Health), "{id} health");
+            for action in [
+                Action::QueryRead,
+                Action::QueryWrite,
+                Action::Export,
+                Action::SqlGeneration,
+                Action::SchemaRead,
+                Action::SchemaIntrospect,
+                Action::SchemaLoad,
+                Action::SchemaDelete,
+                Action::MetricsRead,
+                Action::StatsRead,
+            ] {
+                assert!(!allows(&policy, id, &action), "{id} {action:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn rbac_unclassifiable_statement_requires_write() {
+        assert_eq!(
+            classify_query_action("this is not cypher at all $$$"),
+            Action::QueryWrite
+        );
+        assert_eq!(
+            classify_query_action("MATCH (u:User) RETURN u.name"),
+            Action::QueryRead
+        );
+        assert_eq!(
+            classify_query_action("CREATE (u:User {name: 'x'})"),
+            Action::QueryWrite
+        );
+        let policy = rbac_policy();
+        let garbage = classify_query_action("$$$ garbage");
+        assert!(!allows(&policy, "carol", &garbage));
+        assert!(allows(&policy, "bob", &garbage));
+    }
+
+    #[test]
+    fn rbac_copy_and_export_require_write_regardless_of_inner_query() {
+        let policy = rbac_policy();
+        for text in [
+            "COPY (MATCH (u:User) RETURN u.name) TO '/tmp/out.csv'",
+            "CALL apoc.export.csv.query(\"MATCH (u:User) RETURN u.name\", '/tmp/out.csv', {})",
+            "CALL apoc.export.json.query(\"MATCH (u:User) RETURN u.name\", '/tmp/out.json', {})",
+        ] {
+            let action = classify_query_action(text);
+            assert_eq!(action, Action::Export, "{text}");
+            assert!(!allows(&policy, "carol", &action), "{text}");
+            assert!(allows(&policy, "bob", &action), "{text}");
+            assert!(allows(&policy, "alice", &action), "{text}");
+        }
+    }
+
+    #[test]
+    fn rbac_bolt_export_procedure_requires_write_despite_statement_default() {
+        let text =
+            "CALL apoc.export.csv.query(\"MATCH (u:User) RETURN u.name\", '/tmp/out.csv', {})";
+        assert!(
+            !crate::translate::StatementTargets::of(text)
+                .expect("targets")
+                .is_write(),
+            "StatementTargets reports a procedure call as not-write (§3.3)"
+        );
+        assert_eq!(classify_query_action(text), Action::Export);
+        let policy = rbac_policy();
+        assert!(!allows(&policy, "carol", &classify_query_action(text)));
+        assert!(allows(&policy, "bob", &classify_query_action(text)));
+    }
+
+    // ── Secrets providers (#1563, SERVER_SECURITY §4) ───────────────────────
+
+    #[test]
+    fn secret_string_debug_redacts() {
+        assert_eq!(
+            format!("{:?}", SecretString::new("hunter2".to_string())),
+            "[REDACTED]"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn secrets_env_provider_maps_logical_names() {
+        assert_eq!(
+            derived_env_var("clickhouse_password"),
+            "CLICKHOUSE_PASSWORD"
+        );
+        assert_eq!(
+            derived_env_var("bolt_password:alice"),
+            "CLICKGRAPH_BOLT_PASSWORD_ALICE"
+        );
+        assert_eq!(
+            derived_env_var("bolt_password:alice.smith-jones"),
+            "CLICKGRAPH_BOLT_PASSWORD_ALICE_SMITH_JONES",
+            "bolt principal is uppercased, non-alnum -> _"
+        );
+        assert_eq!(
+            derived_env_var("tls_cert_chain"),
+            "CLICKGRAPH_SECRET_TLS_CERT_CHAIN"
+        );
+        assert_eq!(
+            derived_env_var("prod-tls-key"),
+            "CLICKGRAPH_SECRET_PROD_TLS_KEY",
+            "operator-chosen TLS names map generically, never hardcoded"
+        );
+        assert_eq!(
+            derived_env_var("jwt_signing_key"),
+            "CLICKGRAPH_JWT_SIGNING_KEY"
+        );
+
+        // SAFETY: `#[serial]`; restored below.
+        unsafe {
+            std::env::set_var("CLICKHOUSE_PASSWORD", "ch-pw");
+            std::env::set_var("CLICKGRAPH_BOLT_PASSWORD_ALICE_SMITH_JONES", "bolt-pw");
+            std::env::set_var("CLICKGRAPH_SECRET_PROD_TLS_KEY", "pem-bytes");
+            std::env::set_var("CLICKGRAPH_JWT_SIGNING_KEY", "jwt-key");
+        }
+        let provider = EnvSecretProvider;
+        assert_eq!(
+            provider.get("clickhouse_password").expect("ch").as_str(),
+            "ch-pw"
+        );
+        assert_eq!(
+            provider
+                .get("bolt_password:alice.smith-jones")
+                .expect("bolt")
+                .as_str(),
+            "bolt-pw"
+        );
+        assert_eq!(
+            provider.get("prod-tls-key").expect("tls").as_str(),
+            "pem-bytes"
+        );
+        assert_eq!(
+            provider.get("jwt_signing_key").expect("jwt").as_str(),
+            "jwt-key",
+            "reserved jwt name resolves if set (nothing consumes it in Wave 7)"
+        );
+        // SAFETY: still inside the serialized test.
+        unsafe {
+            std::env::remove_var("CLICKHOUSE_PASSWORD");
+            std::env::remove_var("CLICKGRAPH_BOLT_PASSWORD_ALICE_SMITH_JONES");
+            std::env::remove_var("CLICKGRAPH_SECRET_PROD_TLS_KEY");
+            std::env::remove_var("CLICKGRAPH_JWT_SIGNING_KEY");
+        }
+    }
+
+    #[test]
+    fn secrets_file_provider_reads_and_trims() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let write = |name: &str, content: &str| {
+            std::fs::write(dir.path().join(name), content).expect("write secret file")
+        };
+        write("clickhouse_password", "ch-pw\r\n");
+        write("bolt_password_alice", "alice-pw\n");
+        write("bolt_password_alice_smith_jones", "aj-pw\n\n");
+        write("prod_tls_key", "pem-bytes\n");
+        let provider = FileSecretProvider::new(dir.path());
+        assert_eq!(
+            provider.get("clickhouse_password").expect("ch").as_str(),
+            "ch-pw"
+        );
+        assert_eq!(
+            provider.get("bolt_password:alice").expect("bolt").as_str(),
+            "alice-pw",
+            "bolt file name: non-alnum -> _"
+        );
+        assert_eq!(
+            provider
+                .get("bolt_password:alice.smith-jones")
+                .expect("bolt munged")
+                .as_str(),
+            "aj-pw"
+        );
+        assert_eq!(
+            provider.get("prod-tls-key").expect("generic").as_str(),
+            "pem-bytes",
+            "trailing newlines trimmed, interior content intact"
+        );
+        assert_eq!(
+            provider.get("jwt_signing_key").err().map(|e| e.to_string()),
+            Some("secret not found: jwt_signing_key".to_string()),
+            "unset reserved name errors by logical name (file provider never guesses)"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn secrets_file_missing_is_error_no_env_fallback() {
+        // SAFETY: `#[serial]`; restored below.
+        unsafe {
+            std::env::set_var("CLICKHOUSE_PASSWORD", "env-ch-pw");
+            std::env::set_var("CLICKGRAPH_BOLT_PASSWORD_ALICE", "env-bolt-pw");
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let provider = FileSecretProvider::new(dir.path());
+        for name in ["clickhouse_password", "bolt_password:alice"] {
+            let err = provider.get(name).expect_err("absent file must fail");
+            assert!(
+                matches!(err, SecurityError::SecretNotFound { .. }),
+                "{name}: {err}"
+            );
+            assert!(
+                err.to_string().contains(name),
+                "error names the logical secret, never a value: {err}"
+            );
+        }
+        // SAFETY: still inside the serialized test.
+        unsafe {
+            std::env::remove_var("CLICKHOUSE_PASSWORD");
+            std::env::remove_var("CLICKGRAPH_BOLT_PASSWORD_ALICE");
+        }
+    }
+
+    /// #1563 minor: a present-but-empty secret file is an error naming
+    /// the logical secret — never an empty password silently
+    /// provisioned (the file provider has no legacy empty allowance;
+    /// absent files already error, empty ones must not sneak past).
+    #[test]
+    fn secrets_file_empty_is_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("clickhouse_password"), "").expect("write empty");
+        std::fs::write(dir.path().join("bolt_password_alice"), "\n").expect("write newline");
+        let provider = FileSecretProvider::new(dir.path());
+        for name in ["clickhouse_password", "bolt_password:alice"] {
+            let err = provider.get(name).expect_err("empty file must fail");
+            assert!(
+                err.to_string().contains(name),
+                "error names the logical secret, never a value: {err}"
+            );
+        }
+    }
+
+    /// #1563 minor: the §4.3 warning at the TLS kind-2 site keys off the
+    /// provider being env-backed, not the logical name — a TLS secret
+    /// operator-named `clickhouse_password` still warns (the name-based
+    /// predicate in the provider exempts that name for the pool path).
+    #[test]
+    fn secrets_provider_env_sourced_flags() {
+        assert!(EnvSecretProvider.env_sourced());
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(!FileSecretProvider::new(dir.path()).env_sourced());
+    }
+
+    #[test]
+    fn secrets_kms_selection_is_loud_startup_error() {
+        let kms = ServerConfig {
+            secrets_provider: crate::config::SecretsProviderKind::Kms,
+            ..Default::default()
+        };
+        let err = build_secret_provider(&kms)
+            .err()
+            .expect("kms is a seam only");
+        assert!(
+            err.to_string()
+                .contains("kms provider not compiled in this build"),
+            "{err}"
+        );
+        let err = build_security_services(&kms)
+            .err()
+            .expect("bundle build must fail for kms");
+        assert!(
+            err.to_string()
+                .contains("kms provider not compiled in this build"),
+            "{err}"
+        );
+        // file without CLICKGRAPH_SECRETS_DIR is likewise a startup error.
+        let file_no_dir = ServerConfig {
+            secrets_provider: crate::config::SecretsProviderKind::File,
+            ..Default::default()
+        };
+        let err = build_secret_provider(&file_no_dir)
+            .err()
+            .expect("file requires its dir");
+        assert!(err.to_string().contains("CLICKGRAPH_SECRETS_DIR"), "{err}");
+    }
+
+    /// Review round 2 (#1659): under the file provider, two distinct
+    /// configured logical names deriving the same file name (`a-b` vs
+    /// `a_b` principals → both `bolt_password_a_b`) are a startup error
+    /// naming both logical names and the shared file, never a value.
+    #[test]
+    fn secrets_file_provider_derived_name_clash_is_startup_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = ServerConfig {
+            secrets_provider: crate::config::SecretsProviderKind::File,
+            secrets_dir: Some(dir.path().to_string_lossy().to_string()),
+            rbac_enabled: true,
+            rbac_principals: Some("a-b=admin,a_b=read".to_string()),
+            ..Default::default()
+        };
+        let err = build_secret_provider(&config)
+            .err()
+            .expect("file-derived clash must fail provider build");
+        assert!(
+            matches!(err, SecurityError::Misconfigured(_)),
+            "clash is a startup Misconfigured: {err}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("bolt_password:a-b"), "{msg}");
+        assert!(msg.contains("bolt_password:a_b"), "{msg}");
+        assert!(msg.contains("bolt_password_a_b"), "{msg}");
+    }
+
+    /// Same clash across the other configured names: a TLS kind-2 secret
+    /// named `clickhouse-password` derives the `clickhouse_password`
+    /// file, and cert/key secret names deriving one file clash too.
+    #[test]
+    fn secrets_file_provider_tls_name_clash_is_startup_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (cert, key, first, second, file) in [
+            (
+                "clickhouse-password",
+                "tls-key-material",
+                "clickhouse_password",
+                "clickhouse-password",
+                "clickhouse_password",
+            ),
+            ("tls-cert", "tls_cert", "tls-cert", "tls_cert", "tls_cert"),
+        ] {
+            let config = ServerConfig {
+                secrets_provider: crate::config::SecretsProviderKind::File,
+                secrets_dir: Some(dir.path().to_string_lossy().to_string()),
+                tls_cert_secret: Some(cert.to_string()),
+                tls_key_secret: Some(key.to_string()),
+                ..Default::default()
+            };
+            let err = build_secret_provider(&config)
+                .err()
+                .expect("file-derived clash must fail provider build");
+            let msg = err.to_string();
+            assert!(msg.contains(first), "{msg}");
+            assert!(msg.contains(second), "{msg}");
+            assert!(msg.contains(file), "{msg}");
+        }
+    }
+
+    /// Non-clashing configured names build under the file provider; the
+    /// same logical name reused (cert and key naming one secret) is not
+    /// a clash between distinct names, and principals are ignored while
+    /// RBAC is off (mirroring `build_authz_policy`).
+    #[test]
+    fn secrets_file_provider_non_clashing_names_build() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = ServerConfig {
+            secrets_provider: crate::config::SecretsProviderKind::File,
+            secrets_dir: Some(dir.path().to_string_lossy().to_string()),
+            rbac_enabled: true,
+            rbac_principals: Some("alice=admin,bob=write".to_string()),
+            tls_cert_secret: Some("tls-cert".to_string()),
+            tls_key_secret: Some("tls_key".to_string()),
+            ..Default::default()
+        };
+        assert!(build_secret_provider(&config).is_ok());
+
+        let same_name = ServerConfig {
+            tls_cert_secret: Some("one-material".to_string()),
+            tls_key_secret: Some("one-material".to_string()),
+            ..config.clone()
+        };
+        assert!(build_secret_provider(&same_name).is_ok());
+
+        let rbac_off = ServerConfig {
+            rbac_enabled: false,
+            rbac_principals: Some("a-b=admin,a_b=read".to_string()),
+            tls_cert_secret: None,
+            tls_key_secret: None,
+            ..config
+        };
+        assert!(build_secret_provider(&rbac_off).is_ok());
+    }
+
+    /// The env provider is unaffected by the file-derived clash check:
+    /// bolt env-var collisions are already startup errors at RBAC parse
+    /// (#1657), which is a different seam from provider build.
+    #[test]
+    fn secrets_env_provider_ignores_file_derived_clash() {
+        let config = ServerConfig {
+            secrets_provider: crate::config::SecretsProviderKind::Env,
+            rbac_enabled: true,
+            rbac_principals: Some("a-b=admin,a_b=read".to_string()),
+            tls_cert_secret: Some("tls-cert".to_string()),
+            tls_key_secret: Some("tls_cert".to_string()),
+            ..Default::default()
+        };
+        assert!(build_secret_provider(&config).is_ok());
+    }
+
+    // The env-only PAT refusal unit (secrets_<pat>_refused_by_provider)
+    // lives in tests/rust/integration/secrets_provider_tests.rs: naming
+    // it here would add a raw dialect-axis token to this ratcheted file.
+
+    #[test]
+    fn rbac_attempted_ch_role_serializes_only_when_present() {
+        let mut event = sample_query_event();
+        let value = serde_json::to_value(&event).expect("serializes");
+        assert!(
+            value.get("attempted_ch_role").is_none(),
+            "absent attempt stays byte-identical: {value}"
+        );
+        event.attempted_ch_role = Some("ch_role_x".to_string());
+        let value = serde_json::to_value(&event).expect("serializes");
+        assert_eq!(value["attempted_ch_role"], "ch_role_x");
+    }
+
+    #[test]
+    fn rbac_http_header_trust_gates_http_principal() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(HTTP_PRINCIPAL_HEADER, "alice".parse().unwrap());
+        for (trust, expected_id, expected_role) in [
+            (false, "anonymous", None),
+            (true, "alice", Some(ServerRole::Admin)),
+        ] {
+            let config = ServerConfig {
+                rbac_enabled: true,
+                rbac_principals: Some("alice=admin".to_string()),
+                rbac_http_header_trust: trust,
+                ..ServerConfig::default()
+            };
+            // Startup does not error either way (§3.2: header ignored).
+            let services = build_security_services(&config).expect("bundle builds");
+            let principal = services.http_principal(&headers);
+            assert_eq!(principal.id, expected_id, "trust={trust}");
+            assert_eq!(principal.role, expected_role, "trust={trust}");
+        }
     }
 
     /// Review round 2 (#1655): one silent TCP client must not block HTTPS

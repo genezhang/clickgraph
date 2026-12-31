@@ -15,6 +15,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
 
+use crate::server::security::{SecretProvider, SecurityError};
+
 /// Manages multiple connection pools, one per role + default.
 /// When cluster mode is active, round-robins across discovered nodes.
 pub struct RoleConnectionPool {
@@ -32,6 +34,13 @@ struct ConnectionConfig {
     password: String,
     database: String,
     max_cte_depth: u32,
+    /// Opt-in result bound (`CLICKGRAPH_MAX_RESULT_ROWS`); `None`
+    /// (the default) emits no setting, so ClickHouse's own default
+    /// applies.
+    max_result_rows: Option<u64>,
+    /// Opt-in result bound (`CLICKGRAPH_MAX_RESULT_BYTES`); `None`
+    /// (the default) emits no setting.
+    max_result_bytes: Option<u64>,
 }
 
 /// Timeout for cluster discovery query during startup.
@@ -40,8 +49,8 @@ const CLUSTER_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 impl RoleConnectionPool {
     /// Create a new role-based connection pool.
     /// If `CLICKHOUSE_CLUSTER` is set, queries the seed node to discover cluster members.
-    pub async fn new(max_cte_depth: u32) -> Result<Self, String> {
-        let mut config = ConnectionConfig::from_env(max_cte_depth)?;
+    pub async fn new(max_cte_depth: u32, secrets: &dyn SecretProvider) -> Result<Self, String> {
+        let mut config = ConnectionConfig::from_env(max_cte_depth, secrets)?;
 
         // If cluster mode, discover nodes from the seed URL
         if config.cluster_name.is_some() {
@@ -70,6 +79,10 @@ impl RoleConnectionPool {
             password: password.to_string(),
             database: database.unwrap_or("default").to_string(),
             max_cte_depth,
+            // Explicit-params construction carries no env bounds: the
+            // opt-in result limits come only from `from_env`.
+            max_result_rows: None,
+            max_result_bytes: None,
         };
 
         if config.cluster_name.is_some() {
@@ -180,7 +193,12 @@ impl RoleConnectionPool {
             user: self.base_config.user.clone(),
             password: self.base_config.password.clone(),
             database: self.base_config.database.clone(),
-            options: ConnectionConfig::standard_options(self.base_config.max_cte_depth, role),
+            options: ConnectionConfig::standard_options(
+                self.base_config.max_cte_depth,
+                self.base_config.max_result_rows,
+                self.base_config.max_result_bytes,
+                role,
+            ),
         }
     }
 
@@ -217,20 +235,49 @@ pub struct ChHttpEndpoint {
     pub options: Vec<(String, String)>,
 }
 
+/// Parse an optional numeric env var: unset/empty = `None` (the
+/// setting is omitted entirely), a present value must parse.
+fn parse_opt_env_u64(key: &str) -> Result<Option<u64>, String> {
+    match env::var(key) {
+        Ok(v) if !v.trim().is_empty() => v
+            .trim()
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|e| format!("{key}={v:?} is not a number: {e}")),
+        _ => Ok(None),
+    }
+}
+
 impl ConnectionConfig {
-    fn from_env(max_cte_depth: u32) -> Result<Self, String> {
+    fn from_env(max_cte_depth: u32, secrets: &dyn SecretProvider) -> Result<Self, String> {
         let url = env::var("CLICKHOUSE_URL").map_err(|_| "CLICKHOUSE_URL not set".to_string())?;
         let cluster_name = env::var("CLICKHOUSE_CLUSTER").ok();
+        // The pool password resolves through the selected secret provider
+        // (§4.2, logical name `clickhouse_password`); URL/user/database
+        // are not secrets and stay direct env reads. Under the env
+        // provider an unset password keeps today's empty-password local
+        // allowance; under any other provider a missing secret is a
+        // startup error naming the logical secret — never an env fallback.
+        let password = match secrets.get("clickhouse_password") {
+            Ok(secret) => secret.as_str().to_string(),
+            Err(SecurityError::SecretNotFound { .. })
+                if secrets.allows_missing_clickhouse_password() =>
+            {
+                String::new()
+            }
+            Err(e) => return Err(e.to_string()),
+        };
 
         Ok(Self {
             urls: vec![url],
             cluster_name,
             user: env::var("CLICKHOUSE_USER").map_err(|_| "CLICKHOUSE_USER not set".to_string())?,
-            // Allow empty password for local development
-            password: env::var("CLICKHOUSE_PASSWORD").unwrap_or_default(),
+            password,
             // Database is optional - defaults to "default". All queries use fully-qualified table names anyway.
             database: env::var("CLICKHOUSE_DATABASE").unwrap_or_else(|_| "default".to_string()),
             max_cte_depth,
+            max_result_rows: parse_opt_env_u64("CLICKGRAPH_MAX_RESULT_ROWS")?,
+            max_result_bytes: parse_opt_env_u64("CLICKGRAPH_MAX_RESULT_BYTES")?,
         })
     }
 
@@ -260,10 +307,11 @@ impl ConnectionConfig {
             .with_password(&self.password)
             .with_database(&self.database);
 
-        // Use '' for ClickHouse string literal escaping (not backslash)
+        // The cluster name is a raw config value: dialect-correct
+        // literal spelling (backslash- and quote-safe), not ''-doubling.
         let query = format!(
-            "SELECT DISTINCT host_address FROM system.clusters WHERE cluster = '{}' ORDER BY host_address",
-            cluster_name.replace('\'', "''")
+            "SELECT DISTINCT host_address FROM system.clusters WHERE cluster = {} ORDER BY host_address",
+            crate::utils::sql_literal::string_value_to_sql_literal(&cluster_name)
         );
 
         // Wrap discovery in a timeout so startup doesn't stall on unreachable seeds
@@ -314,7 +362,12 @@ impl ConnectionConfig {
     /// the `clickhouse`-crate client and the metrics reqwest path (which reads
     /// `X-ClickHouse-Summary`) apply identical settings — any drift would make
     /// the two execution paths return different results.
-    fn standard_options(max_cte_depth: u32, role: Option<&str>) -> Vec<(String, String)> {
+    fn standard_options(
+        max_cte_depth: u32,
+        max_result_rows: Option<u64>,
+        max_result_bytes: Option<u64>,
+        role: Option<&str>,
+    ) -> Vec<(String, String)> {
         // Result-correctness settings first (shared with chdb and SQL-only
         // output via `portable_sql`), then limits and formats.
         let mut opts: Vec<(String, String)> = crate::sql_generator::session_settings()
@@ -341,6 +394,23 @@ impl ConnectionConfig {
             // Large VLP SQL also creates large ASTs; default 50000 is too small.
             ("max_ast_elements".to_string(), "1000000".to_string()), // 1M
         ]);
+        // Result bounds are opt-in (`CLICKGRAPH_MAX_RESULT_ROWS` /
+        // `CLICKGRAPH_MAX_RESULT_BYTES`): unset emits nothing, so
+        // ClickHouse's own defaults apply and large results work as
+        // before. When either bound is configured, overflow throws
+        // instead of truncating (mirroring the admin client).
+        let mut bounded = false;
+        if let Some(rows) = max_result_rows {
+            opts.push(("max_result_rows".to_string(), rows.to_string()));
+            bounded = true;
+        }
+        if let Some(bytes) = max_result_bytes {
+            opts.push(("max_result_bytes".to_string(), bytes.to_string()));
+            bounded = true;
+        }
+        if bounded {
+            opts.push(("result_overflow_mode".to_string(), "throw".to_string()));
+        }
         if let Some(role_name) = role {
             opts.push(("role".to_string(), role_name.to_string()));
         }
@@ -353,7 +423,12 @@ impl ConnectionConfig {
             .with_user(&self.user)
             .with_password(&self.password)
             .with_database(&self.database);
-        for (name, value) in Self::standard_options(self.max_cte_depth, role) {
+        for (name, value) in Self::standard_options(
+            self.max_cte_depth,
+            self.max_result_rows,
+            self.max_result_bytes,
+            role,
+        ) {
             client = client.with_option(name, value);
         }
         if role.is_some() {
@@ -400,7 +475,88 @@ fn build_cluster_urls(seed_url: &str, hosts: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::security::{EnvSecretProvider, FileSecretProvider};
     use serial_test::serial;
+
+    /// Configured result bounds mirror the admin client (1M rows /
+    /// 1GiB, throw on overflow): one LIMIT-less query cannot buffer
+    /// an unbounded result in this process.
+    #[test]
+    fn standard_options_bound_result_size_when_configured() {
+        let opts =
+            ConnectionConfig::standard_options(100, Some(1_000_000), Some(1_073_741_824), None);
+        let has = |k: &str, v: &str| opts.iter().any(|(ok, ov)| ok == k && ov == v);
+        assert!(has("max_result_rows", "1000000"), "{opts:?}");
+        assert!(has("max_result_bytes", "1073741824"), "{opts:?}");
+        assert!(has("result_overflow_mode", "throw"), "{opts:?}");
+    }
+
+    /// With nothing configured, no result bound is emitted —
+    /// ClickHouse's own defaults apply, so a >1M-row result works as
+    /// it did before the bounds existed (`UNWIND range(1, 1200000)`).
+    #[test]
+    fn standard_options_omit_result_bounds_by_default() {
+        let opts = ConnectionConfig::standard_options(100, None, None, None);
+        for k in [
+            "max_result_rows",
+            "max_result_bytes",
+            "result_overflow_mode",
+        ] {
+            assert!(
+                !opts.iter().any(|(ok, _)| ok == k),
+                "{k} emitted by default: {opts:?}"
+            );
+        }
+        // One configured bound still throws on overflow.
+        let opts = ConnectionConfig::standard_options(100, Some(5), None, None);
+        assert!(
+            opts.iter().any(|(k, _)| k == "result_overflow_mode"),
+            "{opts:?}"
+        );
+        assert!(
+            !opts.iter().any(|(k, _)| k == "max_result_bytes"),
+            "{opts:?}"
+        );
+    }
+
+    /// The env bounds thread through `ConnectionConfig::from_env`:
+    /// unset = `None` (omitted), set = parsed, garbage = refused.
+    #[test]
+    #[serial]
+    fn result_bounds_come_from_env_only_when_set() {
+        // SAFETY: `#[serial]` serializes process-wide env mutation.
+        unsafe {
+            env::set_var("CLICKHOUSE_URL", "http://localhost:8123");
+            env::set_var("CLICKHOUSE_USER", "test_user");
+            env::remove_var("CLICKGRAPH_MAX_RESULT_ROWS");
+            env::remove_var("CLICKGRAPH_MAX_RESULT_BYTES");
+        }
+        let config = ConnectionConfig::from_env(100, &EnvSecretProvider).unwrap();
+        assert_eq!(config.max_result_rows, None);
+        assert_eq!(config.max_result_bytes, None);
+        // SAFETY: still inside the serialized test.
+        unsafe {
+            env::set_var("CLICKGRAPH_MAX_RESULT_ROWS", "42");
+            env::set_var("CLICKGRAPH_MAX_RESULT_BYTES", "2048");
+        }
+        let config = ConnectionConfig::from_env(100, &EnvSecretProvider).unwrap();
+        assert_eq!(config.max_result_rows, Some(42));
+        assert_eq!(config.max_result_bytes, Some(2048));
+        // SAFETY: still serialized; variables restored/removed below.
+        unsafe {
+            env::set_var("CLICKGRAPH_MAX_RESULT_ROWS", "lots");
+            env::remove_var("CLICKGRAPH_MAX_RESULT_BYTES");
+        }
+        assert!(
+            ConnectionConfig::from_env(100, &EnvSecretProvider).is_err(),
+            "garbage bound must be refused"
+        );
+        // SAFETY: still inside the serialized test.
+        unsafe {
+            env::remove_var("CLICKGRAPH_MAX_RESULT_ROWS");
+            env::remove_var("CLICKGRAPH_MAX_RESULT_BYTES");
+        }
+    }
 
     #[tokio::test]
     #[serial]
@@ -416,7 +572,9 @@ mod tests {
             env::set_var("CLICKHOUSE_DATABASE", "test_db");
         }
 
-        let pool = RoleConnectionPool::new(100).await.unwrap();
+        let pool = RoleConnectionPool::new(100, &EnvSecretProvider)
+            .await
+            .unwrap();
 
         // Get clients for different roles
         let _default = pool.get_client(None).await;
@@ -445,7 +603,7 @@ mod tests {
             env::remove_var("CLICKHOUSE_CLUSTER");
         }
 
-        let config = ConnectionConfig::from_env(100).unwrap();
+        let config = ConnectionConfig::from_env(100, &EnvSecretProvider).unwrap();
         assert_eq!(config.urls.len(), 1);
         assert_eq!(config.urls[0], "http://localhost:8123");
         assert!(config.cluster_name.is_none());
@@ -463,7 +621,7 @@ mod tests {
             env::set_var("CLICKHOUSE_CLUSTER", "my_cluster");
         }
 
-        let config = ConnectionConfig::from_env(100).unwrap();
+        let config = ConnectionConfig::from_env(100, &EnvSecretProvider).unwrap();
         assert_eq!(config.cluster_name, Some("my_cluster".to_string()));
         // URLs still just seed before discovery
         assert_eq!(config.urls.len(), 1);
@@ -474,6 +632,45 @@ mod tests {
         unsafe {
             env::remove_var("CLICKHOUSE_CLUSTER");
         }
+    }
+
+    #[test]
+    #[serial]
+    fn test_from_env_resolves_clickhouse_password_via_provider() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("clickhouse_password"), "file-pw\n")
+            .expect("write secret file");
+        // SAFETY: `#[serial]`; restored below.
+        unsafe {
+            env::set_var("CLICKHOUSE_URL", "http://localhost:8123");
+            env::set_var("CLICKHOUSE_USER", "test_user");
+            env::set_var("CLICKHOUSE_PASSWORD", "env-pw");
+            env::remove_var("CLICKHOUSE_CLUSTER");
+        }
+        // File provider present: file value wins, env var untouched/read.
+        let config = ConnectionConfig::from_env(100, &FileSecretProvider::new(dir.path()))
+            .expect("file provider resolves");
+        assert_eq!(config.password, "file-pw");
+
+        // File provider missing file: startup error naming the logical
+        // secret, even though the env var is set (no cross-provider fallback).
+        let empty = tempfile::tempdir().expect("tempdir");
+        let err = ConnectionConfig::from_env(100, &FileSecretProvider::new(empty.path()))
+            .err()
+            .expect("missing file must fail");
+        assert!(err.contains("clickhouse_password"), "{err}");
+
+        // Env provider legacy allowance: unset CLICKHOUSE_PASSWORD is an
+        // empty password (local dev), exactly as before this slice.
+        // SAFETY: still inside the serialized test.
+        unsafe { env::remove_var("CLICKHOUSE_PASSWORD") };
+        let config = ConnectionConfig::from_env(100, &EnvSecretProvider)
+            .expect("env empty password allowance");
+        assert_eq!(config.password, "");
+        // SAFETY: still inside the serialized test.
+        unsafe { env::set_var("CLICKHOUSE_PASSWORD", "env-pw") };
+        let config = ConnectionConfig::from_env(100, &EnvSecretProvider).expect("env resolves");
+        assert_eq!(config.password, "env-pw");
     }
 
     #[tokio::test]
@@ -523,7 +720,7 @@ mod tests {
             env::remove_var("CLICKHOUSE_CLUSTER");
         }
 
-        let mut config = ConnectionConfig::from_env(100).unwrap();
+        let mut config = ConnectionConfig::from_env(100, &EnvSecretProvider).unwrap();
         // Simulate multi-node by adding URLs manually
         config.urls = vec![
             "http://node1:8123".to_string(),

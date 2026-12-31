@@ -100,6 +100,10 @@ struct Cli {
     #[arg(long, default_value_t = 64)]
     max_concurrent_queries: usize,
 
+    /// Maximum Bolt connections held at once, idle or busy (0 = unlimited)
+    #[arg(long, default_value_t = 256)]
+    max_bolt_connections: usize,
+
     /// Log level (overridden by RUST_LOG env var)
     #[arg(long, default_value = "info")]
     log_level: String,
@@ -125,6 +129,7 @@ impl From<Cli> for config::CliConfig {
             query_timeout_secs: cli.query_timeout_secs,
             max_request_body_bytes: cli.max_request_body_bytes,
             max_concurrent_queries: cli.max_concurrent_queries,
+            max_bolt_connections: cli.max_bolt_connections,
         }
     }
 }

@@ -97,6 +97,20 @@ fn duration_map_entries(e: &LogicalExpr) -> Option<&Vec<(String, LogicalExpr)>> 
     }
 }
 
+/// A binder name that may be emitted bare as a SQL lambda parameter
+/// (`arrayFold(acc, x -> …)`, `arrayMap(p -> …)`): a plain identifier
+/// and nothing else. Names reaching those spellings are the query's
+/// own text (reduce accumulator/variable, lambda parameters), unlike
+/// ordinary variables, which the binder renames to generated `v{N}`.
+fn plain_binder_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 impl Lowerer<'_> {
     /// `v.prop` for a node or relationship binding.
     pub(super) fn property(&self, v: VarId, prop: &str) -> Result<RenderExpr, LowerError> {
@@ -646,6 +660,16 @@ impl Lowerer<'_> {
                 }
             }
             LogicalExpr::ReduceExpr(r) => {
+                // The accumulator/variable are emitted bare as the
+                // fold's lambda parameters: refuse any name that is
+                // not a plain identifier instead of interpolating it.
+                if !plain_binder_name(&r.accumulator) || !plain_binder_name(&r.variable) {
+                    return unsupported(
+                        "a reduce() whose accumulator or variable name is not a plain \
+                         identifier (backticked names with spaces or punctuation \
+                         cannot be emitted as SQL lambda parameters)",
+                    );
+                }
                 let mut initial = self.expr(&r.initial_value, items)?;
                 let list = self.held_list(&r.list, items)?;
                 // Both locals, as a comprehension registers its parameter
@@ -873,6 +897,16 @@ impl Lowerer<'_> {
             // (`ch.arrayFilter(x -> x > 5, l)`, S11n). Its parameters are
             // the binder's local bindings; their values are the list's.
             LogicalExpr::Lambda(l) => {
+                // Parameters are emitted bare as lambda parameters
+                // (`mapper.lambda`): same plain-identifier rule as
+                // reduce()'s accumulator/variable above.
+                if l.params.iter().any(|p| !plain_binder_name(p)) {
+                    return unsupported(
+                        "a lambda whose parameter name is not a plain identifier \
+                         (backticked names with spaces or punctuation cannot be \
+                         emitted as SQL lambda parameters)",
+                    );
+                }
                 for p in &l.params {
                     if let Some(v) = parse_var(p) {
                         self.local_kinds.borrow_mut().insert(v, Kind::Unknown);
