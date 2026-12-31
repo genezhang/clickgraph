@@ -148,11 +148,14 @@ fn the_corpus_lowers_on_databricks() {
 /// #1068: three duration/datetime corpus rows (ISO values, fraction trim).
 /// #1419: three UNWIND facet rows (a null list element, unwound and
 /// returned; `size()` of an unwound string) (+3 → 1540).
+/// #1573: four bool-and-number list rows (return_bool_number_list,
+/// `return_number_bool_list`, `unwind_bool_number_list`,
+/// `bool_number_list_subscript`; +4 → 1541).
 /// #1487: seven temporal-constructor corpus rows lower on ClickHouse;
 /// on Databricks the `time()` row is refused (no TIME type), so that
 /// census is one less — the first dialect split of this count.
-const LOWERED_CLICKHOUSE: usize = 1556;
-const LOWERED_DATABRICKS: usize = 1555;
+const LOWERED_CLICKHOUSE: usize = 1560;
+const LOWERED_DATABRICKS: usize = 1559;
 
 /// The census of the corpus (not of `CENSUS_CORPUS`) lowers its dialect's
 /// count above.
