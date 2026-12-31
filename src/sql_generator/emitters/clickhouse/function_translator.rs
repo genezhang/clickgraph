@@ -505,6 +505,9 @@ pub fn duration_iso_parts(parts: &[(DurationUnit, Option<i128>, String)]) -> Dur
         hours: join(hours),
         minutes: join(minutes),
         seconds: join(seconds),
+    }
+}
+
 /// Whether a quoted SQL string literal carries a zone offset (a trailing
 /// `Z` or `±hh:mm`): such a `time()`/`localtime()` literal cannot spell
 /// through the zone-less `toTime` without silently dropping the offset
