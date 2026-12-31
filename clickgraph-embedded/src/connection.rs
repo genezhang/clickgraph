@@ -1841,7 +1841,7 @@ fn flatten(
 /// could not decide (a SET's RHS, a CREATE's computed property):
 /// each is typed before writing — by the operand-class inference
 /// over the raw SQL ([`infer_raw_category`]) where that decides, by
-/// a read-only `typeof(...)` probe against the embedded session
+/// a read-only `toTypeName(...)` probe against the embedded session
 /// where it does not, and, where it still cannot be typed, by a
 /// loud refusal when its target column already has a declared or
 /// previously set type (an unset column keeps the old behaviour:
@@ -2107,7 +2107,7 @@ fn effective_state(
 /// `all_writes` (the literal writes) in plan order. Static
 /// operand-class inference decides arithmetic over columns of
 /// known category, literals and known functions; where it cannot,
-/// a read-only `typeof(<rhs>)` probe against the embedded session
+/// a read-only `toTypeName(<rhs>)` probe against the embedded session
 /// decides — its RHS is the write planner's own rendering, already
 /// refused by the planner when it reads another variable, a
 /// subquery, a CTE or a join (`lower_write_value`: a SET value is
@@ -2186,10 +2186,10 @@ async fn resolve_computed_writes(
                 // UPDATE (its RHS reads that table's rows); an
                 // INSERT row's value is a constant of no table.
                 let probe_sql = if cw.insert_row {
-                    format!("SELECT typeof({}) AS __cg_type", cw.sql)
+                    format!("SELECT toTypeName({}) AS __cg_type", cw.sql)
                 } else {
                     format!(
-                        "SELECT typeof({}) AS __cg_type FROM `{}`.`{}` LIMIT 1",
+                        "SELECT toTypeName({}) AS __cg_type FROM `{}`.`{}` LIMIT 1",
                         cw.sql, cw.database, cw.table
                     )
                 };
@@ -2220,7 +2220,7 @@ async fn resolve_computed_writes(
     Ok(all_writes)
 }
 
-/// Run a `typeof(...)` probe and map its answer to a category. Any
+/// Run a `toTypeName(...)` probe and map its answer to a category. Any
 /// failure (no row — an empty table —, an error, an unmapped type
 /// like an array or `Nothing`) is `None`: unknown.
 async fn probe_value_category(
@@ -2232,7 +2232,7 @@ async fn probe_value_category(
     probe_category(text)
 }
 
-/// A ClickHouse type name (a `typeof` answer) as a category and
+/// A ClickHouse type name (a `toTypeName` answer) as a category and
 /// base type; `None` for types no scalar property column holds.
 fn probe_category(ch_type: &str) -> Option<(PropertyCategory, String)> {
     let base = property_types::base_ch_type(ch_type);
@@ -3517,8 +3517,8 @@ graph_schema:
                 if trimmed.starts_with("SELECT __cg_id") {
                     return Ok(vec![serde_json::json!({"__cg_id0": "1"})]);
                 }
-                // #1665: a canned `typeof(...)` probe answer.
-                if trimmed.starts_with("SELECT typeof(") {
+                // #1665: a canned `toTypeName(...)` probe answer.
+                if trimmed.starts_with("SELECT toTypeName(") {
                     if let Some(t) = &self.probe_type {
                         return Ok(vec![serde_json::json!({"__cg_type": t})]);
                     }
@@ -3571,7 +3571,7 @@ graph_schema:
         (db, captured)
     }
 
-    /// Like [`make_registry_db`], but its `typeof(...)` probes answer
+    /// Like [`make_registry_db`], but its `toTypeName(...)` probes answer
     /// `probe_type` (#1665): the computed-value probe path.
     fn make_registry_db_with_probe(
         schema: Arc<GraphSchema>,
@@ -3969,11 +3969,11 @@ graph_schema:
         );
     }
 
-    /// #1665: where static inference cannot decide, the `typeof`
+    /// #1665: where static inference cannot decide, the `toTypeName`
     /// probe decides: an Int64 answer lets the write run, a String
     /// answer refuses it.
     #[test]
-    fn typeof_probe_decides_an_unknown_computed_value() {
+    fn type_probe_decides_an_unknown_computed_value() {
         let (db, captured) = make_registry_db_with_probe(build_computed_test_schema(), "Int64");
         let conn = Connection::new(&db).unwrap();
         conn.query(
@@ -3986,8 +3986,8 @@ graph_schema:
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|s| s.starts_with("SELECT typeof(")),
-            "a typeof probe ran"
+                .any(|s| s.starts_with("SELECT toTypeName(")),
+            "a toTypeName probe ran"
         );
         assert!(
             captured
