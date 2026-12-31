@@ -34,7 +34,11 @@
 //!   not allowed to introduce new variables"). A WITH's WHERE that reads a
 //!   subquery and only projected names is a `Filter` after the projection.
 //!
-//! A standalone CALL and updating clauses are `BindError::NotARead`. Not bound
+//! A standalone CALL and updating clauses are `BindError::NotARead`. An
+//! in-query procedure CALL binds as a plan segment (#1585):
+//! `apoc.path.subgraphNodes` as its bounded walk, every other procedure a
+//! loud `Unsupported` naming it (the `gds.*` host segment is slice 2).
+//! Not bound
 //! yet (`BindError::Unsupported`): property-map parameters, re-matching a bound
 //! variable-length relationship list, the same relationship variable twice in
 //! one MATCH, a value-typed variable (list element, `coalesce(a, b)`) used as
@@ -46,8 +50,8 @@ use std::collections::{BTreeSet, HashMap};
 
 use crate::graph_catalog::graph_schema::GraphSchema;
 use crate::open_cypher_parser::ast::{
-    Direction, Expression, NodePattern, Operator, OrerByOrder, PathPattern, Property,
-    RelationshipPattern, UnionType,
+    CallClause, Direction, Expression, Literal as AstLiteral, NodePattern, Operator, OrerByOrder,
+    PathPattern, Property, RelationshipPattern, UnionType,
 };
 use crate::open_cypher_parser::clause_list::{Clause, ClauseQuery, ClauseStatement};
 
@@ -519,7 +523,9 @@ impl Binder {
                         count: l.limit_item,
                     }
                 }
-                Clause::Call(_) => return Err(BindError::NotARead("CALL")),
+                Clause::Call(call) => {
+                    (op, scope) = self.bind_procedure_call(op, scope, call, idx)?;
+                }
                 Clause::CallSubquery(c) => {
                     if self.writes.is_some() {
                         return Err(BindError::Unsupported(
@@ -632,6 +638,247 @@ impl Binder {
         }
         // The clause-list parser guarantees a final RETURN / CALL / update.
         Err(BindError::Unsupported("query without RETURN".to_string()))
+    }
+
+    /// Bind an in-query procedure `CALL` as a plan segment (#1585), never
+    /// handler text routing. A standalone CALL (no clause yet) keeps
+    /// `NotARead` for its entry point. The SQL-native subset
+    /// (`apoc.path.subgraphNodes`) binds here; the host segment (`gds.*`,
+    /// slice 2) and every other in-query procedure are a loud
+    /// `Unsupported` naming the procedure.
+    fn bind_procedure_call(
+        &mut self,
+        input: BoundOp,
+        scope: Scope,
+        call: &CallClause<'_>,
+        clause: usize,
+    ) -> Result<(BoundOp, Scope), BindError> {
+        let name = call.procedure_name;
+        if name == "apoc.path.subgraphNodes" {
+            if self.writes.is_some() {
+                return Err(BindError::Unsupported(
+                    "procedure `apoc.path.subgraphNodes` in a write statement".to_string(),
+                ));
+            }
+            return self.bind_subgraph_nodes(input, scope, call, clause);
+        }
+        if matches!(input, BoundOp::Unit) && scope.entries().is_empty() {
+            return Err(BindError::NotARead("CALL"));
+        }
+        let host = matches!(
+            name,
+            "gds.graph.project.cypher" | "gds.graph.drop" | "gds.shortestPath.dijkstra.stream"
+        );
+        Err(BindError::Unsupported(format!(
+            "in-query procedure `{name}`{}",
+            if host {
+                " (host segment, #1585 slice 2)"
+            } else {
+                ""
+            }
+        )))
+    }
+
+    /// `apoc.path.subgraphNodes(start, {relationshipFilter, minLevel,
+    /// maxLevel}) YIELD node`: the bounded variable-length walk from the
+    /// start scan's seed (`start` bound before the clause), undirected when
+    /// the filter carries no direction arrow, `DISTINCT` per row. APOC
+    /// levels: `minLevel` defaults to 0, only 0 or 1 is allowed, and at 1
+    /// the start node (visited at level 0) is excluded even on a cycle.
+    /// shortcut: `minLevel`/`maxLevel` must fold to constants at bind;
+    /// a loud refusal names the procedure (a dynamic bound in the walk's
+    /// step is a later slice).
+    fn bind_subgraph_nodes(
+        &mut self,
+        input: BoundOp,
+        scope: Scope,
+        call: &CallClause<'_>,
+        clause: usize,
+    ) -> Result<(BoundOp, Scope), BindError> {
+        let proc = "apoc.path.subgraphNodes";
+        let unsupported =
+            |why: String| BindError::Unsupported(format!("procedure `{proc}`: {why}"));
+        if call.arguments.len() != 2 {
+            return Err(unsupported(format!(
+                "expected (node, config), got {} argument(s)",
+                call.arguments.len()
+            )));
+        }
+        let start_name = match &call.arguments[0].value {
+            Expression::Variable(v) => v.to_string(),
+            _ => return Err(unsupported("start must be a node variable".to_string())),
+        };
+        let Some(start) = scope.lookup(&start_name) else {
+            return Err(BindError::UndefinedVariable(start_name));
+        };
+        if !matches!(self.binding(start).kind, BindingKind::Node { .. }) {
+            return Err(unsupported(format!("start `{start_name}` is not a node")));
+        }
+        let Expression::MapLiteral(entries) = &call.arguments[1].value else {
+            return Err(unsupported("config must be a map literal".to_string()));
+        };
+        let mut filter: Option<String> = None;
+        let mut min_level: Option<u32> = None;
+        let mut max_level: Option<Option<u32>> = None;
+        for (key, value) in entries {
+            match key.as_ref() {
+                "relationshipFilter" => {
+                    filter = Some(match value {
+                        Expression::Literal(AstLiteral::String(s)) => s.to_string(),
+                        _ => {
+                            return Err(unsupported(
+                                "relationshipFilter must be a string literal".to_string(),
+                            ))
+                        }
+                    });
+                }
+                "minLevel" => min_level = Some(const_level(value, "minLevel", proc)?),
+                "maxLevel" => max_level = Some(Some(const_level(value, "maxLevel", proc)?)),
+                other => {
+                    return Err(unsupported(format!("unknown config key `{other}`")));
+                }
+            }
+        }
+        let (types, direction) = relationship_filter(filter.as_deref().unwrap_or(""), proc)?;
+        // APOC 5.26: `minLevel` defaults to 0 and only 0 or 1 is allowed;
+        // anything higher (a negative or non-integer already failed at
+        // `const_level`) is an error there, so it is refused here too.
+        if let Some(m) = min_level {
+            if m > 1 {
+                return Err(unsupported(format!("minLevel {m}: only 0 or 1 is allowed")));
+            }
+        }
+        let (min, max) = (min_level.unwrap_or(0), max_level.unwrap_or(None));
+        // An empty range (levels 1..=0) is the walk of none: a zero-hop
+        // walk filtered false, so the endpoint still scans as a node and
+        // collect of it is the empty list.
+        let empty_range = matches!(max, Some(max) if max < min);
+        let length = if empty_range {
+            Some((0, Some(0)))
+        } else {
+            Some((min, max))
+        };
+        let yield_name = match call.yield_items.as_deref() {
+            None => "node",
+            Some([y]) if *y == "node" => *y,
+            Some(items) => {
+                return Err(unsupported(format!(
+                    "YIELD {} (only `node` is yielded)",
+                    items.join(", ")
+                )))
+            }
+        };
+        if scope.lookup(yield_name).is_some() {
+            return Err(BindError::AlreadyDeclared(yield_name.to_string()));
+        }
+        let rel_var = self.new_binding(
+            None,
+            BindingKind::Rel {
+                types: BTreeSet::new(),
+                length,
+            },
+            false,
+            BindingSource::Pattern { clause },
+        );
+        let node_var = self.new_binding(
+            Some(yield_name),
+            BindingKind::Node {
+                labels: BTreeSet::new(),
+            },
+            false,
+            BindingSource::Pattern { clause },
+        );
+        // APOC visits the start at level 0 before any step, so with
+        // `minLevel: 1` it is never yielded again, not even when a cycle
+        // leads back to it at distance >= 1 (the walk's `DISTINCT` per row
+        // would otherwise re-emit it). At level 0 it is yielded once.
+        let predicate = if empty_range {
+            Some(LogicalExpr::Literal(Literal::Boolean(false)))
+        } else if min == 1 {
+            Some(LogicalExpr::OperatorApplicationExp(OperatorApplication {
+                operator: LogicalOperator::NotEqual,
+                operands: vec![
+                    LogicalExpr::TableAlias(TableAlias(node_var.name())),
+                    LogicalExpr::TableAlias(TableAlias(start.name())),
+                ],
+            }))
+        } else {
+            None
+        };
+        let mut parts = vec![PatternPart {
+            path_var: None,
+            shortest: None,
+            nodes: vec![
+                PatNode {
+                    var: start,
+                    labels: Vec::new(),
+                    props: Vec::new(),
+                    bound_before: true,
+                },
+                PatNode {
+                    var: node_var,
+                    labels: Vec::new(),
+                    props: Vec::new(),
+                    bound_before: false,
+                },
+            ],
+            rels: vec![PatRel {
+                var: rel_var,
+                types,
+                direction,
+                length,
+                props: Vec::new(),
+                bound_before: false,
+            }],
+        }];
+        self.infer_labels(&mut parts, &[rel_var, node_var]);
+        let matched = BoundOp::Match {
+            input: Box::new(input),
+            optional: false,
+            pattern: BoundPattern { parts },
+            predicate,
+            introduces: vec![rel_var, node_var],
+        };
+        // DISTINCT (carried names, node): one row per node per input row.
+        let mut out = Scope::default();
+        let mut items = Vec::new();
+        let mut carried: Vec<(String, VarId)> = scope.entries().to_vec();
+        carried.push((yield_name.to_string(), node_var));
+        for (name, var) in &carried {
+            let b = self.binding(*var).clone();
+            let item_var = self.new_binding(
+                Some(name),
+                b.kind.clone(),
+                b.nullable,
+                BindingSource::Projection {
+                    clause,
+                    of: Some(*var),
+                },
+            );
+            items.push(ProjItem {
+                var: item_var,
+                name: name.clone(),
+                expr: LogicalExpr::TableAlias(TableAlias(var.name())),
+                aggregate: false,
+                carried: false,
+            });
+            out.insert(name, item_var);
+        }
+        Ok((
+            BoundOp::Project {
+                input: Box::new(matched),
+                projection: Projection {
+                    kind: ProjectionKind::With,
+                    distinct: true,
+                    items,
+                    order_by: Vec::new(),
+                    skip: None,
+                    limit: None,
+                    filter: None,
+                },
+            },
+            out,
+        ))
     }
 
     /// Bind the arms of a `CALL { }` body's UNION on the outer rows: each arm
@@ -1961,6 +2208,76 @@ fn bind_props(
         }
     }
     Ok(out)
+}
+
+/// A `subgraphNodes` level: a constant-folded non-negative integer
+/// (`1 + 2`, `3 - 1`); anything else names the procedure loudly.
+fn const_level(e: &Expression<'_>, key: &str, proc: &str) -> Result<u32, BindError> {
+    fn fold(e: &Expression<'_>) -> Option<i64> {
+        match e {
+            Expression::Literal(AstLiteral::Integer(i)) => Some(*i),
+            Expression::OperatorApplicationExp(op) if op.operands.len() == 2 => {
+                let (a, b) = (fold(&op.operands[0])?, fold(&op.operands[1])?);
+                match op.operator {
+                    Operator::Addition => a.checked_add(b),
+                    Operator::Subtraction => a.checked_sub(b),
+                    Operator::Multiplication => a.checked_mul(b),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    fold(e).and_then(|v| u32::try_from(v).ok()).ok_or_else(|| {
+        BindError::Unsupported(format!(
+            "procedure `{proc}`: {key} must be a constant non-negative integer"
+        ))
+    })
+}
+
+/// An APOC `relationshipFilter`: `|`-separated types, `<` before a type
+/// for incoming, `>` after it for outgoing, neither (or both) undirected.
+/// One direction for every type; mixed directions are refused.
+fn relationship_filter(filter: &str, proc: &str) -> Result<(Vec<String>, RelDirection), BindError> {
+    if filter.trim().is_empty() {
+        return Ok((Vec::new(), RelDirection::Either));
+    }
+    let mut types: Vec<String> = Vec::new();
+    let mut direction: Option<RelDirection> = None;
+    for part in filter.split('|') {
+        let part = part.trim();
+        let (incoming, rest) = match part.strip_prefix('<') {
+            Some(r) => (true, r),
+            None => (false, part),
+        };
+        let (outgoing, ty) = match rest.strip_suffix('>') {
+            Some(r) => (true, r),
+            None => (false, rest),
+        };
+        if ty.is_empty() {
+            return Err(BindError::Unsupported(format!(
+                "procedure `{proc}`: malformed relationshipFilter `{filter}`"
+            )));
+        }
+        let d = match (incoming, outgoing) {
+            (true, false) => RelDirection::Left,
+            (false, true) => RelDirection::Right,
+            _ => RelDirection::Either,
+        };
+        match direction {
+            None => direction = Some(d),
+            Some(prev) if prev != d => {
+                return Err(BindError::Unsupported(format!(
+                    "procedure `{proc}`: relationshipFilter `{filter}` mixes directions"
+                )))
+            }
+            _ => {}
+        }
+        if !types.iter().any(|t| t == ty) {
+            types.push(ty.to_string());
+        }
+    }
+    Ok((types, direction.unwrap()))
 }
 
 impl<'s> PatternBuilder<'s> {

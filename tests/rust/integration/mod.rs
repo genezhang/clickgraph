@@ -34,6 +34,7 @@ mod schema_registry_tests;
 mod secrets_provider_tests;
 mod shortest_union_live_tests;
 mod sql_generation_handler_comment_tests;
+mod subgraph_nodes_live_tests;
 mod subscript_map_key_live_tests;
 mod temporal_constructors_live_tests;
 #[cfg(feature = "tls")]

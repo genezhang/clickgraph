@@ -87,7 +87,24 @@ pub(crate) fn bind_expr(
     let converted = LogicalExpr::try_from(ast)
         .map_err(|e| BindError::Unsupported(format!("expression: {e}")))?;
     let mut locals: Vec<(String, VarId)> = Vec::new();
-    rename(converted, env, &mut locals)
+    Ok(fold_uuid_base64(rename(converted, env, &mut locals)?))
+}
+
+/// `apoc.create.uuidBase64()` (#1585 slice 1): a host scalar drawn once
+/// when the expression binds, never per row — a string literal here, so
+/// every dialect reads the same value.
+fn fold_uuid_base64(e: LogicalExpr) -> LogicalExpr {
+    match e {
+        LogicalExpr::ScalarFnCall(f)
+            if f.args.is_empty() && f.name.eq_ignore_ascii_case("apoc.create.uuidBase64") =>
+        {
+            use base64::Engine as _;
+            LogicalExpr::Literal(Literal::String(
+                base64::engine::general_purpose::STANDARD.encode(uuid::Uuid::new_v4().as_bytes()),
+            ))
+        }
+        other => map_children(other, &mut fold_uuid_base64),
+    }
 }
 
 /// The number of arguments each Neo4j function takes, for the functions
@@ -159,6 +176,7 @@ const FUNCTION_ARITIES: &[(&str, usize, usize)] = &[
     ("pi", 0, 0),
     ("e", 0, 0),
     ("timestamp", 0, 0),
+    ("apoc.create.uuidbase64", 0, 0),
 ];
 
 /// Refuse a call of a function of fixed arity with too few or too many
