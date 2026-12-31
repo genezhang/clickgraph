@@ -143,6 +143,7 @@ needs its flag in `main.rs`, or it is ignored by the binary (#1592: it was).
 | `CLICKGRAPH_QUERY_TIMEOUT_SECS` | `300` | `query_timeout_secs` |
 | `CLICKGRAPH_MAX_REQUEST_BODY_BYTES` | `1048576` | `max_request_body_bytes` |
 | `CLICKGRAPH_MAX_CONCURRENT_QUERIES` | `64` | `max_concurrent_queries` |
+| `CLICKGRAPH_MAX_BOLT_CONNECTIONS` | `256` | `max_bolt_connections` (0 = unlimited) |
 | `CLICKGRAPH_THREAD_STACK_MB` | `128` | Tokio worker thread stack size (MB). Increase for complex queries in debug builds. |
 
 **Error handling**: Uses `thiserror` with `ConfigError` enum covering env var errors,

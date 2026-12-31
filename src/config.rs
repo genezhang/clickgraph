@@ -90,6 +90,13 @@ pub struct ServerConfig {
     /// Maximum concurrent queries. 0 = unlimited. Default: 64.
     pub max_concurrent_queries: usize,
 
+    /// Maximum Bolt connections held at once (idle or busy). Separate
+    /// from `max_concurrent_queries`: a Neo4j driver pools up to ~100
+    /// connections, most of them idle, and idle connections must not
+    /// consume the query budget. 0 = unlimited. Default: 256.
+    #[serde(default = "default_max_bolt_connections")]
+    pub max_bolt_connections: usize,
+
     /// Whether the observability registry and `/metrics` /`/stats` endpoints
     /// are enabled. When false the endpoints return 404 and recording is a
     /// cheap no-op. Default: true.
@@ -309,6 +316,7 @@ impl Default for ServerConfig {
             query_timeout_secs: 300,
             max_request_body_bytes: 1_048_576, // 1 MB
             max_concurrent_queries: 64,
+            max_bolt_connections: 256,
             metrics_enabled: true,
             slow_query_capacity: 128,
             slow_query_threshold_ms: 0,
@@ -361,6 +369,7 @@ impl ServerConfig {
             query_timeout_secs: parse_env_var("CLICKGRAPH_QUERY_TIMEOUT_SECS", "300")?,
             max_request_body_bytes: parse_env_var("CLICKGRAPH_MAX_REQUEST_BODY_BYTES", "1048576")?,
             max_concurrent_queries: parse_env_var("CLICKGRAPH_MAX_CONCURRENT_QUERIES", "64")?,
+            max_bolt_connections: parse_env_var("CLICKGRAPH_MAX_BOLT_CONNECTIONS", "256")?,
             metrics_enabled: parse_env_var("CLICKGRAPH_METRICS_ENABLED", "true")?,
             slow_query_capacity: parse_env_var("CLICKGRAPH_SLOW_QUERY_CAPACITY", "128")?,
             slow_query_threshold_ms: parse_env_var("CLICKGRAPH_SLOW_QUERY_THRESHOLD_MS", "0")?,
@@ -427,6 +436,7 @@ impl ServerConfig {
             query_timeout_secs: cli.query_timeout_secs,
             max_request_body_bytes: cli.max_request_body_bytes,
             max_concurrent_queries: cli.max_concurrent_queries,
+            max_bolt_connections: cli.max_bolt_connections,
             // Metrics knobs are operational and env-only (no CLI flag); read
             // them from the environment so `from_cli` (the live startup path)
             // still honors CLICKGRAPH_METRICS_* / CLICKGRAPH_SLOW_QUERY_*.
@@ -518,6 +528,7 @@ impl ServerConfig {
         self.query_timeout_secs = other.query_timeout_secs;
         self.max_request_body_bytes = other.max_request_body_bytes;
         self.max_concurrent_queries = other.max_concurrent_queries;
+        self.max_bolt_connections = other.max_bolt_connections;
         self.metrics_enabled = other.metrics_enabled;
         self.slow_query_capacity = other.slow_query_capacity;
         self.slow_query_threshold_ms = other.slow_query_threshold_ms;
@@ -641,11 +652,19 @@ pub struct CliConfig {
     pub query_timeout_secs: u64,
     pub max_request_body_bytes: usize,
     pub max_concurrent_queries: usize,
+    pub max_bolt_connections: usize,
 }
 
 /// serde default for `ServerConfig::stats_ttl_secs` (YAML-file config path).
 fn default_stats_ttl_secs() -> u64 {
     300
+}
+
+/// serde default for `ServerConfig::max_bolt_connections` (YAML-file
+/// config path): YAML configs written before the setting existed
+/// keep the shipped default rather than failing to deserialize.
+fn default_max_bolt_connections() -> usize {
+    256
 }
 
 /// Parse an environment variable with a default value
@@ -778,9 +797,37 @@ mod tests {
         assert_eq!(config.http_port, 7475);
         assert_eq!(config.bolt_port, 7687);
         assert!(config.bolt_enabled);
+        assert_eq!(config.max_bolt_connections, 256);
         assert!(!config.audit_enabled);
         assert_eq!(config.audit_file, None);
         assert!(!config.audit_include_query);
+    }
+
+    #[test]
+    fn max_bolt_connections_is_separate_from_query_cap_and_merges() {
+        // The Bolt cap defaults independently of the query cap, and
+        // `merge` carries it like every other operational knob.
+        let mut base = ServerConfig::default();
+        assert_eq!(base.max_bolt_connections, 256);
+        base.merge(ServerConfig {
+            max_concurrent_queries: 4,
+            max_bolt_connections: 7,
+            ..ServerConfig::default()
+        });
+        assert_eq!(base.max_concurrent_queries, 4);
+        assert_eq!(base.max_bolt_connections, 7);
+        // YAML configs predating the setting deserialize with the
+        // default: serialize a default config, drop the new key (the
+        // legacy shape), and read it back.
+        let mut v = serde_yaml::to_value(ServerConfig::default()).expect("serializes");
+        v.as_mapping_mut()
+            .expect("mapping")
+            .remove(serde_yaml::Value::String(
+                "max_bolt_connections".to_string(),
+            ));
+        let legacy: ServerConfig =
+            serde_yaml::from_value(v).expect("legacy YAML without the setting parses");
+        assert_eq!(legacy.max_bolt_connections, 256);
     }
 
     #[test]

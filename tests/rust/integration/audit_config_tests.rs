@@ -21,6 +21,7 @@ fn clear_audit_env() {
 
 fn test_cli_config() -> CliConfig {
     CliConfig {
+        max_bolt_connections: 256,
         http_host: "127.0.0.1".to_string(),
         http_port: 17475,
         bolt_host: "127.0.0.1".to_string(),

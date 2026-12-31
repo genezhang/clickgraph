@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use axum::{
     extract::DefaultBodyLimit,
-    http::StatusCode,
+    http::{header, HeaderValue, StatusCode},
+    middleware,
+    response::Response,
     routing::{delete, get, post},
     Router,
 };
@@ -488,10 +490,35 @@ fn make_query_semaphore(config: &ServerConfig) -> Option<Arc<Semaphore>> {
     }
 }
 
+/// Create the Bolt connection semaphore from config. Deliberately
+/// separate from the query semaphore: idle Bolt connections (a driver
+/// pool holds up to ~100) must not consume the concurrent-query
+/// budget. `None` when `max_bolt_connections` is 0 (unlimited).
+fn make_bolt_connection_semaphore(config: &ServerConfig) -> Option<Arc<Semaphore>> {
+    if config.max_bolt_connections > 0 {
+        Some(Arc::new(Semaphore::new(config.max_bolt_connections)))
+    } else {
+        None
+    }
+}
+
 /// Build the fully-layered HTTP router for the given state and config.
 ///
 /// Extracted from `run_server` so it can be exercised directly in tests via
 /// `tower::ServiceExt::oneshot` without binding a real listener.
+/// Baseline response hardening for every HTTP response: never sniff the
+/// body as another content type, and never let a shared cache store
+/// query results or metrics between client and server. Handlers that
+/// set these themselves keep their values (`or_insert`).
+async fn security_headers(mut resp: Response) -> Response {
+    let h = resp.headers_mut();
+    h.entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    h.entry(header::CACHE_CONTROL)
+        .or_insert_with(|| HeaderValue::from_static("no-store"));
+    resp
+}
+
 pub fn build_router(app_state: AppState, config: &ServerConfig) -> Router {
     let state = Arc::new(app_state);
     let mut app = Router::new()
@@ -529,6 +556,10 @@ pub fn build_router(app_state: AppState, config: &ServerConfig) -> Router {
             Duration::from_secs(config.query_timeout_secs),
         ));
     }
+    // Baseline security headers OUTERMOST (applied last): a
+    // TimeoutLayer-generated 408 never reaches inner layers, so the
+    // header pass must wrap the timeout to cover those responses too.
+    app = app.layer(middleware::map_response(security_headers));
     app
 }
 
@@ -603,6 +634,9 @@ async fn run_server(mut app_state: AppState, config: ServerConfig) {
     );
     if config.max_concurrent_queries > 0 {
         log::info!("Max concurrent queries: {}", config.max_concurrent_queries);
+    }
+    if config.bolt_enabled && config.max_bolt_connections > 0 {
+        log::info!("Max Bolt connections: {}", config.max_bolt_connections);
     }
 
     let http_listener = match TcpListener::bind(&http_bind_address).await {
@@ -710,6 +744,13 @@ async fn run_server(mut app_state: AppState, config: ServerConfig) {
             }
         };
 
+        // Bolt connection cap: its own setting
+        // (`max_bolt_connections`, default 256), held for each
+        // connection's lifetime, so idle pre-handshake sockets cannot
+        // accumulate without bound — but idle connections no longer
+        // count against the concurrent-query budget. `None` only when
+        // the operator set the cap to 0 (documented opt-out).
+        let bolt_conn_sem = make_bolt_connection_semaphore(&config);
         #[cfg(feature = "tls")]
         let bolt_tls_acceptor = tls_server_config
             .clone()
@@ -724,11 +765,26 @@ async fn run_server(mut app_state: AppState, config: ServerConfig) {
                         println!("Accepted connection from: {}", addr);
                         let addr_str = addr.to_string();
                         let server = bolt_server.clone();
+                        let _conn_permit = match &bolt_conn_sem {
+                            Some(sem) => match sem.clone().try_acquire_owned() {
+                                Ok(permit) => Some(permit),
+                                Err(_) => {
+                                    log::warn!(
+                                        "Bolt connection from {} rejected: connection cap reached",
+                                        addr_str
+                                    );
+                                    continue;
+                                }
+                            },
+                            None => None,
+                        };
+
                         #[cfg(feature = "tls")]
                         let tls_acceptor = bolt_tls_acceptor.clone();
 
                         // Spawn individual connection handler
                         tokio::spawn(async move {
+                            let _conn_permit = _conn_permit;
                             // TLS on: wrap the stream BEFORE protocol
                             // detection — a ClientHello must never reach the
                             // peek logic, and a failed handshake never falls
@@ -739,10 +795,17 @@ async fn run_server(mut app_state: AppState, config: ServerConfig) {
                                     .await;
                                 return;
                             }
-                            // Peek at first 4 bytes to detect protocol type
+                            // Peek at first 4 bytes to detect protocol type.
+                            // Timed: an idle socket that never sends parks
+                            // the task forever without a bound.
                             let mut peek_buf = [0u8; 4];
-                            match stream.peek(&mut peek_buf).await {
-                                Ok(n) if n >= 4 => {
+                            match tokio::time::timeout(
+                                Duration::from_secs(30),
+                                stream.peek(&mut peek_buf),
+                            )
+                            .await
+                            {
+                                Ok(Ok(n)) if n >= 4 => {
                                     // Check if this is an HTTP request (WebSocket upgrade or probe)
                                     let is_http = peek_buf.starts_with(b"GET ")
                                         || peek_buf.starts_with(b"POST")
@@ -761,15 +824,29 @@ async fn run_server(mut app_state: AppState, config: ServerConfig) {
                                                 addr_str
                                             );
 
-                                            // Attempt WebSocket upgrade
-                                            match bolt_protocol::websocket::WebSocketBoltAdapter::new(
-                                                stream,
+                                            // Attempt WebSocket upgrade (timed:
+                                            // a silent socket must not park the
+                                            // upgrade forever)
+                                            match tokio::time::timeout(
+                                                Duration::from_secs(30),
+                                                bolt_protocol::websocket::WebSocketBoltAdapter::new(
+                                                    stream,
+                                                ),
                                             )
                                             .await
                                             {
-                                                Ok(ws_adapter) => {
+                                                Err(_) => {
+                                                    log::warn!(
+                                                        "WebSocket upgrade from {} timed out",
+                                                        addr_str
+                                                    );
+                                                }
+                                                Ok(Ok(ws_adapter)) => {
                                                     match server
-                                                        .handle_connection(ws_adapter, addr_str.clone())
+                                                        .handle_connection(
+                                                            ws_adapter,
+                                                            addr_str.clone(),
+                                                        )
                                                         .await
                                                     {
                                                         Ok(_) => {
@@ -780,7 +857,7 @@ async fn run_server(mut app_state: AppState, config: ServerConfig) {
                                                         }
                                                     }
                                                 }
-                                                Err(_) => {
+                                                Ok(Err(_)) => {
                                                     // Browser probe without WS upgrade — expected, ignore
                                                     log::debug!(
                                                         "HTTP probe (no WS upgrade) from {} — ignored",
@@ -822,25 +899,34 @@ async fn run_server(mut app_state: AppState, config: ServerConfig) {
                                         }
                                     }
                                 }
-                                Ok(_) => {
+                                Ok(Ok(_)) => {
                                     log::warn!(
                                         "Connection from {} closed before protocol detection",
                                         addr_str
                                     );
                                 }
-                                Err(e) => {
+                                Ok(Err(e)) => {
                                     log::error!(
                                         "Failed to peek connection from {}: {}",
                                         addr_str,
                                         e
                                     );
                                 }
+                                Err(_) => {
+                                    log::warn!(
+                                        "Connection from {} timed out before protocol detection",
+                                        addr_str
+                                    );
+                                }
                             }
                         });
                     }
                     Err(e) => {
+                        // Transient accept errors (e.g. EMFILE under a
+                        // connection flood) must not kill the listener
+                        // permanently: log, brief backoff, keep serving.
                         log::error!("Failed to accept Bolt connection: {:?}", e);
-                        break;
+                        tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                 }
             }
@@ -1249,5 +1335,42 @@ graph_schema:
         // before the test returns.
         unsafe { std::env::remove_var("GRAPH_CONFIG_PATH") };
         assert_eq!(got, None);
+    }
+}
+
+#[cfg(test)]
+mod bolt_connection_cap_tests {
+    use super::{make_bolt_connection_semaphore, ServerConfig};
+
+    /// The Bolt cap is its own setting: with the query cap at 4, idle
+    /// Bolt connections still get the full default connection budget,
+    /// and 0 means unlimited.
+    #[test]
+    fn bolt_cap_is_separate_from_query_cap() {
+        let config = ServerConfig {
+            max_concurrent_queries: 4,
+            ..ServerConfig::default()
+        };
+        let sem = make_bolt_connection_semaphore(&config).expect("capped");
+        assert_eq!(sem.available_permits(), 256);
+
+        let custom = ServerConfig {
+            max_concurrent_queries: 4,
+            max_bolt_connections: 7,
+            ..ServerConfig::default()
+        };
+        assert_eq!(
+            make_bolt_connection_semaphore(&custom)
+                .expect("capped")
+                .available_permits(),
+            7
+        );
+
+        let unlimited = ServerConfig {
+            max_concurrent_queries: 4,
+            max_bolt_connections: 0,
+            ..ServerConfig::default()
+        };
+        assert!(make_bolt_connection_semaphore(&unlimited).is_none());
     }
 }

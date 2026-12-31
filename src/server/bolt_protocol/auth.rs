@@ -200,6 +200,19 @@ pub struct Authenticator {
     users: HashMap<String, String>,
 }
 
+/// Length-independent-in-content equality: every byte is compared and
+/// the length difference is folded into the accumulator, so the loop
+/// never exits early on a mismatch.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
+    }
+    diff == 0
+}
+
 impl Authenticator {
     /// Create a new authenticator
     pub fn new(enabled: bool, default_user: Option<String>) -> Self {
@@ -288,17 +301,24 @@ impl Authenticator {
         }
     }
 
-    /// Verify password for a user
+    /// Verify password for a user. The presented password is hashed
+    /// unconditionally and the comparison runs in constant time, so an
+    /// unknown username takes the same path as a wrong password.
     fn verify_password(&self, username: &str, password: &str) -> bool {
-        if let Some(stored_hash) = self.users.get(username) {
-            let password_hash = self.hash_password(password);
-            stored_hash == &password_hash
-        } else {
-            false
-        }
+        let password_hash = self.hash_password(password);
+        // Unknown users compare against a fixed dummy hash and the
+        // conjunction is data-dependent, so the comparison cannot be
+        // optimized away and the work is the same either way.
+        const DUMMY_HASH: &str = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="; // SHA-256("")
+        let (expected, present) = match self.users.get(username) {
+            Some(stored_hash) => (stored_hash.as_str(), true),
+            None => (DUMMY_HASH, false),
+        };
+        present & constant_time_eq(expected.as_bytes(), password_hash.as_bytes())
     }
 
-    /// Hash a password using SHA-256
+    /// Hash a password using SHA-256 (in-memory provisioned map only;
+    /// the stored value never persists across restarts)
     fn hash_password(&self, password: &str) -> String {
         let mut hasher = Sha256::new();
         hasher.update(password.as_bytes());
@@ -391,6 +411,24 @@ mod tests {
 
         user.add_role("admin".to_string());
         assert!(user.has_role("admin"));
+    }
+
+    /// Password verification compares in constant time and hashes even
+    /// for an unknown username, so neither the stored-hash bytes nor
+    /// user existence leak through response timing.
+    #[test]
+    fn test_verify_password_constant_time_compare() {
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        assert!(!constant_time_eq(b"abc", b"abcd"));
+        assert!(!constant_time_eq(b"", b"a"));
+        assert!(constant_time_eq(b"", b""));
+
+        let mut authenticator = Authenticator::new(true, None);
+        authenticator.add_user("alice".to_string(), "correct horse".to_string());
+        assert!(authenticator.verify_password("alice", "correct horse"));
+        assert!(!authenticator.verify_password("alice", "wrong horse"));
+        assert!(!authenticator.verify_password("mallory", "correct horse"));
     }
 
     #[test]

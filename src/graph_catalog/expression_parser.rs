@@ -271,7 +271,20 @@ pub enum Literal {
 impl Literal {
     pub fn to_sql(&self) -> String {
         match self {
-            Literal::String(s) => format!("'{}'", s.replace('\'', "''")),
+            Literal::String(s) => {
+                // The parser stops the literal at the first quote, so
+                // `s` holds no quote; its only breakout is a trailing
+                // odd run of backslashes escaping the closing quote.
+                // Double the last backslash of an odd run (the raw
+                // escape text otherwise passes through as authored).
+                let trailing = s.chars().rev().take_while(|c| *c == '\\').count();
+                let body = if trailing % 2 == 1 {
+                    format!("{s}\\")
+                } else {
+                    s.clone()
+                };
+                format!("'{}'", body.replace('\'', "''"))
+            }
             Literal::Integer(i) => i.to_string(),
             Literal::Float(f) => f.to_string(),
             Literal::Null => "NULL".to_string(),
@@ -870,6 +883,16 @@ mod tests {
     fn test_function_no_args() {
         let pv = parse_property_value("now()").unwrap();
         assert_eq!(pv.to_sql("u"), "now()");
+    }
+
+    /// A string literal body ending in a backslash must not escape the
+    /// closing quote in the emitted SQL (odd trailing backslashes are
+    /// doubled so the literal still terminates where authored).
+    #[test]
+    fn string_literal_trailing_backslash_does_not_escape_quote() {
+        assert_eq!(Literal::String("a\\".to_string()).to_sql(), r"'a\\'");
+        assert_eq!(Literal::String("a\\\\".to_string()).to_sql(), r"'a\\'");
+        assert_eq!(Literal::String("plain".to_string()).to_sql(), "'plain'");
     }
 
     #[test]

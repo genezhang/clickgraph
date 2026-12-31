@@ -90,6 +90,10 @@ struct Cli {
     #[arg(long, env = "CLICKGRAPH_MAX_CONCURRENT_QUERIES", default_value_t = 64)]
     max_concurrent_queries: usize,
 
+    /// Maximum Bolt connections held at once, idle or busy (0 = unlimited)
+    #[arg(long, env = "CLICKGRAPH_MAX_BOLT_CONNECTIONS", default_value_t = 256)]
+    max_bolt_connections: usize,
+
     /// Log level (overridden by RUST_LOG env var)
     #[arg(long, default_value = "info")]
     log_level: String,
@@ -112,6 +116,7 @@ impl From<Cli> for config::CliConfig {
             query_timeout_secs: cli.query_timeout_secs,
             max_request_body_bytes: cli.max_request_body_bytes,
             max_concurrent_queries: cli.max_concurrent_queries,
+            max_bolt_connections: cli.max_bolt_connections,
         }
     }
 }
@@ -243,6 +248,7 @@ mod tests {
         assert_eq!(c.query_timeout_secs, 300);
         assert_eq!(c.max_request_body_bytes, 1_048_576);
         assert_eq!(c.max_concurrent_queries, 64);
+        assert_eq!(c.max_bolt_connections, 256);
 
         // The boolean flags still take no value on the command line.
         let c = parse(&["--validate-schema", "--neo4j-compat-mode", "--embedded"]).unwrap();
@@ -262,6 +268,7 @@ mod tests {
             ("CLICKGRAPH_QUERY_TIMEOUT_SECS", "17"),
             ("CLICKGRAPH_MAX_REQUEST_BODY_BYTES", "2048"),
             ("CLICKGRAPH_MAX_CONCURRENT_QUERIES", "8"),
+            ("CLICKGRAPH_MAX_BOLT_CONNECTIONS", "9"),
         ] {
             std::env::set_var(var, value);
         }
@@ -274,6 +281,7 @@ mod tests {
         assert_eq!(c.query_timeout_secs, 17);
         assert_eq!(c.max_request_body_bytes, 2048);
         assert_eq!(c.max_concurrent_queries, 8);
+        assert_eq!(c.max_bolt_connections, 9);
 
         // A flag beats its variable.
         let c = parse(&["--http-port", "9000", "--max-cte-depth", "200"]).unwrap();

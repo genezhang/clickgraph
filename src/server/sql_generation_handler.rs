@@ -93,6 +93,27 @@ pub async fn sql_generation_handler(
     } else {
         Vec::new()
     };
+    // Shares the `/query` concurrency permit: SQL generation is the
+    // same parse/plan CPU work the semaphore bounds there, and this
+    // route must not be the unbounded parallel path around it.
+    let _permit = match app_state.query_semaphore.clone() {
+        Some(sem) => match sem.try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(SqlGenerationError {
+                        cypher_query: payload.query.clone(),
+                        error: "Server is at maximum query capacity. Please retry later."
+                            .to_string(),
+                        error_type: "CapacityError".to_string(),
+                        error_details: None,
+                    }),
+                ));
+            }
+        },
+        None => None,
+    };
     // Like `/query`: the whole request runs in its own task-local query
     // context (schema, dialect, table stats, per-query alias counters).
     // Without it, translation fell back to process-global state, and
