@@ -23,9 +23,12 @@
 //! | date                    | temporal | `Date32`                 |
 //! | datetime / timestamp    | temporal | `DateTime64(3)`          |
 //!
-//! Strict matching: an integer into a float-set column is a mismatch,
-//! as is a string into a date-set column. Date and datetime share the
-//! temporal category, so each accepts the other (ClickHouse casts).
+//! Strict matching, with one widening (#1665): an integer into a
+//! float-set column widens and is allowed, but a float into an
+//! int-set column is a mismatch, as is a string into a date-set
+//! column. Bool is distinct from integer both ways. Date and
+//! datetime share the temporal category, so each accepts the other
+//! (ClickHouse casts).
 //! The same check serves columns whose type a schema declares
 //! (`property_types` / Decision 0.5, gap #1665): a declared column
 //! starts out set to its declared type, so a mismatched first write
@@ -328,7 +331,11 @@ pub fn plan_writes(
                 category: have,
                 ch_type,
             } => {
-                if have != category {
+                // #1665 widening: an integer into a float column is
+                // allowed; every other category change is a mismatch.
+                let widens =
+                    have == PropertyCategory::Float && category == PropertyCategory::Integer;
+                if have != category && !widens {
                     return Err(format!(
                         "property type mismatch: `{}`.`{}`.`{}` is {} ({}) but the write \
                          has {}: nothing was written",
@@ -602,8 +609,9 @@ mod tests {
             "age",
             ColumnTypeState::set(PropertyCategory::Integer, "Int64"),
         );
-        // Strict: int into a float-set column and float into an
-        // int-set column are both mismatches.
+        // Strict except widening (#1665): float into an int-set
+        // column is a mismatch; an integer into a float-set column
+        // widens and is allowed.
         let err =
             plan_writes(&set_int, &TypeRegistry::new(), &[write("db", "age", FLOAT)]).unwrap_err();
         assert!(err.contains("type mismatch"), "{err}");
@@ -617,7 +625,14 @@ mod tests {
             &TypeRegistry::new(),
             &[write("db", "score", INT)]
         )
-        .is_err());
+        .is_ok());
+        // Bool is distinct from int both ways (#1665).
+        let set_bool = registry_with(
+            "flag",
+            ColumnTypeState::set(PropertyCategory::Boolean, "UInt8"),
+        );
+        assert!(plan_writes(&set_bool, &TypeRegistry::new(), &[write("db", "flag", INT)]).is_err());
+        assert!(plan_writes(&set_int, &TypeRegistry::new(), &[write("db", "age", BOOL)]).is_err());
         // Within one write: int then string errors (the whole write
         // is validated before anything runs).
         let unset = registry_with("age", ColumnTypeState::Unset);
