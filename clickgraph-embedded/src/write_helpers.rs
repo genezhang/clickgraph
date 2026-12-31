@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use clickgraph::executor::property_types::PropertyCategory;
+use clickgraph::executor::property_types::{text_category, PropertyCategory};
 use clickgraph::graph_catalog::expression_parser::PropertyValue;
 
 use super::error::EmbeddedError;
@@ -20,7 +20,8 @@ pub fn value_category(value: &Value) -> Option<(PropertyCategory, &'static str)>
         Value::Int64(_) => Some((PropertyCategory::Integer, "Int64")),
         Value::Float64(_) => Some((PropertyCategory::Float, "Float64")),
         // UUID values arrive as text; they share the string category.
-        Value::String(_) | Value::UUID(_) => Some((PropertyCategory::String, "String")),
+        Value::String(s) => Some((text_category(s), "String")),
+        Value::UUID(_) => Some((PropertyCategory::String, "String")),
         Value::Date(_) => Some((PropertyCategory::Temporal, "Date32")),
         Value::Timestamp(_) => Some((PropertyCategory::Temporal, "DateTime64(3)")),
     }
@@ -42,7 +43,7 @@ pub fn json_value_category(value: &serde_json::Value) -> Option<(PropertyCategor
                 Some((PropertyCategory::Float, "Float64"))
             }
         }
-        serde_json::Value::String(_) => Some((PropertyCategory::String, "String")),
+        serde_json::Value::String(s) => Some((text_category(s), "String")),
     }
 }
 
