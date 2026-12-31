@@ -881,10 +881,18 @@ async fn handle_tls_bolt_connection(
 ) {
     use tokio::io::AsyncReadExt as _;
 
-    let mut tls_stream = match acceptor.accept(stream).await {
-        Ok(s) => s,
-        Err(e) => {
+    // Same budget as the HTTP listener (#1655 review): a silent client
+    // holds only this per-connection task, and only for this long.
+    let handshake =
+        tokio::time::timeout(security::TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await;
+    let mut tls_stream = match handshake {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
             log::warn!("Bolt TLS handshake failed from {addr_str}: {e}");
+            return;
+        }
+        Err(_) => {
+            log::warn!("Bolt TLS handshake timed out from {addr_str}");
             return;
         }
     };

@@ -71,6 +71,7 @@ See [CHANGELOG.md](CHANGELOG.md) for complete release history.
 - **GraphRAG write API** - `create_node()`, `create_edge()`, `upsert_node()` for in-process graph building (embedded mode)
 - **Hybrid remote + local** - Query remote ClickHouse, store subgraph locally in chdb for fast re-querying
 - **Query Metrics** - Phase-by-phase timing via HTTP headers and structured logging
+- **TLS termination** - Opt-in `--features tls` build: `CLICKGRAPH_TLS_ENABLED=true` plus cert/key env vars serves `https://` and `bolt+tls://` on the same ports (optional mTLS via client CA). See [TLS Termination](docs/configuration.md#tls-termination); the published Docker image does not include the feature — [build your own](docs/docker-deployment.md#4-tls-termination)
 - **ClickHouse cluster load balancing** - `CLICKHOUSE_CLUSTER` env var auto-discovers and balances queries across cluster nodes
 - **openCypher TCK: 402/402 read scenarios passing (100%)** - 0 failures. Write feature files are not yet imported from upstream; v0.6.7 adds the Cypher write pipeline (`CREATE` / `SET` / `DELETE` / `REMOVE`) that will unblock them.
 - **LDBC SNB benchmark: 33/41 official read queries return rows at SF1 (33/36 without the five that need Neo4j GDS/APOC procedures)** - `bi-4` and `bi-16` need `CALL {}` subqueries and `bi-17` times out at 300 s. Row counts are not yet checked against reference answers. See the [LDBC SNB README](benchmarks/ldbc_snb/README.md) for the run, the failures and how to reproduce it

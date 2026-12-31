@@ -363,13 +363,26 @@ where
     }
 }
 
-/// HTTP listener seam (§1.3): wraps the bound `TcpListener`, running the
-/// TLS handshake inside `accept()`. A failed handshake is logged and
-/// retried — it never yields a plaintext stream to the router.
+/// Per-connection TLS handshake budget (#1655 review): a silent or
+/// half-open client is dropped after this long instead of occupying the
+/// accept loop.
+#[cfg(feature = "tls")]
+pub const TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// HTTP listener seam (§1.3): wraps the bound `TcpListener`. Each TLS
+/// handshake runs in its own task ([`TLS_HANDSHAKE_TIMEOUT`] budget) and
+/// `accept()` returns whichever handshake finishes first — a silent or
+/// failing client never blocks the next connection, and a failed
+/// handshake is logged and dropped, never yielded as plaintext.
 #[cfg(feature = "tls")]
 pub struct TlsListener {
     listener: tokio::net::TcpListener,
     acceptor: Arc<tokio_rustls::TlsAcceptor>,
+    handshake_timeout: std::time::Duration,
+    pending: tokio::task::JoinSet<(
+        std::io::Result<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>,
+        std::net::SocketAddr,
+    )>,
 }
 
 #[cfg(feature = "tls")]
@@ -378,7 +391,20 @@ impl TlsListener {
         listener: tokio::net::TcpListener,
         acceptor: Arc<tokio_rustls::TlsAcceptor>,
     ) -> Self {
-        Self { listener, acceptor }
+        Self::with_handshake_timeout(listener, acceptor, TLS_HANDSHAKE_TIMEOUT)
+    }
+
+    pub fn with_handshake_timeout(
+        listener: tokio::net::TcpListener,
+        acceptor: Arc<tokio_rustls::TlsAcceptor>,
+        handshake_timeout: std::time::Duration,
+    ) -> Self {
+        Self {
+            listener,
+            acceptor,
+            handshake_timeout,
+            pending: tokio::task::JoinSet::new(),
+        }
     }
 }
 
@@ -389,16 +415,43 @@ impl axum::serve::Listener for TlsListener {
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         loop {
-            match self.listener.accept().await {
-                Ok((stream, addr)) => match self.acceptor.accept(stream).await {
-                    Ok(tls) => return (tls, addr),
-                    Err(e) => {
-                        log::warn!("TLS handshake failed from {addr}: {e}");
+            tokio::select! {
+                accepted = self.listener.accept() => {
+                    match accepted {
+                        Ok((stream, addr)) => {
+                            let acceptor = self.acceptor.clone();
+                            let budget = self.handshake_timeout;
+                            self.pending.spawn(async move {
+                                let result =
+                                    match tokio::time::timeout(budget, acceptor.accept(stream))
+                                        .await
+                                    {
+                                        Ok(result) => result,
+                                        Err(_) => Err(std::io::Error::new(
+                                            std::io::ErrorKind::TimedOut,
+                                            "TLS handshake timed out",
+                                        )),
+                                    };
+                                (result, addr)
+                            });
+                        }
+                        Err(e) => {
+                            log::error!("Failed to accept TCP connection: {e}");
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
                     }
-                },
-                Err(e) => {
-                    log::error!("Failed to accept TCP connection: {e}");
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                done = self.pending.join_next(), if !self.pending.is_empty() => {
+                    match done {
+                        Some(Ok((Ok(tls), addr))) => return (tls, addr),
+                        Some(Ok((Err(e), addr))) => {
+                            log::warn!("TLS handshake failed from {addr}: {e}");
+                        }
+                        Some(Err(e)) => {
+                            log::warn!("TLS handshake task failed: {e}");
+                        }
+                        None => {}
+                    }
                 }
             }
         }
@@ -893,5 +946,121 @@ apGlr17NmpYLvucKsUqjKN130/UH66RGkuyyFB/ufddkYJILmEtGvdOaRAy89Uuw
         }
 
         server_task.abort();
+    }
+
+    /// Review round 2 (#1655): one silent TCP client must not block HTTPS
+    /// for everyone. The silent socket is connected first and held open
+    /// with nothing sent; a normal HTTPS request must still complete.
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn tls_silent_client_does_not_block_https() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let server_config = stub_file_tls_config("stub-cert", "stub-key")
+            .build(&StubProvider)
+            .expect("server config");
+        let acceptor = Arc::new(tokio_rustls::TlsAcceptor::from(server_config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let router = axum::Router::new().route(
+            "/health",
+            axum::routing::get(crate::server::handlers::health_check),
+        );
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(TlsListener::new(listener, acceptor), router).await;
+        });
+
+        // Silent client: connected, nothing sent, held open.
+        let _silent = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("silent connect");
+        // Give the accept loop time to pick the silent socket up first.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        // A normal HTTPS request must complete despite the silent client.
+        let connector =
+            tokio_rustls::TlsConnector::from(Arc::new(test_client_config(TEST_CA_CERT, None)));
+        let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").expect("name");
+        let mut tls = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            connector.connect(server_name, tcp),
+        )
+        .await
+        .expect("HTTPS handshake completes despite silent client")
+        .expect("TLS handshake");
+        tls.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("write request");
+        let mut buf = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), tls.read_to_end(&mut buf))
+            .await
+            .expect("response arrives despite silent client")
+            .expect("read response");
+        let text = String::from_utf8_lossy(&buf);
+        assert!(text.contains("200"), "expected 200, got: {text:?}");
+        assert!(text.contains("healthy"), "expected healthy JSON: {text:?}");
+
+        server_task.abort();
+    }
+
+    /// The handshake budget drops a silent socket: with a short timeout
+    /// the good connection is accepted while the silent one is pending,
+    /// and the silent socket then sees EOF once its budget expires.
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn tls_handshake_timeout_drops_silent_client() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let server_config = stub_file_tls_config("stub-cert", "stub-key")
+            .build(&StubProvider)
+            .expect("server config");
+        let acceptor = Arc::new(tokio_rustls::TlsAcceptor::from(server_config));
+        let raw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = raw_listener.local_addr().expect("addr");
+        let mut listener = TlsListener::with_handshake_timeout(
+            raw_listener,
+            acceptor,
+            std::time::Duration::from_millis(300),
+        );
+
+        let mut silent = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("silent connect");
+
+        let connector =
+            tokio_rustls::TlsConnector::from(Arc::new(test_client_config(TEST_CA_CERT, None)));
+        let client_task = tokio::spawn(async move {
+            let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            let server_name = rustls::pki_types::ServerName::try_from("localhost").expect("name");
+            connector.connect(server_name, tcp).await
+        });
+
+        // The good handshake is returned while the silent one is pending.
+        use axum::serve::Listener as _;
+        let (mut server_tls, _peer) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+                .await
+                .expect("accept returns the good connection");
+        let mut client_tls = client_task
+            .await
+            .expect("client task")
+            .expect("client handshake");
+        client_tls.write_all(b"ping").await.expect("client write");
+        let mut buf = [0u8; 4];
+        server_tls.read_exact(&mut buf).await.expect("server reads");
+        assert_eq!(&buf, b"ping");
+
+        // Past the budget, the silent socket is dropped by the server.
+        let mut eof = [0u8; 1];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(2), silent.read(&mut eof))
+            .await
+            .expect("silent socket observed")
+            .expect("silent read");
+        assert_eq!(n, 0, "silent socket must be dropped after the budget");
     }
 }

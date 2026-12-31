@@ -322,7 +322,43 @@ secrets:
 
 **Note**: ClickGraph currently reads from environment variables. Use external secret management (e.g., HashiCorp Vault, AWS Secrets Manager) and inject as env vars.
 
-### 4. Network Isolation
+### 4. TLS Termination
+
+The published Docker image is built **without** the `tls` feature
+(`Dockerfile` builds `--features databricks` only), so setting
+`CLICKGRAPH_TLS_ENABLED` on it is a startup error. To run TLS in Docker,
+build your own image from this repository with the feature added to the
+server build, e.g. change the `cargo build` line in the `Dockerfile` to:
+
+```dockerfile
+RUN cargo build --locked --release --features databricks,tls --bin clickgraph --bin deltagraph && \
+    cargo build --locked --release -p clickgraph-client --bin clickgraph-client
+```
+
+then `docker build -t clickgraph-tls .` and run it with the TLS
+environment variables from
+[docs/configuration.md](configuration.md#tls-termination), mounting
+the certificate and key into the container:
+
+```yaml
+services:
+  clickgraph:
+    image: clickgraph-tls
+    environment:
+      CLICKGRAPH_TLS_ENABLED: "true"
+      CLICKGRAPH_TLS_CERT_FILE: /etc/clickgraph/tls-cert.pem
+      CLICKGRAPH_TLS_KEY_FILE: /etc/clickgraph/tls-key.pem
+    volumes:
+      - ./tls-cert.pem:/etc/clickgraph/tls-cert.pem:ro
+      - ./tls-key.pem:/etc/clickgraph/tls-key.pem:ro
+```
+
+Alternatively build the binary directly
+(`cargo build --release --features tls`) and run it outside Docker.
+Ports are unchanged: HTTPS on the HTTP port, `bolt+tls://` on the Bolt
+port.
+
+### 5. Network Isolation
 
 Create dedicated networks:
 
@@ -344,7 +380,7 @@ services:
       - backend
 ```
 
-### 5. Resource Limits
+### 6. Resource Limits
 
 Always set resource limits in production:
 
