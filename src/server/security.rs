@@ -249,6 +249,63 @@ impl SecretProvider for FileSecretProvider {
     }
 }
 
+/// Logical secret names the configuration actually consumes: the
+/// always-configured `clickhouse_password`, one `bolt_password:<principal>`
+/// per `CLICKGRAPH_RBAC_PRINCIPALS` entry (only while RBAC is enabled —
+/// the string is ignored otherwise, mirroring [`build_authz_policy`]),
+/// and the TLS kind-2 cert/key secret names when set (the client-CA
+/// source is file-only in v1, so it names no logical secret). The
+/// reserved `jwt_signing_key` is excluded: no config field can name it
+/// and nothing consumes it yet, so it is not a configured name — a TLS
+/// secret called `jwt-signing-key` must not fail startup over a secret
+/// that cannot be read. Principal names are split leniently here (no
+/// role/duplicate/env-var validation): strict parsing stays the sole
+/// job of [`StaticRolePolicy::parse`], and this seam runs before it at
+/// startup, so a file-derived clash is reported as itself.
+fn configured_secret_names(config: &ServerConfig) -> Vec<String> {
+    let mut names = vec!["clickhouse_password".to_string()];
+    if config.rbac_enabled {
+        if let Some(spec) = &config.rbac_principals {
+            for entry in spec.split(',') {
+                let principal = entry.split('=').next().unwrap_or("").trim();
+                if !principal.is_empty() {
+                    names.push(format!("bolt_password:{principal}"));
+                }
+            }
+        }
+    }
+    for secret in [&config.tls_cert_secret, &config.tls_key_secret] {
+        if let Some(name) = secret.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+/// Refuse two distinct configured logical names deriving the same
+/// secret file (`derived_secret_file_name` maps every non-alphanumeric
+/// to `_`, so `bolt_password:a-b` and `bolt_password:a_b` read one
+/// file). The error names both logical names and the shared file —
+/// never a value. The same name repeated is one secret, not a clash.
+fn check_secret_file_name_clashes(names: &[String]) -> Result<(), SecurityError> {
+    let mut seen: HashMap<String, &str> = HashMap::new();
+    for name in names {
+        let file = derived_secret_file_name(name);
+        if let Some(other) = seen.get(&file) {
+            if *other != name.as_str() {
+                return Err(SecurityError::Misconfigured(format!(
+                    "secret names '{other}' and '{name}' derive the same secret file \
+                     '{file}' under CLICKGRAPH_SECRETS_DIR (distinct configured secrets \
+                     must not share one file; rename one secret)"
+                )));
+            }
+        } else {
+            seen.insert(file, name.as_str());
+        }
+    }
+    Ok(())
+}
+
 /// Build the secret provider selected by `CLICKGRAPH_SECRETS_PROVIDER`
 /// (§4.2). `file` requires `CLICKGRAPH_SECRETS_DIR`; `kms` is a seam
 /// only in v1 — selecting it is a loud startup error (an AWS/Azure SDK
@@ -273,6 +330,10 @@ pub fn build_secret_provider(
                             .to_string(),
                     )
                 })?;
+            // File-derived name clash = startup error (review round 2):
+            // checked here, in the provider build path both startup
+            // seams funnel through, before any secret is read.
+            check_secret_file_name_clashes(&configured_secret_names(config))?;
             Ok(Arc::new(FileSecretProvider::new(dir)))
         }
         SecretsProviderKind::Kms => Err(SecurityError::Misconfigured(
@@ -2491,6 +2552,117 @@ apGlr17NmpYLvucKsUqjKN130/UH66RGkuyyFB/ufddkYJILmEtGvdOaRAy89Uuw
             .err()
             .expect("file requires its dir");
         assert!(err.to_string().contains("CLICKGRAPH_SECRETS_DIR"), "{err}");
+    }
+
+    /// Review round 2 (#1659): under the file provider, two distinct
+    /// configured logical names deriving the same file name (`a-b` vs
+    /// `a_b` principals → both `bolt_password_a_b`) are a startup error
+    /// naming both logical names and the shared file, never a value.
+    #[test]
+    fn secrets_file_provider_derived_name_clash_is_startup_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = ServerConfig {
+            secrets_provider: crate::config::SecretsProviderKind::File,
+            secrets_dir: Some(dir.path().to_string_lossy().to_string()),
+            rbac_enabled: true,
+            rbac_principals: Some("a-b=admin,a_b=read".to_string()),
+            ..Default::default()
+        };
+        let err = build_secret_provider(&config)
+            .err()
+            .expect("file-derived clash must fail provider build");
+        assert!(
+            matches!(err, SecurityError::Misconfigured(_)),
+            "clash is a startup Misconfigured: {err}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("bolt_password:a-b"), "{msg}");
+        assert!(msg.contains("bolt_password:a_b"), "{msg}");
+        assert!(msg.contains("bolt_password_a_b"), "{msg}");
+    }
+
+    /// Same clash across the other configured names: a TLS kind-2 secret
+    /// named `clickhouse-password` derives the `clickhouse_password`
+    /// file, and cert/key secret names deriving one file clash too.
+    #[test]
+    fn secrets_file_provider_tls_name_clash_is_startup_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (cert, key, first, second, file) in [
+            (
+                "clickhouse-password",
+                "tls-key-material",
+                "clickhouse_password",
+                "clickhouse-password",
+                "clickhouse_password",
+            ),
+            ("tls-cert", "tls_cert", "tls-cert", "tls_cert", "tls_cert"),
+        ] {
+            let config = ServerConfig {
+                secrets_provider: crate::config::SecretsProviderKind::File,
+                secrets_dir: Some(dir.path().to_string_lossy().to_string()),
+                tls_cert_secret: Some(cert.to_string()),
+                tls_key_secret: Some(key.to_string()),
+                ..Default::default()
+            };
+            let err = build_secret_provider(&config)
+                .err()
+                .expect("file-derived clash must fail provider build");
+            let msg = err.to_string();
+            assert!(msg.contains(first), "{msg}");
+            assert!(msg.contains(second), "{msg}");
+            assert!(msg.contains(file), "{msg}");
+        }
+    }
+
+    /// Non-clashing configured names build under the file provider; the
+    /// same logical name reused (cert and key naming one secret) is not
+    /// a clash between distinct names, and principals are ignored while
+    /// RBAC is off (mirroring `build_authz_policy`).
+    #[test]
+    fn secrets_file_provider_non_clashing_names_build() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = ServerConfig {
+            secrets_provider: crate::config::SecretsProviderKind::File,
+            secrets_dir: Some(dir.path().to_string_lossy().to_string()),
+            rbac_enabled: true,
+            rbac_principals: Some("alice=admin,bob=write".to_string()),
+            tls_cert_secret: Some("tls-cert".to_string()),
+            tls_key_secret: Some("tls_key".to_string()),
+            ..Default::default()
+        };
+        assert!(build_secret_provider(&config).is_ok());
+
+        let same_name = ServerConfig {
+            tls_cert_secret: Some("one-material".to_string()),
+            tls_key_secret: Some("one-material".to_string()),
+            ..config.clone()
+        };
+        assert!(build_secret_provider(&same_name).is_ok());
+
+        let rbac_off = ServerConfig {
+            rbac_enabled: false,
+            rbac_principals: Some("a-b=admin,a_b=read".to_string()),
+            tls_cert_secret: None,
+            tls_key_secret: None,
+            ..config
+        };
+        assert!(build_secret_provider(&rbac_off).is_ok());
+    }
+
+    /// The env provider is unaffected by the file-derived clash check:
+    /// bolt env-var collisions are already startup errors at RBAC parse
+    /// (#1657), which is a different seam from provider build.
+    #[test]
+    fn secrets_env_provider_ignores_file_derived_clash() {
+        let config = ServerConfig {
+            secrets_provider: crate::config::SecretsProviderKind::Env,
+            rbac_enabled: true,
+            rbac_principals: Some("a-b=admin,a_b=read".to_string()),
+            tls_cert_secret: Some("tls-cert".to_string()),
+            tls_key_secret: Some("tls_cert".to_string()),
+            ..Default::default()
+        };
+        assert!(build_secret_provider(&config).is_ok());
     }
 
     // The env-only PAT refusal unit (secrets_<pat>_refused_by_provider)
