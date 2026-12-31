@@ -156,8 +156,11 @@ fn the_corpus_lowers_on_databricks() {
 /// census is one less — the first dialect split of this count.
 /// #1605: ten operand-class corpus rows. Unproved operands keep today's
 /// SQL (VALUE_TYPES.md §1), so no row is refused for type unknowns.
-const LOWERED_CLICKHOUSE: usize = 1570;
-const LOWERED_DATABRICKS: usize = 1569;
+/// #1625: eight whole-float arithmetic corpus rows (+8), plus two
+/// list-element rows (UNWIND over a whole-float element; a list
+/// literal of whole floats) (+2).
+const LOWERED_CLICKHOUSE: usize = 1580;
+const LOWERED_DATABRICKS: usize = 1579;
 
 /// The census of the corpus (not of `CENSUS_CORPUS`) lowers its dialect's
 /// count above.

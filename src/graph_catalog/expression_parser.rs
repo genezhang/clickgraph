@@ -286,7 +286,9 @@ impl Literal {
                 format!("'{}'", body.replace('\'', "''"))
             }
             Literal::Integer(i) => i.to_string(),
-            Literal::Float(f) => f.to_string(),
+            // #1606/#1625: the shared spelling — band values float-form
+            // (never a wrapping UInt64 token), everything else Display.
+            Literal::Float(f) => crate::render_plan::render_expr::float_literal_sql(*f),
             Literal::Null => "NULL".to_string(),
         }
     }
@@ -883,6 +885,16 @@ mod tests {
     fn test_function_no_args() {
         let pv = parse_property_value("now()").unwrap();
         assert_eq!(pv.to_sql("u"), "now()");
+    }
+
+    /// #1606/#1625: the schema-filter literal seam uses the shared
+    /// float spelling — band values float-form, the rest Display.
+    #[test]
+    fn float_literal_band_spelling() {
+        assert_eq!(Literal::Float(1e19).to_sql(), "1e19");
+        assert_eq!(Literal::Float(-1e19).to_sql(), "-1e19");
+        assert_eq!(Literal::Float(1e18).to_sql(), "1000000000000000000");
+        assert_eq!(Literal::Float(100.5).to_sql(), "100.5");
     }
 
     /// A string literal body ending in a backslash must not escape the

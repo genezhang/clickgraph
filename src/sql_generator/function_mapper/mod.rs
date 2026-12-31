@@ -219,7 +219,8 @@ pub(crate) trait FunctionMapper: Send + Sync {
     /// `count(DISTINCT {expr})` of such an element (#1574): a `Variant`
     /// NULL is one more distinct value to `count(DISTINCT …)`, so count
     /// the distinct present values only.
-    /// CH: `uniqExactIf(v, NOT isNull(v))`.
+    /// CH: `uniqExactIf(<canonical key>, NOT isNull(v))` — numeric
+    /// spellings fold to one value (#1660 review: `1` and `1.0` are one).
     fn count_distinct_non_null(&self, expr: &str) -> String;
 
     /// `toString({expr})` of such an element (#1574): `toString` of a

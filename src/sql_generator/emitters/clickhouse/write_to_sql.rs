@@ -189,6 +189,9 @@ fn render_expr_inline(expr: &crate::render_plan::render_expr::RenderExpr) -> Str
         RenderExpr::Parameter(name) => format!("${}", name),
         RenderExpr::Raw(raw) => raw.clone(),
         RenderExpr::List(items) => {
+            // #1660 review: list elements keep the plain spelling, as
+            // in `list_sql` — a stored/returned list keeps the element
+            // type its plain spelling gives.
             let parts = items.iter().map(render_expr_inline).collect::<Vec<_>>();
             crate::sql_generator::function_mapper::current_function_mapper()
                 .array_literal(&parts.join(", "))
@@ -284,6 +287,55 @@ mod tests {
         assert_eq!(
             update_sql(&op),
             "UPDATE `test`.`person` SET `score` = -1e19 WHERE `id` IN (1)"
+        );
+    }
+
+    /// #1625: an arithmetic operand in a write expression (rendered via
+    /// the shared `RenderExpr::to_sql` fallback) spells float form, not
+    /// a wrapping integer token.
+    #[test]
+    fn update_with_whole_float_operand_1625() {
+        use crate::render_plan::render_expr::{Operator, OperatorApplication};
+        let op = UpdateOp {
+            database: "test".into(),
+            table: "person".into(),
+            id_column: "id".into(),
+            assignments: vec![(
+                "score".into(),
+                RenderExpr::OperatorApplicationExp(OperatorApplication {
+                    operator: Operator::Multiplication,
+                    operands: vec![RenderExpr::Literal(Literal::Float(1e18)), lit_int(100)],
+                }),
+            )],
+            source: RowSource::Ids(vec![lit_int(1)]),
+        };
+        assert_eq!(
+            update_sql(&op),
+            "UPDATE `test`.`person` SET `score` = 1e18 * 100 WHERE `id` IN (1)"
+        );
+    }
+
+    /// #1660 review (superseding the #1625 follow-up): whole-number
+    /// float elements of a list written through the inline renderer
+    /// keep the plain spelling, as in `list_sql`.
+    #[test]
+    fn update_with_whole_float_list_elements_1625() {
+        let op = UpdateOp {
+            database: "test".into(),
+            table: "person".into(),
+            id_column: "id".into(),
+            assignments: vec![(
+                "scores".into(),
+                RenderExpr::List(vec![
+                    RenderExpr::Literal(Literal::Float(1e18)),
+                    RenderExpr::Literal(Literal::Float(100.5)),
+                ]),
+            )],
+            source: RowSource::Ids(vec![lit_int(1)]),
+        };
+        assert_eq!(
+            update_sql(&op),
+            "UPDATE `test`.`person` SET `scores` = [1000000000000000000, 100.5] WHERE `id` IN (1)"
         );
     }
 
