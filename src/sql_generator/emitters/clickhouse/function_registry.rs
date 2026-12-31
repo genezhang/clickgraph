@@ -131,6 +131,7 @@ pub fn function_return_kind(fn_lower: &str) -> FnReturnKind {
 
         // ---- Integer-returning (counts, ids, temporal components, epoch ints) ----
         "size"
+        | "length"
         | "id"
         | "timestamp"
         | "tounixtimestampmillis"

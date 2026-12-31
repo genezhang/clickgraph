@@ -154,8 +154,10 @@ fn the_corpus_lowers_on_databricks() {
 /// #1487: seven temporal-constructor corpus rows lower on ClickHouse;
 /// on Databricks the `time()` row is refused (no TIME type), so that
 /// census is one less — the first dialect split of this count.
-const LOWERED_CLICKHOUSE: usize = 1560;
-const LOWERED_DATABRICKS: usize = 1559;
+/// #1605: ten operand-class corpus rows. Unproved operands keep today's
+/// SQL (VALUE_TYPES.md §1), so no row is refused for type unknowns.
+const LOWERED_CLICKHOUSE: usize = 1570;
+const LOWERED_DATABRICKS: usize = 1569;
 
 /// The census of the corpus (not of `CENSUS_CORPUS`) lowers its dialect's
 /// count above.

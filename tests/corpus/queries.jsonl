@@ -1645,3 +1645,13 @@
 {"cypher": "RETURN date({year: 2024}) AS v", "name": "temporal_constructor_date_year_only", "schema": "social_integration"}
 {"cypher": "RETURN datetime({year: 2024, month: 3, day: 15, hour: 10, minute: 30}) AS v", "name": "temporal_constructor_datetime_map_full", "schema": "social_integration"}
 {"cypher": "RETURN datetime('2024-03-15T10:30:00') AS v", "name": "temporal_constructor_datetime_string", "schema": "social_integration"}
+{"cypher": "UNWIND [3] AS x RETURN x / 2 AS v", "name": "operand_class_1605_unwound_int_division", "schema": "social_integration"}
+{"cypher": "UNWIND range(1, 4) AS x RETURN x / 2 AS v", "name": "operand_class_1605_range_int_division", "schema": "social_integration"}
+{"cypher": "UNWIND [-7] AS x RETURN x / 2 AS v", "name": "operand_class_1605_negative_int_division", "schema": "social_integration"}
+{"cypher": "WITH [3, 4] AS l RETURN l[0] / 2 AS v", "name": "operand_class_1605_subscript_int_division", "schema": "social_integration"}
+{"cypher": "RETURN size([1, 2, 3]) / 2 AS v", "name": "operand_class_1605_size_int_division", "schema": "social_integration"}
+{"cypher": "UNWIND [1] AS x RETURN x = '1' AS v", "name": "operand_class_1605_unwound_int_eq_string", "schema": "social_integration"}
+{"cypher": "UNWIND [1] AS x RETURN x <> '1' AS v", "name": "operand_class_1605_unwound_int_ne_string", "schema": "social_integration"}
+{"cypher": "UNWIND [1] AS x RETURN x IN ['1'] AS v", "name": "operand_class_1605_unwound_int_in_string", "schema": "social_integration"}
+{"cypher": "UNWIND ['1'] AS s RETURN s = 1 AS v", "name": "operand_class_1605_unwound_string_eq_int", "schema": "social_integration"}
+{"cypher": "UNWIND [1.5] AS x RETURN x = '1.5' AS v", "name": "operand_class_1605_unwound_float_eq_string", "schema": "social_integration"}
