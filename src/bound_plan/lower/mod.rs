@@ -419,6 +419,8 @@ fn lower_pass(
         as_values: BTreeSet::new(),
         unstable: &unstable,
         stable,
+        text_columns: Default::default(),
+        refuse_columns: Default::default(),
     };
     if let BoundOp::Union {
         arms,
@@ -457,6 +459,14 @@ struct Query<'a> {
     /// Lower what depends on the order an evaluation produces rows in to
     /// the same rows and values on every evaluation ([`Lowerer::stable`]).
     stable: bool,
+    /// Columns of this plain (not ALL) UNION mixing a built list arm with
+    /// a `nodes(p)` / `relationships(p)` arm (`union.rs`): only theirs
+    /// take the canonical text identity, keyed alike in every arm
+    /// (#1362). Every other column keeps main's raw identity keys.
+    text_columns: BTreeSet<String>,
+    /// The `text_columns` whose path arm is a walk: a built arm's texts
+    /// a walk casts are refused there (#1362 review).
+    refuse_columns: BTreeSet<String>,
 }
 
 /// A lowered query ending in RETURN ([`Query::lower`]).
@@ -577,6 +587,8 @@ impl Query<'_> {
             unordered_numbers: HashSet::new(),
             unstable: BTreeSet::new(),
             stable: self.stable,
+            text_columns: self.text_columns.clone(),
+            refuse_columns: self.refuse_columns.clone(),
             final_items: false,
             collect_by_any: false,
             grouped_with: None,
@@ -1824,6 +1836,11 @@ struct Lowerer<'s> {
     /// after their own keys (ties broken). Set for a second lowering when
     /// the first reads such a CTE more than once ([`lower_over`]).
     stable: bool,
+    /// This lowering is a plain UNION arm: the columns taking the
+    /// canonical text identity ([`Query::text_columns`]), and those
+    /// whose walk-cast texts are refused ([`Query::refuse_columns`]).
+    text_columns: BTreeSet<String>,
+    refuse_columns: BTreeSet<String>,
     /// The final SELECT's items are being lowered.
     final_items: bool,
     /// The projection being lowered collects in the order of such a number.
@@ -2285,6 +2302,8 @@ impl<'s> Lowerer<'s> {
                     as_values: BTreeSet::new(),
                     unstable: &unstable,
                     stable: self.stable,
+                    text_columns: Default::default(),
+                    refuse_columns: Default::default(),
                 };
                 let mut ctes = std::mem::take(&mut self.ctes);
                 let arm = query.lower(plan, &mut ctes);
@@ -2352,6 +2371,8 @@ impl<'s> Lowerer<'s> {
             as_values: BTreeSet::new(),
             unstable: &unstable,
             stable: self.stable,
+            text_columns: Default::default(),
+            refuse_columns: Default::default(),
         };
         // The arms' CTEs name themselves after the ones already lowered.
         let lowered = union::lower(&query, arms, arm_columns, all, self.ctes.len(), false)?;
@@ -8739,7 +8760,12 @@ impl<'s> Lowerer<'s> {
                             body.distinct_keys.push(e.clone());
                         }
                     }
-                    self.identities.push((it.name.clone(), vec![e]));
+                    // A list's identity is its elements' canonical identity
+                    // texts (#1362), not its tuple list: the one spelling a
+                    // `nodes(p)` / `relationships(p)` arm also registers.
+                    let identity = self.elements_identity(&it.expr, &e, &it.name)?;
+                    self.identities
+                        .push((it.name.clone(), vec![identity.unwrap_or(e)]));
                     shape.push(ResultColumn {
                         name: it.name.clone(),
                         kind: ResultKind::Graph(ty),

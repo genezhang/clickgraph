@@ -7667,6 +7667,7 @@ fn a_union_keeps_elements_apart_by_identity() {
         &shapes_schema(),
     );
     assert!(
+        // Not a text column (#1362 round 2): main's raw identity key.
         sql.contains(r#"'-') AS "__cg_w1_c3", 1 AS "__cg_w1_c4", v1.kid AS "__cg_w1_k0" FROM"#)
             && sql.contains(r#"w2.__cg_w2_k0 AS "__cg_k0" FROM with_w2 AS w2"#)
             // Grouped by every column's key and the identity.
@@ -7695,6 +7696,238 @@ fn a_union_keeps_elements_apart_by_identity() {
         &shapes_schema(),
     );
     assert!(!sql.contains("__cg_k0"), "{sql}");
+}
+
+/// #1362 (S15c): plain `UNION` of `[a, b]` and `nodes(p)` (and `[r]` /
+/// `relationships(p)`) — both arms' `__cg_k0` spell the canonical identity
+/// texts (`walk_key_sql` / `rel_key`, as `path_key` spells them), each
+/// wrapped in the distinct key, so the shared list dedups to one row.
+#[test]
+fn plain_union_of_a_list_literal_and_nodes_p_1362() {
+    let got = squash(&sql(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN [a, b] AS l \
+         UNION MATCH p = (a:User)-[:FOLLOWS]->(b:User) RETURN nodes(p) AS l",
+    ));
+    // The `[a, b]` arm: its tuples mapped to `walk_key_sql` texts, keyed.
+    assert!(
+        got.contains(
+            "dynamicType(CAST(arrayMap(__cg_e -> concat('User', ':', \
+             toString(tupleElement(__cg_e, 1))),"
+        ),
+        "{got}"
+    );
+    // The `nodes(p)` arm: `path_key`'s texts, keyed alike.
+    assert!(
+        got.contains("dynamicType(CAST([concat('User', ':', toString("),
+        "{got}"
+    );
+    assert_eq!(got.matches(r#"AS "__cg_w1_k0""#).count(), 1, "{got}");
+    assert_eq!(got.matches(r#"AS "__cg_w2_k0""#).count(), 1, "{got}");
+    assert!(got.ends_with("w3.__cg_k0"), "{got}");
+    // The `relationships(p)` sibling: `rel_key` texts from the tuples.
+    let got = squash(&sql(
+        "MATCH (a:User)-[r:FOLLOWS]->(b:User) RETURN [r] AS l \
+         UNION MATCH p = (a:User)-[:FOLLOWS]->(b:User) RETURN relationships(p) AS l",
+    ));
+    assert!(
+        got.contains(
+            "dynamicType(CAST(arrayMap(__cg_e -> concat('FOLLOWS:User:User:', \
+             toString(tupleElement(__cg_e, 3))),"
+        ),
+        "{got}"
+    );
+    assert!(
+        got.contains("dynamicType(CAST([concat('FOLLOWS:User:User:', toString("),
+        "{got}"
+    );
+    // Carried by a WITH, the list still registers the canonical texts.
+    let got = squash(&sql(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH [a, b] AS l RETURN l \
+         UNION MATCH p = (a:User)-[:FOLLOWS]->(b:User) RETURN nodes(p) AS l",
+    ));
+    assert!(
+        got.contains(
+            "dynamicType(CAST(arrayMap(__cg_e -> concat('User', ':', \
+             toString(tupleElement(__cg_e, 1))),"
+        ),
+        "{got}"
+    );
+    // UNION ALL exports no identity: its shape is unchanged.
+    let got = squash(&sql(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN [a, b] AS l \
+         UNION ALL MATCH p = (a:User)-[:FOLLOWS]->(b:User) RETURN nodes(p) AS l",
+    ));
+    assert!(!got.contains("__cg_k0"), "{got}");
+    assert!(got.contains(r#"AS "__cg_c0""#), "{got}");
+}
+
+/// #1360's Day schema (`Date` nodes; `E1` ends `DateTime`, `E2` ends `Date`,
+/// types fed by discovery): a walk over `E1|E2` casts both sides' key texts
+/// to `DateTime64(3)`, where a tuple arm spells its raw `Date` text.
+fn day_walk_schema(datetime_edge: bool) -> GraphSchema {
+    let edges = match datetime_edge {
+        true => {
+            "    - type: E1\n      database: db\n      table: e1\n      from_id: d1\n      \
+             to_id: d2\n      from_node: Day\n      to_node: Day\n      \
+             auto_discover_columns: true\n      property_mappings: {}\n"
+        }
+        false => "",
+    };
+    let config = GraphSchemaConfig::from_yaml_str(&format!(
+        "name: lower_day_walk\ngraph_schema:\n  nodes:\n    - label: Day\n      \
+         database: db\n      table: days\n      node_id: d\n      \
+         auto_discover_columns: true\n      property_mappings: {{}}\n  edges:\n{edges}    \
+         - type: E2\n      database: db\n      table: e2\n      from_id: d1\n      \
+         to_id: d2\n      from_node: Day\n      to_node: Day\n      \
+         auto_discover_columns: true\n      property_mappings: {{}}\n"
+    ))
+    .unwrap();
+    let mut columns = crate::graph_catalog::column_info::DiscoveredColumns::default();
+    columns.insert(
+        "db",
+        "days",
+        vec![
+            crate::graph_catalog::column_info::ColumnInfo::new("d".to_string(), "Date".to_string()),
+            crate::graph_catalog::column_info::ColumnInfo::new(
+                "nm".to_string(),
+                "String".to_string(),
+            ),
+        ],
+    );
+    let ends = |t: &str| {
+        vec![
+            crate::graph_catalog::column_info::ColumnInfo::new("d1".to_string(), t.to_string()),
+            crate::graph_catalog::column_info::ColumnInfo::new("d2".to_string(), t.to_string()),
+        ]
+    };
+    if datetime_edge {
+        columns.insert("db", "e1", ends("DateTime"));
+    }
+    columns.insert("db", "e2", ends("Date"));
+    config.to_graph_schema_with_columns(&columns).unwrap()
+}
+
+/// #1362 review: on a `Date` id met by `DateTime` ends, a variable-length
+/// arm's walk-key texts are cast (`value.rs` walk columns) where a tuple
+/// arm's are raw, so a plain UNION would key the shared list apart and
+/// silently return two rows. It is refused loud instead — in a plain UNION
+/// arm only: UNION ALL and a standalone RETURN still lower, and a
+/// homogeneous `Date` schema (no cast target) still lowers plain.
+#[test]
+fn plain_union_list_identity_refuses_walk_cast_targets_1362() {
+    let schema = day_walk_schema(true);
+    let refuse = |q: &str| match translate_bound_plan(q, &schema, &ReadOptions::default()) {
+        Err(e) => e,
+        Ok(t) => panic!("{q}: expected loud refusal, got:\n{}", t.sql),
+    };
+    let e = refuse(
+        "MATCH (a:Day)-[:E1]->(b:Day) RETURN [a, b] AS l \
+         UNION MATCH p = (a:Day)-[:E1|E2*1..2]->(b:Day) RETURN nodes(p) AS l",
+    );
+    assert!(e.contains("plain UNION"), "{e}");
+    let e = refuse(
+        "MATCH (a:Day)-[r:E1]->(b:Day) RETURN [r] AS l \
+         UNION MATCH p = (a:Day)-[:E1|E2*1..2]->(b:Day) RETURN relationships(p) AS l",
+    );
+    assert!(e.contains("plain UNION"), "{e}");
+    // UNION ALL exports no identity: unchanged, still lowered.
+    let got = squash(
+        &translate_bound_plan(
+            "MATCH (a:Day)-[:E1]->(b:Day) RETURN [a, b] AS l \
+             UNION ALL MATCH p = (a:Day)-[:E1|E2*1..2]->(b:Day) RETURN nodes(p) AS l",
+            &schema,
+            &ReadOptions::default(),
+        )
+        .unwrap()
+        .sql,
+    );
+    assert!(!got.contains("__cg_k0"), "{got}");
+    // A standalone list RETURN registers no exported identity: still lowered.
+    translate_bound_plan(
+        "MATCH (a:Day)-[:E1]->(b:Day) RETURN [a, b] AS l",
+        &schema,
+        &ReadOptions::default(),
+    )
+    .unwrap();
+    // No mixed end types (node and edge both `Date`): no cast target, plain
+    // UNION still lowers with the canonical raw texts keyed.
+    let got = squash(
+        &translate_bound_plan(
+            "MATCH (a:Day)-[:E2]->(b:Day) RETURN [a, b] AS l \
+             UNION MATCH p = (a:Day)-[:E2]->(b:Day) RETURN nodes(p) AS l",
+            &day_walk_schema(false),
+            &ReadOptions::default(),
+        )
+        .unwrap()
+        .sql,
+    );
+    assert!(
+        got.contains(
+            "dynamicType(CAST(arrayMap(__cg_e -> concat('Day', ':', \
+             toString(tupleElement(__cg_e, 1))),"
+        ),
+        "{got}"
+    );
+}
+
+/// #1362 round 2: the canonical text identity (and its walk-cast refusal)
+/// applies only where a plain UNION mixes a built list with a
+/// `nodes(p)` / `relationships(p)` arm. When every arm builds its list,
+/// the UNION keeps main's keys (the named tuple-list column, raw), so a
+/// `Date` id met by `DateTime` ends no longer refuses UNIONs main
+/// answers. A mixed arm against a FIXED path (no walk keys to cast)
+/// still keys by the canonical texts and lowers.
+#[test]
+fn plain_union_all_built_lists_keep_main_keys_on_mismatched_ids_1362() {
+    let schema = day_walk_schema(true);
+    let lower = |q: &str| {
+        squash(
+            &translate_bound_plan(q, &schema, &ReadOptions::default())
+                .unwrap()
+                .sql,
+        )
+    };
+    // Every arm built: main's raw tuple-list identity, no text mapping,
+    // no refusal — node lists and relationship lists alike.
+    let got = lower(
+        "MATCH (a:Day)-[:E1]->(b:Day) RETURN [a, b] AS l \
+         UNION MATCH (a:Day)-[:E1]->(b:Day) RETURN [a, b] AS l",
+    );
+    assert!(got.contains(r#"AS "__cg_w1_k0""#), "{got}");
+    // The identity is the raw tuple list, not the canonical texts.
+    assert!(
+        !got.contains("concat('Day', ':', toString(tupleElement(__cg_e, 1)))"),
+        "{got}"
+    );
+    let got = lower(
+        "MATCH (a:Day)-[r:E1]->(b:Day) RETURN [r] AS l \
+         UNION MATCH (a:Day)-[r:E1]->(b:Day) RETURN [r] AS l",
+    );
+    assert!(got.contains(r#"AS "__cg_w1_k0""#), "{got}");
+    assert!(
+        !got.contains("concat('E1:Day:Day:', toString(tupleElement(__cg_e, 3)))"),
+        "{got}"
+    );
+    // Mixed against a fixed path: the canonical texts, keyed alike.
+    let got = lower(
+        "MATCH (a:Day)-[:E1]->(b:Day) RETURN [a, b] AS l \
+         UNION MATCH p = (a:Day)-[:E1]->(b:Day) RETURN nodes(p) AS l",
+    );
+    assert!(
+        got.contains(
+            "dynamicType(CAST(arrayMap(__cg_e -> concat('Day', ':', \
+             toString(tupleElement(__cg_e, 1))),"
+        ),
+        "{got}"
+    );
+    let got = lower(
+        "MATCH (a:Day)-[r:E1]->(b:Day) RETURN [r] AS l \
+         UNION MATCH p = (a:Day)-[:E1]->(b:Day) RETURN relationships(p) AS l",
+    );
+    assert!(
+        got.contains("dynamicType(CAST(arrayMap(__cg_e -> concat('E1:Day:Day:',"),
+        "{got}"
+    );
 }
 
 /// S12d: on Spark a UNION's column of values is a VARIANT, grouped by a

@@ -1624,3 +1624,7 @@
 {"cypher": "WITH collect({k: 2}) AS ks MATCH (u:User) WHERE u.user_id = ks[0].k RETURN u.name", "name": "subscript_map_key_1607_collect", "schema": "social_integration"}
 {"cypher": "UNWIND [1, 'a', null] AS x RETURN x", "name": "unwind_variant_null_literal_1574", "schema": "social_integration"}
 {"cypher": "UNWIND [1, 'a', null] AS x RETURN count(x) AS c, count(*) AS t", "name": "unwind_variant_null_literal_count_1574", "schema": "social_integration"}
+{"cypher": "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN [a, b] AS l UNION MATCH p = (a:User)-[:FOLLOWS]->(b:User) RETURN nodes(p) AS l", "name": "union_list_literal_nodes_p", "schema": "social_integration"}
+{"cypher": "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN [a, b] AS l UNION ALL MATCH p = (a:User)-[:FOLLOWS]->(b:User) RETURN nodes(p) AS l", "name": "union_list_literal_nodes_p_all", "schema": "social_integration"}
+{"cypher": "MATCH (a:User)-[r:FOLLOWS]->(b:User) RETURN [r] AS l UNION MATCH p = (a:User)-[:FOLLOWS]->(b:User) RETURN relationships(p) AS l", "name": "union_list_literal_relationships_p", "schema": "social_integration"}
+{"cypher": "MATCH (a:User)-[r:FOLLOWS]->(b:User) RETURN [r] AS l UNION ALL MATCH p = (a:User)-[:FOLLOWS]->(b:User) RETURN relationships(p) AS l", "name": "union_list_literal_relationships_p_all", "schema": "social_integration"}

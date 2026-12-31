@@ -23,6 +23,7 @@ mod metrics_endpoint_tests;
 mod negated_float_live_tests;
 mod node_list_live_tests;
 mod order_key_live_tests;
+mod plain_union_live_tests;
 mod reduce_accumulator_live_tests;
 mod schema_registry_tests;
 mod shortest_union_live_tests;
