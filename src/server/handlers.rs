@@ -1,4 +1,8 @@
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use axum::{
     extract::{Request, State},
@@ -355,11 +359,32 @@ pub async fn health_check(State(app_state): State<Arc<AppState>>) -> impl IntoRe
     Json(body)
 }
 
-/// `GET /ready` — readiness for background boot replay: 503 with progress
-/// counts while restoring, 200 once complete (degraded endings included).
-/// Flag off (or replay unnecessary) the phase never enters `in_progress`,
-/// so this is always 200.
+/// Bound on the `/ready` backend ping: a wedged or unreachable
+/// ClickHouse must fail readiness fast, never hang the probe.
+pub const READY_PING_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// `GET /ready` — readiness: 503 with progress counts while restoring,
+/// plus a bounded `SELECT 1` ping of the backend executor (role `None`)
+/// on every request — no caching, since `SELECT 1` is cheap and staleness
+/// would mask an outage the probe is meant to catch. Outcomes:
+/// restoring wins the 503 status either way, with `"clickhouse":"ok"` or
+/// `"error"` distinguishing the ping; not restoring with a failed/timed-out
+/// ping is 503 `unavailable`; ping ok is 200 `ready`. With the background
+/// replay flag on, `restored`/`total` ride along on the not-restoring
+/// bodies too; flag off they are omitted. The ping applies flag-off as
+/// well — a deliberate redefinition of this (new) endpoint only; `/health`
+/// stays a pure liveness check.
 pub async fn ready_check(State(app_state): State<Arc<AppState>>) -> Response {
+    let ping_ok = matches!(
+        tokio::time::timeout(
+            READY_PING_TIMEOUT,
+            app_state.executor.execute_json("SELECT 1", None),
+        )
+        .await,
+        Ok(Ok(_))
+    );
+    let clickhouse = if ping_ok { "ok" } else { "error" };
+
     if app_state.schema_restore.is_in_progress() {
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -367,11 +392,24 @@ pub async fn ready_check(State(app_state): State<Arc<AppState>>) -> Response {
                 "status": "restoring",
                 "restored": app_state.schema_restore.restored(),
                 "total": app_state.schema_restore.total(),
+                "clickhouse": clickhouse,
             })),
         )
             .into_response()
     } else {
-        Json(serde_json::json!({ "status": "ready" })).into_response()
+        let mut body = serde_json::json!({
+            "status": if ping_ok { "ready" } else { "unavailable" },
+            "clickhouse": clickhouse,
+        });
+        if app_state.config.schema_replay_background {
+            body["restored"] = serde_json::json!(app_state.schema_restore.restored());
+            body["total"] = serde_json::json!(app_state.schema_restore.total());
+        }
+        if ping_ok {
+            Json(body).into_response()
+        } else {
+            (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
+        }
     }
 }
 
