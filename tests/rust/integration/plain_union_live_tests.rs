@@ -143,19 +143,23 @@ async fn plain_union_of_a_list_literal_and_nodes_p_dedups_on_live_clickhouse() {
 /// server's behalf (translation never reaches it). The homogeneous `Date`
 /// schema (no cast target) still dedups to one row live.
 fn day_schema(datetime_edge: bool) -> GraphSchema {
+    day_schema_in("live_union", datetime_edge)
+}
+
+fn day_schema_in(db: &str, datetime_edge: bool) -> GraphSchema {
     let e1 = match datetime_edge {
-        true => {
-            "    - type: E1\n      database: live_union\n      table: e1\n      \
-                  from_id: d1\n      to_id: d2\n      from_node: Day\n      to_node: Day\n      \
-                  column_types: {d1: DateTime, d2: DateTime}\n      property_mappings: {}\n"
-        }
-        false => "",
+        true => format!(
+            "    - type: E1\n      database: {db}\n      table: e1\n      \
+             from_id: d1\n      to_id: d2\n      from_node: Day\n      to_node: Day\n      \
+             column_types: {{d1: DateTime, d2: DateTime}}\n      property_mappings: {{}}\n"
+        ),
+        false => String::new(),
     };
     GraphSchemaConfig::from_yaml_str(&format!(
-        "graph_schema:\n  nodes:\n    - label: Day\n      database: live_union\n      \
+        "graph_schema:\n  nodes:\n    - label: Day\n      database: {db}\n      \
          table: days\n      node_id: d\n      property_mappings:\n        d: d\n        nm: nm\n      \
          column_types: {{d: Date, nm: String}}\n  edges:\n{e1}    - type: E2\n      \
-         database: live_union\n      table: e2\n      from_id: d1\n      to_id: d2\n      \
+         database: {db}\n      table: e2\n      from_id: d1\n      to_id: d2\n      \
          from_node: Day\n      to_node: Day\n      column_types: {{d1: Date, d2: Date}}\n      \
          property_mappings: {{}}\n"
     ))
@@ -165,9 +169,15 @@ fn day_schema(datetime_edge: bool) -> GraphSchema {
 }
 
 async fn day_rows(cypher: &str, datetime_edge: bool) -> Vec<Value> {
-    let sql =
-        clickgraph::clickhouse_query_generator::cypher_to_sql(cypher, &day_schema(datetime_edge))
-            .unwrap();
+    day_rows_in("live_union", cypher, datetime_edge).await
+}
+
+async fn day_rows_in(db: &str, cypher: &str, datetime_edge: bool) -> Vec<Value> {
+    let sql = clickgraph::clickhouse_query_generator::cypher_to_sql(
+        cypher,
+        &day_schema_in(db, datetime_edge),
+    )
+    .unwrap();
     let json: Value = serde_json::from_str(&post(&sql).await).unwrap();
     json["data"].as_array().unwrap().clone()
 }
@@ -232,4 +242,88 @@ async fn plain_union_list_on_a_date_id_with_cast_walk_targets_refuses_on_live_cl
     )
     .await;
     assert_eq!(got.len(), 2, "{got:?}");
+}
+
+/// #1362 round 2: on the mismatched schema (`Date` ids, `DateTime` E1
+/// ends) a plain UNION whose every arm builds its list keeps main's
+/// keys and answers (one deduped row), and a mixed arm against a fixed
+/// path (no walk keys to cast) still dedups to one row.
+#[tokio::test]
+async fn plain_union_all_built_and_mixed_fixed_on_mismatched_ids_live() {
+    if std::env::var("CLICKHOUSE_URL").is_err() {
+        println!("skipping: CLICKHOUSE_URL not set (offline suite)");
+        return;
+    }
+    for sql in [
+        "CREATE DATABASE IF NOT EXISTS live_union_mismatch",
+        "DROP TABLE IF EXISTS live_union_mismatch.days",
+        "DROP TABLE IF EXISTS live_union_mismatch.e1",
+        "DROP TABLE IF EXISTS live_union_mismatch.e2",
+        "CREATE TABLE live_union_mismatch.days (d Date, nm String) ENGINE = MergeTree ORDER BY d",
+        "CREATE TABLE live_union_mismatch.e1 (d1 DateTime, d2 DateTime) ENGINE = MergeTree ORDER BY d1",
+        "CREATE TABLE live_union_mismatch.e2 (d1 Date, d2 Date) ENGINE = MergeTree ORDER BY d1",
+        "INSERT INTO live_union_mismatch.days VALUES ('2024-01-01', 'a'), ('2024-01-02', 'b')",
+        "INSERT INTO live_union_mismatch.e1 VALUES ('2024-01-01 00:00:00', '2024-01-02 00:00:00')",
+        "INSERT INTO live_union_mismatch.e2 VALUES ('2024-01-01', '2024-01-02')",
+    ] {
+        post(sql).await;
+    }
+    // All-built node lists: dedups to one row, as main answered.
+    let got = day_rows_in(
+        "live_union_mismatch",
+        "MATCH (a:Day)-[:E1]->(b:Day) RETURN [a, b] AS l \
+         UNION MATCH (a:Day)-[:E1]->(b:Day) RETURN [a, b] AS l",
+        true,
+    )
+    .await;
+    assert_eq!(got.len(), 1, "{got:?}");
+    let dates: Vec<Value> = got[0]["l"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["properties"]["d"].clone())
+        .collect();
+    assert_eq!(
+        dates,
+        [
+            serde_json::json!("2024-01-01"),
+            serde_json::json!("2024-01-02")
+        ],
+        "{got:?}"
+    );
+    // All-built relationship lists: likewise.
+    let got = day_rows_in(
+        "live_union_mismatch",
+        "MATCH (a:Day)-[r:E1]->(b:Day) RETURN [r] AS l \
+         UNION MATCH (a:Day)-[r:E1]->(b:Day) RETURN [r] AS l",
+        true,
+    )
+    .await;
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0]["l"][0]["type"], serde_json::json!("E1"), "{got:?}");
+    // Mixed arms against a fixed path: the shared list dedups to one row.
+    let got = day_rows_in(
+        "live_union_mismatch",
+        "MATCH (a:Day)-[:E1]->(b:Day) RETURN [a, b] AS l \
+         UNION MATCH p = (a:Day)-[:E1]->(b:Day) RETURN nodes(p) AS l",
+        true,
+    )
+    .await;
+    assert_eq!(got.len(), 1, "{got:?}");
+    let got = day_rows_in(
+        "live_union_mismatch",
+        "MATCH (a:Day)-[r:E1]->(b:Day) RETURN [r] AS l \
+         UNION MATCH p = (a:Day)-[:E1]->(b:Day) RETURN relationships(p) AS l",
+        true,
+    )
+    .await;
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(got[0]["l"][0]["type"], serde_json::json!("E1"), "{got:?}");
+    for sql in [
+        "DROP TABLE IF EXISTS live_union_mismatch.days",
+        "DROP TABLE IF EXISTS live_union_mismatch.e1",
+        "DROP TABLE IF EXISTS live_union_mismatch.e2",
+    ] {
+        post(sql).await;
+    }
 }

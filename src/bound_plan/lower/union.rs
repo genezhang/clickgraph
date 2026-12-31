@@ -50,6 +50,7 @@ use super::{
     LoweredQuery, Query, ResultColumn, ResultKind,
 };
 use crate::bound_plan::types::{BoundOp, ProjItem, VarId};
+use crate::query_planner::logical_expr::LogicalExpr;
 
 /// The UNION's columns of its rows' order: the arm, and the row's number in
 /// its arm.
@@ -89,6 +90,14 @@ pub(super) fn lower(
     // whose rows the enclosing plan aggregates, orders or groups).
     dynamic_values: bool,
 ) -> Result<Lowered, LowerError> {
+    // #1362 round 2: the columns mixing a built list arm with a
+    // `nodes(p)` / `relationships(p)` arm, decided from every arm
+    // before any is lowered.
+    let (text_columns, refuse_columns) = if all {
+        (BTreeSet::new(), BTreeSet::new())
+    } else {
+        mixed_text_columns(arms)
+    };
     let mut as_values = q.as_values.clone();
     // Columns an earlier pass found to hold `id()`s read differently
     // (`mixed_ids`): their final kind is the numbered one (S15g, #1383).
@@ -102,7 +111,8 @@ pub(super) fn lower(
             as_values: as_values.clone(),
             unstable: q.unstable,
             stable: q.stable,
-            plain_union: !all,
+            text_columns: text_columns.clone(),
+            refuse_columns: refuse_columns.clone(),
         };
         // Only the last pass's CTEs are the plan's.
         q.unstable.borrow_mut().clear();
@@ -244,13 +254,19 @@ fn lower_arms(
                     continue;
                 };
                 for e in identity {
-                    // Keyed alike in every arm (#1362): one type for
-                    // `__cg_k{m}`, so the arms' UNION ALL type-checks and
-                    // the final GROUP BY groups the strings.
-                    plan.select.items.push(select(
-                        RenderExpr::Raw((spelling.distinct_key)(&render_expr_to_sql_plain(e))),
-                        &format!("__cg_{alias}_k{identity_columns}"),
-                    ));
+                    // #1362: in a text column the identity is keyed alike
+                    // in every arm — one type for `__cg_k{m}`, so the
+                    // arms' UNION ALL type-checks and the final GROUP BY
+                    // groups the strings. Every other column keeps
+                    // main's raw (named-column) identity.
+                    let e = if q.text_columns.contains(&c.name) {
+                        RenderExpr::Raw((spelling.distinct_key)(&render_expr_to_sql_plain(e)))
+                    } else {
+                        e.clone()
+                    };
+                    plan.select
+                        .items
+                        .push(select(e, &format!("__cg_{alias}_k{identity_columns}")));
                     identity_columns += 1;
                 }
             }
@@ -436,6 +452,126 @@ fn lower_arms(
         .map(|(n, _)| n.clone())
         .collect();
     Ok(Pass::Lowered(Box::new(Lowered { plan, shape, wide })))
+}
+
+/// #1362 round 2: a plain UNION's columns mixing a built list arm with a
+/// `nodes(p)` / `relationships(p)` arm — the only ones taking the
+/// canonical text identity — and, among them, those whose path arm is a
+/// walk (variable-length or shortest path), whose casts a built arm
+/// cannot spell under. Decided from the arms' bound plans before any
+/// arm is lowered: an item is path-derived when, through its own arm's
+/// WITH bindings, it is `nodes(p)` / `relationships(p)`.
+fn mixed_text_columns(arms: &[BoundOp]) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut kinds: HashMap<String, Vec<Option<bool>>> = HashMap::new();
+    for arm in arms {
+        let (binds, walks) = arm_bindings(arm);
+        let BoundOp::Project { projection, .. } = arm else {
+            continue;
+        };
+        for item in &projection.items {
+            let kind = path_kind(&item.expr, &binds, &walks, &mut BTreeSet::new());
+            kinds.entry(item.name.clone()).or_default().push(kind);
+        }
+    }
+    let (mut text, mut refuse) = (BTreeSet::new(), BTreeSet::new());
+    for (name, ks) in kinds {
+        let path = ks.iter().any(Option::is_some);
+        let built = ks.iter().any(Option::is_none);
+        if path && built {
+            if ks.iter().flatten().any(|walk| *walk) {
+                refuse.insert(name.clone());
+            }
+            text.insert(name);
+        }
+    }
+    (text, refuse)
+}
+
+/// An arm's bindings (its WITH / RETURN / UNWIND items, the root-most
+/// winning) and, per path variable, whether its pattern part walks.
+fn arm_bindings(arm: &BoundOp) -> (HashMap<VarId, &LogicalExpr>, HashMap<VarId, bool>) {
+    let (mut binds, mut walks): (HashMap<VarId, &LogicalExpr>, HashMap<VarId, bool>) =
+        (HashMap::new(), HashMap::new());
+    let mut op: Option<&BoundOp> = Some(arm);
+    while let Some(current) = op {
+        match current {
+            BoundOp::Project { input, projection } => {
+                for item in &projection.items {
+                    binds.entry(item.var).or_insert(&item.expr);
+                }
+                op = Some(input.as_ref());
+            }
+            BoundOp::Match { input, pattern, .. } => {
+                for part in &pattern.parts {
+                    if let Some(p) = part.path_var {
+                        let walk =
+                            part.shortest.is_some() || part.rels.iter().any(|r| r.length.is_some());
+                        *walks.entry(p).or_insert(false) |= walk;
+                    }
+                }
+                op = Some(input.as_ref());
+            }
+            BoundOp::Unwind { input, expr, var } => {
+                binds.entry(*var).or_insert(expr);
+                op = Some(input.as_ref());
+            }
+            BoundOp::Call { input, .. }
+            | BoundOp::Sort { input, .. }
+            | BoundOp::Skip { input, .. }
+            | BoundOp::Limit { input, .. }
+            | BoundOp::Filter { input, .. } => op = Some(input.as_ref()),
+            BoundOp::Unit | BoundOp::Union { .. } => op = None,
+        }
+    }
+    (binds, walks)
+}
+
+/// `Some(walk)` when `expr` (through `binds`) is `nodes(p)` /
+/// `relationships(p)` and `p`'s pattern part walks; `None` otherwise.
+fn path_kind(
+    expr: &LogicalExpr,
+    binds: &HashMap<VarId, &LogicalExpr>,
+    walks: &HashMap<VarId, bool>,
+    seen: &mut BTreeSet<VarId>,
+) -> Option<bool> {
+    use crate::query_planner::logical_expr::TableAlias;
+    match expr {
+        LogicalExpr::TableAlias(TableAlias(n)) => {
+            let v = super::parse_var(n)?;
+            if !seen.insert(v) {
+                return None;
+            }
+            binds.get(&v).and_then(|e| path_kind(e, binds, walks, seen))
+        }
+        LogicalExpr::ScalarFnCall(f)
+            if matches!(
+                f.name.to_ascii_lowercase().as_str(),
+                "nodes" | "relationships"
+            ) && f.args.len() == 1 =>
+        {
+            Some(
+                final_var(&f.args[0], binds)
+                    .and_then(|v| walks.get(&v).copied())
+                    .unwrap_or(true),
+            )
+        }
+        _ => None,
+    }
+}
+
+/// The variable `expr` finally names, through `binds` (`WITH p AS q`).
+fn final_var(expr: &LogicalExpr, binds: &HashMap<VarId, &LogicalExpr>) -> Option<VarId> {
+    use crate::query_planner::logical_expr::TableAlias;
+    match expr {
+        LogicalExpr::TableAlias(TableAlias(n)) => {
+            let v = super::parse_var(n)?;
+            match binds.get(&v) {
+                Some(e) => final_var(e, binds),
+                None => Some(v),
+            }
+        }
+        _ => None,
+    }
 }
 
 /// The columns where `first` and `other` hold nodes of different labels, or

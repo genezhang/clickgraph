@@ -367,15 +367,21 @@ impl<'s> Lowerer<'s> {
     /// The canonical identity text of the element tuple `t` (SQL): as
     /// `path_key` spells it (`walk_key_sql` for a node, `rel_key` for a
     /// relationship), from the tuple's `Layout` identity slots (#1362).
-    pub(super) fn elem_identity_text(&self, t: &str, elem: &Elem) -> Result<String, LowerError> {
-        // #1362 review: in a plain UNION arm these texts meet a walk arm's,
-        // whose columns carry #1360 casts wherever a part's types mix
+    pub(super) fn elem_identity_text(
+        &self,
+        t: &str,
+        elem: &Elem,
+        name: &str,
+    ) -> Result<String, LowerError> {
+        // #1362 review: where this column's plain UNION mixes a built
+        // list with a walk arm, these texts meet the walk's, whose
+        // columns carry #1360 casts wherever a part's types mix
         // (`Date` against `DateTime` ends: '2024-01-01' against
-        // '2024-01-01 00:00:00.000'). The tuple arm cannot spell under that
-        // walk's arms — it does not know them — so a text-changing fold is
-        // refused loud rather than keying the shared list apart into two
-        // rows. Outside a plain UNION the identity is never exported.
-        if self.plain_union && self.identity_text_cast_applies(elem) {
+        // '2024-01-01 00:00:00.000'). The tuple arm cannot spell under
+        // that walk's arms, so a text-changing fold is refused loud
+        // rather than keying the shared list apart into two rows.
+        // Outside such a column the identity is never exported.
+        if self.refuse_columns.contains(name) && self.identity_text_cast_applies(elem) {
             return unsupported(
                 "plain UNION of a list whose elements' identity texts a walk casts \
                  (mixed id part types): the arms would key the same list apart (#1362)",
@@ -459,20 +465,33 @@ impl<'s> Lowerer<'s> {
         &self,
         item: &LogicalExpr,
         e: &RenderExpr,
+        name: &str,
     ) -> Result<Option<RenderExpr>, LowerError> {
+        // #1362 round 2: only a column mixing a built list with a
+        // `nodes(p)` / `relationships(p)` arm takes the canonical texts;
+        // an all-built column keeps main's tuple-list identity.
+        if !self.text_columns.contains(name) {
+            return Ok(None);
+        }
         match self.kind(item) {
             Kind::List(k) if self.kinds_hold_elements(&k) => {
                 let kind = Kind::List(k);
-                let text = self.list_identity(&kind, &render_expr_to_sql_plain(e), 0)?;
+                let text = self.list_identity(&kind, &render_expr_to_sql_plain(e), 0, name)?;
                 Ok(Some(RenderExpr::Raw(text)))
             }
             _ => Ok(None),
         }
     }
 
-    fn list_identity(&self, kind: &Kind, list: &str, depth: usize) -> Result<String, LowerError> {
+    fn list_identity(
+        &self,
+        kind: &Kind,
+        list: &str,
+        depth: usize,
+        name: &str,
+    ) -> Result<String, LowerError> {
         match kind {
-            Kind::Element(elem) => self.elem_identity_text(list, elem),
+            Kind::Element(elem) => self.elem_identity_text(list, elem, name),
             Kind::List(inner) => {
                 let Some(spelling) = current_function_mapper().lists() else {
                     return unsupported("a list of nodes or relationships in this SQL dialect");
@@ -481,7 +500,7 @@ impl<'s> Lowerer<'s> {
                     0 => "__cg_e".to_string(),
                     d => format!("__cg_e{d}"),
                 };
-                let value = self.list_identity(inner, &x, depth + 1)?;
+                let value = self.list_identity(inner, &x, depth + 1, name)?;
                 Ok((spelling.map)(&x, &value, list))
             }
             _ => unsupported("internal: a list identity of no nodes or relationships"),

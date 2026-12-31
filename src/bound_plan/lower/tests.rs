@@ -7664,10 +7664,8 @@ fn a_union_keeps_elements_apart_by_identity() {
         &shapes_schema(),
     );
     assert!(
-        // The identity is keyed (#1362): `distinct_key(v1.kid)` as `__cg_w1_k0`.
-        sql.contains(
-            r#"1 AS "__cg_w1_c4", multiIf(((startsWith(replaceRegexpOne(dynamicType(CAST(v1.kid, 'Dynamic'))"#
-        ) && sql.contains(r#"AS "__cg_w1_k0" FROM"#)
+        // Not a text column (#1362 round 2): main's raw identity key.
+        sql.contains(r#"'-') AS "__cg_w1_c3", 1 AS "__cg_w1_c4", v1.kid AS "__cg_w1_k0" FROM"#)
             && sql.contains(r#"w2.__cg_w2_k0 AS "__cg_k0" FROM with_w2 AS w2"#)
             // Grouped by every column's key and the identity.
             && sql.contains(r#"SELECT any(w3.__cg_c0) AS "k.from_id","#)
@@ -7683,8 +7681,7 @@ fn a_union_keeps_elements_apart_by_identity() {
         &social(),
     );
     assert!(
-        sql.contains("dynamicType(CAST(v1.__cg_rid_0, 'Dynamic'))")
-            && sql.contains(r#"AS "__cg_w3_k3""#)
+        sql.contains(r#"v1.__cg_rid_0 AS "__cg_w3_k3""#)
             && sql.ends_with(
                 "toString(w7.__cg_c0)))), w7.__cg_k0, w7.__cg_k1, w7.__cg_k2, w7.__cg_k3"
             ),
@@ -7866,6 +7863,66 @@ fn plain_union_list_identity_refuses_walk_cast_targets_1362() {
             "dynamicType(CAST(arrayMap(__cg_e -> concat('Day', ':', \
              toString(tupleElement(__cg_e, 1))),"
         ),
+        "{got}"
+    );
+}
+
+/// #1362 round 2: the canonical text identity (and its walk-cast refusal)
+/// applies only where a plain UNION mixes a built list with a
+/// `nodes(p)` / `relationships(p)` arm. When every arm builds its list,
+/// the UNION keeps main's keys (the named tuple-list column, raw), so a
+/// `Date` id met by `DateTime` ends no longer refuses UNIONs main
+/// answers. A mixed arm against a FIXED path (no walk keys to cast)
+/// still keys by the canonical texts and lowers.
+#[test]
+fn plain_union_all_built_lists_keep_main_keys_on_mismatched_ids_1362() {
+    let schema = day_walk_schema(true);
+    let lower = |q: &str| {
+        squash(
+            &translate_bound_plan(q, &schema, &ReadOptions::default())
+                .unwrap()
+                .sql,
+        )
+    };
+    // Every arm built: main's raw tuple-list identity, no text mapping,
+    // no refusal — node lists and relationship lists alike.
+    let got = lower(
+        "MATCH (a:Day)-[:E1]->(b:Day) RETURN [a, b] AS l \
+         UNION MATCH (a:Day)-[:E1]->(b:Day) RETURN [a, b] AS l",
+    );
+    assert!(got.contains(r#"AS "__cg_w1_k0""#), "{got}");
+    // The identity is the raw tuple list, not the canonical texts.
+    assert!(
+        !got.contains("concat('Day', ':', toString(tupleElement(__cg_e, 1)))"),
+        "{got}"
+    );
+    let got = lower(
+        "MATCH (a:Day)-[r:E1]->(b:Day) RETURN [r] AS l \
+         UNION MATCH (a:Day)-[r:E1]->(b:Day) RETURN [r] AS l",
+    );
+    assert!(got.contains(r#"AS "__cg_w1_k0""#), "{got}");
+    assert!(
+        !got.contains("concat('E1:Day:Day:', toString(tupleElement(__cg_e, 3)))"),
+        "{got}"
+    );
+    // Mixed against a fixed path: the canonical texts, keyed alike.
+    let got = lower(
+        "MATCH (a:Day)-[:E1]->(b:Day) RETURN [a, b] AS l \
+         UNION MATCH p = (a:Day)-[:E1]->(b:Day) RETURN nodes(p) AS l",
+    );
+    assert!(
+        got.contains(
+            "dynamicType(CAST(arrayMap(__cg_e -> concat('Day', ':', \
+             toString(tupleElement(__cg_e, 1))),"
+        ),
+        "{got}"
+    );
+    let got = lower(
+        "MATCH (a:Day)-[r:E1]->(b:Day) RETURN [r] AS l \
+         UNION MATCH p = (a:Day)-[:E1]->(b:Day) RETURN relationships(p) AS l",
+    );
+    assert!(
+        got.contains("dynamicType(CAST(arrayMap(__cg_e -> concat('E1:Day:Day:',"),
         "{got}"
     );
 }
