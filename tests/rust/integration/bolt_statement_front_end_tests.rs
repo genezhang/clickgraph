@@ -85,6 +85,8 @@ async fn logged_on(
         context.clone(),
         Arc::new(BoltConfig::default()),
         Arc::new(Capturing(captured.clone())),
+        Arc::new(clickgraph::server::security::SecurityServices::env_default()),
+        "127.0.0.1:0".to_string(),
     );
     let mut hello = HashMap::from([(
         "user_agent".to_string(),

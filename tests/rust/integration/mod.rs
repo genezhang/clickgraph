@@ -3,6 +3,7 @@
 //! These tests verify that components work together correctly with real dependencies.
 
 mod aggregate_order_live_tests;
+mod audit_config_tests;
 mod binder_corpus;
 mod bolt_statement_front_end_tests;
 mod clause_list_parity;
@@ -27,7 +28,6 @@ mod schema_registry_tests;
 mod shortest_union_live_tests;
 mod sql_generation_handler_comment_tests;
 mod subscript_map_key_live_tests;
-#[cfg(feature = "tls")]
 mod tls_config_tests;
 mod translate_seam_endpoint_tests;
 mod variant_null_unwind_live_tests;

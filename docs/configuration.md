@@ -103,6 +103,9 @@ Every server option except `--disable-bolt` (use `CLICKGRAPH_BOLT_ENABLED=false`
 | `CLICKGRAPH_TLS_CERT_SECRET` | — | unset |
 | `CLICKGRAPH_TLS_KEY_SECRET` | — | unset |
 | `CLICKGRAPH_TLS_CLIENT_CA_FILE` | — | unset |
+| `CLICKGRAPH_AUDIT_ENABLED` | — (env only) | `false` |
+| `CLICKGRAPH_AUDIT_FILE` | — | unset |
+| `CLICKGRAPH_AUDIT_INCLUDE_QUERY` | — | `false` |
 | `CLICKGRAPH_MAX_CTE_DEPTH` | `--max-cte-depth` | `100` |
 | `CLICKGRAPH_VALIDATE_SCHEMA` | `--validate-schema` | `false` |
 | `CLICKGRAPH_NEO4J_COMPAT_MODE` | `--neo4j-compat-mode` | `false` |
@@ -166,6 +169,27 @@ or half-open client cannot block the accept loop for everyone else.
 The published Docker image is built without the `tls` feature; see
 [TLS termination in Docker](docker-deployment.md#4-tls-termination) for
 how to build an image with it.
+
+### Audit Logging
+
+Audit logging is opt-in (#1561). Set `CLICKGRAPH_AUDIT_ENABLED=true` to
+record one JSON event per HTTP query, schema load/delete/read,
+SQL-generation request, Bolt auth attempt and Bolt `RUN` (plus `system`
+events for schemas restored at boot). Each event carries a per-sink
+monotonic `seq`, timestamp, principal, action, schema, outcome, error
+class, duration and peer. Parameter values are never recorded (only
+sorted parameter names); query text is included only with
+`CLICKGRAPH_AUDIT_INCLUDE_QUERY=true`, and then only in
+literals-stripped form.
+
+Events go to the structured log (target `clickgraph::audit`) by default,
+or append as JSON-lines to `CLICKGRAPH_AUDIT_FILE` (created `0600`) when
+set. A file that cannot be opened at startup is fatal. A failed write
+to the audit file after startup is logged (`audit sink write failed`)
+and the event is dropped, not retried — the audited operation still
+proceeds, and the missing `seq` shows the gap. With
+`CLICKGRAPH_AUDIT_ENABLED` unset (the default) no sink is built and no
+file is created.
 
 ## Schema Configuration
 
