@@ -2455,9 +2455,11 @@ graph_schema:
     ) -> (Database, Arc<std::sync::Mutex<Vec<String>>>) {
         use async_trait::async_trait;
         use clickgraph::executor::{ExecutorError, QueryExecutor};
+        type RegistryStore =
+            Arc<std::sync::Mutex<HashMap<(String, String), (String, String, String)>>>;
         struct RegistryExecutor {
             captured: Arc<std::sync::Mutex<Vec<String>>>,
-            store: Arc<std::sync::Mutex<HashMap<(String, String), (String, String, String)>>>,
+            store: RegistryStore,
         }
         #[async_trait]
         impl QueryExecutor for RegistryExecutor {
