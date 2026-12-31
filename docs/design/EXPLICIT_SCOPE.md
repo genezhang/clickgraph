@@ -5536,9 +5536,10 @@ nests a CTE, resolves a name backwards, or reads the schema outside
     25.8 and 26.7 (both repro queries, plus the same lists through a WITH),
     compared as node values, not ids.
 - [ ] **S15b: `count` / `CASE` / slice / `min` of lists of nodes, and
-  pattern comprehensions of nodes (#1378).** *(partly: #1640, merged 2026-12-29; left:
-  `min`, `head` / `last` / `tail` of a list of node lists, three levels of
-  nesting, a map holding a node list)*
+  pattern comprehensions of nodes (#1378).** *(partly: #1640, merged 2026-12-29, and #1671,
+  merged 2026-12-31; left: `min` / `max`, a map holding a node list, a
+  comprehension over three levels, `reverse()`, `UNION ALL` of lists of
+  different depth)*
   - Problem (oracle table in #1378, Neo4j 5.26 on a Person/KNOWS graph;
     re-probed at `1d1c4557` on the benchmark schema, refusals verbatim):
     `count([(a)-[:KNOWS]->(b) | b])` refuses at `lower/subquery.rs:671`
@@ -5602,7 +5603,7 @@ nests a CTE, resolves a name backwards, or reads the schema outside
     row an error golden); live Neo4j-oracle rows on ClickHouse 25.8 and
     26.7 reproducing the #1378 table (counts 5 / 2 / 0, slice counts,
     DISTINCT collects), `min` refused on both.
-- [ ] **S15c: plain `UNION` of a list of nodes built two ways (#1362).**
+- [x] **S15c: plain `UNION` of a list of nodes built two ways (#1362).** *(#1637, merged 2026-12-31)*
   - Problem: `MATCH (a:Acct)-[:SENT]->(b:Acct) RETURN [a, b] AS l UNION
     MATCH p = (a:Acct)-[:SENT]->(b:Acct) RETURN nodes(p) AS l` (and the
     `relationships(p)` sibling) — loud on ClickHouse (Wave 0 matrix said
@@ -5705,8 +5706,8 @@ nests a CTE, resolves a name backwards, or reads the schema outside
     (issue repro, lists compared as multisets of ids) and a Databricks
     rendered-SQL assert (Spark live run is owner-credentialed; name the
     oracle query in the PR).
-- [ ] **S15e: UNWIND of a list with a NULL element, `size()` of a UTF-8
-  element, UNWIND of a scalar (#1419).** Three facets, separately.
+- [x] **S15e: UNWIND of a list with a NULL element, `size()` of a UTF-8
+  element, UNWIND of a scalar (#1419).** *(#1634, merged 2026-12-31)* Three facets, separately.
   - (a) `UNWIND [[1,2],[3],null] AS l RETURN l` lowers at `1d1c4557`
     (ARRAY JOIN of the literal) and fails live `NO_COMMON_TYPE`: the
     literal's meeting type (`list_meeting_type`, `lower/unwind.rs:793`)

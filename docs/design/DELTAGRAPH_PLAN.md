@@ -612,6 +612,10 @@ ordering for non-impossible aggregate-constant terms and any user
 
 ### #1585 — in-query procedure CALL, GDS/APOC procedures (remainder)
 
+**Status:** merged 2026-12-31 (#1645 `subgraphNodes`, #1646 project / drop /
+Dijkstra). Left: fewer rounds with fractional weights, and reading a node's
+properties after the search.
+
 **Problem.** From the #1576 reproducible runner: `bi-10`, `bi-15`,
 `bi-19`, `bi-20`, `complex-14` fail on in-query procedure `CALL`
 (`benchmarks/ldbc_snb/queries/official/bi/bi-{10,15,19,20}.cypher`,
