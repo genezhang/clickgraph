@@ -110,6 +110,12 @@ impl ErrorClass {
         }
     }
 
+    /// The bounded label spelling (`bad_request`, …) — also the audit
+    /// event's `error_class` for HTTP failures (#1561).
+    pub fn as_str(self) -> &'static str {
+        ERROR_CLASSES[self.index()]
+    }
+
     /// Map an HTTP status code to an error class (for the outer handler arm).
     pub fn from_status(code: u16) -> Self {
         match code {

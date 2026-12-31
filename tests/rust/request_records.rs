@@ -60,6 +60,7 @@ fn state() -> AppState {
         // reach into it.
         schema_store: std::sync::Arc::new(clickgraph::server::schema_registry::SchemaStore::Off),
         schema_registry_gate: Arc::new(tokio::sync::Mutex::new(())),
+        security: std::sync::Arc::new(clickgraph::server::security::SecurityServices::env_default()),
     }
 }
 
@@ -104,8 +105,19 @@ async fn http(text: &str, sql_only: bool) -> StatusCode {
 async fn bolt_handler(db: Option<&str>) -> BoltHandler {
     let context = Arc::new(Mutex::new(BoltContext::new()));
     context.lock().unwrap().set_version(BOLT_VERSION_5_1);
-    let mut handler =
-        BoltHandler::new(context, Arc::new(BoltConfig::default()), Arc::new(Executor));
+    let config = Arc::new(BoltConfig::default());
+    let authenticator = Arc::new(clickgraph::server::bolt_protocol::auth::Authenticator::new(
+        config.enable_auth,
+        config.default_user.clone(),
+    ));
+    let mut handler = BoltHandler::new(
+        context,
+        config,
+        Arc::new(Executor),
+        Arc::new(clickgraph::server::security::SecurityServices::env_default()),
+        authenticator,
+        "127.0.0.1:0".to_string(),
+    );
     let mut extra = json!({ "user_agent": "test/1" });
     if let Some(db) = db {
         extra["db"] = json!(db);

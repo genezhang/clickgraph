@@ -43,7 +43,7 @@ use crate::sql_generator::function_mapper::{
 use super::elements::Elem;
 use super::null_list;
 use super::unwind::{comprehension, Comprehension, KeyValue, Kind, Plain};
-use super::{parse_var, unsupported, At, LowerError, Lowerer, Scan};
+use super::{parse_var, unsupported, At, LowerError, Lowerer, ParamKind, Scan};
 use crate::bound_plan::expr::subquery_var;
 use crate::bound_plan::types::{BindingKind, BindingSource, SubqueryKind, VarId};
 
@@ -1930,10 +1930,27 @@ impl Lowerer<'_> {
         if self.in_reduce.get() || (literal_only(a) && literal_only(b)) {
             return None;
         }
-        let plain = self.plain_value(a)?;
-        let depth = plain.list_depth();
-        ((1..=LIST_EQUAL_MAX_DEPTH).contains(&depth) && self.plain_value(b)? == plain)
-            .then_some(depth)
+        if let Some(plain) = self.plain_value(a) {
+            let depth = plain.list_depth();
+            if (1..=LIST_EQUAL_MAX_DEPTH).contains(&depth)
+                && self.plain_value(b).as_ref() == Some(&plain)
+            {
+                return Some(depth);
+            }
+        }
+        // #1664: a literal list of NULLs, at least one a null-valued
+        // parameter (`[$i]`, `i = null`): its elements are NULL whatever
+        // the other side holds, so it pairs with a depth-1 list of
+        // numbers or strings (the CASE's NULL-pair arm; lengths differ
+        // first), and with another such list. A pure `[null]` is #1478's,
+        // unchanged.
+        if (self.param_null_list(a) && self.depth1_plain(b))
+            || (self.param_null_list(b) && self.depth1_plain(a))
+            || (self.param_null_list(a) && self.param_null_list(b))
+        {
+            return Some(1);
+        }
+        None
     }
 
     /// The depth at which list `x` compares with the elements of `list`
@@ -1942,11 +1959,46 @@ impl Lowerer<'_> {
         if self.in_reduce.get() || (literal_only(x) && literal_only(list)) {
             return None;
         }
-        let plain = self.plain_value(x)?;
-        let depth = plain.list_depth();
-        ((1..=LIST_EQUAL_MAX_DEPTH).contains(&depth)
-            && self.plain_value(list)? == Plain::List(Box::new(plain)))
-        .then_some(depth)
+        if let Some(plain) = self.plain_value(x) {
+            let depth = plain.list_depth();
+            if (1..=LIST_EQUAL_MAX_DEPTH).contains(&depth)
+                && self.plain_value(list).as_ref() == Some(&Plain::List(Box::new(plain)))
+            {
+                return Some(depth);
+            }
+        }
+        // #1664: `[$i] IN [[...]]` (`i = null`), as in `list_comparison`.
+        if self.param_null_list(x) {
+            if let Some(Plain::List(inner)) = self.plain_value(list) {
+                if matches!(*inner, Plain::List(ref e) if matches!(**e, Plain::Num | Plain::Str)) {
+                    return Some(1);
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether `e` is a non-empty literal list of NULLs with at least one
+    /// null-valued parameter element (`[$i]`, `i = null`, #1664): every
+    /// element its substitution spells NULL.
+    fn param_null_list(&self, e: &LogicalExpr) -> bool {
+        let is_null_param = |x: &LogicalExpr| matches!(x, LogicalExpr::Parameter(p) if self.options.parameter_kinds.get(p) == Some(&ParamKind::Null));
+        match e {
+            LogicalExpr::List(xs) => {
+                !xs.is_empty()
+                    && xs.iter().all(|x| {
+                        matches!(x, LogicalExpr::Literal(lx::Literal::Null)) || is_null_param(x)
+                    })
+                    && xs.iter().any(is_null_param)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `e` is proved a depth-1 list of numbers or of strings
+    /// ([`Lowerer::plain_value`], #1664's NULL-element pairing).
+    fn depth1_plain(&self, e: &LogicalExpr) -> bool {
+        matches!(self.plain_value(e), Some(Plain::List(ref inner)) if matches!(**inner, Plain::Num | Plain::Str))
     }
 
     /// `a = b` / `a <> b` of lists (#1478): the mapper's three-valued
@@ -3571,6 +3623,56 @@ impl Lowerer<'_> {
                 _ => unsupported(format!("{}() of a node or relationship", f.name)),
             };
         }
+        // `head` / `last` / `tail` of a list of nodes or relationships, at
+        // any depth (#1378 residual): the held list read as a subscript /
+        // slice of it is (S15b). Of one element, `bs[0]`'s bounds-checked
+        // tuple-or-NULLs (`arrayElementOrNull` of an empty tuple list reads
+        // slot defaults); of a list of them, the held list's element (NULL
+        // out of range held as `[]`, told by `list_null`); `tail` the slice
+        // from the second element. Both spellings are the emitter's
+        // (`head`/`last`/`tail` map to them in every dialect).
+        if let [arg] = f.args.as_slice() {
+            let lower = f.name.to_ascii_lowercase();
+            if matches!(lower.as_str(), "head" | "last" | "tail")
+                && matches!(self.kind(arg), Kind::List(_))
+                && self.holds_elements(arg)
+            {
+                let held = self.held_list(arg, items)?;
+                let element = matches!(
+                    self.kind(arg),
+                    Kind::List(inner) if matches!(*inner, Kind::Element(_))
+                );
+                if lower == "tail" || !element {
+                    return Ok(RenderExpr::ScalarFnCall(ScalarFnCall {
+                        name: f.name.clone(),
+                        args: vec![held],
+                    }));
+                }
+                let Kind::List(inner) = self.kind(arg) else {
+                    unreachable!("guarded by kind")
+                };
+                let Kind::Element(elem) = *inner else {
+                    unreachable!("guarded by kind")
+                };
+                let layout = self.layout(&elem)?;
+                let Some(spelling) = current_function_mapper().lists() else {
+                    return unsupported("a list of nodes or relationships in this SQL dialect");
+                };
+                let held_sql = render_expr_to_sql_plain(&held);
+                // Cypher indices: the emitter's subscript is 0-based
+                // (`bs[0]` reads element 1; `-1` already reads the last).
+                let index = if lower == "head" { 0 } else { -1 };
+                let elem_sql = render_expr_to_sql_plain(&RenderExpr::ArraySubscript {
+                    array: Box::new(held),
+                    index: Box::new(RenderExpr::Literal(Literal::Integer(index))),
+                });
+                let nulls = (spelling.tuple)(&vec!["NULL".to_string(); layout.count()]);
+                let len = current_function_mapper().list_size(&held_sql);
+                return Ok(RenderExpr::Raw(format!(
+                    "CASE WHEN {len} = 0 THEN {nulls} ELSE {elem_sql} END"
+                )));
+            }
+        }
         // (`length()` takes a path only: Neo4j refuses a list.)
         let size = f.name.eq_ignore_ascii_case("size");
         if !size && f.args.iter().any(|a| self.holds_elements(a)) {
@@ -3771,6 +3873,17 @@ impl Lowerer<'_> {
                 }
             }
         }
+        // A nested aggregate in one pipe stage (`collect(collect(bs))`):
+        // Cypher refuses it, and inlining the inner aggregate into the
+        // outer one's argument emits aggregate-in-aggregate SQL
+        // (Code 184). Aggregating over a WITH-carried aggregate result
+        // arrives here as a variable reference, not this shape.
+        if matches!(arg, Some(LogicalExpr::AggregateFnCall(_))) {
+            return unsupported(
+                "a nested aggregate (an aggregate function inside another \
+                 aggregate's argument in the same query part)",
+            );
+        }
         // count(p) / count(DISTINCT p) of a path or a path's list
         // (`value.rs`).
         if let (Some(g), "count") = (arg.and_then(|a| self.graph_ref(a)), name.as_str()) {
@@ -3882,8 +3995,10 @@ impl Lowerer<'_> {
             // whole tuples in order, as DISTINCT compares them (P-4c S11b).
             // (Identities alone would merge parallel relationships of a
             // type without `edge_id`, which Neo4j tells apart: review.)
-            if let (Kind::List(inner), "count") = (self.kind(arg), name.as_str()) {
-                if matches!(*inner, Kind::Element(_)) {
+            // (At any depth, #1378 residual: a list of lists of them is
+            // present or NULL exactly as a list of them is.)
+            if let (Kind::List(_), "count") = (self.kind(arg), name.as_str()) {
+                if one_shape(&self.kind(arg)) {
                     // Never NULL (a literal, `collect()`, a pattern
                     // comprehension, a CASE or slice of them): its rows.
                     // NULL where known (a CASE's or slice's NULL branch):
@@ -3920,15 +4035,17 @@ impl Lowerer<'_> {
                 }
             }
             // collect() of a list of nodes or relationships that is never
-            // NULL: a list of those lists (P-4c S11c), lowered as any
-            // collect() below.
+            // NULL: a list of those lists (P-4c S11c, at any depth #1378
+            // residual), lowered as any collect() below.
             let collected_list = name == "collect"
-                && matches!(self.kind(arg), Kind::List(inner) if matches!(*inner, Kind::Element(_)))
+                && matches!(self.kind(arg), Kind::List(_))
+                && one_shape(&self.kind(arg))
                 && self.never_null_element_list(arg);
-            // `collect()` of a CASE of element lists or NULL (S15b): the
-            // rows where it is a list, as `collect_list_case` below.
+            // `collect()` of a CASE of element lists or NULL (S15b, any
+            // depth): the rows where it is a list, as `collect_list_case`.
             let collected_case = name == "collect"
-                && matches!(self.kind(arg), Kind::List(inner) if matches!(*inner, Kind::Element(_)))
+                && matches!(self.kind(arg), Kind::List(_))
+                && one_shape(&self.kind(arg))
                 && list_or_null_case(self, arg).is_some();
             if self.holds_elements(arg) && !collected_list && !collected_case && !dialect_count {
                 return unsupported(format!("{}() of lists of nodes or relationships", f.name));

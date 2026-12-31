@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
+use clickgraph::executor::property_types::{self, ColumnTypeState, ColumnWrite, PropertyCategory};
 use clickgraph::executor::QueryExecutor;
 use clickgraph::graph_catalog::graph_schema::GraphSchema;
 
@@ -186,6 +187,18 @@ impl<'db> Connection<'db> {
         })
     }
 
+    /// Validate `writes` against the first-value type registry and
+    /// alter/record newly set columns before the caller's INSERT
+    /// runs (#1436). A mismatch is an error and nothing is written.
+    fn prepare_property_types(&self, writes: &[ColumnWrite]) -> Result<(), EmbeddedError> {
+        self.db.runtime.block_on(apply_first_value_types(
+            &self.schema,
+            &self.executor,
+            writes,
+            &[],
+        ))
+    }
+
     /// Execute a Cypher query against the remote ClickHouse cluster.
     ///
     /// Requires `RemoteConfig` to have been provided when opening the database.
@@ -312,6 +325,29 @@ impl<'db> Connection<'db> {
         } else {
             uuid::Uuid::new_v4().to_string()
         };
+        // First value sets an undeclared property's type (#1436):
+        // validate the whole write and alter newly set columns
+        // before the INSERT below runs.
+        let mut type_writes: Vec<ColumnWrite> = Vec::new();
+        for (cypher_name, value) in &properties {
+            if cypher_name == id_key {
+                continue;
+            }
+            let col_name = property_mappings
+                .get(cypher_name.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| cypher_name.clone());
+            if let Some((category, ch_type)) = write_helpers::value_category(value) {
+                type_writes.push(ColumnWrite::typed(
+                    &node_schema.database,
+                    &node_schema.table_name,
+                    col_name,
+                    category,
+                    ch_type,
+                ));
+            }
+        }
+        self.prepare_property_types(&type_writes)?;
         let mut columns = vec![id_key.to_string()];
         let mut values = vec![Value::String(node_id.clone())
             .to_sql_literal()
@@ -370,6 +406,26 @@ impl<'db> Connection<'db> {
                 .to_sql_literal()
                 .map_err(EmbeddedError::Validation)?,
         );
+        // First value sets an undeclared edge property's type (#1436).
+        let mut type_writes: Vec<ColumnWrite> = Vec::new();
+        for (cypher_name, value) in &properties {
+            let col_name = property_mappings
+                .get(cypher_name.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| cypher_name.clone());
+            if !id_col_strs.contains(&col_name.as_str()) {
+                if let Some((category, ch_type)) = write_helpers::value_category(value) {
+                    type_writes.push(ColumnWrite::typed(
+                        &rel_schema.database,
+                        &rel_schema.table_name,
+                        col_name,
+                        category,
+                        ch_type,
+                    ));
+                }
+            }
+        }
+        self.prepare_property_types(&type_writes)?;
         for (cypher_name, value) in &properties {
             let col_name = property_mappings
                 .get(cypher_name.as_str())
@@ -511,6 +567,30 @@ impl<'db> Connection<'db> {
         for row_props in &batch {
             write_helpers::validate_properties(row_props, &property_mappings, &id_col_strs)?;
         }
+        // First value sets an undeclared property's type (#1436):
+        // the whole batch is validated before its INSERT runs.
+        let mut type_writes: Vec<ColumnWrite> = Vec::new();
+        for row_props in &batch {
+            for (cypher_name, value) in row_props {
+                if cypher_name == id_key {
+                    continue;
+                }
+                let col_name = property_mappings
+                    .get(cypher_name.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| cypher_name.clone());
+                if let Some((category, ch_type)) = write_helpers::value_category(value) {
+                    type_writes.push(ColumnWrite::typed(
+                        &node_schema.database,
+                        &node_schema.table_name,
+                        col_name,
+                        category,
+                        ch_type,
+                    ));
+                }
+            }
+        }
+        self.prepare_property_types(&type_writes)?;
         let mut all_columns: Vec<String> = Vec::new();
         let mut seen_columns = std::collections::HashSet::new();
         for row_props in &batch {
@@ -603,6 +683,28 @@ impl<'db> Connection<'db> {
         for (_, _, row_props) in &batch {
             write_helpers::validate_properties(row_props, &property_mappings, &id_col_strs)?;
         }
+        // First value sets an undeclared edge property's type (#1436).
+        let mut type_writes: Vec<ColumnWrite> = Vec::new();
+        for (_, _, row_props) in &batch {
+            for (cypher_name, value) in row_props {
+                let col_name = property_mappings
+                    .get(cypher_name.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| cypher_name.clone());
+                if !id_col_strs.contains(&col_name.as_str()) {
+                    if let Some((category, ch_type)) = write_helpers::value_category(value) {
+                        type_writes.push(ColumnWrite::typed(
+                            &rel_schema.database,
+                            &rel_schema.table_name,
+                            col_name,
+                            category,
+                            ch_type,
+                        ));
+                    }
+                }
+            }
+        }
+        self.prepare_property_types(&type_writes)?;
         let mut prop_columns: Vec<String> = Vec::new();
         let mut seen_columns = std::collections::HashSet::new();
         for (_, _, row_props) in &batch {
@@ -724,6 +826,29 @@ impl<'db> Connection<'db> {
         if line_count == 0 {
             return Ok(());
         }
+        // First value sets an undeclared property's type (#1436);
+        // the transformed lines carry ClickHouse column names.
+        let mut type_writes: Vec<ColumnWrite> = Vec::new();
+        for line in transformed_json.lines() {
+            let Ok(serde_json::Value::Object(obj)) = serde_json::from_str(line) else {
+                continue;
+            };
+            for (col_name, value) in &obj {
+                if id_col_strs.contains(&col_name.as_str()) {
+                    continue;
+                }
+                if let Some((category, ch_type)) = write_helpers::json_value_category(value) {
+                    type_writes.push(ColumnWrite::typed(
+                        &node_schema.database,
+                        &node_schema.table_name,
+                        col_name.clone(),
+                        category,
+                        ch_type,
+                    ));
+                }
+            }
+        }
+        self.prepare_property_types(&type_writes)?;
         let sql = format!(
             "INSERT INTO `{}`.`{}` FORMAT JSONEachRow\n{}",
             node_schema.database, node_schema.table_name, transformed_json
@@ -1413,6 +1538,16 @@ impl<'db> Connection<'db> {
                 _ => None,
             };
             let write_plan = read_ids(write_plan, &executor).await?;
+            // First-value property types (#1436): validate the whole
+            // statement's writes and alter/record newly set columns
+            // before any statement of it runs. A mismatch fails the
+            // statement with nothing written.
+            let type_writes = collect_write_values(&write_plan, &schema);
+            // #1665: computed values (a SET's RHS, a CREATE's computed
+            // property) the literal classifier could not decide are
+            // typed here, before anything is written.
+            let computed_writes = collect_computed_writes(&write_plan, &schema);
+            apply_first_value_types(&schema, &executor, &type_writes, &computed_writes).await?;
             let counters = execute_write(&write_plan, &executor).await?;
             let execution_time_ms = exec_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -1694,6 +1829,1219 @@ fn flatten(
     }
 }
 
+/// Validate `writes` against the first-value type registry (#1436)
+/// and, for each column this write sets, alter the placeholder
+/// column and record its type — all before the caller's statements
+/// run. A later value of another category is an error and nothing
+/// is written (no ALTER, no registry row, no INSERT/UPDATE from the
+/// caller). Writes with no classified value (DELETEs, NULLs,
+/// expression values) run no registry statement at all.
+///
+/// `computed` are the #1665 values static literal classification
+/// could not decide (a SET's RHS, a CREATE's computed property):
+/// each is typed before writing — by the operand-class inference
+/// over the raw SQL ([`infer_raw_category`]) where that decides, by
+/// a read-only `toTypeName(...)` probe against the embedded session
+/// where it does not, and, where it still cannot be typed, by a
+/// loud refusal when its target column already has a declared or
+/// previously set type (an unset column keeps the old behaviour:
+/// the value sets nothing).
+async fn apply_first_value_types(
+    schema: &GraphSchema,
+    executor: &Arc<dyn QueryExecutor>,
+    writes: &[ColumnWrite],
+    computed: &[ComputedWrite],
+) -> Result<(), EmbeddedError> {
+    if writes.iter().all(|w| w.category.is_none()) && computed.is_empty() {
+        return Ok(());
+    }
+    let declared = property_types::declared_states(schema);
+    let mut databases: Vec<String> = writes.iter().map(|w| w.database.clone()).collect();
+    databases.extend(computed.iter().map(|w| w.database.clone()));
+    databases.sort();
+    databases.dedup();
+    let mut registry = property_types::TypeRegistry::new();
+    for database in &databases {
+        executor
+            .execute_text(
+                &property_types::registry_ddl(database),
+                "TabSeparated",
+                None,
+            )
+            .await
+            .map_err(EmbeddedError::from)?;
+        let mut tables: Vec<String> = writes
+            .iter()
+            .filter(|w| &w.database == database)
+            .map(|w| w.table.clone())
+            .collect();
+        tables.extend(
+            computed
+                .iter()
+                .filter(|w| &w.database == database)
+                .map(|w| w.table.clone()),
+        );
+        tables.sort();
+        tables.dedup();
+        let rows = executor
+            .execute_json(
+                &property_types::registry_select_sql(database, &tables),
+                None,
+            )
+            .await
+            .map_err(EmbeddedError::from)?;
+        registry.extend(property_types::rows_to_registry(database, &rows));
+    }
+    // The literal writes first: a mismatch among them fails before
+    // any probe runs (and before any ALTER below).
+    property_types::plan_writes(&registry, &declared, writes).map_err(EmbeddedError::Validation)?;
+    let mut all_writes: Vec<ColumnWrite> = writes.to_vec();
+    if !computed.is_empty() {
+        all_writes =
+            resolve_computed_writes(executor, &registry, &declared, writes, computed, all_writes)
+                .await?;
+    }
+    let new_types = property_types::plan_writes(&registry, &declared, &all_writes)
+        .map_err(EmbeddedError::Validation)?;
+    for new_type in &new_types {
+        let state = ColumnTypeState::set(new_type.category, new_type.ch_type.clone());
+        for sql in [
+            property_types::alter_modify_sql(
+                &new_type.database,
+                &new_type.table,
+                &new_type.column,
+                &new_type.ch_type,
+            ),
+            property_types::registry_delete_sql(
+                &new_type.database,
+                &new_type.table,
+                &new_type.column,
+            ),
+            property_types::registry_insert_sql(
+                &new_type.database,
+                &new_type.table,
+                &new_type.column,
+                &state,
+            ),
+        ] {
+            executor
+                .execute_text(&sql, "TabSeparated", None)
+                .await
+                .map_err(EmbeddedError::from)?;
+        }
+    }
+    Ok(())
+}
+
+/// The classified values of a write plan's INSERT rows and UPDATE
+/// assignments, in plan order (ID/FK columns excluded). An INSERT
+/// of a SELECT carries no values to classify.
+fn collect_write_values(
+    plan: &clickgraph::render_plan::WriteRenderPlan,
+    schema: &GraphSchema,
+) -> Vec<ColumnWrite> {
+    use clickgraph::render_plan::write_render::WriteRenderPlan;
+    let ids = property_types::id_columns(schema);
+    let mut writes = Vec::new();
+    for op in flatten(plan.clone()) {
+        match &op {
+            WriteRenderPlan::Insert(insert) if insert.select.is_none() => {
+                for row in &insert.rows {
+                    for (column, value) in insert.columns.iter().zip(row) {
+                        let key = (
+                            insert.database.clone(),
+                            insert.table.clone(),
+                            column.clone(),
+                        );
+                        if ids.contains(&key) {
+                            continue;
+                        }
+                        if let Some((category, ch_type)) = render_expr_category(value) {
+                            writes.push(ColumnWrite::typed(
+                                insert.database.clone(),
+                                insert.table.clone(),
+                                column.clone(),
+                                category,
+                                ch_type,
+                            ));
+                        }
+                    }
+                }
+            }
+            WriteRenderPlan::Update(update) => {
+                for (column, value) in &update.assignments {
+                    let key = (
+                        update.database.clone(),
+                        update.table.clone(),
+                        column.clone(),
+                    );
+                    if ids.contains(&key) {
+                        continue;
+                    }
+                    if let Some((category, ch_type)) = render_expr_category(value) {
+                        writes.push(ColumnWrite::typed(
+                            update.database.clone(),
+                            update.table.clone(),
+                            column.clone(),
+                            category,
+                            ch_type,
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    writes
+}
+
+/// One write value the literal classifier could not decide (#1665):
+/// a SET assignment or an INSERT row value rendered as an
+/// expression. `insert_row` distinguishes the probe shape (an
+/// UPDATE's RHS reads its table's rows, an INSERT row's is a
+/// constant of no table).
+#[derive(Debug, Clone, PartialEq)]
+struct ComputedWrite {
+    database: String,
+    table: String,
+    column: String,
+    sql: String,
+    insert_row: bool,
+}
+
+/// The computed values of a write plan, in plan order (ID/FK columns
+/// excluded, NULLs excluded: NULL is always allowed).
+fn collect_computed_writes(
+    plan: &clickgraph::render_plan::WriteRenderPlan,
+    schema: &GraphSchema,
+) -> Vec<ComputedWrite> {
+    use clickgraph::render_plan::write_render::WriteRenderPlan;
+    let ids = property_types::id_columns(schema);
+    let mut writes = Vec::new();
+    for op in flatten(plan.clone()) {
+        match &op {
+            WriteRenderPlan::Insert(insert) if insert.select.is_none() => {
+                for row in &insert.rows {
+                    for (column, value) in insert.columns.iter().zip(row) {
+                        let key = (
+                            insert.database.clone(),
+                            insert.table.clone(),
+                            column.clone(),
+                        );
+                        if ids.contains(&key) || render_expr_category(value).is_some() {
+                            continue;
+                        }
+                        if !is_null_expr(value) {
+                            writes.push(ComputedWrite {
+                                database: insert.database.clone(),
+                                table: insert.table.clone(),
+                                column: column.clone(),
+                                sql: expr_sql(value),
+                                insert_row: true,
+                            });
+                        }
+                    }
+                }
+            }
+            WriteRenderPlan::Update(update) => {
+                for (column, value) in &update.assignments {
+                    let key = (
+                        update.database.clone(),
+                        update.table.clone(),
+                        column.clone(),
+                    );
+                    if ids.contains(&key) || render_expr_category(value).is_some() {
+                        continue;
+                    }
+                    if !is_null_expr(value) {
+                        writes.push(ComputedWrite {
+                            database: update.database.clone(),
+                            table: update.table.clone(),
+                            column: column.clone(),
+                            sql: expr_sql(value),
+                            insert_row: false,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    writes
+}
+
+fn is_null_expr(expr: &clickgraph::render_plan::render_expr::RenderExpr) -> bool {
+    use clickgraph::render_plan::render_expr::{Literal, RenderExpr};
+    match expr {
+        RenderExpr::Literal(Literal::Null) => true,
+        RenderExpr::Raw(sql) => sql.trim().eq_ignore_ascii_case("null"),
+        _ => false,
+    }
+}
+
+fn expr_sql(expr: &clickgraph::render_plan::render_expr::RenderExpr) -> String {
+    match expr {
+        clickgraph::render_plan::render_expr::RenderExpr::Raw(sql) => sql.clone(),
+        other => other.to_sql(),
+    }
+}
+
+/// The effective state of `key` through the overlay `plan_writes`
+/// would build: this write's earlier values, then the registry,
+/// then the declared types.
+fn effective_state(
+    overlay: &HashMap<property_types::RegistryKey, ColumnTypeState>,
+    registry: &property_types::TypeRegistry,
+    declared: &property_types::TypeRegistry,
+    key: &property_types::RegistryKey,
+) -> ColumnTypeState {
+    overlay
+        .get(key)
+        .cloned()
+        .or_else(|| registry.get(key).cloned())
+        .or_else(|| declared.get(key).cloned())
+        .unwrap_or(ColumnTypeState::Unset)
+}
+
+/// Type each computed value (#1665) and append the decided ones to
+/// `all_writes` (the literal writes) in plan order. Static
+/// operand-class inference decides arithmetic over columns of
+/// known category, literals and known functions; where it cannot,
+/// a read-only `toTypeName(<rhs>)` probe against the embedded session
+/// decides — its RHS is the write planner's own rendering, already
+/// refused by the planner when it reads another variable, a
+/// subquery, a CTE or a join (`lower_write_value`: a SET value is
+/// a pure expression of its node's own row), so evaluating it in a
+/// `SELECT … LIMIT 1` writes nothing. Still unknown into a typed
+/// column: a loud error, nothing written.
+async fn resolve_computed_writes(
+    executor: &Arc<dyn QueryExecutor>,
+    registry: &property_types::TypeRegistry,
+    declared: &property_types::TypeRegistry,
+    writes: &[ColumnWrite],
+    computed: &[ComputedWrite],
+    mut all_writes: Vec<ColumnWrite>,
+) -> Result<Vec<ColumnWrite>, EmbeddedError> {
+    let mut overlay: HashMap<property_types::RegistryKey, ColumnTypeState> = HashMap::new();
+    for write in writes {
+        let Some(category) = write.category else {
+            continue;
+        };
+        let key = (
+            write.database.clone(),
+            write.table.clone(),
+            write.column.clone(),
+        );
+        if effective_state(&overlay, registry, declared, &key) == ColumnTypeState::Unset {
+            overlay.insert(
+                key,
+                ColumnTypeState::set(
+                    category,
+                    write
+                        .ch_type
+                        .clone()
+                        .unwrap_or_else(|| "String".to_string()),
+                ),
+            );
+        }
+    }
+    for cw in computed {
+        let key = (cw.database.clone(), cw.table.clone(), cw.column.clone());
+        let state = effective_state(&overlay, registry, declared, &key);
+        // Column categories of the RHS's table: declared and
+        // registry types, plus what this write itself has set.
+        let mut columns: HashMap<String, PropertyCategory> = HashMap::new();
+        for (k, s) in declared.iter().chain(registry.iter()).chain(overlay.iter()) {
+            if k.0 == cw.database && k.1 == cw.table {
+                if let Some(category) = s.category() {
+                    columns.insert(k.2.clone(), category);
+                }
+            }
+        }
+        match infer_raw_category(&cw.sql, &columns) {
+            Inferred::Null => {}
+            Inferred::Typed(category, ch_type) => {
+                if state == ColumnTypeState::Unset {
+                    overlay.insert(key, ColumnTypeState::set(category, ch_type.clone()));
+                }
+                all_writes.push(ColumnWrite::typed(
+                    cw.database.clone(),
+                    cw.table.clone(),
+                    cw.column.clone(),
+                    category,
+                    ch_type,
+                ));
+            }
+            Inferred::Unknown => {
+                let ColumnTypeState::Set {
+                    category: have,
+                    ch_type,
+                } = state
+                else {
+                    // No declared/set type: the old behaviour (the
+                    // value sets nothing, ClickHouse handles it).
+                    continue;
+                };
+                // The probe runs against the target table for an
+                // UPDATE (its RHS reads that table's rows); an
+                // INSERT row's value is a constant of no table.
+                let probe_sql = if cw.insert_row {
+                    format!("SELECT toTypeName({}) AS __cg_type", cw.sql)
+                } else {
+                    format!(
+                        "SELECT toTypeName({}) AS __cg_type FROM `{}`.`{}` LIMIT 1",
+                        cw.sql, cw.database, cw.table
+                    )
+                };
+                match probe_value_category(executor, &probe_sql).await {
+                    // ClickHouse's predicates (`startsWith`, `IN`) are
+                    // `UInt8`, which is what a boolean column holds.
+                    Some((_, ch_type))
+                        if have == PropertyCategory::Boolean && ch_type == "UInt8" => {}
+                    Some((category, ch_type)) => all_writes.push(ColumnWrite::typed(
+                        cw.database.clone(),
+                        cw.table.clone(),
+                        cw.column.clone(),
+                        category,
+                        ch_type,
+                    )),
+                    None => {
+                        return Err(EmbeddedError::Validation(format!(
+                            "property type mismatch: `{}`.`{}`.`{}` is {} ({}) but the write \
+                             has a value of unknown type (`{}`): nothing was written",
+                            cw.database,
+                            cw.table,
+                            cw.column,
+                            have.as_str(),
+                            ch_type,
+                            cw.sql,
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    Ok(all_writes)
+}
+
+/// Run a `toTypeName(...)` probe and map its answer to a category. Any
+/// failure (no row — an empty table —, an error, an unmapped type
+/// like an array or `Nothing`) is `None`: unknown.
+async fn probe_value_category(
+    executor: &Arc<dyn QueryExecutor>,
+    sql: &str,
+) -> Option<(PropertyCategory, String)> {
+    let rows = executor.execute_json(sql, None).await.ok()?;
+    let text = rows.first()?.get("__cg_type")?.as_str()?;
+    probe_category(text)
+}
+
+/// A ClickHouse type name (a `toTypeName` answer) as a category and
+/// base type; `None` for types no scalar property column holds.
+fn probe_category(ch_type: &str) -> Option<(PropertyCategory, String)> {
+    let base = property_types::base_ch_type(ch_type);
+    let lower = base.to_lowercase();
+    let category = if lower.starts_with("int") || lower.starts_with("uint") {
+        PropertyCategory::Integer
+    } else if lower.starts_with("float")
+        || lower.starts_with("decimal")
+        || lower.starts_with("bfloat")
+    {
+        PropertyCategory::Float
+    } else if lower == "bool" {
+        PropertyCategory::Boolean
+    } else if lower.starts_with("string") || lower.starts_with("fixedstring") || lower == "uuid" {
+        PropertyCategory::String
+    } else if lower.starts_with("date") {
+        PropertyCategory::Temporal
+    } else {
+        return None;
+    };
+    Some((category, base))
+}
+
+/// What static inference over a rendered SQL expression decided.
+#[derive(Debug, PartialEq)]
+enum Inferred {
+    /// Always NULL: allowed anywhere, sets nothing.
+    Null,
+    Typed(PropertyCategory, String),
+    Unknown,
+}
+
+/// The operand class of a rendered SQL expression (#1665), in the
+/// spirit of the lowering's `plain_value`/`shape` classes
+/// (column/property classes + arithmetic rules): literals, columns
+/// of known category (`columns`), arithmetic and comparisons over
+/// decided operands, and the conversion/string functions the
+/// renderer emits. Anything else is [`Inferred::Unknown`] — the
+/// caller asks ClickHouse instead. Conservative by construction:
+/// a parse failure, a trailing token or an unknown operand decides
+/// nothing.
+fn infer_raw_category(sql: &str, columns: &HashMap<String, PropertyCategory>) -> Inferred {
+    let Some(toks) = tokenize_raw(sql) else {
+        return Inferred::Unknown;
+    };
+    if toks.is_empty() {
+        return Inferred::Unknown;
+    }
+    let mut parser = RawParser {
+        toks: &toks,
+        pos: 0,
+        columns,
+    };
+    let cat = parser.parse_expr();
+    if parser.pos != toks.len() {
+        return Inferred::Unknown;
+    }
+    match cat {
+        ExprCat::Null => Inferred::Null,
+        ExprCat::Unknown => Inferred::Unknown,
+        ExprCat::Integer => Inferred::Typed(PropertyCategory::Integer, "Int64".to_string()),
+        ExprCat::Float => Inferred::Typed(PropertyCategory::Float, "Float64".to_string()),
+        ExprCat::Boolean => Inferred::Typed(PropertyCategory::Boolean, "UInt8".to_string()),
+        ExprCat::Str => Inferred::Typed(PropertyCategory::String, "String".to_string()),
+        ExprCat::Temporal(ch) => Inferred::Typed(PropertyCategory::Temporal, ch.to_string()),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ExprCat {
+    Null,
+    Integer,
+    Float,
+    Boolean,
+    Str,
+    Temporal(&'static str),
+    Unknown,
+}
+
+impl ExprCat {
+    fn is_numeric(self) -> bool {
+        matches!(self, ExprCat::Integer | ExprCat::Float)
+    }
+
+    /// Arithmetic over two decided operand classes.
+    fn arith(self, other: ExprCat, op: &str) -> ExprCat {
+        use ExprCat::*;
+        if self == Null || other == Null {
+            return Null;
+        }
+        if self == Unknown || other == Unknown {
+            return Unknown;
+        }
+        if self.is_numeric() && other.is_numeric() {
+            return match op {
+                "/" => Float,
+                _ if self == Float || other == Float => Float,
+                _ => Integer,
+            };
+        }
+        if op == "+" && self == Str && other == Str {
+            return Str;
+        }
+        if op == "+" || op == "-" {
+            if let Temporal(ch) = self {
+                if other == Integer || matches!(other, Temporal(_)) && op == "+" {
+                    return Temporal(ch);
+                }
+            }
+            if let Temporal(ch) = other {
+                if self == Integer && op == "+" {
+                    return Temporal(ch);
+                }
+            }
+        }
+        Unknown
+    }
+
+    /// One class for values that must share a type (a CASE's
+    /// branches through `if`/`coalesce`/`greatest`): the common
+    /// class, numeric widening included; NULLs ignored.
+    fn combine(args: &[ExprCat]) -> ExprCat {
+        let mut decided: Option<ExprCat> = None;
+        for arg in args {
+            match arg {
+                ExprCat::Unknown => return ExprCat::Unknown,
+                ExprCat::Null => {}
+                c => {
+                    decided = Some(match decided {
+                        None => *c,
+                        Some(prev) => {
+                            if prev == *c {
+                                prev
+                            } else if prev.is_numeric() && c.is_numeric() {
+                                ExprCat::Float
+                            } else {
+                                return ExprCat::Unknown;
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        decided.unwrap_or(ExprCat::Null)
+    }
+
+    /// A comparison/logical result over decided operands.
+    fn boolean_pair(self, other: ExprCat) -> ExprCat {
+        if self == ExprCat::Unknown || other == ExprCat::Unknown {
+            ExprCat::Unknown
+        } else {
+            ExprCat::Boolean
+        }
+    }
+
+    fn of_category(category: PropertyCategory) -> ExprCat {
+        match category {
+            PropertyCategory::Integer => ExprCat::Integer,
+            PropertyCategory::Float => ExprCat::Float,
+            PropertyCategory::Boolean => ExprCat::Boolean,
+            PropertyCategory::String | PropertyCategory::TemporalText => ExprCat::Str,
+            PropertyCategory::Temporal => ExprCat::Temporal("Date32"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Tok {
+    Word(String),
+    QWord(String),
+    Str,
+    Int,
+    Float,
+    Null,
+    Bool,
+    Param,
+    Op(String),
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Arrow,
+    Comma,
+    Dot,
+}
+
+impl Tok {
+    fn word_is(&self, word: &str) -> bool {
+        matches!(self, Tok::Word(w) if w.eq_ignore_ascii_case(word))
+    }
+
+    /// The token's SQL text (for a CAST type spelling).
+    fn text(&self) -> String {
+        match self {
+            Tok::Word(w) | Tok::QWord(w) | Tok::Op(w) => w.clone(),
+            Tok::LParen => "(".to_string(),
+            Tok::RParen => ")".to_string(),
+            Tok::LBracket => "[".to_string(),
+            Tok::RBracket => "]".to_string(),
+            Tok::Arrow => "->".to_string(),
+            Tok::Comma => ",".to_string(),
+            Tok::Dot => ".".to_string(),
+            Tok::Str => "''".to_string(),
+            Tok::Int => "0".to_string(),
+            Tok::Float => "0.0".to_string(),
+            Tok::Null => "NULL".to_string(),
+            Tok::Bool => "true".to_string(),
+            Tok::Param => "$x".to_string(),
+        }
+    }
+}
+
+fn tokenize_raw(sql: &str) -> Option<Vec<Tok>> {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut toks = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        i += 1;
+        match c {
+            c if c.is_whitespace() => {}
+            '(' => toks.push(Tok::LParen),
+            ')' => toks.push(Tok::RParen),
+            '[' => toks.push(Tok::LBracket),
+            ']' => toks.push(Tok::RBracket),
+            '-' if chars.get(i) == Some(&'>') => {
+                toks.push(Tok::Arrow);
+                i += 1;
+            }
+            ',' => toks.push(Tok::Comma),
+            '.' if !(i < chars.len() && chars[i].is_ascii_digit()) => toks.push(Tok::Dot),
+            '\'' => {
+                // A string literal: '' and \' do not close it.
+                let mut closed = false;
+                while i < chars.len() {
+                    match chars[i] {
+                        '\\' => i += 2,
+                        '\'' if chars.get(i + 1) == Some(&'\'') => i += 2,
+                        '\'' => {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+                toks.push(Tok::Str);
+            }
+            '`' | '"' => {
+                let mut name = String::new();
+                let mut closed = false;
+                while i < chars.len() {
+                    if chars[i] == c {
+                        // A doubled quote is one.
+                        if chars.get(i + 1) == Some(&c) {
+                            name.push(c);
+                            i += 2;
+                        } else {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        name.push(chars[i]);
+                        i += 1;
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+                toks.push(Tok::QWord(name));
+            }
+            '$' => {
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                toks.push(Tok::Param);
+            }
+            c if c.is_ascii_digit() || c == '.' => {
+                let mut text = String::new();
+                text.push(c);
+                while i < chars.len() {
+                    let d = chars[i];
+                    let exponent_sign =
+                        (d == '+' || d == '-') && matches!(text.chars().last(), Some('e' | 'E'));
+                    if d.is_ascii_alphanumeric() || d == '.' || d == '_' || exponent_sign {
+                        text.push(d);
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let float = text.contains('.') || text.contains('e') || text.contains('E');
+                toks.push(if float { Tok::Float } else { Tok::Int });
+            }
+            c if c.is_ascii_alphabetic() || c == '_' => {
+                let mut word = String::new();
+                word.push(c);
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    word.push(chars[i]);
+                    i += 1;
+                }
+                toks.push(if word.eq_ignore_ascii_case("null") {
+                    Tok::Null
+                } else if word.eq_ignore_ascii_case("true") || word.eq_ignore_ascii_case("false") {
+                    Tok::Bool
+                } else {
+                    Tok::Word(word)
+                });
+            }
+            '<' | '>' | '!' | '=' => {
+                let two: String = [c].into_iter().chain(chars.get(i).copied()).collect();
+                if matches!(two.as_str(), "<=" | ">=" | "!=" | "<>" | "==") {
+                    toks.push(Tok::Op(two));
+                    i += 1;
+                } else {
+                    toks.push(Tok::Op(c.to_string()));
+                }
+            }
+            '+' | '-' | '*' | '/' | '%' => toks.push(Tok::Op(c.to_string())),
+            _ => return None,
+        }
+    }
+    Some(toks)
+}
+
+struct RawParser<'a> {
+    toks: &'a [Tok],
+    pos: usize,
+    columns: &'a HashMap<String, PropertyCategory>,
+}
+
+impl<'a> RawParser<'a> {
+    fn peek(&self) -> Option<&'a Tok> {
+        self.toks.get(self.pos)
+    }
+
+    fn advance(&mut self) -> Option<&'a Tok> {
+        let tok = self.toks.get(self.pos);
+        if tok.is_some() {
+            self.pos += 1;
+        }
+        tok
+    }
+
+    fn column(&self, name: &str) -> ExprCat {
+        if let Some(cat) = self.columns.get(name) {
+            return ExprCat::of_category(*cat);
+        }
+        // The renderer emits the column's own spelling; a case
+        // difference decides nothing extra, but accept it.
+        match self
+            .columns
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        {
+            Some((_, cat)) => ExprCat::of_category(*cat),
+            None => ExprCat::Unknown,
+        }
+    }
+
+    fn parse_expr(&mut self) -> ExprCat {
+        self.parse_or()
+    }
+
+    fn parse_or(&mut self) -> ExprCat {
+        let mut left = self.parse_and();
+        while self.peek().is_some_and(|t| t.word_is("or")) {
+            self.advance();
+            left = left.boolean_pair(self.parse_and());
+        }
+        left
+    }
+
+    fn parse_and(&mut self) -> ExprCat {
+        let mut left = self.parse_cmp();
+        while self.peek().is_some_and(|t| t.word_is("and")) {
+            self.advance();
+            left = left.boolean_pair(self.parse_cmp());
+        }
+        left
+    }
+
+    fn parse_cmp(&mut self) -> ExprCat {
+        let mut left = self.parse_add();
+        loop {
+            let is_cmp = match self.peek() {
+                Some(Tok::Op(o)) => matches!(
+                    o.as_str(),
+                    "=" | "<" | ">" | "<=" | ">=" | "!=" | "<>" | "=="
+                ),
+                Some(t) => t.word_is("in") || t.word_is("is") || t.word_is("like"),
+                None => false,
+            };
+            if !is_cmp {
+                return left;
+            }
+            self.advance();
+            // `IS NULL`, `IS NOT NULL`: the operand is more words.
+            if self.peek().is_some_and(|t| t.word_is("not")) {
+                self.advance();
+            }
+            left = left.boolean_pair(self.parse_add());
+        }
+    }
+
+    fn parse_add(&mut self) -> ExprCat {
+        let mut left = self.parse_mul();
+        while matches!(self.peek(), Some(Tok::Op(o)) if o == "+" || o == "-") {
+            let Tok::Op(op) = self.advance().unwrap().clone() else {
+                unreachable!()
+            };
+            left = left.arith(self.parse_mul(), &op);
+        }
+        left
+    }
+
+    fn parse_mul(&mut self) -> ExprCat {
+        let mut left = self.parse_unary();
+        while matches!(self.peek(), Some(Tok::Op(o)) if o == "*" || o == "/" || o == "%") {
+            let Tok::Op(op) = self.advance().unwrap().clone() else {
+                unreachable!()
+            };
+            left = left.arith(self.parse_unary(), &op);
+        }
+        left
+    }
+
+    fn parse_unary(&mut self) -> ExprCat {
+        if matches!(self.peek(), Some(Tok::Op(o)) if o == "-") {
+            self.advance();
+            return match self.parse_unary() {
+                c if c.is_numeric() => c,
+                ExprCat::Null => ExprCat::Null,
+                _ => ExprCat::Unknown,
+            };
+        }
+        if matches!(self.peek(), Some(Tok::Op(o)) if o == "+") {
+            self.advance();
+            return self.parse_unary();
+        }
+        if self.peek().is_some_and(|t| t.word_is("not")) {
+            self.advance();
+            return match self.parse_unary() {
+                ExprCat::Unknown => ExprCat::Unknown,
+                _ => ExprCat::Boolean,
+            };
+        }
+        let cat = self.parse_primary();
+        // Subscript postfix (`arr[expr]`): the element category is not
+        // decided here; consume the balanced brackets so parsing stays
+        // in sync (wrapping calls like `length(...)` decide anyway).
+        if matches!(self.peek(), Some(Tok::LBracket)) {
+            let mut depth = 0usize;
+            while let Some(tok) = self.advance() {
+                match tok {
+                    Tok::LBracket => depth += 1,
+                    Tok::RBracket => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return ExprCat::Unknown;
+        }
+        cat
+    }
+
+    fn parse_primary(&mut self) -> ExprCat {
+        match self.peek().cloned() {
+            Some(Tok::Int) => {
+                self.advance();
+                ExprCat::Integer
+            }
+            Some(Tok::Float) => {
+                self.advance();
+                ExprCat::Float
+            }
+            Some(Tok::Str) => {
+                self.advance();
+                ExprCat::Str
+            }
+            Some(Tok::Bool) => {
+                self.advance();
+                ExprCat::Boolean
+            }
+            Some(Tok::Null) => {
+                self.advance();
+                ExprCat::Null
+            }
+            Some(Tok::Param) => {
+                self.advance();
+                ExprCat::Unknown
+            }
+            Some(Tok::LBracket) => {
+                // A list literal: elements decide nothing here (the
+                // wrapping call does); consume through the matching ].
+                self.advance();
+                if !matches!(self.peek(), Some(Tok::RBracket)) {
+                    loop {
+                        let _ = self.parse_expr();
+                        if matches!(self.peek(), Some(Tok::Comma)) {
+                            self.advance();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if matches!(self.peek(), Some(Tok::RBracket)) {
+                    self.advance();
+                }
+                ExprCat::Unknown
+            }
+            Some(Tok::LParen) => {
+                // A parenthesized lambda's parameter list `(a, b) -> …`:
+                // if the matching close is followed by `->`, consume the
+                // whole lambda and decide nothing.
+                let mut depth = 0usize;
+                let mut close = None;
+                for (j, t) in self.toks[self.pos..].iter().enumerate() {
+                    match t {
+                        Tok::LParen => depth += 1,
+                        Tok::RParen => {
+                            depth -= 1;
+                            if depth == 0 {
+                                close = Some(self.pos + j);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(close) = close {
+                    if matches!(self.toks.get(close + 1), Some(Tok::Arrow)) {
+                        self.pos = close + 2;
+                        let _ = self.parse_expr();
+                        return ExprCat::Unknown;
+                    }
+                }
+                self.advance();
+                let inner = self.parse_expr();
+                if matches!(self.peek(), Some(Tok::RParen)) {
+                    self.advance();
+                    inner
+                } else {
+                    ExprCat::Unknown
+                }
+            }
+            Some(Tok::Word(name)) => {
+                let lower = name.to_lowercase();
+                if lower == "case" {
+                    self.skip_case();
+                    return ExprCat::Unknown;
+                }
+                self.advance();
+                // A single-parameter lambda (`v -> …`): decide nothing.
+                if matches!(self.peek(), Some(Tok::Arrow)) {
+                    self.advance();
+                    let _ = self.parse_expr();
+                    return ExprCat::Unknown;
+                }
+                // A function call.
+                if matches!(self.peek(), Some(Tok::LParen)) {
+                    if lower == "cast" {
+                        return self.parse_cast();
+                    }
+                    self.advance();
+                    let mut args = Vec::new();
+                    if !matches!(self.peek(), Some(Tok::RParen)) {
+                        loop {
+                            args.push(self.parse_expr());
+                            if matches!(self.peek(), Some(Tok::Comma)) {
+                                self.advance();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    if !matches!(self.peek(), Some(Tok::RParen)) {
+                        return ExprCat::Unknown;
+                    }
+                    self.advance();
+                    return fn_category(&lower, &args);
+                }
+                self.column_ref(&name)
+            }
+            Some(Tok::QWord(name)) => {
+                self.advance();
+                self.column_ref(&name)
+            }
+            _ => ExprCat::Unknown,
+        }
+    }
+
+    /// A column reference, qualified (`t.col`) or bare.
+    fn column_ref(&mut self, first: &str) -> ExprCat {
+        if matches!(self.peek(), Some(Tok::Dot)) {
+            self.advance();
+            return match self.peek().cloned() {
+                Some(Tok::Word(name)) | Some(Tok::QWord(name)) => {
+                    self.advance();
+                    if matches!(self.peek(), Some(Tok::LParen)) {
+                        ExprCat::Unknown
+                    } else {
+                        self.column(&name)
+                    }
+                }
+                _ => ExprCat::Unknown,
+            };
+        }
+        self.column(first)
+    }
+
+    /// Skip a `CASE … END` (its branches decide nothing here).
+    fn skip_case(&mut self) {
+        let mut depth = 0usize;
+        while let Some(tok) = self.advance() {
+            if tok.word_is("case") {
+                depth += 1;
+            } else if tok.word_is("end") {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// `CAST(expr AS type)`: the target type's category.
+    fn parse_cast(&mut self) -> ExprCat {
+        // At the '('.
+        self.advance();
+        let _ = self.parse_expr();
+        if !self.peek().is_some_and(|t| t.word_is("as")) {
+            return ExprCat::Unknown;
+        }
+        self.advance();
+        let mut depth = 0usize;
+        let mut spelling = String::new();
+        loop {
+            match self.peek() {
+                None => return ExprCat::Unknown,
+                Some(Tok::RParen) if depth == 0 => break,
+                Some(Tok::LParen) => {
+                    depth += 1;
+                    spelling.push_str(&self.advance().unwrap().text());
+                }
+                Some(Tok::RParen) => {
+                    depth -= 1;
+                    spelling.push_str(&self.advance().unwrap().text());
+                }
+                Some(_) => spelling.push_str(&self.advance().unwrap().text()),
+            }
+        }
+        match probe_category(&spelling) {
+            Some((PropertyCategory::Temporal, base)) => {
+                if base.to_lowercase().starts_with("datetime") {
+                    ExprCat::Temporal("DateTime64(3)")
+                } else {
+                    ExprCat::Temporal("Date32")
+                }
+            }
+            Some((category, _)) => ExprCat::of_category(category),
+            None => ExprCat::Unknown,
+        }
+    }
+}
+
+/// The class of a function call the renderer emits for a Cypher
+/// function (the lowering's function table, narrowed to decisions
+/// a write needs); anything else is unknown.
+fn fn_category(name: &str, args: &[ExprCat]) -> ExprCat {
+    let arg = |i: usize| args.get(i).copied().unwrap_or(ExprCat::Unknown);
+    match name {
+        s if s.starts_with("toint") || s.starts_with("touint") => ExprCat::Integer,
+        s if s.starts_with("tofloat") => ExprCat::Float,
+        "tostring" | "tofixedstring" | "concat" | "lower" | "lcase" | "upper" | "ucase"
+        | "trim" | "ltrim" | "rtrim" | "substring" | "substr" | "replace" | "left" | "right"
+        | "initcap" => ExprCat::Str,
+        "todate" => ExprCat::Temporal("Date32"),
+        s if s.starts_with("todatetime") => ExprCat::Temporal("DateTime64(3)"),
+        "tobool" | "toboolean" => ExprCat::Boolean,
+        "length" | "size" | "charlength" | "character_length" => ExprCat::Integer,
+        "abs" | "ceil" | "floor" | "round" | "sign" => match arg(0) {
+            c if c.is_numeric() => c,
+            ExprCat::Null => ExprCat::Null,
+            _ => ExprCat::Unknown,
+        },
+        "plus" => arg(0).arith(arg(1), "+"),
+        "minus" => arg(0).arith(arg(1), "-"),
+        "multiply" => arg(0).arith(arg(1), "*"),
+        "divide" => arg(0).arith(arg(1), "/"),
+        "modulo" | "mod" => arg(0).arith(arg(1), "%"),
+        "pow" | "power" => {
+            if arg(0).is_numeric() && arg(1).is_numeric() {
+                ExprCat::Float
+            } else {
+                ExprCat::Unknown
+            }
+        }
+        "greatest" | "least" | "coalesce" => ExprCat::combine(args),
+        // ClickHouse `if(cond, a, b)`.
+        "if" => {
+            if args.len() >= 3 {
+                ExprCat::combine(&args[1..3])
+            } else {
+                ExprCat::Unknown
+            }
+        }
+        "isnull" | "isnotnull" | "iszeroornull" => ExprCat::Boolean,
+        _ => ExprCat::Unknown,
+    }
+}
+
+/// The category and first-set column type of a write value the
+/// planner produced, if it is a literal: a [`Literal`], a raw
+/// literal spelling (`26`, `'Alice'`, `toDate('…')` — SET values and
+/// unit CREATE rows reach here as raw SQL), or a `CAST` to a known
+/// type. Anything else (a column reference, a function call, a
+/// parameter, a list) is unclassified: it sets nothing here and
+/// ClickHouse handles it as before.
+fn render_expr_category(
+    expr: &clickgraph::render_plan::render_expr::RenderExpr,
+) -> Option<(PropertyCategory, String)> {
+    use clickgraph::render_plan::render_expr::{Literal, RenderExpr};
+    match expr {
+        RenderExpr::Literal(Literal::Integer(_)) => {
+            Some((PropertyCategory::Integer, "Int64".to_string()))
+        }
+        RenderExpr::Literal(Literal::Float(_)) => {
+            Some((PropertyCategory::Float, "Float64".to_string()))
+        }
+        RenderExpr::Literal(Literal::Boolean(_)) => {
+            Some((PropertyCategory::Boolean, "UInt8".to_string()))
+        }
+        RenderExpr::Literal(Literal::String(s)) => {
+            Some((property_types::text_category(s), "String".to_string()))
+        }
+        RenderExpr::Literal(Literal::Null) => None,
+        RenderExpr::Raw(sql) => classify_raw_sql_literal(sql),
+        RenderExpr::Cast { target, .. } => {
+            let base = property_types::base_ch_type(target);
+            let lower = base.to_lowercase();
+            let known = [
+                "int",
+                "uint",
+                "float",
+                "decimal",
+                "string",
+                "fixedstring",
+                "bool",
+                "date",
+                "datetime",
+                "uuid",
+            ]
+            .iter()
+            .any(|p| lower.starts_with(p));
+            known.then(|| (PropertyCategory::from_clickhouse_type(&base), base))
+        }
+        _ => None,
+    }
+}
+
+/// Classify a raw SQL literal spelling, as [`render_expr_category`]
+/// documents. A spelling that is not exactly one literal (an
+/// expression, a column) classifies as nothing.
+fn classify_raw_sql_literal(sql: &str) -> Option<(PropertyCategory, String)> {
+    let text = sql.trim();
+    if text.eq_ignore_ascii_case("null") {
+        return None;
+    }
+    if text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("false") {
+        return Some((PropertyCategory::Boolean, "UInt8".to_string()));
+    }
+    let lower = text.to_lowercase();
+    if lower.starts_with("todate(") {
+        return Some((PropertyCategory::Temporal, "Date32".to_string()));
+    }
+    if lower.starts_with("todatetime64(") || lower.starts_with("todatetime(") {
+        return Some((PropertyCategory::Temporal, "DateTime64(3)".to_string()));
+    }
+    if text.len() >= 2 && text.starts_with('\'') && text.ends_with('\'') {
+        let category = property_types::text_category(&text[1..text.len() - 1]);
+        return Some((category, "String".to_string()));
+    }
+    if text.parse::<i64>().is_ok() {
+        return Some((PropertyCategory::Integer, "Int64".to_string()));
+    }
+    if !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-'))
+        && text.parse::<f64>().is_ok()
+    {
+        return Some((PropertyCategory::Float, "Float64".to_string()));
+    }
+    None
+}
+
 /// Run a write plan: its checks first (any violated: nothing runs), then
 /// each statement in order, its count probed right before it runs (a
 /// relationship two deleted nodes share is counted once: the first DELETE
@@ -1916,6 +3264,32 @@ graph_schema:
         );
     }
 
+    /// #1665 follow-up (live writes_e2e catch): a computed SET whose
+    /// RHS wraps a lambda/list in deciding calls (`toString(length(
+    /// arrayFilter(v -> v > 1, [1, 2, 3])))`) classifies statically —
+    /// the tokenizer/parser must survive brackets and arrows instead
+    /// of falling to Unknown (which the probe also refused).
+    #[test]
+    fn infer_computed_lambda_and_list_shapes() {
+        let columns = HashMap::new();
+        assert_eq!(
+            infer_raw_category(
+                "toString(length(arrayFilter(v1 -> v1 > 1, [1, 2, 3])))",
+                &columns
+            ),
+            Inferred::Typed(PropertyCategory::String, "String".to_string())
+        );
+        assert_eq!(
+            infer_raw_category("length(arrayMap((x, y) -> x + y, [1], [2]))", &columns),
+            Inferred::Typed(PropertyCategory::Integer, "Int64".to_string())
+        );
+        assert_eq!(
+            infer_raw_category("arr[0] + 1", &columns),
+            Inferred::Unknown,
+            "subscript stays undecided (probe/refuse path)"
+        );
+    }
+
     fn build_writable_test_schema() -> Arc<GraphSchema> {
         let yaml = "name: test_writable\ngraph_schema:\n  nodes:\n    - label: Person\n      database: test_db\n      table: persons\n      node_id: person_id\n      property_mappings:\n        person_id: person_id\n        name: full_name\n        age: age\n  edges:\n    - type: KNOWS\n      database: test_db\n      table: knows\n      from_node: Person\n      to_node: Person\n      from_id: from_person_id\n      to_id: to_person_id\n      property_mappings:\n        since: since_year\n";
         let config: GraphSchemaConfig = serde_yaml::from_str(yaml).expect("valid yaml");
@@ -2060,6 +3434,609 @@ graph_schema:
             load_warnings: Vec::new(),
         };
         (db, captured)
+    }
+
+    /// The single-quoted literals of a statement, in order (`''` is
+    /// one quote). For the registry INSERT/DELETE spellings the
+    /// test double below plays back.
+    fn quoted_literals(sql: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut chars = sql.chars();
+        let mut in_quote = false;
+        while let Some(c) = chars.next() {
+            if in_quote {
+                if c == '\'' {
+                    let mut peek = chars.clone();
+                    if peek.next() == Some('\'') {
+                        cur.push('\'');
+                        chars.next();
+                    } else {
+                        in_quote = false;
+                        out.push(std::mem::take(&mut cur));
+                    }
+                } else {
+                    cur.push(c);
+                }
+            } else if c == '\'' {
+                in_quote = true;
+                cur.clear();
+            }
+        }
+        out
+    }
+
+    /// A capturing executor that also plays the first-value type
+    /// registry (#1436): registry INSERT/DELETE statements update
+    /// an in-memory store its SELECT reads back. Sharing the store
+    /// (through the same executor) across two `Database`s simulates
+    /// reopening the same `session_dir`.
+    fn make_registry_db(
+        schema: Arc<GraphSchema>,
+    ) -> (Database, Arc<std::sync::Mutex<Vec<String>>>) {
+        make_registry_db_inner(schema, None)
+    }
+
+    fn make_registry_db_inner(
+        schema: Arc<GraphSchema>,
+        probe_type: Option<String>,
+    ) -> (Database, Arc<std::sync::Mutex<Vec<String>>>) {
+        use async_trait::async_trait;
+        use clickgraph::executor::{ExecutorError, QueryExecutor};
+        type RegistryStore =
+            Arc<std::sync::Mutex<HashMap<(String, String), (String, String, String)>>>;
+        struct RegistryExecutor {
+            captured: Arc<std::sync::Mutex<Vec<String>>>,
+            store: RegistryStore,
+            probe_type: Option<String>,
+        }
+        #[async_trait]
+        impl QueryExecutor for RegistryExecutor {
+            async fn execute_json(
+                &self,
+                sql: &str,
+                _role: Option<&str>,
+            ) -> Result<Vec<serde_json::Value>, ExecutorError> {
+                self.captured.lock().unwrap().push(sql.to_string());
+                let trimmed = sql.trim_start();
+                if trimmed.starts_with("SELECT") && sql.contains("_cg_property_types") {
+                    return Ok(self
+                        .store
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|((table, column), (state, category, ch_type))| {
+                            serde_json::json!({
+                                "table_name": table,
+                                "column_name": column,
+                                "state": state,
+                                "category": category,
+                                "ch_type": ch_type,
+                            })
+                        })
+                        .collect());
+                }
+                if trimmed.starts_with("SELECT count() AS n") {
+                    return Ok(vec![serde_json::json!({"n": 1})]);
+                }
+                if trimmed.starts_with("SELECT __cg_id") {
+                    return Ok(vec![serde_json::json!({"__cg_id0": "1"})]);
+                }
+                // #1665: a canned `toTypeName(...)` probe answer.
+                if trimmed.starts_with("SELECT toTypeName(") {
+                    if let Some(t) = &self.probe_type {
+                        return Ok(vec![serde_json::json!({"__cg_type": t})]);
+                    }
+                }
+                Ok(vec![])
+            }
+            async fn execute_text(
+                &self,
+                sql: &str,
+                _format: &str,
+                _role: Option<&str>,
+            ) -> Result<String, ExecutorError> {
+                self.captured.lock().unwrap().push(sql.to_string());
+                if sql.contains("_cg_property_types") {
+                    let literals = quoted_literals(sql);
+                    let mut store = self.store.lock().unwrap();
+                    if sql.starts_with("INSERT INTO") && literals.len() == 5 {
+                        store.insert(
+                            (literals[0].clone(), literals[1].clone()),
+                            (
+                                literals[2].clone(),
+                                literals[3].clone(),
+                                literals[4].clone(),
+                            ),
+                        );
+                    } else if sql.starts_with("DELETE FROM") && literals.len() == 2 {
+                        store.remove(&(literals[0].clone(), literals[1].clone()));
+                    }
+                }
+                Ok(String::new())
+            }
+        }
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let db = Database {
+            executor: Arc::new(RegistryExecutor {
+                captured: Arc::clone(&captured),
+                store: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                probe_type,
+            }),
+            remote_executor: None,
+            schema,
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+            executor_kind: crate::database::ExecutorKind::EmbeddedChdb,
+            dialect: clickgraph::sql_generator::SqlDialect::ClickHouse,
+            load_warnings: Vec::new(),
+        };
+        (db, captured)
+    }
+
+    /// Like [`make_registry_db`], but its `toTypeName(...)` probes answer
+    /// `probe_type` (#1665): the computed-value probe path.
+    fn make_registry_db_with_probe(
+        schema: Arc<GraphSchema>,
+        probe_type: &str,
+    ) -> (Database, Arc<std::sync::Mutex<Vec<String>>>) {
+        make_registry_db_inner(schema, Some(probe_type.to_string()))
+    }
+
+    fn person_props(id: &str, age: Value) -> HashMap<String, Value> {
+        let mut props = HashMap::new();
+        props.insert("person_id".to_string(), Value::String(id.to_string()));
+        props.insert("age".to_string(), age);
+        props
+    }
+
+    fn build_declared_test_schema() -> Arc<GraphSchema> {
+        let yaml = "name: test_declared\ngraph_schema:\n  nodes:\n    - label: Person\n      database: test_db\n      table: persons\n      node_id: person_id\n      property_mappings:\n        person_id: person_id\n        name: full_name\n        age: age\n      property_types:\n        age: integer\n  edges: []\n";
+        let config: GraphSchemaConfig = serde_yaml::from_str(yaml).expect("valid yaml");
+        Arc::new(config.to_graph_schema().expect("valid schema"))
+    }
+
+    /// #1436: the first integer written to an undeclared property
+    /// alters its placeholder column to `Nullable(Int64)` and
+    /// records it, before the INSERT runs.
+    #[test]
+    fn first_value_int_alters_undeclared_age_before_insert() {
+        let (db, captured) = make_registry_db(build_writable_test_schema());
+        let conn = Connection::new(&db).unwrap();
+        conn.create_node("Person", person_props("p1", Value::Int64(26)))
+            .unwrap();
+        let sqls = captured.lock().unwrap();
+        let alter = sqls
+            .iter()
+            .position(|s| s.contains("ALTER TABLE `test_db`.`persons` MODIFY COLUMN `age`"))
+            .expect("an ALTER of the age column");
+        assert!(
+            sqls[alter].contains("Nullable(Int64)"),
+            "ALTER: {}",
+            sqls[alter]
+        );
+        let insert = sqls
+            .iter()
+            .position(|s| s.starts_with("INSERT INTO `test_db`.`persons`"))
+            .expect("a persons INSERT");
+        assert!(alter < insert, "ALTER must precede the INSERT: {sqls:?}");
+        assert!(
+            sqls.iter()
+                .any(|s| s.contains("'persons', 'age', 'set', 'integer', 'Int64'")),
+            "registry row recorded: {sqls:?}"
+        );
+    }
+
+    /// #1436: NULL does not set a type; the next real value does.
+    #[test]
+    fn null_first_write_does_not_set_the_type() {
+        let (db, captured) = make_registry_db(build_writable_test_schema());
+        let conn = Connection::new(&db).unwrap();
+        conn.create_node("Person", person_props("p1", Value::Null))
+            .unwrap();
+        {
+            let sqls = captured.lock().unwrap();
+            assert!(
+                !sqls.iter().any(|s| s.contains("MODIFY COLUMN `age`")),
+                "NULL must not alter age: {sqls:?}"
+            );
+        }
+        conn.create_node("Person", person_props("p2", Value::Int64(30)))
+            .unwrap();
+        let sqls = captured.lock().unwrap();
+        assert!(
+            sqls.iter()
+                .any(|s| s.contains("MODIFY COLUMN `age` Nullable(Int64)")),
+            "the int after NULL sets the type: {sqls:?}"
+        );
+    }
+
+    /// #1436: a later value of another type is an error and nothing
+    /// is written (no ALTER, no INSERT).
+    #[test]
+    fn mismatched_second_write_is_an_error_and_writes_nothing() {
+        let (db, captured) = make_registry_db(build_writable_test_schema());
+        let conn = Connection::new(&db).unwrap();
+        conn.create_node("Person", person_props("p1", Value::Int64(26)))
+            .unwrap();
+        let before = captured.lock().unwrap().len();
+        let err = conn
+            .create_node(
+                "Person",
+                person_props("p2", Value::String("old".to_string())),
+            )
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("property type mismatch"), "{msg}");
+        assert!(msg.contains("is integer (Int64)"), "{msg}");
+        assert!(msg.contains("has string"), "{msg}");
+        let sqls = captured.lock().unwrap();
+        let written = &sqls[before..];
+        assert!(
+            !written
+                .iter()
+                .any(|s| s.starts_with("INSERT INTO `test_db`.`persons`")
+                    || s.starts_with("ALTER TABLE")),
+            "nothing written: {written:?}"
+        );
+    }
+
+    /// #1436/#1665: the same check serves a declared type — a
+    /// matching write needs no ALTER (the column was created typed),
+    /// a mismatched one is an error.
+    #[test]
+    fn declared_type_mismatch_is_an_error_and_matching_needs_no_alter() {
+        let (db, captured) = make_registry_db(build_declared_test_schema());
+        let conn = Connection::new(&db).unwrap();
+        let err = conn
+            .create_node(
+                "Person",
+                person_props("p1", Value::String("old".to_string())),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("property type mismatch"), "{err}");
+        assert!(
+            !captured
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.starts_with("INSERT INTO `test_db`.`persons`")),
+            "nothing inserted"
+        );
+
+        let (db, captured) = make_registry_db(build_declared_test_schema());
+        let conn = Connection::new(&db).unwrap();
+        conn.create_node("Person", person_props("p1", Value::Int64(26)))
+            .unwrap();
+        let sqls = captured.lock().unwrap();
+        assert!(
+            !sqls.iter().any(|s| s.starts_with("ALTER TABLE")),
+            "a declared column needs no ALTER: {sqls:?}"
+        );
+        assert!(
+            sqls.iter()
+                .any(|s| s.starts_with("INSERT INTO `test_db`.`persons`")),
+            "{sqls:?}"
+        );
+    }
+
+    /// #1436: Cypher writes go through the same check — CREATE sets
+    /// the type, a mismatched SET is refused before its UPDATE.
+    #[test]
+    fn cypher_create_sets_type_and_mismatched_set_writes_nothing() {
+        let (db, captured) = make_registry_db(build_writable_test_schema());
+        let conn = Connection::new(&db).unwrap();
+        conn.query("CREATE (a:Person {person_id: 'x1', name: 'A', age: 26})")
+            .expect("CREATE");
+        {
+            let sqls = captured.lock().unwrap();
+            let alter = sqls
+                .iter()
+                .position(|s| s.contains("MODIFY COLUMN `age` Nullable(Int64)"))
+                .expect("age altered to Int64");
+            let insert = sqls
+                .iter()
+                .position(|s| s.starts_with("INSERT INTO `test_db`.`persons`"))
+                .expect("a persons INSERT");
+            assert!(alter < insert, "{sqls:?}");
+        }
+        let before = captured.lock().unwrap().len();
+        let err = conn
+            .query("MATCH (a:Person) WHERE a.person_id = 'x1' SET a.age = 'old'")
+            .unwrap_err();
+        assert!(err.to_string().contains("property type mismatch"), "{err}");
+        let sqls = captured.lock().unwrap();
+        assert!(
+            !sqls[before..]
+                .iter()
+                .any(|s| s.starts_with("UPDATE `test_db`.`persons`")),
+            "no UPDATE ran: {:?}",
+            &sqls[before..]
+        );
+    }
+
+    /// #1436: edges follow the same rule as nodes.
+    #[test]
+    fn edge_first_value_sets_type_and_mismatch_is_an_error() {
+        let (db, captured) = make_registry_db(build_writable_test_schema());
+        let conn = Connection::new(&db).unwrap();
+        let mut props = HashMap::new();
+        props.insert("since".to_string(), Value::Int64(2020));
+        conn.create_edge("KNOWS", "p1", "p2", props).unwrap();
+        {
+            let sqls = captured.lock().unwrap();
+            assert!(
+                sqls.iter()
+                    .any(|s| { s.contains("MODIFY COLUMN `since_year` Nullable(Int64)") }),
+                "{sqls:?}"
+            );
+        }
+        let mut props = HashMap::new();
+        props.insert("since".to_string(), Value::String("2020".to_string()));
+        let err = conn.create_edge("KNOWS", "p1", "p2", props).unwrap_err();
+        assert!(err.to_string().contains("property type mismatch"), "{err}");
+    }
+
+    /// #1436: the recorded type survives reopening — a new
+    /// `Database` over the same registry store (the simulated
+    /// `session_dir`) still refuses the other type and does not
+    /// re-alter the column.
+    #[test]
+    fn set_type_survives_a_new_database_over_the_same_registry() {
+        let (db, captured) = make_registry_db(build_writable_test_schema());
+        let conn = Connection::new(&db).unwrap();
+        conn.create_node("Person", person_props("p1", Value::Int64(26)))
+            .unwrap();
+        drop(conn);
+        let reopened = Database {
+            executor: Arc::clone(&db.executor),
+            remote_executor: None,
+            schema: build_writable_test_schema(),
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+            executor_kind: crate::database::ExecutorKind::EmbeddedChdb,
+            dialect: clickgraph::sql_generator::SqlDialect::ClickHouse,
+            load_warnings: Vec::new(),
+        };
+        let conn = Connection::new(&reopened).unwrap();
+        let err = conn
+            .create_node(
+                "Person",
+                person_props("p2", Value::String("old".to_string())),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("property type mismatch"), "{err}");
+        conn.create_node("Person", person_props("p3", Value::Int64(31)))
+            .unwrap();
+        let sqls = captured.lock().unwrap();
+        let alters = sqls
+            .iter()
+            .filter(|s| s.contains("MODIFY COLUMN `age`"))
+            .count();
+        assert_eq!(alters, 1, "altered once, at first set: {sqls:?}");
+    }
+
+    /// The Cypher literal classifier behind the registry check.
+    #[test]
+    fn raw_sql_literal_categories() {
+        let class = |s: &str| classify_raw_sql_literal(s);
+        assert_eq!(
+            class("26"),
+            Some((PropertyCategory::Integer, "Int64".to_string()))
+        );
+        assert_eq!(
+            class("-1e19"),
+            Some((PropertyCategory::Float, "Float64".to_string()))
+        );
+        assert_eq!(
+            class("3.14"),
+            Some((PropertyCategory::Float, "Float64".to_string()))
+        );
+        assert_eq!(
+            class("'Alice'"),
+            Some((PropertyCategory::String, "String".to_string()))
+        );
+        assert_eq!(
+            class("true"),
+            Some((PropertyCategory::Boolean, "UInt8".to_string()))
+        );
+        assert_eq!(
+            class("toDate('2024-01-15')"),
+            Some((PropertyCategory::Temporal, "Date32".to_string()))
+        );
+        assert_eq!(
+            class("toDateTime64('2024-01-15 10:30:00', 3)"),
+            Some((PropertyCategory::Temporal, "DateTime64(3)".to_string()))
+        );
+        assert_eq!(class("NULL"), None);
+        assert_eq!(class("full_name + 1"), None);
+        assert_eq!(class("$x"), None);
+        assert_eq!(class(""), None);
+    }
+
+    fn build_computed_test_schema() -> Arc<GraphSchema> {
+        let yaml = "name: test_computed\ngraph_schema:\n  nodes:\n    - label: Person\n      database: test_db\n      table: persons\n      node_id: person_id\n      property_mappings:\n        person_id: person_id\n        name: full_name\n        age: age\n        score: score\n      property_types:\n        name: string\n        age: integer\n        score: float\n  edges: []\n";
+        let config: GraphSchemaConfig = serde_yaml::from_str(yaml).expect("valid yaml");
+        Arc::new(config.to_graph_schema().expect("valid schema"))
+    }
+
+    /// #1665: a computed SET value is typed before writing — a
+    /// string (a.name) into the declared-integer age, or a float
+    /// (a.score) into it, is an error and no UPDATE runs; an integer
+    /// computed value into age is fine, and into the declared-float
+    /// score it widens.
+    #[test]
+    fn computed_values_are_checked_against_declared_types() {
+        let (db, captured) = make_registry_db(build_computed_test_schema());
+        let conn = Connection::new(&db).unwrap();
+        let set = |conn: &Connection<'_>, cypher: &str| conn.query(cypher);
+        let mut before = captured.lock().unwrap().len();
+        let err = set(
+            &conn,
+            "MATCH (a:Person) WHERE a.person_id = 'x1' SET a.age = a.name",
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("property type mismatch"), "{msg}");
+        assert!(msg.contains("is integer (Int64)"), "{msg}");
+        assert!(msg.contains("has string"), "{msg}");
+        assert!(
+            !captured.lock().unwrap()[before..]
+                .iter()
+                .any(|s| s.starts_with("UPDATE `test_db`.`persons`")),
+            "no UPDATE ran for the string computed value"
+        );
+
+        before = captured.lock().unwrap().len();
+        let err = set(
+            &conn,
+            "MATCH (a:Person) WHERE a.person_id = 'x1' SET a.age = a.score + 1",
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("is integer (Int64)"), "{msg}");
+        assert!(msg.contains("has float"), "{msg}");
+        assert!(
+            !captured.lock().unwrap()[before..]
+                .iter()
+                .any(|s| s.starts_with("UPDATE `test_db`.`persons`")),
+            "no UPDATE ran for the float computed value"
+        );
+
+        set(
+            &conn,
+            "MATCH (a:Person) WHERE a.person_id = 'x1' SET a.age = a.age + 1",
+        )
+        .expect("computed int into declared int");
+        set(
+            &conn,
+            "MATCH (a:Person) WHERE a.person_id = 'x1' SET a.score = a.age + 1",
+        )
+        .expect("computed int widens into declared float");
+        set(
+            &conn,
+            "MATCH (a:Person) WHERE a.person_id = 'x1' SET a.score = a.score + a.age",
+        )
+        .expect("computed float into declared float");
+        assert!(
+            captured
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|s| s.starts_with("UPDATE `test_db`.`persons`"))
+                .count()
+                >= 3,
+            "the matching computed UPDATEs ran"
+        );
+    }
+
+    /// #1665: a computed CREATE value is typed the same way.
+    #[test]
+    fn computed_create_values_are_checked() {
+        let (db, _captured) = make_registry_db(build_computed_test_schema());
+        let conn = Connection::new(&db).unwrap();
+        conn.query("CREATE (a:Person {person_id: 'c1', age: 1 + 1})")
+            .expect("computed int constant into declared int");
+        let err = conn
+            .query("CREATE (a:Person {person_id: 'c2', age: toString(1)})")
+            .unwrap_err();
+        assert!(err.to_string().contains("property type mismatch"), "{err}");
+    }
+
+    /// #1665: a computed value neither static inference nor a probe
+    /// can type, into a column with a (declared) type, is refused
+    /// loudly — naming the property and its type — before writing.
+    #[test]
+    fn unknown_computed_into_a_typed_column_is_refused() {
+        let (db, captured) = make_registry_db(build_computed_test_schema());
+        let conn = Connection::new(&db).unwrap();
+        let before = captured.lock().unwrap().len();
+        let err = conn
+            .query(
+                "MATCH (a:Person) WHERE a.person_id = 'x1' \
+                 SET a.age = CASE WHEN a.age > 0 THEN a.age ELSE a.age END",
+            )
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("property type mismatch"), "{msg}");
+        assert!(msg.contains("age"), "{msg}");
+        assert!(msg.contains("is integer (Int64)"), "{msg}");
+        assert!(msg.contains("unknown"), "{msg}");
+        assert!(
+            !captured.lock().unwrap()[before..]
+                .iter()
+                .any(|s| s.starts_with("UPDATE `test_db`.`persons`")),
+            "no UPDATE ran for the untypable computed value"
+        );
+    }
+
+    /// #1665: where static inference cannot decide, the `toTypeName`
+    /// probe decides: an Int64 answer lets the write run, a String
+    /// answer refuses it.
+    #[test]
+    fn type_probe_decides_an_unknown_computed_value() {
+        let (db, captured) = make_registry_db_with_probe(build_computed_test_schema(), "Int64");
+        let conn = Connection::new(&db).unwrap();
+        conn.query(
+            "MATCH (a:Person) WHERE a.person_id = 'x1' \
+             SET a.age = CASE WHEN a.age > 0 THEN a.age ELSE a.age END",
+        )
+        .expect("probe says Int64: the UPDATE runs");
+        assert!(
+            captured
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.starts_with("SELECT toTypeName(")),
+            "a toTypeName probe ran"
+        );
+        assert!(
+            captured
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.starts_with("UPDATE `test_db`.`persons`")),
+            "the UPDATE ran"
+        );
+
+        let (db, _captured) = make_registry_db_with_probe(build_computed_test_schema(), "String");
+        let conn = Connection::new(&db).unwrap();
+        let err = conn
+            .query(
+                "MATCH (a:Person) WHERE a.person_id = 'x1' \
+                 SET a.age = CASE WHEN a.age > 0 THEN a.age ELSE a.age END",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("has string"), "{err}");
+    }
+
+    /// #1665 (parameters): the direct API's values are known-typed —
+    /// an integer into the declared-float score widens, a float or a
+    /// boolean into the declared-integer age is an error.
+    #[test]
+    fn api_values_follow_the_same_lattice() {
+        let (db, _captured) = make_registry_db(build_computed_test_schema());
+        let conn = Connection::new(&db).unwrap();
+        let props = |id: &str, key: &str, value: Value| {
+            let mut p = HashMap::new();
+            p.insert("person_id".to_string(), Value::String(id.to_string()));
+            p.insert(key.to_string(), value);
+            p
+        };
+        conn.create_node("Person", props("p1", "score", Value::Int64(3)))
+            .expect("an integer widens into a declared float");
+        let err = conn
+            .create_node("Person", props("p2", "age", Value::Float64(1.5)))
+            .unwrap_err();
+        assert!(err.to_string().contains("property type mismatch"), "{err}");
+        let err = conn
+            .create_node("Person", props("p3", "age", Value::Bool(true)))
+            .unwrap_err();
+        assert!(err.to_string().contains("property type mismatch"), "{err}");
     }
 
     fn make_error_db(schema: Arc<GraphSchema>) -> Database {
@@ -2220,10 +4197,12 @@ graph_schema:
         props.insert("name".to_string(), Value::String("Alice".to_string()));
         assert_eq!(conn.create_node("Person", props).unwrap(), "p1");
         let sqls = captured.lock().unwrap();
+        // The type-registry statements (#1436) precede the INSERT.
+        let insert = find_first_with_prefix(&sqls, "INSERT INTO `test_db`.`persons`")
+            .expect("a persons INSERT");
         assert!(
-            sqls[0].contains("INSERT INTO")
-                && sqls[0].contains("full_name")
-                && sqls[0].contains("'Alice'")
+            insert.contains("full_name") && insert.contains("'Alice'"),
+            "{insert}"
         );
     }
 
@@ -2247,7 +4226,12 @@ graph_schema:
         props.insert("since".to_string(), Value::Int64(2020));
         assert!(conn.create_edge("KNOWS", "p1", "p2", props).is_ok());
         let sqls = captured.lock().unwrap();
-        assert!(sqls[0].contains("from_person_id") && sqls[0].contains("since_year"));
+        let insert =
+            find_first_with_prefix(&sqls, "INSERT INTO `test_db`.`knows`").expect("a knows INSERT");
+        assert!(
+            insert.contains("from_person_id") && insert.contains("since_year"),
+            "{insert}"
+        );
     }
 
     #[test]
@@ -2384,7 +4368,12 @@ graph_schema:
         // import_json returns () — verify it succeeds without error
         conn.import_json("Person", json_data).unwrap();
         let sqls = captured.lock().unwrap();
-        assert!(sqls[0].contains("FORMAT JSONEachRow") && sqls[0].contains("full_name"));
+        let insert = find_first_with_prefix(&sqls, "INSERT INTO `test_db`.`persons`")
+            .expect("a persons INSERT");
+        assert!(
+            insert.contains("FORMAT JSONEachRow") && insert.contains("full_name"),
+            "{insert}"
+        );
     }
 
     #[test]
@@ -2416,7 +4405,12 @@ graph_schema:
             )
             .is_ok());
         let sqls = captured.lock().unwrap();
-        assert!(!sqls[0].contains("unknown") && sqls[0].contains("full_name"));
+        let insert = find_first_with_prefix(&sqls, "INSERT INTO `test_db`.`persons`")
+            .expect("a persons INSERT");
+        assert!(
+            !insert.contains("unknown") && insert.contains("full_name"),
+            "{insert}"
+        );
     }
 
     // --- import_json_file tests ---
@@ -2598,7 +4592,9 @@ graph_schema:
         assert_eq!(stats.edges_stored, 0);
 
         let sqls = captured.lock().unwrap();
-        assert!(sqls[0].contains("INSERT INTO"), "SQL: {}", sqls[0]);
+        let insert = find_first_with_prefix(&sqls, "INSERT INTO `test_db`.`persons`")
+            .expect("a persons INSERT");
+        assert!(insert.contains("full_name"), "SQL: {insert}");
     }
 
     #[test]
@@ -2674,17 +4670,18 @@ graph_schema:
         assert_eq!(row.get("nodes_created").unwrap().as_i64(), Some(1));
 
         let sqls = captured.lock().unwrap();
-        assert_eq!(sqls.len(), 1, "expected one INSERT, got {:?}", sqls);
-        assert!(
-            sqls[0].starts_with("INSERT INTO"),
-            "expected INSERT, got: {}",
-            sqls[0]
-        );
+        // Exactly one persons INSERT (the type-registry statements
+        // of #1436 precede it).
+        let inserts: Vec<&String> = sqls
+            .iter()
+            .filter(|s| s.starts_with("INSERT INTO `test_db`.`persons`"))
+            .collect();
+        assert_eq!(inserts.len(), 1, "expected one INSERT, got {:?}", sqls);
         // No SETTINGS at query time per Decision 0.7.
         assert!(
-            !sqls[0].to_lowercase().contains("settings"),
+            !inserts[0].to_lowercase().contains("settings"),
             "must not emit SETTINGS at query time, got: {}",
-            sqls[0]
+            inserts[0]
         );
     }
 
@@ -2847,6 +4844,33 @@ graph_schema:
             "expected the write planner's refusal, got: {msg}"
         );
         assert!(captured.lock().unwrap().is_empty(), "nothing must run");
+    }
+
+    /// #1447: a `COUNT { … }` subquery in a `SET` reaches the write
+    /// pipeline (planned, or refused by the write planner) — never the
+    /// legacy parse / read path ("ClickGraph is read-only").
+    #[test]
+    fn count_subquery_in_set_reaches_the_write_pipeline_1447() {
+        let (db, _captured) = make_capturing_db(build_writable_test_schema());
+        let conn = Connection::new(&db).unwrap();
+        let result = conn.query(
+            "MATCH (a:Person) WHERE a.person_id = 'p1' \
+             SET a.age = COUNT { MATCH (a)-[:KNOWS]->(b:Person) }",
+        );
+        match result {
+            Ok(_) => {} // planned by the write planner, ran on the stub
+            Err(e) => {
+                let msg = e.to_string();
+                assert!(
+                    !msg.contains("read-only"),
+                    "must not fall through to the read path, got: {msg}"
+                );
+                assert!(
+                    msg.contains("a SET value that reads a pattern"),
+                    "expected the write planner's refusal, got: {msg}"
+                );
+            }
+        }
     }
 
     #[test]

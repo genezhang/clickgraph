@@ -1,0 +1,1 @@
+not supported: a nested aggregate (an aggregate function inside another aggregate's argument in the same query part)

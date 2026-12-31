@@ -1,8 +1,9 @@
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
 use axum::{
-    extract::State,
+    extract::{Request, State},
     http::{header, HeaderValue, StatusCode},
+    middleware::Next,
     response::{IntoResponse, Response},
     Json,
 };
@@ -24,8 +25,120 @@ use super::{
     models::{GraphQueryResponse, OutputFormat, QueryRequest, QueryStats, SqlOnlyResponse},
     parameter_substitution, query_cache,
     query_context::{with_query_context, QueryContext},
-    schema_registry, AppState, GLOBAL_QUERY_CACHE, GLOBAL_SERVER_METRICS,
+    schema_registry, security, AppState, GLOBAL_QUERY_CACHE, GLOBAL_SERVER_METRICS,
 };
+
+tokio::task_local! {
+    /// The request's HTTP principal (#1562, §3.2), stamped by
+    /// [`http_principal_middleware`] for the request's whole task.
+    static HTTP_PRINCIPAL: security::Principal;
+}
+
+/// The current request's HTTP principal: the gateway header
+/// `X-ClickGraph-Principal` read only when RBAC is on and header trust
+/// is set (ignored entirely otherwise), role resolved server-side from the principals map by
+/// name — never taken from the client. Outside the middleware (direct
+/// handler calls in tests) this is the anonymous principal, exactly
+/// the pre-RBAC identity. See
+/// `security::SecurityServices::http_principal` for the trust boundary.
+pub fn current_http_principal() -> security::Principal {
+    HTTP_PRINCIPAL
+        .try_with(Clone::clone)
+        .unwrap_or_else(|_| security::Principal {
+            id: "anonymous".to_string(),
+            source: security::PrincipalSource::HttpGateway,
+            role: None,
+        })
+}
+
+/// Stamp the request's principal for its task (`build_router` layer).
+/// More than one principal header is refused (400) before any handler —
+/// only when the header is read at all (RBAC on + trust on); otherwise
+/// the header is ignored entirely, duplicates included.
+pub async fn http_principal_middleware(
+    State(app_state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if app_state.security.http_header_trust_on()
+        && req
+            .headers()
+            .get_all(security::HTTP_PRINCIPAL_HEADER)
+            .iter()
+            .count()
+            > 1
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "bad_request",
+                "reason": format!("multiple {} headers", security::HTTP_PRINCIPAL_HEADER)
+            })),
+        )
+            .into_response();
+    }
+    let principal = app_state.security.http_principal(req.headers());
+    HTTP_PRINCIPAL.scope(principal, next.run(req)).await
+}
+
+/// The §3.3 HTTP denial body: `403 {"error":"forbidden","reason":…}`.
+fn forbidden_response(reason: &str) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({ "error": "forbidden", "reason": reason })),
+    )
+        .into_response()
+}
+
+/// A denial audit event (§2.4: recorded BEFORE the response), stamped
+/// with decision `deny` and the resolved server role. The caller fills
+/// schema/query fields, then records it.
+pub(crate) fn rbac_deny_event(
+    principal: &security::Principal,
+    kind: security::AuditKind,
+    action: security::Action,
+    attempted_ch_role: Option<String>,
+    error_class: &str,
+) -> security::AuditEvent {
+    let mut event = security::AuditEvent::new(kind, principal.id.as_str(), principal.source);
+    event.action = Some(action);
+    event.stamp_rbac(principal, true, attempted_ch_role);
+    event.decision = Some(security::AuditDecision::Deny);
+    event.failed(error_class.to_string());
+    event
+}
+
+/// For the `Result<Json<Value>, (StatusCode, Json<Value>)>` schema
+/// handlers: audit a denial first (§2.4), then hand back the §3.3 403
+/// error tuple. `None` when RBAC is off or the principal is allowed.
+#[allow(clippy::too_many_arguments)]
+fn rbac_deny_json(
+    app_state: &AppState,
+    principal: &security::Principal,
+    kind: security::AuditKind,
+    action: security::Action,
+    attempted_ch_role: Option<String>,
+    schema: Option<&str>,
+    start: Instant,
+) -> Option<(StatusCode, Json<serde_json::Value>)> {
+    if !app_state.security.rbac_on() {
+        return None;
+    }
+    match app_state.security.authorize(principal, &action) {
+        security::Authorization::Allow => None,
+        security::Authorization::Deny { reason } => {
+            let mut event =
+                rbac_deny_event(principal, kind, action, attempted_ch_role, "forbidden");
+            event.schema = schema.map(str::to_string);
+            event.duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+            app_state.security.record_audit(&event);
+            Some((
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "forbidden", "reason": reason })),
+            ))
+        }
+    }
+}
 
 /// Record a completed query into the global registry (no-op if metrics are off
 /// or uninitialized). Pulls any ClickHouse-side stats captured for this query.
@@ -42,7 +155,15 @@ fn record_query_with(
     has_phase_breakdown: bool,
 ) {
     // `query_handler` records the requests no site recorded (#1500).
-    let _ = REQUEST_RECORD.try_with(|r| r.borrow_mut().recorded = true);
+    // The audit terminal event reads the type/schema stashed here (#1561).
+    let _ = REQUEST_RECORD.try_with(|r| {
+        let mut record = r.borrow_mut();
+        record.recorded = true;
+        record.audit_query_type = Some(metrics.query_type.clone());
+        if let Some(schema) = schema {
+            record.schema = Some(schema.to_string());
+        }
+    });
     if let Some(reg) = GLOBAL_SERVER_METRICS.get() {
         reg.record_query(&QuerySample {
             metrics,
@@ -271,6 +392,26 @@ async fn pool_stats_json(app_state: &AppState) -> serde_json::Value {
 
 /// `GET /metrics` — Prometheus exposition format. 404 when metrics are disabled.
 pub async fn metrics_handler(State(app_state): State<Arc<AppState>>) -> Response {
+    // RBAC (§3.3): metrics are admin-only, denied (and audited) first.
+    let principal = current_http_principal();
+    if app_state.security.rbac_on() {
+        if let security::Authorization::Deny { reason } = app_state
+            .security
+            .authorize(&principal, &security::Action::MetricsRead)
+        {
+            let start = Instant::now();
+            let mut event = rbac_deny_event(
+                &principal,
+                security::AuditKind::AuthzDeny,
+                security::Action::MetricsRead,
+                None,
+                "forbidden",
+            );
+            event.duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+            app_state.security.record_audit(&event);
+            return forbidden_response(&reason);
+        }
+    }
     let Some(reg) = GLOBAL_SERVER_METRICS.get() else {
         return (StatusCode::NOT_FOUND, "metrics not initialized").into_response();
     };
@@ -316,6 +457,25 @@ pub async fn metrics_handler(State(app_state): State<Arc<AppState>>) -> Response
 
 /// `GET /stats` — JSON snapshot of counters, latency percentiles, cache, pool.
 pub async fn stats_handler(State(app_state): State<Arc<AppState>>) -> Response {
+    let principal = current_http_principal();
+    if app_state.security.rbac_on() {
+        if let security::Authorization::Deny { reason } = app_state
+            .security
+            .authorize(&principal, &security::Action::StatsRead)
+        {
+            let start = Instant::now();
+            let mut event = rbac_deny_event(
+                &principal,
+                security::AuditKind::AuthzDeny,
+                security::Action::StatsRead,
+                None,
+                "forbidden",
+            );
+            event.duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+            app_state.security.record_audit(&event);
+            return forbidden_response(&reason);
+        }
+    }
     let Some(reg) = GLOBAL_SERVER_METRICS.get() else {
         return (StatusCode::NOT_FOUND, "metrics not initialized").into_response();
     };
@@ -336,9 +496,28 @@ pub async fn stats_handler(State(app_state): State<Arc<AppState>>) -> Response {
 
 /// `GET /stats/queries?recent=N&slowest=N` — slow-query ring buffer view.
 pub async fn stats_queries_handler(
-    State(_app_state): State<Arc<AppState>>,
+    State(app_state): State<Arc<AppState>>,
     axum::extract::Query(params): axum::extract::Query<HashMap<String, String>>,
 ) -> Response {
+    let principal = current_http_principal();
+    if app_state.security.rbac_on() {
+        if let security::Authorization::Deny { reason } = app_state
+            .security
+            .authorize(&principal, &security::Action::StatsRead)
+        {
+            let start = Instant::now();
+            let mut event = rbac_deny_event(
+                &principal,
+                security::AuditKind::AuthzDeny,
+                security::Action::StatsRead,
+                None,
+                "forbidden",
+            );
+            event.duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+            app_state.security.record_audit(&event);
+            return forbidden_response(&reason);
+        }
+    }
     let Some(reg) = GLOBAL_SERVER_METRICS.get() else {
         return (StatusCode::NOT_FOUND, "metrics not initialized").into_response();
     };
@@ -368,18 +547,74 @@ pub async fn query_handler(
     Json(payload): Json<QueryRequest>,
 ) -> Result<Response, (StatusCode, String)> {
     let start_time = Instant::now();
+    let principal = current_http_principal();
+    let rbac_on = app_state.security.rbac_on();
+    let attempted_ch_role = if rbac_on { payload.role.clone() } else { None };
     //Owned here: the body consumes the payload, and the record below wants the
     // raw text the client sent even when the failure happens before it is
     // parsed. Cloned only when the metrics registry is up — the only reader —
     // so a server with metrics off does not copy every request body.
-    let raw_query = if GLOBAL_SERVER_METRICS.get().is_some() {
+    let audit_on = app_state.security.audit.is_some();
+    let raw_query = if GLOBAL_SERVER_METRICS.get().is_some()
+        || (audit_on && app_state.security.audit_include_query())
+    {
         payload.query.clone()
     } else {
         String::new()
     };
-    let Some(reg) = GLOBAL_SERVER_METRICS.get() else {
-        return query_handler_body(app_state, payload, start_time).await;
+    // Parameter NAMES only, captured before the payload is consumed (#1561).
+    let audit_param_keys = if audit_on {
+        let mut keys: Vec<String> = Vec::new();
+        if let Some(params) = &payload.parameters {
+            keys.extend(params.keys().cloned());
+        }
+        if let Some(params) = &payload.view_parameters {
+            keys.extend(params.keys().cloned());
+        }
+        security::sorted_param_keys(keys)
+    } else {
+        Vec::new()
     };
+    // RBAC (§3.3/§3.4, §2.4): classify → authorize → on deny, audit the
+    // denial BEFORE the 403 response exists. COPY/export classify as
+    // Export by name here, before any execution or the DDL 400 below.
+    let classified_action = if rbac_on {
+        let action = security::classify_query_action(&payload.query);
+        if let security::Authorization::Deny { reason } =
+            app_state.security.authorize(&principal, &action)
+        {
+            if audit_on {
+                let mut event = rbac_deny_event(
+                    &principal,
+                    if action == security::Action::Export {
+                        security::AuditKind::Export
+                    } else {
+                        security::AuditKind::Query
+                    },
+                    action,
+                    attempted_ch_role.clone(),
+                    "forbidden",
+                );
+                event.query_type = Some(match action {
+                    security::Action::Export | security::Action::QueryRead => "read".to_string(),
+                    _ => "write".to_string(),
+                });
+                event.with_query_text(&raw_query, app_state.security.audit_include_query());
+                event.param_keys = audit_param_keys.clone();
+                event.duration_ms = start_time.elapsed().as_secs_f64() * 1000.0;
+                app_state.security.record_audit(&event);
+            }
+            return Ok(forbidden_response(&reason));
+        }
+        Some(action)
+    } else {
+        None
+    };
+    let reg = GLOBAL_SERVER_METRICS.get();
+    if reg.is_none() && !audit_on {
+        return query_handler_body(app_state, payload, start_time).await;
+    }
+    let audit_state = app_state.clone();
     // The request's one record (#1500). Queries that run the pipeline are
     // recorded at the inner finalization sites, with their phase breakdown;
     // every other answer — a procedure, SHOW DATABASES, COPY TO, an export,
@@ -398,41 +633,86 @@ pub async fn query_handler(
         )
         .await;
     if !record.recorded {
+        if let Some(reg) = reg {
+            let status = match &result {
+                Ok(response) => response.status(),
+                Err((status, _)) => *status,
+            };
+            let outcome = if status.is_success() {
+                Outcome::Ok
+            } else {
+                Outcome::Err(ErrorClass::from_status(status.as_u16()))
+            };
+            // A schema label (only spans read it) for a success, on a schema
+            // that is loaded: the request can name one that does not exist.
+            let schema = match (&record.schema, outcome) {
+                (Some(name), Outcome::Ok)
+                    if reg.tracing_enabled() && graph_catalog::schema_exists(name).await =>
+                {
+                    Some(name.as_str())
+                }
+                _ => None,
+            };
+            let m = QueryPerformanceMetrics {
+                total_time: start_time.elapsed().as_secs_f64(),
+                query_type: record.query_type.unwrap_or("other").to_string(),
+                ..QueryPerformanceMetrics::default()
+            };
+            reg.record_query(&QuerySample {
+                metrics: &m,
+                outcome,
+                has_phase_breakdown: false,
+                query_text: Some(&raw_query),
+                // A failure can come before or after the schema is resolved (and
+                // can name one that does not exist): no schema attribute for it
+                // (an omitted attribute, not an "unknown" value).
+                schema,
+                ch,
+            });
+        }
+    }
+    // Audit terminal event, exactly once (#1561, §2.4): from this same
+    // wrapper, whether an inner site recorded the metrics or not, so COPY
+    // TO, exports, procedures, sql_only and errors are all covered.
+    if audit_on {
         let status = match &result {
             Ok(response) => response.status(),
             Err((status, _)) => *status,
         };
-        let outcome = if status.is_success() {
-            Outcome::Ok
+        let query_type = record
+            .audit_query_type
+            .clone()
+            .or_else(|| record.query_type.map(str::to_string));
+        let mut event = security::AuditEvent::new(
+            if record.audit_export {
+                security::AuditKind::Export
+            } else {
+                security::AuditKind::Query
+            },
+            "anonymous",
+            security::PrincipalSource::HttpGateway,
+        );
+        event.action = Some(if record.audit_export {
+            security::Action::Export
+        } else if matches!(query_type.as_deref(), Some("ddl" | "update" | "delete")) {
+            security::Action::QueryWrite
         } else {
-            Outcome::Err(ErrorClass::from_status(status.as_u16()))
-        };
-        // A schema label (only spans read it) for a success, on a schema
-        // that is loaded: the request can name one that does not exist.
-        let schema = match (&record.schema, outcome) {
-            (Some(name), Outcome::Ok)
-                if reg.tracing_enabled() && graph_catalog::schema_exists(name).await =>
-            {
-                Some(name.as_str())
-            }
-            _ => None,
-        };
-        let m = QueryPerformanceMetrics {
-            total_time: start_time.elapsed().as_secs_f64(),
-            query_type: record.query_type.unwrap_or("other").to_string(),
-            ..QueryPerformanceMetrics::default()
-        };
-        reg.record_query(&QuerySample {
-            metrics: &m,
-            outcome,
-            has_phase_breakdown: false,
-            query_text: Some(&raw_query),
-            // A failure can come before or after the schema is resolved (and
-            // can name one that does not exist): no schema attribute for it
-            // (an omitted attribute, not an "unknown" value).
-            schema,
-            ch,
+            security::Action::QueryRead
         });
+        event.schema = record.schema.clone();
+        event.query_type = query_type;
+        event.with_query_text(&raw_query, audit_state.security.audit_include_query());
+        event.param_keys = audit_param_keys;
+        // RBAC (§3.5): the allow stamp (principal/role/decision/attempt).
+        event.stamp_rbac(&principal, rbac_on, attempted_ch_role);
+        if let Some(action) = classified_action {
+            event.action = Some(action);
+        }
+        if !status.is_success() {
+            event.failed(audit_error_class(status));
+        }
+        event.duration_ms = start_time.elapsed().as_secs_f64() * 1000.0;
+        audit_state.security.record_audit(&event);
     }
     result
 }
@@ -445,6 +725,12 @@ struct RequestRecord {
     recorded: bool,
     query_type: Option<&'static str>,
     schema: Option<String>,
+    /// Query type stashed by `record_query_with` (the inner finalization
+    /// sites), for the audit terminal event (#1561).
+    audit_query_type: Option<String>,
+    /// The request hit a COPY TO / export-procedure branch (#1561): its
+    /// audit kind is `export`, not `query`.
+    audit_export: bool,
 }
 
 tokio::task_local! {
@@ -462,11 +748,62 @@ fn note_request_schema(schema: &str) {
     let _ = REQUEST_RECORD.try_with(|r| r.borrow_mut().schema = Some(schema.to_string()));
 }
 
+/// Note that the request is a COPY TO / export (audit kind `export`).
+fn note_audit_export() {
+    let _ = REQUEST_RECORD.try_with(|r| r.borrow_mut().audit_export = true);
+}
+
+/// Emit one schema-handler audit event (#1561, §2.4): schema name and
+/// registry content hash only — never YAML content. No-op without a sink.
+#[allow(clippy::too_many_arguments)]
+async fn audit_schema(
+    app_state: &AppState,
+    kind: security::AuditKind,
+    action: security::Action,
+    schema: Option<&str>,
+    schema_content_hash: Option<u64>,
+    start: Instant,
+    ok: bool,
+    error_class: Option<String>,
+    principal: &security::Principal,
+    attempted_ch_role: Option<String>,
+) {
+    if app_state.security.audit.is_none() {
+        return;
+    }
+    let mut event =
+        security::AuditEvent::new(kind, "anonymous", security::PrincipalSource::HttpGateway);
+    event.action = Some(action);
+    // RBAC (§3.5): allow stamp; a no-op for decision/attempt when off.
+    event.stamp_rbac(principal, app_state.security.rbac_on(), attempted_ch_role);
+    event.schema = schema.map(str::to_string);
+    event.schema_content_hash = schema_content_hash;
+    if !ok {
+        event.failed(error_class.unwrap_or_else(|| "internal".to_string()));
+    }
+    event.duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+    app_state.security.record_audit(&event);
+}
+
+fn audit_error_class(status: StatusCode) -> String {
+    ErrorClass::from_status(status.as_u16())
+        .as_str()
+        .to_string()
+}
+
 async fn query_handler_body(
     app_state: Arc<AppState>,
-    payload: QueryRequest,
+    mut payload: QueryRequest,
     start_time: Instant,
 ) -> Result<Response, (StatusCode, String)> {
+    // RBAC on (§3.5): the payload CH `role` is ignored for authorization
+    // and NOT passed to the executor/pool — every downstream
+    // `payload.role` read below (COPY, exports, searches, the inner
+    // pipeline) sees `None`. The attempt was captured for audit in
+    // `query_handler`. RBAC off: untouched, byte-identical.
+    if app_state.security.rbac_on() {
+        payload.role = None;
+    }
     // Acquire concurrency permit if semaphore is configured
     let _permit = if let Some(sem) = app_state.query_semaphore.clone() {
         match sem.try_acquire_owned() {
@@ -631,6 +968,7 @@ async fn query_handler_body(
 
     if let Some((inner_query, destination, ch_format, config)) = copy_to_params {
         note_request_type("read");
+        note_audit_export();
         log::info!("Detected COPY TO: destination={}", destination);
         let export_start = Instant::now();
 
@@ -817,6 +1155,7 @@ async fn query_handler_body(
         if crate::procedures::apoc_export::is_export_procedure(&proc_name) {
             // An export runs a read, as COPY TO does.
             note_request_type("read");
+            note_audit_export();
             log::info!("Detected export procedure: {}", proc_name);
 
             let export_start = Instant::now();
@@ -1279,12 +1618,21 @@ async fn query_handler_inner(
                 })
                 .collect()
         });
-    let cache_key = query_cache::QueryCacheKey::with_view_scope(
+    // The bound parameters' kinds (#1664): computed from the merged map
+    // substitution below reads, so translation spells a list comparison
+    // NULL-aware exactly for the values this request substitutes.
+    let parameter_kinds = merge_parameters(&payload.parameters, &payload.view_parameters)
+        .map(|params| crate::bound_plan::lower::param_kinds_of(&params))
+        .unwrap_or_default();
+    let mut cache_key = query_cache::QueryCacheKey::with_view_scope(
         &clean_query,
         &schema_name,
         payload.tenant_id.as_deref(),
         vp_strings.as_ref(),
     );
+    // #1664: the kinds change the template's spelling; the scope carries
+    // them so one kind's template never serves another.
+    cache_key.with_param_kinds(&parameter_kinds);
     let mut cache_status = "MISS";
 
     // Try cache lookup (unless replan=force or Graph format, which needs the result shape)
@@ -1642,6 +1990,7 @@ async fn query_handler_inner(
             let read_options = crate::translate::ReadOptions {
                 tenant_id: payload.tenant_id.clone(),
                 view_parameter_values,
+                parameter_kinds: parameter_kinds.clone(),
                 cypher: clean_query.clone(),
                 id_mapper: Some(id_mapper.clone()),
                 neo4j_compat: None,
@@ -2256,7 +2605,39 @@ pub struct SchemaInfo {
 }
 
 pub async fn list_schemas_handler(
-    State(_app_state): State<Arc<AppState>>,
+    State(app_state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let start = Instant::now();
+    let principal = current_http_principal();
+    if let Some(deny) = rbac_deny_json(
+        &app_state,
+        &principal,
+        security::AuditKind::SchemaRead,
+        security::Action::SchemaRead,
+        None,
+        None,
+        start,
+    ) {
+        return Err(deny);
+    }
+    let result = list_schemas_handler_inner().await;
+    audit_schema(
+        &app_state,
+        security::AuditKind::SchemaRead,
+        security::Action::SchemaRead,
+        None,
+        None,
+        start,
+        result.is_ok(),
+        None,
+        &principal,
+        None,
+    )
+    .await;
+    result
+}
+
+async fn list_schemas_handler_inner(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let schema_names = graph_catalog::list_available_schemas().await;
     log::debug!("Found {} schemas: {:?}", schema_names.len(), schema_names);
@@ -2321,6 +2702,56 @@ where
 }
 
 pub async fn load_schema_handler(
+    State(app_state): State<Arc<AppState>>,
+    Json(mut payload): Json<LoadSchemaRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let start = Instant::now();
+    let schema_name = payload.schema_name.clone();
+    let principal = current_http_principal();
+    // RBAC (§3.3/§3.5): load is admin-only; the payload CH role is
+    // attempted-and-ignored (audited), never passed to the store.
+    let attempted_ch_role = payload.role.clone();
+    if let Some(deny) = rbac_deny_json(
+        &app_state,
+        &principal,
+        security::AuditKind::SchemaLoad,
+        security::Action::SchemaLoad,
+        attempted_ch_role.clone(),
+        Some(&schema_name),
+        start,
+    ) {
+        return Err(deny);
+    }
+    if app_state.security.rbac_on() {
+        payload.role = None;
+    }
+    let result = load_schema_handler_inner(State(app_state.clone()), Json(payload)).await;
+    let (ok, error_class) = match &result {
+        Ok(_) => (true, None),
+        Err((status, _)) => (false, Some(audit_error_class(*status))),
+    };
+    let schema_hash = if app_state.security.audit.is_some() {
+        security::schema_content_hash(&schema_name).await
+    } else {
+        None
+    };
+    audit_schema(
+        &app_state,
+        security::AuditKind::SchemaLoad,
+        security::Action::SchemaLoad,
+        Some(&schema_name),
+        schema_hash,
+        start,
+        ok,
+        error_class,
+        &principal,
+        attempted_ch_role,
+    )
+    .await;
+    result
+}
+
+async fn load_schema_handler_inner(
     State(app_state): State<Arc<AppState>>,
     Json(payload): Json<LoadSchemaRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
@@ -2463,9 +2894,24 @@ pub async fn load_schema_handler(
 }
 
 pub async fn get_schema_handler(
+    State(app_state): State<Arc<AppState>>,
     axum::extract::Path(schema_name): axum::extract::Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    match graph_catalog::get_graph_schema_by_name(&schema_name).await {
+    let start = Instant::now();
+    let audit_name = schema_name.clone();
+    let principal = current_http_principal();
+    if let Some(deny) = rbac_deny_json(
+        &app_state,
+        &principal,
+        security::AuditKind::SchemaRead,
+        security::Action::SchemaRead,
+        None,
+        Some(&audit_name),
+        start,
+    ) {
+        return Err(deny);
+    }
+    let result = match graph_catalog::get_graph_schema_by_name(&schema_name).await {
         Ok(schema) => {
             let node_count = schema.all_node_schemas().len();
             let relationship_count = schema.get_relationships_schemas().len();
@@ -2484,7 +2930,30 @@ pub async fn get_schema_handler(
                 "error": e
             })),
         )),
-    }
+    };
+    let (ok, error_class) = match &result {
+        Ok(_) => (true, None),
+        Err((status, _)) => (false, Some(audit_error_class(*status))),
+    };
+    let schema_hash = if app_state.security.audit.is_some() {
+        security::schema_content_hash(&audit_name).await
+    } else {
+        None
+    };
+    audit_schema(
+        &app_state,
+        security::AuditKind::SchemaRead,
+        security::Action::SchemaRead,
+        Some(&audit_name),
+        schema_hash,
+        start,
+        ok,
+        error_class,
+        &principal,
+        None,
+    )
+    .await;
+    result
 }
 
 /// The id mapper of a request on graph `schema_name`: scoped as a Bolt
@@ -2554,6 +3023,63 @@ fn request_id_mapper(
 /// answers before the delete: a probe that says "no row" ends the request
 /// (the pre-feature 404) without a DELETE statement.
 pub async fn delete_schema_handler(
+    State(app_state): State<Arc<AppState>>,
+    axum::extract::Path(schema_name): axum::extract::Path<String>,
+    axum::extract::Query(mut params): axum::extract::Query<DeleteSchemaParams>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let start = Instant::now();
+    let audit_name = schema_name.clone();
+    let principal = current_http_principal();
+    // RBAC (§3.3/§3.5): delete is admin-only; the `?role=` CH role is
+    // attempted-and-ignored (audited), never passed to the store.
+    let attempted_ch_role = params.role.clone();
+    if let Some(deny) = rbac_deny_json(
+        &app_state,
+        &principal,
+        security::AuditKind::SchemaDelete,
+        security::Action::SchemaDelete,
+        attempted_ch_role.clone(),
+        Some(&audit_name),
+        start,
+    ) {
+        return Err(deny);
+    }
+    if app_state.security.rbac_on() {
+        params.role = None;
+    }
+    // Snapshot the hash before the delete drops the registry entry.
+    let schema_hash = if app_state.security.audit.is_some() {
+        security::schema_content_hash(&audit_name).await
+    } else {
+        None
+    };
+    let result = delete_schema_handler_inner(
+        State(app_state.clone()),
+        axum::extract::Path(schema_name),
+        axum::extract::Query(params),
+    )
+    .await;
+    let (ok, error_class) = match &result {
+        Ok(_) => (true, None),
+        Err((status, _)) => (false, Some(audit_error_class(*status))),
+    };
+    audit_schema(
+        &app_state,
+        security::AuditKind::SchemaDelete,
+        security::Action::SchemaDelete,
+        Some(&audit_name),
+        schema_hash,
+        start,
+        ok,
+        error_class,
+        &principal,
+        attempted_ch_role,
+    )
+    .await;
+    result
+}
+
+async fn delete_schema_handler_inner(
     State(app_state): State<Arc<AppState>>,
     axum::extract::Path(schema_name): axum::extract::Path<String>,
     axum::extract::Query(params): axum::extract::Query<DeleteSchemaParams>,
@@ -2864,6 +3390,45 @@ pub async fn introspect_handler(
     State(app_state): State<Arc<AppState>>,
     Json(payload): Json<IntrospectRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let start = Instant::now();
+    let principal = current_http_principal();
+    // Admin-only (§3.3): enumeration+sample rows of any database.
+    if let Some(deny) = rbac_deny_json(
+        &app_state,
+        &principal,
+        security::AuditKind::SchemaRead,
+        security::Action::SchemaIntrospect,
+        None,
+        None,
+        start,
+    ) {
+        return Err(deny);
+    }
+    let result = introspect_handler_inner(State(app_state.clone()), Json(payload)).await;
+    let (ok, error_class) = match &result {
+        Ok(_) => (true, None),
+        Err((status, _)) => (false, Some(audit_error_class(*status))),
+    };
+    audit_schema(
+        &app_state,
+        security::AuditKind::SchemaRead,
+        security::Action::SchemaIntrospect,
+        None,
+        None,
+        start,
+        ok,
+        error_class,
+        &principal,
+        None,
+    )
+    .await;
+    result
+}
+
+async fn introspect_handler_inner(
+    State(app_state): State<Arc<AppState>>,
+    Json(payload): Json<IntrospectRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     log::info!("Introspecting database: {}", payload.database);
 
     // Validate database name to prevent SQL injection
@@ -2894,6 +3459,19 @@ pub async fn discover_prompt_handler(
     State(app_state): State<Arc<AppState>>,
     Json(payload): Json<DiscoverPromptRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let principal = current_http_principal();
+    // Admin-only (§3.3): same enumeration as introspect.
+    if let Some(deny) = rbac_deny_json(
+        &app_state,
+        &principal,
+        security::AuditKind::SchemaRead,
+        security::Action::SchemaIntrospect,
+        None,
+        None,
+        Instant::now(),
+    ) {
+        return Err(deny);
+    }
     log::info!("Generating discovery prompt for: {}", payload.database);
 
     // Validate database name to prevent SQL injection
@@ -2929,9 +3507,21 @@ pub struct DraftRequestPayload {
 }
 
 pub async fn draft_handler(
-    State(_app_state): State<Arc<AppState>>,
+    State(app_state): State<Arc<AppState>>,
     Json(payload): Json<DraftRequestPayload>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let principal = current_http_principal();
+    if let Some(deny) = rbac_deny_json(
+        &app_state,
+        &principal,
+        security::AuditKind::SchemaRead,
+        security::Action::SchemaRead,
+        None,
+        None,
+        Instant::now(),
+    ) {
+        return Err(deny);
+    }
     log::info!("Generating draft for schema: {}", payload.schema_name);
 
     let request = DraftRequest {

@@ -53,6 +53,7 @@ fn test_state() -> AppState {
         pool: None,
         schema_store: Arc::new(clickgraph::server::schema_registry::SchemaStore::Off),
         schema_registry_gate: Arc::new(tokio::sync::Mutex::new(())),
+        security: std::sync::Arc::new(clickgraph::server::security::SecurityServices::env_default()),
     }
 }
 

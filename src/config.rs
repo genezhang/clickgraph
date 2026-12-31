@@ -208,6 +208,95 @@ pub struct ServerConfig {
     /// Unset = no extra headers (open collectors).
     #[serde(default)]
     pub otlp_headers: String,
+
+    /// Terminate TLS on both listeners (`CLICKGRAPH_TLS_ENABLED`, #1560).
+    /// Default off: plaintext listeners, byte-identical to before. When on,
+    /// both ports are TLS-only (no plaintext coexistence).
+    #[serde(default)]
+    pub tls_enabled: bool,
+
+    /// Kind-1 cert source: direct PEM chain file path
+    /// (`CLICKGRAPH_TLS_CERT_FILE`). XOR with `tls_cert_secret` per item.
+    #[serde(default)]
+    pub tls_cert_file: Option<String>,
+
+    /// Kind-1 key source: direct PEM private-key file path
+    /// (`CLICKGRAPH_TLS_KEY_FILE`). XOR with `tls_key_secret` per item.
+    #[serde(default)]
+    pub tls_key_file: Option<String>,
+
+    /// Kind-2 cert source: operator-chosen logical secret name
+    /// (`CLICKGRAPH_TLS_CERT_SECRET`), resolved via the secret provider.
+    #[serde(default)]
+    pub tls_cert_secret: Option<String>,
+
+    /// Kind-2 key source: operator-chosen logical secret name
+    /// (`CLICKGRAPH_TLS_KEY_SECRET`), resolved via the secret provider.
+    #[serde(default)]
+    pub tls_key_secret: Option<String>,
+
+    /// PEM client-CA bundle (`CLICKGRAPH_TLS_CLIENT_CA_FILE`, path-only in
+    /// v1). When set, a valid client cert is required (mTLS). Requires
+    /// `tls_enabled`.
+    #[serde(default)]
+    pub tls_client_ca_file: Option<String>,
+
+    /// Secret provider selection (`CLICKGRAPH_SECRETS_PROVIDER`, §4):
+    /// strict enum `env|file|kms` (a typo fails startup). `env` is the
+    /// default (today's behaviour); `file` resolves from `secrets_dir`;
+    /// `kms` is a seam only and fails startup loudly. Kind-1 `*_FILE`
+    /// paths bypass the provider under every setting. This is a path
+    /// selector, never a credential store: no secret values in config.
+    #[serde(default)]
+    pub secrets_provider: SecretsProviderKind,
+
+    /// Directory of `<logical-name>` secret files for the file provider
+    /// (`CLICKGRAPH_SECRETS_DIR`, §4.2). Required when
+    /// `secrets_provider` is `file` (missing = startup error); ignored
+    /// otherwise. Files are operator-owned `0600` files (§4.3).
+    #[serde(default)]
+    pub secrets_dir: Option<String>,
+
+    /// Audit logging of queries, schema changes and auth events
+    /// (`CLICKGRAPH_AUDIT_ENABLED`, #1561, SERVER_SECURITY §2.1). Default
+    /// off: no sink is built and behaviour is byte-identical.
+    #[serde(default)]
+    pub audit_enabled: bool,
+
+    /// Append audit events as JSON-lines here (`CLICKGRAPH_AUDIT_FILE`).
+    /// Unset while audit is enabled = structured log sink. Ignored while
+    /// audit is disabled (no file is created).
+    #[serde(default)]
+    pub audit_file: Option<String>,
+
+    /// Include the sanitized query text in audit events
+    /// (`CLICKGRAPH_AUDIT_INCLUDE_QUERY`). Default off: events carry no
+    /// query text at all. Parameter values are never recorded either way.
+    #[serde(default)]
+    pub audit_include_query: bool,
+
+    /// Role-based access control (`CLICKGRAPH_RBAC_ENABLED`, #1562,
+    /// SERVER_SECURITY §3.1). Default off: no policy is built, payload
+    /// `role` fields are honoured exactly as before, and behaviour is
+    /// byte-identical. When on, unmapped/absent principals are denied
+    /// everything except health (there is no anonymous-role knob).
+    #[serde(default)]
+    pub rbac_enabled: bool,
+
+    /// Honour `X-ClickGraph-Principal` on HTTP
+    /// (`CLICKGRAPH_RBAC_HTTP_HEADER_TRUST`, #1562, SERVER_SECURITY
+    /// §3.2). Default false: with RBAC on, the header is ignored
+    /// entirely and every HTTP caller is `anonymous` (only `/health`
+    /// passes). Never a startup error either way.
+    #[serde(default)]
+    pub rbac_http_header_trust: bool,
+
+    /// Principal→role map (`CLICKGRAPH_RBAC_PRINCIPALS`):
+    /// `alice=admin,bob=write,carol=read`. Strictly parsed when RBAC is
+    /// enabled (unknown role/duplicate/empty name = startup error).
+    /// Ignored while RBAC is disabled.
+    #[serde(default)]
+    pub rbac_principals: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -244,6 +333,20 @@ impl Default for ServerConfig {
             otlp_endpoint: None,
             otlp_include_query: false,
             otlp_headers: String::new(),
+            tls_enabled: false,
+            tls_cert_file: None,
+            tls_key_file: None,
+            tls_cert_secret: None,
+            tls_key_secret: None,
+            tls_client_ca_file: None,
+            secrets_provider: SecretsProviderKind::Env,
+            secrets_dir: None,
+            audit_enabled: false,
+            audit_file: None,
+            audit_include_query: false,
+            rbac_enabled: false,
+            rbac_http_header_trust: false,
+            rbac_principals: None,
         }
     }
 }
@@ -289,9 +392,30 @@ impl ServerConfig {
                 .filter(|s| !s.is_empty()),
             otlp_include_query: parse_env_flag("CLICKGRAPH_OTLP_INCLUDE_QUERY", false)?,
             otlp_headers: env::var("CLICKGRAPH_OTLP_HEADERS").unwrap_or_default(),
+            // TLS knobs are operational and env-only (no CLI flag), like the
+            // metrics knobs above (#1560, SERVER_SECURITY §1.1).
+            tls_enabled: parse_env_flag("CLICKGRAPH_TLS_ENABLED", false)?,
+            tls_cert_file: parse_env_opt("CLICKGRAPH_TLS_CERT_FILE"),
+            tls_key_file: parse_env_opt("CLICKGRAPH_TLS_KEY_FILE"),
+            tls_cert_secret: parse_env_opt("CLICKGRAPH_TLS_CERT_SECRET"),
+            tls_key_secret: parse_env_opt("CLICKGRAPH_TLS_KEY_SECRET"),
+            tls_client_ca_file: parse_env_opt("CLICKGRAPH_TLS_CLIENT_CA_FILE"),
+            secrets_provider: parse_env_var("CLICKGRAPH_SECRETS_PROVIDER", "env")?,
+            // Secrets knobs are operational and env-only (no CLI flag).
+            secrets_dir: parse_env_opt("CLICKGRAPH_SECRETS_DIR"),
+            // Audit knobs are operational and env-only, like the metrics knobs.
+            audit_enabled: parse_env_flag("CLICKGRAPH_AUDIT_ENABLED", false)?,
+            audit_file: parse_env_opt("CLICKGRAPH_AUDIT_FILE"),
+            audit_include_query: parse_env_flag("CLICKGRAPH_AUDIT_INCLUDE_QUERY", false)?,
+            // RBAC knobs are operational and env-only, like the audit knobs.
+            rbac_enabled: parse_env_flag("CLICKGRAPH_RBAC_ENABLED", false)?,
+            rbac_http_header_trust: parse_env_flag("CLICKGRAPH_RBAC_HTTP_HEADER_TRUST", false)?,
+            rbac_principals: parse_env_opt("CLICKGRAPH_RBAC_PRINCIPALS"),
         };
 
         config.validate()?;
+        config.validate_tls()?;
+        config.validate_secrets()?;
         Ok(config)
     }
 
@@ -342,9 +466,29 @@ impl ServerConfig {
                 .filter(|s| !s.is_empty()),
             otlp_include_query: parse_env_flag("CLICKGRAPH_OTLP_INCLUDE_QUERY", false)?,
             otlp_headers: env::var("CLICKGRAPH_OTLP_HEADERS").unwrap_or_default(),
+            // TLS knobs are operational and env-only, like the metrics knobs.
+            tls_enabled: parse_env_flag("CLICKGRAPH_TLS_ENABLED", false)?,
+            tls_cert_file: parse_env_opt("CLICKGRAPH_TLS_CERT_FILE"),
+            tls_key_file: parse_env_opt("CLICKGRAPH_TLS_KEY_FILE"),
+            tls_cert_secret: parse_env_opt("CLICKGRAPH_TLS_CERT_SECRET"),
+            tls_key_secret: parse_env_opt("CLICKGRAPH_TLS_KEY_SECRET"),
+            tls_client_ca_file: parse_env_opt("CLICKGRAPH_TLS_CLIENT_CA_FILE"),
+            secrets_provider: parse_env_var("CLICKGRAPH_SECRETS_PROVIDER", "env")?,
+            // Secrets knobs are operational and env-only (no CLI flag).
+            secrets_dir: parse_env_opt("CLICKGRAPH_SECRETS_DIR"),
+            // Audit knobs are operational and env-only, like the metrics knobs.
+            audit_enabled: parse_env_flag("CLICKGRAPH_AUDIT_ENABLED", false)?,
+            audit_file: parse_env_opt("CLICKGRAPH_AUDIT_FILE"),
+            audit_include_query: parse_env_flag("CLICKGRAPH_AUDIT_INCLUDE_QUERY", false)?,
+            // RBAC knobs are operational and env-only, like the audit knobs.
+            rbac_enabled: parse_env_flag("CLICKGRAPH_RBAC_ENABLED", false)?,
+            rbac_http_header_trust: parse_env_flag("CLICKGRAPH_RBAC_HTTP_HEADER_TRUST", false)?,
+            rbac_principals: parse_env_opt("CLICKGRAPH_RBAC_PRINCIPALS"),
         };
 
         config.validate()?;
+        config.validate_tls()?;
+        config.validate_secrets()?;
         Ok(config)
     }
 
@@ -363,6 +507,8 @@ impl ServerConfig {
         })?;
 
         config.validate()?;
+        config.validate_tls()?;
+        config.validate_secrets()?;
         Ok(config)
     }
 
@@ -396,7 +542,97 @@ impl ServerConfig {
         self.schema_persistence = other.schema_persistence;
         self.schema_replay_max_rows = other.schema_replay_max_rows;
         self.schema_replay_max_bytes = other.schema_replay_max_bytes;
+        self.tls_enabled = other.tls_enabled;
+        self.tls_cert_file = other.tls_cert_file;
+        self.tls_key_file = other.tls_key_file;
+        self.tls_cert_secret = other.tls_cert_secret;
+        self.tls_key_secret = other.tls_key_secret;
+        self.tls_client_ca_file = other.tls_client_ca_file;
+        self.secrets_provider = other.secrets_provider;
+        self.secrets_dir = other.secrets_dir;
+        self.audit_enabled = other.audit_enabled;
+        self.audit_file = other.audit_file;
+        self.audit_include_query = other.audit_include_query;
+        self.rbac_enabled = other.rbac_enabled;
+        self.rbac_http_header_trust = other.rbac_http_header_trust;
+        self.rbac_principals = other.rbac_principals;
     }
+
+    /// TLS material-source rules (SERVER_SECURITY §1.1): a client CA
+    /// requires TLS enabled; when enabled, cert and key each have exactly
+    /// one source (its `*_FILE` path XOR its `*_SECRET` name). Startup
+    /// errors only — never a silent plaintext fallback.
+    fn validate_tls(&self) -> Result<(), ConfigError> {
+        let tls_error = |field: &str, value: &str, message: &str| ConfigError::Parse {
+            field: field.to_string(),
+            value: value.to_string(),
+            source: Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                message.to_string(),
+            )),
+        };
+        if !self.tls_enabled {
+            if let Some(ca) = &self.tls_client_ca_file {
+                return Err(tls_error(
+                    "CLICKGRAPH_TLS_CLIENT_CA_FILE",
+                    ca,
+                    "requires CLICKGRAPH_TLS_ENABLED=true",
+                ));
+            }
+            return Ok(());
+        }
+        let cert_sources =
+            self.tls_cert_file.is_some() as u8 + self.tls_cert_secret.is_some() as u8;
+        if cert_sources != 1 {
+            return Err(tls_error(
+                "CLICKGRAPH_TLS_CERT_FILE/CLICKGRAPH_TLS_CERT_SECRET",
+                "",
+                "exactly one cert source must be set (file XOR secret)",
+            ));
+        }
+        let key_sources = self.tls_key_file.is_some() as u8 + self.tls_key_secret.is_some() as u8;
+        if key_sources != 1 {
+            return Err(tls_error(
+                "CLICKGRAPH_TLS_KEY_FILE/CLICKGRAPH_TLS_KEY_SECRET",
+                "",
+                "exactly one key source must be set (file XOR secret)",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Secrets-provider rules (SERVER_SECURITY §4.2): the file provider
+    /// requires `CLICKGRAPH_SECRETS_DIR`. `kms` parses here and fails
+    /// loudly at provider build (`build_secret_provider`) so the error
+    /// names the seam, not this parser. Startup errors only.
+    fn validate_secrets(&self) -> Result<(), ConfigError> {
+        if self.secrets_provider == SecretsProviderKind::File
+            && self
+                .secrets_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+        {
+            return Err(ConfigError::Parse {
+                field: "CLICKGRAPH_SECRETS_DIR".to_string(),
+                value: String::new(),
+                source: Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "required when CLICKGRAPH_SECRETS_PROVIDER=file",
+                )),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Optional env var: trimmed, empty/unset = `None`.
+fn parse_env_opt(key: &str) -> Option<String> {
+    env::var(key)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// CLI configuration (parsed from command line arguments)
@@ -502,6 +738,38 @@ pub enum SchemaPersistenceMode {
     Clickhouse,
 }
 
+/// Which secret provider resolves kind-2 (`*_SECRET`) TLS names
+/// (`CLICKGRAPH_SECRETS_PROVIDER`, SERVER_SECURITY §4.2). Parsed strictly
+/// like `SchemaPersistenceMode`: a typo fails startup rather than silently
+/// resolving secrets from the wrong source.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SecretsProviderKind {
+    /// Mapped environment variables (the default, today's behaviour).
+    #[default]
+    Env,
+    /// `<CLICKGRAPH_SECRETS_DIR>/<logical-name>` files (§4.2).
+    File,
+    /// Seam only in v1: selecting it is a loud startup error (§4.2).
+    Kms,
+}
+
+impl std::str::FromStr for SecretsProviderKind {
+    type Err = std::io::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "env" => Ok(Self::Env),
+            "file" => Ok(Self::File),
+            "kms" => Ok(Self::Kms),
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "expected one of: env, file, kms",
+            )),
+        }
+    }
+}
+
 impl std::str::FromStr for SchemaPersistenceMode {
     type Err = std::io::Error;
 
@@ -530,6 +798,9 @@ mod tests {
         assert_eq!(config.bolt_port, 7687);
         assert!(config.bolt_enabled);
         assert_eq!(config.max_bolt_connections, 256);
+        assert!(!config.audit_enabled);
+        assert_eq!(config.audit_file, None);
+        assert!(!config.audit_include_query);
     }
 
     #[test]
@@ -718,5 +989,171 @@ mod tests {
             ..Default::default()
         };
         assert!(config.validate().is_err());
+    }
+
+    const TLS_ENV_VARS: &[&str] = &[
+        "CLICKGRAPH_TLS_ENABLED",
+        "CLICKGRAPH_TLS_CERT_FILE",
+        "CLICKGRAPH_TLS_KEY_FILE",
+        "CLICKGRAPH_TLS_CERT_SECRET",
+        "CLICKGRAPH_TLS_KEY_SECRET",
+        "CLICKGRAPH_TLS_CLIENT_CA_FILE",
+        "CLICKGRAPH_SECRETS_PROVIDER",
+        "CLICKGRAPH_SECRETS_DIR",
+    ];
+
+    fn clear_tls_env() {
+        // SAFETY: callers are `#[serial]` tests; see otlp_include_query_....
+        unsafe {
+            for var in TLS_ENV_VARS {
+                env::remove_var(var);
+            }
+        }
+    }
+
+    fn set_tls_env(pairs: &[(&str, &str)]) {
+        clear_tls_env();
+        // SAFETY: still inside the serialized test.
+        unsafe {
+            for (k, v) in pairs {
+                env::set_var(k, v);
+            }
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn tls_defaults_off() {
+        set_tls_env(&[]);
+        let config = ServerConfig::from_env().expect("defaults parse");
+        assert!(!config.tls_enabled);
+        assert_eq!(config.tls_cert_file, None);
+        assert_eq!(config.tls_key_file, None);
+        assert_eq!(config.tls_cert_secret, None);
+        assert_eq!(config.tls_key_secret, None);
+        assert_eq!(config.tls_client_ca_file, None);
+        assert_eq!(config.secrets_provider, SecretsProviderKind::Env);
+        assert_eq!(config.secrets_dir, None);
+        let default = ServerConfig::default();
+        assert!(!default.tls_enabled);
+        assert_eq!(default.tls_cert_file, None);
+        clear_tls_env();
+    }
+
+    #[test]
+    #[serial]
+    fn tls_enabled_without_material_fails() {
+        set_tls_env(&[("CLICKGRAPH_TLS_ENABLED", "true")]);
+        assert!(
+            ServerConfig::from_env().is_err(),
+            "enabled with neither cert nor key source must fail"
+        );
+        set_tls_env(&[
+            ("CLICKGRAPH_TLS_ENABLED", "1"),
+            ("CLICKGRAPH_TLS_CERT_FILE", "/tmp/cert.pem"),
+        ]);
+        assert!(
+            ServerConfig::from_env().is_err(),
+            "cert without key must fail"
+        );
+        set_tls_env(&[
+            ("CLICKGRAPH_TLS_ENABLED", "yes"),
+            ("CLICKGRAPH_TLS_KEY_FILE", "/tmp/key.pem"),
+        ]);
+        assert!(
+            ServerConfig::from_env().is_err(),
+            "key without cert must fail"
+        );
+        clear_tls_env();
+    }
+
+    #[test]
+    #[serial]
+    fn tls_file_and_secret_both_set_fails() {
+        set_tls_env(&[
+            ("CLICKGRAPH_TLS_ENABLED", "true"),
+            ("CLICKGRAPH_TLS_CERT_FILE", "/tmp/cert.pem"),
+            ("CLICKGRAPH_TLS_CERT_SECRET", "tls_cert_chain"),
+            ("CLICKGRAPH_TLS_KEY_FILE", "/tmp/key.pem"),
+        ]);
+        assert!(
+            ServerConfig::from_env().is_err(),
+            "cert: both kinds must fail"
+        );
+        set_tls_env(&[
+            ("CLICKGRAPH_TLS_ENABLED", "true"),
+            ("CLICKGRAPH_TLS_CERT_FILE", "/tmp/cert.pem"),
+            ("CLICKGRAPH_TLS_KEY_FILE", "/tmp/key.pem"),
+            ("CLICKGRAPH_TLS_KEY_SECRET", "tls_private_key"),
+        ]);
+        assert!(
+            ServerConfig::from_env().is_err(),
+            "key: both kinds must fail"
+        );
+        set_tls_env(&[
+            ("CLICKGRAPH_TLS_ENABLED", "true"),
+            ("CLICKGRAPH_TLS_CERT_SECRET", "tls_cert_chain"),
+            ("CLICKGRAPH_TLS_KEY_SECRET", "tls_private_key"),
+        ]);
+        assert!(
+            ServerConfig::from_env().is_ok(),
+            "one secret source per item is valid"
+        );
+        clear_tls_env();
+    }
+
+    #[test]
+    #[serial]
+    fn tls_client_ca_without_enabled_fails() {
+        set_tls_env(&[("CLICKGRAPH_TLS_CLIENT_CA_FILE", "/tmp/ca.pem")]);
+        assert!(ServerConfig::from_env().is_err());
+        clear_tls_env();
+    }
+
+    #[test]
+    fn secrets_provider_name_parses_strictly() {
+        // Exact parse `parse_env_var` delegates to (env-mutating tests race
+        // each other; see schema_persistence_parses_strictly).
+        for (raw, expected) in [
+            ("env", SecretsProviderKind::Env),
+            ("file", SecretsProviderKind::File),
+            ("kms", SecretsProviderKind::Kms),
+            ("FILE", SecretsProviderKind::File),
+            (" Kms ", SecretsProviderKind::Kms),
+        ] {
+            assert_eq!(
+                raw.parse::<SecretsProviderKind>().expect("parses"),
+                expected,
+                "{raw:?}"
+            );
+        }
+        for bad in ["vault", "", "true", "environment", "files"] {
+            assert!(
+                bad.parse::<SecretsProviderKind>().is_err(),
+                "{bad:?} must fail startup rather than guess a provider"
+            );
+        }
+        assert_eq!(SecretsProviderKind::default(), SecretsProviderKind::Env);
+    }
+
+    #[test]
+    #[serial]
+    fn secrets_dir_required_for_file_provider() {
+        set_tls_env(&[("CLICKGRAPH_SECRETS_PROVIDER", "file")]);
+        assert!(
+            ServerConfig::from_env().is_err(),
+            "provider=file without CLICKGRAPH_SECRETS_DIR must fail startup"
+        );
+        set_tls_env(&[
+            ("CLICKGRAPH_SECRETS_PROVIDER", "file"),
+            ("CLICKGRAPH_SECRETS_DIR", "/tmp/cg-secrets"),
+        ]);
+        let config = ServerConfig::from_env().expect("file with dir parses");
+        assert_eq!(config.secrets_provider, SecretsProviderKind::File);
+        assert_eq!(config.secrets_dir.as_deref(), Some("/tmp/cg-secrets"));
+        set_tls_env(&[]);
+        let config = ServerConfig::from_env().expect("env default parses");
+        assert_eq!(config.secrets_dir, None);
+        clear_tls_env();
     }
 }

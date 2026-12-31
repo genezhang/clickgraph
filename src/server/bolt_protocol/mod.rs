@@ -9,6 +9,7 @@
 //! <https://7687.org/bolt/bolt-protocol-message-specification-4.html>
 
 use crate::executor::QueryExecutor;
+use crate::server::security::{SecurityError, SecurityServices};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -187,6 +188,45 @@ impl Default for BoltConfig {
     }
 }
 
+/// Build the ONE shared Bolt authenticator (§3.2/§3.5 provisioning home:
+/// `BoltServer`, never `BoltConfig`, never per-connection).
+///
+/// RBAC on: auth forced on with no default user (the `None`-scheme path
+/// cannot mint an identity), and every mapped principal's password is
+/// resolved from the secret provider as `bolt_password:<name>` — a
+/// missing/unresolvable secret is a startup error naming the principal,
+/// never the value. RBAC off: exactly today's construction
+/// (`Authenticator::new(enable_auth, default_user)`, dev users seeded
+/// by the disabled branch inside `Authenticator::new`).
+pub fn build_bolt_authenticator(
+    config: &BoltConfig,
+    security: &SecurityServices,
+) -> Result<Arc<auth::Authenticator>, SecurityError> {
+    if security.rbac_on() {
+        let policy = security
+            .authz
+            .as_ref()
+            .expect("rbac_on means a policy exists");
+        let mut authenticator = auth::Authenticator::new(true, None);
+        for name in policy.principal_names() {
+            let secret_name = format!("bolt_password:{name}");
+            let password = security.secrets.get(&secret_name).map_err(|e| {
+                SecurityError::Misconfigured(format!(
+                    "RBAC principal '{name}' has no resolvable Bolt password secret \
+                         '{secret_name}': {e}"
+                ))
+            })?;
+            authenticator.add_user(name, password.as_str().to_string());
+        }
+        Ok(Arc::new(authenticator))
+    } else {
+        Ok(Arc::new(auth::Authenticator::new(
+            config.enable_auth,
+            config.default_user.clone(),
+        )))
+    }
+}
+
 /// Main Bolt protocol server
 #[derive(Clone)]
 pub struct BoltServer {
@@ -194,19 +234,34 @@ pub struct BoltServer {
     pub config: Arc<BoltConfig>,
     /// SQL executor for query execution
     executor: Arc<dyn QueryExecutor>,
+    /// Shared security bundle (§0.3): the same `Arc` HTTP carries on
+    /// `AppState`, threaded to every connection's handler for audit.
+    security: Arc<SecurityServices>,
+    /// The one shared authenticator (§3.2), built once here and handed
+    /// to every connection's handler.
+    authenticator: Arc<auth::Authenticator>,
 }
 
 impl BoltServer {
-    /// Create a new Bolt server
-    pub fn new(config: BoltConfig, executor: Arc<dyn QueryExecutor>) -> Self {
-        BoltServer {
+    /// Create a new Bolt server. With RBAC on, Bolt passwords are
+    /// provisioned from the secret provider here (§3.5); a principal
+    /// without a resolvable `bolt_password:<name>` secret fails startup.
+    pub fn new(
+        config: BoltConfig,
+        executor: Arc<dyn QueryExecutor>,
+        security: Arc<SecurityServices>,
+    ) -> Result<Self, SecurityError> {
+        let authenticator = build_bolt_authenticator(&config, &security)?;
+        Ok(BoltServer {
             config: Arc::new(config),
             executor,
-        }
+            security,
+            authenticator,
+        })
     }
 
     /// Handle a new Bolt connection
-    pub async fn handle_connection<S>(&self, stream: S, _peer_addr: String) -> Result<(), BoltError>
+    pub async fn handle_connection<S>(&self, stream: S, peer_addr: String) -> Result<(), BoltError>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -217,6 +272,9 @@ impl BoltServer {
             context.clone(),
             self.config.clone(),
             self.executor.clone(),
+            self.security.clone(),
+            self.authenticator.clone(),
+            peer_addr,
         );
         connection.handle().await?;
 
@@ -384,7 +442,92 @@ mod tests {
         }
         let config = BoltConfig::default();
         let executor: Arc<dyn QueryExecutor> = Arc::new(StubExec);
-        let _server = BoltServer::new(config, executor);
+        let _server = BoltServer::new(config, executor, Arc::new(SecurityServices::env_default()))
+            .expect("RBAC-off server builds");
+    }
+
+    /// §3.5 provisioning: with RBAC on, each mapped principal's
+    /// `bolt_password:<name>` secret is provisioned into the shared
+    /// authenticator; a missing secret fails naming the principal.
+    #[test]
+    fn rbac_provisions_bolt_passwords_from_secret_provider() {
+        use crate::server::security::{SecretProvider, SecretString, StaticRolePolicy};
+        use std::collections::HashMap as StdHashMap;
+
+        struct StubSecrets(StdHashMap<String, String>);
+        impl SecretProvider for StubSecrets {
+            fn get(&self, name: &str) -> Result<SecretString, SecurityError> {
+                self.0
+                    .get(name)
+                    .cloned()
+                    .map(SecretString::new)
+                    .ok_or_else(|| SecurityError::SecretNotFound {
+                        name: name.to_string(),
+                    })
+            }
+        }
+
+        fn rbac_services(secrets: StdHashMap<String, String>) -> SecurityServices {
+            let mut services = SecurityServices::env_default();
+            services.authz = Some(Arc::new(
+                StaticRolePolicy::parse("alice=admin,carol=read").unwrap(),
+            ));
+            services.secrets = Arc::new(StubSecrets(secrets));
+            services
+        }
+
+        let config = BoltConfig {
+            enable_auth: false,
+            default_user: Some("neo4j".to_string()),
+            ..BoltConfig::default()
+        };
+        // Missing carol secret: startup error naming carol, never a value.
+        let partial = rbac_services(StdHashMap::from([(
+            "bolt_password:alice".to_string(),
+            "alice-pw-value".to_string(),
+        )]));
+        let err =
+            build_bolt_authenticator(&config, &partial).expect_err("missing secret must fail");
+        let text = err.to_string();
+        assert!(text.contains("carol"), "{text}");
+        assert!(!text.contains("alice-pw-value"), "{text}");
+
+        // Complete: provisioned users authenticate; unknown/wrong do not.
+        let full = rbac_services(StdHashMap::from([
+            ("bolt_password:alice".to_string(), "alice-pw".to_string()),
+            ("bolt_password:carol".to_string(), "carol-pw".to_string()),
+        ]));
+        let authenticator =
+            build_bolt_authenticator(&config, &full).expect("provisioning succeeds");
+        assert!(authenticator.enabled, "RBAC forces auth on");
+        assert_eq!(
+            authenticator.default_user, None,
+            "RBAC forces no default user"
+        );
+        let ok = authenticator.authenticate(&auth::AuthToken::basic(
+            "carol".to_string(),
+            "carol-pw".to_string(),
+        ));
+        assert!(ok.is_ok(), "{ok:?}");
+        assert!(authenticator
+            .authenticate(&auth::AuthToken::basic(
+                "carol".to_string(),
+                "wrong".to_string()
+            ))
+            .is_err());
+        assert!(authenticator
+            .authenticate(&auth::AuthToken::basic(
+                "mallory".to_string(),
+                "carol-pw".to_string()
+            ))
+            .is_err());
+        // The dev-seeded users do not exist under RBAC provisioning.
+        assert!(authenticator
+            .authenticate(&auth::AuthToken::basic(
+                "neo4j".to_string(),
+                "password".to_string()
+            ))
+            .is_err());
     }
 
     #[test]
