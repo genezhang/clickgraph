@@ -17006,6 +17006,8 @@ fn discovered_date_vs_string_stays_plain_1605() {
             "{q}: ordering NULL arm for a date against a string in\n{got}"
         );
     }
+}
+
 /// #1625: a whole-number float literal that is an operand of `+`, `-` or
 /// `*` spells in float (scientific) form, so ClickHouse does float
 /// arithmetic instead of wrapping 64-bit integer arithmetic. A bare
