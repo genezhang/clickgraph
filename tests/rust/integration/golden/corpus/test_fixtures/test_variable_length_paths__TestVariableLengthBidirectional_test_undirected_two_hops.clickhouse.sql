@@ -1,4 +1,4 @@
-WITH RECURSIVE v1_both AS (
+WITH v1_both AS (
 SELECT 
       e.followed_id AS "followed_id", 
       e.follower_id AS "follower_id", 
@@ -17,34 +17,20 @@ SELECT
 FROM test_integration.follows AS e
 WHERE e.follower_id <> e.followed_id
 ), 
-vlp_v1_path_inner AS (
+vlp_v1_path AS (
     SELECT 
         start_node.user_id as start_id,
-        end_node.user_id as end_id,
-        1 as hop_count,
+        node_2.user_id as end_id,
+        2 as hop_count,
         CAST([] AS Array(String)) as path_relationships,
-        [start_node.user_id, end_node.user_id] as path_nodes,
-        [tuple(rel.follower_id, rel.followed_id)] as path_edges
+        [start_node.user_id, node_1.user_id, node_2.user_id] as path_nodes,
+        [tuple(rel.follower_id, rel.followed_id), tuple(rel_2.follower_id, rel_2.followed_id)] as path_edges
     FROM test_integration.users AS start_node
     JOIN v1_both AS rel ON start_node.user_id = rel.__cg_start_0
-    JOIN test_integration.users AS end_node ON rel.__cg_end_0 = end_node.user_id
-    WHERE (start_node.name = 'Alice')
-    UNION ALL
-    SELECT
-        vp.start_id,
-        end_node.user_id as end_id,
-        vp.hop_count + 1 as hop_count,
-        CAST([] AS Array(String)) as path_relationships,
-        arrayConcat(vp.path_nodes, [end_node.user_id]) as path_nodes,
-        arrayConcat(vp.path_edges, [tuple(rel.follower_id, rel.followed_id)]) as path_edges
-    FROM vlp_v1_path_inner vp
-    JOIN v1_both AS rel ON vp.end_id = rel.__cg_start_0
-    JOIN test_integration.users AS end_node ON rel.__cg_end_0 = end_node.user_id
-    WHERE vp.hop_count < 2
-      AND NOT has(vp.path_edges, tuple(rel.follower_id, rel.followed_id))
-),
-vlp_v1_path AS (
-    SELECT * FROM vlp_v1_path_inner WHERE hop_count >= 2
+    JOIN test_integration.users AS node_1 ON rel.__cg_end_0 = node_1.user_id
+    JOIN v1_both AS rel_2 ON node_1.user_id = rel_2.__cg_start_0
+    JOIN test_integration.users AS node_2 ON rel_2.__cg_end_0 = node_2.user_id
+    WHERE (start_node.name = 'Alice') AND NOT (tuple(rel.follower_id, rel.followed_id) = tuple(rel_2.follower_id, rel_2.followed_id))
 )
 SELECT DISTINCT 
       v2.name AS "b.name"

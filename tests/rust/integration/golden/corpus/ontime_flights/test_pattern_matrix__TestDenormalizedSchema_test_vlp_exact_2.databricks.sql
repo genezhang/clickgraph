@@ -1,4 +1,4 @@
-WITH RECURSIVE __cg_nodes_Airport__cg_rows AS (
+WITH __cg_nodes_Airport__cg_rows AS (
 SELECT 
       e.Origin AS `code`, 
       e.OriginCityName AS `city__cg0`, 
@@ -25,33 +25,20 @@ FROM __cg_nodes_Airport__cg_rows AS e
 WHERE NOT isnull(e.code)
 GROUP BY e.code
 ), 
-vlp_v1_path_inner AS (
+vlp_v1_path AS (
     SELECT 
         start_node.code as start_id,
-        end_node.code as end_id,
-        1 as hop_count,
+        node_2.code as end_id,
+        2 as hop_count,
         CAST(array() AS ARRAY<STRING>) as path_relationships,
-        array(start_node.code, end_node.code) as path_nodes,
-        array(struct(rel.flight_id, rel.flight_number)) as path_edges
+        array(start_node.code, node_1.code, node_2.code) as path_nodes,
+        array(struct(rel.flight_id, rel.flight_number), struct(rel_2.flight_id, rel_2.flight_number)) as path_edges
     FROM __cg_nodes_Airport AS start_node
     JOIN default.flights AS rel ON start_node.code = rel.Origin
-    JOIN __cg_nodes_Airport AS end_node ON rel.Dest = end_node.code
-    UNION ALL
-    SELECT
-        vp.start_id,
-        end_node.code as end_id,
-        vp.hop_count + 1 as hop_count,
-        CAST(array() AS ARRAY<STRING>) as path_relationships,
-        concat(vp.path_nodes, array(end_node.code)) as path_nodes,
-        concat(vp.path_edges, array(struct(rel.flight_id, rel.flight_number))) as path_edges
-    FROM vlp_v1_path_inner vp
-    JOIN default.flights AS rel ON vp.end_id = rel.Origin
-    JOIN __cg_nodes_Airport AS end_node ON rel.Dest = end_node.code
-    WHERE vp.hop_count < 2
-      AND NOT array_contains(vp.path_edges, struct(rel.flight_id, rel.flight_number))
-),
-vlp_v1_path AS (
-    SELECT * FROM vlp_v1_path_inner WHERE hop_count >= 2
+    JOIN __cg_nodes_Airport AS node_1 ON rel.Dest = node_1.code
+    JOIN default.flights AS rel_2 ON node_1.code = rel_2.Origin
+    JOIN __cg_nodes_Airport AS node_2 ON rel_2.Dest = node_2.code
+    WHERE NOT (struct(rel.flight_id, rel.flight_number) = struct(rel_2.flight_id, rel_2.flight_number))
 )
 SELECT 
       v0.state AS `a.state`, 

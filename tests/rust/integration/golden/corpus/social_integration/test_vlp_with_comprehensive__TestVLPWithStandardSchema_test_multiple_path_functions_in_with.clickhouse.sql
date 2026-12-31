@@ -1,36 +1,37 @@
-WITH RECURSIVE vlp_v1_path AS (
+WITH vlp_v1_path AS (
     SELECT 
         start_node.user_id as start_id,
-        end_node.user_id as end_id,
+        node_1.user_id as end_id,
         1 as hop_count,
         CAST([] AS Array(String)) as path_relationships,
-        [start_node.user_id, end_node.user_id] as path_nodes,
-        [map('elementId', CAST(concat('User:', toString(start_node.user_id), '-'), 'Dynamic'), 'labels', CAST(['User'], 'Dynamic'), 'properties', CAST(mapFilter((__k, __v) -> __v IS NOT NULL, map('age', CAST(start_node.age, 'Dynamic'), 'city', CAST(start_node.city, 'Dynamic'), 'country', CAST(start_node.country, 'Dynamic'), 'email', CAST(start_node.email_address, 'Dynamic'), 'is_active', CAST(start_node.is_active, 'Dynamic'), 'name', CAST(start_node.full_name, 'Dynamic'), 'registration_date', CAST(start_node.registration_date, 'Dynamic'), 'user_id', CAST(start_node.user_id, 'Dynamic'))), 'Dynamic')), map('elementId', CAST(concat('User:', toString(end_node.user_id), '-'), 'Dynamic'), 'labels', CAST(['User'], 'Dynamic'), 'properties', CAST(mapFilter((__k, __v) -> __v IS NOT NULL, map('age', CAST(end_node.age, 'Dynamic'), 'city', CAST(end_node.city, 'Dynamic'), 'country', CAST(end_node.country, 'Dynamic'), 'email', CAST(end_node.email_address, 'Dynamic'), 'is_active', CAST(end_node.is_active, 'Dynamic'), 'name', CAST(end_node.full_name, 'Dynamic'), 'registration_date', CAST(end_node.registration_date, 'Dynamic'), 'user_id', CAST(end_node.user_id, 'Dynamic'))), 'Dynamic'))] as path_node_values,
+        [start_node.user_id, node_1.user_id] as path_nodes,
+        [map('elementId', CAST(concat('User:', toString(start_node.user_id), '-'), 'Dynamic'), 'labels', CAST(['User'], 'Dynamic'), 'properties', CAST(mapFilter((__k, __v) -> __v IS NOT NULL, map('age', CAST(start_node.age, 'Dynamic'), 'city', CAST(start_node.city, 'Dynamic'), 'country', CAST(start_node.country, 'Dynamic'), 'email', CAST(start_node.email_address, 'Dynamic'), 'is_active', CAST(start_node.is_active, 'Dynamic'), 'name', CAST(start_node.full_name, 'Dynamic'), 'registration_date', CAST(start_node.registration_date, 'Dynamic'), 'user_id', CAST(start_node.user_id, 'Dynamic'))), 'Dynamic')), map('elementId', CAST(concat('User:', toString(node_1.user_id), '-'), 'Dynamic'), 'labels', CAST(['User'], 'Dynamic'), 'properties', CAST(mapFilter((__k, __v) -> __v IS NOT NULL, map('age', CAST(node_1.age, 'Dynamic'), 'city', CAST(node_1.city, 'Dynamic'), 'country', CAST(node_1.country, 'Dynamic'), 'email', CAST(node_1.email_address, 'Dynamic'), 'is_active', CAST(node_1.is_active, 'Dynamic'), 'name', CAST(node_1.full_name, 'Dynamic'), 'registration_date', CAST(node_1.registration_date, 'Dynamic'), 'user_id', CAST(node_1.user_id, 'Dynamic'))), 'Dynamic'))] as path_node_values,
         [map('elementId', CAST(concat('FOLLOWS:', concat(CASE WHEN rel.follow_id IS NULL THEN '\\N' ELSE replaceAll(replaceAll(replaceAll(toString(rel.follow_id), '\\', '\\\\'), ':', '\\:'), '|', '\\|') END), ':', toString(rel.follower_id), '->', toString(rel.followed_id), '-'), 'Dynamic'), 'startNodeElementId', CAST(concat('User:', toString(rel.follower_id), '-'), 'Dynamic'), 'endNodeElementId', CAST(concat('User:', toString(rel.followed_id), '-'), 'Dynamic'), 'type', CAST('FOLLOWS', 'Dynamic'), 'properties', CAST(mapFilter((__k, __v) -> __v IS NOT NULL, map('follow_date', CAST(rel.follow_date, 'Dynamic'))), 'Dynamic'))] as path_rel_values,
-        [tuple(start_node.user_id, start_node.age, start_node.city, start_node.country, start_node.email_address, start_node.is_active, start_node.full_name, start_node.registration_date, start_node.user_id), tuple(end_node.user_id, end_node.age, end_node.city, end_node.country, end_node.email_address, end_node.is_active, end_node.full_name, end_node.registration_date, end_node.user_id)] as path_node_tuples,
+        [tuple(start_node.user_id, start_node.age, start_node.city, start_node.country, start_node.email_address, start_node.is_active, start_node.full_name, start_node.registration_date, start_node.user_id), tuple(node_1.user_id, node_1.age, node_1.city, node_1.country, node_1.email_address, node_1.is_active, node_1.full_name, node_1.registration_date, node_1.user_id)] as path_node_tuples,
         [tuple(rel.follower_id, rel.followed_id, rel.follow_id, rel.follow_date)] as path_rel_tuples,
         [rel.follow_id] as path_edges
     FROM test_integration.users_test AS start_node
     JOIN test_integration.user_follows_test AS rel ON start_node.user_id = rel.follower_id
-    JOIN test_integration.users_test AS end_node ON rel.followed_id = end_node.user_id
+    JOIN test_integration.users_test AS node_1 ON rel.followed_id = node_1.user_id
     WHERE (start_node.user_id = 1)
     UNION ALL
-    SELECT
-        vp.start_id,
-        end_node.user_id as end_id,
-        vp.hop_count + 1 as hop_count,
+    SELECT 
+        start_node.user_id as start_id,
+        node_2.user_id as end_id,
+        2 as hop_count,
         CAST([] AS Array(String)) as path_relationships,
-        arrayConcat(vp.path_nodes, [end_node.user_id]) as path_nodes,
-        arrayConcat(vp.path_node_values, [map('elementId', CAST(concat('User:', toString(end_node.user_id), '-'), 'Dynamic'), 'labels', CAST(['User'], 'Dynamic'), 'properties', CAST(mapFilter((__k, __v) -> __v IS NOT NULL, map('age', CAST(end_node.age, 'Dynamic'), 'city', CAST(end_node.city, 'Dynamic'), 'country', CAST(end_node.country, 'Dynamic'), 'email', CAST(end_node.email_address, 'Dynamic'), 'is_active', CAST(end_node.is_active, 'Dynamic'), 'name', CAST(end_node.full_name, 'Dynamic'), 'registration_date', CAST(end_node.registration_date, 'Dynamic'), 'user_id', CAST(end_node.user_id, 'Dynamic'))), 'Dynamic'))]) as path_node_values,
-        arrayConcat(vp.path_rel_values, [map('elementId', CAST(concat('FOLLOWS:', concat(CASE WHEN rel.follow_id IS NULL THEN '\\N' ELSE replaceAll(replaceAll(replaceAll(toString(rel.follow_id), '\\', '\\\\'), ':', '\\:'), '|', '\\|') END), ':', toString(rel.follower_id), '->', toString(rel.followed_id), '-'), 'Dynamic'), 'startNodeElementId', CAST(concat('User:', toString(rel.follower_id), '-'), 'Dynamic'), 'endNodeElementId', CAST(concat('User:', toString(rel.followed_id), '-'), 'Dynamic'), 'type', CAST('FOLLOWS', 'Dynamic'), 'properties', CAST(mapFilter((__k, __v) -> __v IS NOT NULL, map('follow_date', CAST(rel.follow_date, 'Dynamic'))), 'Dynamic'))]) as path_rel_values,
-        arrayConcat(vp.path_node_tuples, [tuple(end_node.user_id, end_node.age, end_node.city, end_node.country, end_node.email_address, end_node.is_active, end_node.full_name, end_node.registration_date, end_node.user_id)]) as path_node_tuples,
-        arrayConcat(vp.path_rel_tuples, [tuple(rel.follower_id, rel.followed_id, rel.follow_id, rel.follow_date)]) as path_rel_tuples,
-        arrayConcat(vp.path_edges, [rel.follow_id]) as path_edges
-    FROM vlp_v1_path vp
-    JOIN test_integration.user_follows_test AS rel ON vp.end_id = rel.follower_id
-    JOIN test_integration.users_test AS end_node ON rel.followed_id = end_node.user_id
-    WHERE vp.hop_count < 2
-      AND NOT has(vp.path_edges, rel.follow_id)
+        [start_node.user_id, node_1.user_id, node_2.user_id] as path_nodes,
+        [map('elementId', CAST(concat('User:', toString(start_node.user_id), '-'), 'Dynamic'), 'labels', CAST(['User'], 'Dynamic'), 'properties', CAST(mapFilter((__k, __v) -> __v IS NOT NULL, map('age', CAST(start_node.age, 'Dynamic'), 'city', CAST(start_node.city, 'Dynamic'), 'country', CAST(start_node.country, 'Dynamic'), 'email', CAST(start_node.email_address, 'Dynamic'), 'is_active', CAST(start_node.is_active, 'Dynamic'), 'name', CAST(start_node.full_name, 'Dynamic'), 'registration_date', CAST(start_node.registration_date, 'Dynamic'), 'user_id', CAST(start_node.user_id, 'Dynamic'))), 'Dynamic')), map('elementId', CAST(concat('User:', toString(node_1.user_id), '-'), 'Dynamic'), 'labels', CAST(['User'], 'Dynamic'), 'properties', CAST(mapFilter((__k, __v) -> __v IS NOT NULL, map('age', CAST(node_1.age, 'Dynamic'), 'city', CAST(node_1.city, 'Dynamic'), 'country', CAST(node_1.country, 'Dynamic'), 'email', CAST(node_1.email_address, 'Dynamic'), 'is_active', CAST(node_1.is_active, 'Dynamic'), 'name', CAST(node_1.full_name, 'Dynamic'), 'registration_date', CAST(node_1.registration_date, 'Dynamic'), 'user_id', CAST(node_1.user_id, 'Dynamic'))), 'Dynamic')), map('elementId', CAST(concat('User:', toString(node_2.user_id), '-'), 'Dynamic'), 'labels', CAST(['User'], 'Dynamic'), 'properties', CAST(mapFilter((__k, __v) -> __v IS NOT NULL, map('age', CAST(node_2.age, 'Dynamic'), 'city', CAST(node_2.city, 'Dynamic'), 'country', CAST(node_2.country, 'Dynamic'), 'email', CAST(node_2.email_address, 'Dynamic'), 'is_active', CAST(node_2.is_active, 'Dynamic'), 'name', CAST(node_2.full_name, 'Dynamic'), 'registration_date', CAST(node_2.registration_date, 'Dynamic'), 'user_id', CAST(node_2.user_id, 'Dynamic'))), 'Dynamic'))] as path_node_values,
+        [map('elementId', CAST(concat('FOLLOWS:', concat(CASE WHEN rel.follow_id IS NULL THEN '\\N' ELSE replaceAll(replaceAll(replaceAll(toString(rel.follow_id), '\\', '\\\\'), ':', '\\:'), '|', '\\|') END), ':', toString(rel.follower_id), '->', toString(rel.followed_id), '-'), 'Dynamic'), 'startNodeElementId', CAST(concat('User:', toString(rel.follower_id), '-'), 'Dynamic'), 'endNodeElementId', CAST(concat('User:', toString(rel.followed_id), '-'), 'Dynamic'), 'type', CAST('FOLLOWS', 'Dynamic'), 'properties', CAST(mapFilter((__k, __v) -> __v IS NOT NULL, map('follow_date', CAST(rel.follow_date, 'Dynamic'))), 'Dynamic')), map('elementId', CAST(concat('FOLLOWS:', concat(CASE WHEN rel_2.follow_id IS NULL THEN '\\N' ELSE replaceAll(replaceAll(replaceAll(toString(rel_2.follow_id), '\\', '\\\\'), ':', '\\:'), '|', '\\|') END), ':', toString(rel_2.follower_id), '->', toString(rel_2.followed_id), '-'), 'Dynamic'), 'startNodeElementId', CAST(concat('User:', toString(rel_2.follower_id), '-'), 'Dynamic'), 'endNodeElementId', CAST(concat('User:', toString(rel_2.followed_id), '-'), 'Dynamic'), 'type', CAST('FOLLOWS', 'Dynamic'), 'properties', CAST(mapFilter((__k, __v) -> __v IS NOT NULL, map('follow_date', CAST(rel_2.follow_date, 'Dynamic'))), 'Dynamic'))] as path_rel_values,
+        [tuple(start_node.user_id, start_node.age, start_node.city, start_node.country, start_node.email_address, start_node.is_active, start_node.full_name, start_node.registration_date, start_node.user_id), tuple(node_1.user_id, node_1.age, node_1.city, node_1.country, node_1.email_address, node_1.is_active, node_1.full_name, node_1.registration_date, node_1.user_id), tuple(node_2.user_id, node_2.age, node_2.city, node_2.country, node_2.email_address, node_2.is_active, node_2.full_name, node_2.registration_date, node_2.user_id)] as path_node_tuples,
+        [tuple(rel.follower_id, rel.followed_id, rel.follow_id, rel.follow_date), tuple(rel_2.follower_id, rel_2.followed_id, rel_2.follow_id, rel_2.follow_date)] as path_rel_tuples,
+        [rel.follow_id, rel_2.follow_id] as path_edges
+    FROM test_integration.users_test AS start_node
+    JOIN test_integration.user_follows_test AS rel ON start_node.user_id = rel.follower_id
+    JOIN test_integration.users_test AS node_1 ON rel.followed_id = node_1.user_id
+    JOIN test_integration.user_follows_test AS rel_2 ON node_1.user_id = rel_2.follower_id
+    JOIN test_integration.users_test AS node_2 ON rel_2.followed_id = node_2.user_id
+    WHERE (start_node.user_id = 1) AND NOT (rel.follow_id = rel_2.follow_id)
 ), 
 with_w2 AS (
 SELECT 

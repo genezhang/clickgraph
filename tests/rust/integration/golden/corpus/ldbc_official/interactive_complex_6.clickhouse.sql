@@ -1,4 +1,4 @@
-WITH RECURSIVE with_w1 AS (
+WITH with_w1 AS (
 SELECT 
       v0.id AS "v1"
 FROM ldbc.Tag AS v0
@@ -26,28 +26,29 @@ WHERE e.Person1Id <> e.Person2Id
 vlp_v3_path AS (
     SELECT 
         start_node.id as start_id,
-        end_node.id as end_id,
+        node_1.id as end_id,
         1 as hop_count,
         CAST([] AS Array(String)) as path_relationships,
-        [start_node.id, end_node.id] as path_nodes,
+        [start_node.id, node_1.id] as path_nodes,
         [tuple(rel.Person1Id, rel.Person2Id)] as path_edges
     FROM ldbc.Person AS start_node
     JOIN v3_both AS rel ON start_node.id = rel.__cg_start_0
-    JOIN ldbc.Person AS end_node ON rel.__cg_end_0 = end_node.id
+    JOIN ldbc.Person AS node_1 ON rel.__cg_end_0 = node_1.id
     WHERE (start_node.id = 14)
     UNION ALL
-    SELECT
-        vp.start_id,
-        end_node.id as end_id,
-        vp.hop_count + 1 as hop_count,
+    SELECT 
+        start_node.id as start_id,
+        node_2.id as end_id,
+        2 as hop_count,
         CAST([] AS Array(String)) as path_relationships,
-        arrayConcat(vp.path_nodes, [end_node.id]) as path_nodes,
-        arrayConcat(vp.path_edges, [tuple(rel.Person1Id, rel.Person2Id)]) as path_edges
-    FROM vlp_v3_path vp
-    JOIN v3_both AS rel ON vp.end_id = rel.__cg_start_0
-    JOIN ldbc.Person AS end_node ON rel.__cg_end_0 = end_node.id
-    WHERE vp.hop_count < 2
-      AND NOT has(vp.path_edges, tuple(rel.Person1Id, rel.Person2Id))
+        [start_node.id, node_1.id, node_2.id] as path_nodes,
+        [tuple(rel.Person1Id, rel.Person2Id), tuple(rel_2.Person1Id, rel_2.Person2Id)] as path_edges
+    FROM ldbc.Person AS start_node
+    JOIN v3_both AS rel ON start_node.id = rel.__cg_start_0
+    JOIN ldbc.Person AS node_1 ON rel.__cg_end_0 = node_1.id
+    JOIN v3_both AS rel_2 ON node_1.id = rel_2.__cg_start_0
+    JOIN ldbc.Person AS node_2 ON rel_2.__cg_end_0 = node_2.id
+    WHERE (start_node.id = 14) AND NOT (tuple(rel.Person1Id, rel.Person2Id) = tuple(rel_2.Person1Id, rel_2.Person2Id))
 ), 
 with_w4 AS (
 SELECT 

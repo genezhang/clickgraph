@@ -2209,7 +2209,7 @@ impl<'s> Lowerer<'s> {
                 if *optional {
                     self.optional_match(pattern, predicate.as_ref(), introduces)?;
                 } else {
-                    self.lower_match(pattern, predicate.as_ref())?;
+                    self.lower_match(pattern, predicate.as_ref(), false)?;
                 }
                 // Joining other rows to them leaves the rows in no order.
                 self.order = RowOrder::Unordered;
@@ -2484,6 +2484,9 @@ impl<'s> Lowerer<'s> {
         &mut self,
         pattern: &BoundPattern,
         predicate: Option<&LogicalExpr>,
+        // An OPTIONAL MATCH clause (#603): its variable-length relationships
+        // keep the recursive walk (`path::expansion_eligible`).
+        optional: bool,
     ) -> Result<(), LowerError> {
         // The WHERE conjuncts that read a subquery are applied to the
         // clause's rows once they are built (`subquery.rs`).
@@ -2608,7 +2611,10 @@ impl<'s> Lowerer<'s> {
                 if let Some(Scan::Path { .. }) = self.scans.get(&r.var) {
                     let (left, right) = (part.nodes[i].var, part.nodes[i + 1].var);
                     let search = in_search.get(&r.var).map(Vec::as_slice).unwrap_or(&[]);
-                    self.build_path(r, left, right, &own, search)?;
+                    // Adjacent (#623): this part holds another relationship
+                    // besides `r`, so its walk stays recursive (#1099).
+                    let adjacent = part.rels.len() > 1;
+                    self.build_path(r, left, right, &own, search, adjacent, optional)?;
                 }
                 self.emit(r.var)?;
                 self.emit(part.nodes[if backward { i } else { i + 1 }].var)?;
@@ -3326,7 +3332,7 @@ impl<'s> Lowerer<'s> {
         named: &[VarId],
         q_alias: &str,
     ) -> Result<Option<(RenderPlan, Vec<(VarId, Scan<'s>)>)>, LowerError> {
-        self.lower_match(pattern, predicate)?;
+        self.lower_match(pattern, predicate, true)?;
         self.finish_relation()?;
         if self.empty {
             return Ok(None);
@@ -5094,6 +5100,7 @@ impl<'s> Lowerer<'s> {
     ///
     /// Each holds of the result's rows, and stays where it is: pushing is
     /// never needed for correctness.
+    #[allow(clippy::too_many_arguments)]
     fn build_path(
         &mut self,
         r: &PatRel,
@@ -5101,6 +5108,10 @@ impl<'s> Lowerer<'s> {
         right: VarId,
         own: &[RenderExpr],
         in_search: &[RenderExpr],
+        // Adjacent to another relationship of its part (#623), or in an
+        // OPTIONAL MATCH (#603): either keeps the recursive walk (#1099).
+        adjacent: bool,
+        optional: bool,
     ) -> Result<(), LowerError> {
         let Some(Scan::Path {
             walked,
@@ -5301,6 +5312,13 @@ impl<'s> Lowerer<'s> {
             constraint_recursive,
         };
         let (ctes, cte, edges) = match shortest {
+            // #1099: a finite range the gate admits expands to flat chains;
+            // anything else keeps today's recursive walk.
+            None if path::expansion_eligible(&call, left == right, adjacent, optional) => {
+                let built = path::expanded_path_cte(self.schema, call)?;
+                let cte = built.cte.cte_name.clone();
+                (vec![built.cte], cte, built.edges)
+            }
             None => {
                 let built = path::path_cte(self.schema, call)?;
                 let cte = built.cte.cte_name.clone();

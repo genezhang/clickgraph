@@ -665,7 +665,8 @@ impl<'s> Lowerer<'s> {
         correlation: &[Correlated],
         sq: &Subquery,
     ) -> Result<Option<(RenderPlan, Option<ListKinds>)>, LowerError> {
-        self.lower_match(pattern, predicate)?;
+        // A subquery's own MATCH clause, not an OPTIONAL MATCH (#1099).
+        self.lower_match(pattern, predicate, false)?;
         if let SubqueryKind::Collect(p) = &sq.kind {
             // Nested subqueries of the projection, per match.
             self.apply_subqueries(&[p])?;

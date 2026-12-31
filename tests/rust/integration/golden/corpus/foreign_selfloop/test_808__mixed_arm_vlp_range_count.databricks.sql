@@ -1,27 +1,28 @@
-WITH RECURSIVE vlp_v1_path AS (
+WITH vlp_v1_path AS (
     SELECT 
         start_node.pid as start_id,
-        end_node.pid as end_id,
+        node_1.pid as end_id,
         1 as hop_count,
         CAST(array() AS ARRAY<STRING>) as path_relationships,
-        array(start_node.pid, end_node.pid) as path_nodes,
+        array(start_node.pid, node_1.pid) as path_nodes,
         array(struct(rel.mgr_id, rel.emp_id)) as path_edges
     FROM testdb.people AS start_node
     JOIN testdb.reports AS rel ON start_node.pid = rel.mgr_id
-    JOIN testdb.people AS end_node ON rel.emp_id = end_node.pid
+    JOIN testdb.people AS node_1 ON rel.emp_id = node_1.pid
     UNION ALL
-    SELECT
-        vp.start_id,
-        end_node.pid as end_id,
-        vp.hop_count + 1 as hop_count,
+    SELECT 
+        start_node.pid as start_id,
+        node_2.pid as end_id,
+        2 as hop_count,
         CAST(array() AS ARRAY<STRING>) as path_relationships,
-        concat(vp.path_nodes, array(end_node.pid)) as path_nodes,
-        concat(vp.path_edges, array(struct(rel.mgr_id, rel.emp_id))) as path_edges
-    FROM vlp_v1_path vp
-    JOIN testdb.reports AS rel ON vp.end_id = rel.mgr_id
-    JOIN testdb.people AS end_node ON rel.emp_id = end_node.pid
-    WHERE vp.hop_count < 2
-      AND NOT array_contains(vp.path_edges, struct(rel.mgr_id, rel.emp_id))
+        array(start_node.pid, node_1.pid, node_2.pid) as path_nodes,
+        array(struct(rel.mgr_id, rel.emp_id), struct(rel_2.mgr_id, rel_2.emp_id)) as path_edges
+    FROM testdb.people AS start_node
+    JOIN testdb.reports AS rel ON start_node.pid = rel.mgr_id
+    JOIN testdb.people AS node_1 ON rel.emp_id = node_1.pid
+    JOIN testdb.reports AS rel_2 ON node_1.pid = rel_2.mgr_id
+    JOIN testdb.people AS node_2 ON rel_2.emp_id = node_2.pid
+    WHERE NOT (struct(rel.mgr_id, rel.emp_id) = struct(rel_2.mgr_id, rel_2.emp_id))
 )
 SELECT 
       count(*) AS `trails`
