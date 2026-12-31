@@ -484,6 +484,7 @@ impl Query<'_> {
             union_outputs: union_outputs(&self.stmt.plan),
             unwound_lists: unwound_lists(&self.stmt.plan),
             variant_unwound: HashSet::new(),
+            allow_dynamic_spread_list: Cell::new(false),
             as_values: self.as_values.clone(),
             ordered_unwinds: demands.unwinds,
             unread_collects: demands.unread_collects,
@@ -1696,6 +1697,13 @@ struct Lowerer<'s> {
     /// the plain element (option 2 in `expr.rs`, where the live matrix
     /// proved them).
     variant_unwound: HashSet<VarId>,
+    /// The next list literal rendered is the one `UNWIND` spreads (#1419
+    /// review round 2): only it may take the `Dynamic` meeting spelling
+    /// (`list_meeting_type`); a list returned, compared or carried by
+    /// `WITH` keeps main's spelling. Consumed by that list's own arm in
+    /// `expr.rs`; set and cleared around the source rendering in
+    /// `unwind()` so it never leaks to a later list.
+    allow_dynamic_spread_list: Cell<bool>,
     /// RETURN items returned as values ([`Query::as_values`]).
     as_values: BTreeSet<String>,
     /// The UNWINDs (by variable) whose elements a later clause takes in

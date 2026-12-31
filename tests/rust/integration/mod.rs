@@ -28,7 +28,7 @@ mod shortest_union_live_tests;
 mod sql_generation_handler_comment_tests;
 mod subscript_map_key_live_tests;
 mod translate_seam_endpoint_tests;
+mod unwind_facets_live_tests;
 mod variant_null_unwind_live_tests;
 mod walk_key_fold_live_tests;
-mod unwind_facets_live_tests;
 mod with_cte_column_refs;

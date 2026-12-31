@@ -1146,7 +1146,13 @@ impl<'s> Lowerer<'s> {
     /// alike (live oracle), and a typed empty array in the NULL slot reads
     /// back as `[]` wherever no row condition carries it (RETURN, WITH).
     /// So the elements are spelled as `Dynamic`, which holds a NULL list
-    /// beside lists on both versions. ClickHouse only: another dialect
+    /// beside lists on both versions — but only for the list `UNWIND`
+    /// spreads (#1419 review round 2): spelling a returned, compared or
+    /// WITH-carried list so breaks comparisons main answers (Code 53,
+    /// and a literal equality the printer folds plain is answered true
+    /// where Cypher's is NULL). Elsewhere the `Dynamic` target is
+    /// suppressed in `expr.rs` and the list stands as main spells it.
+    /// ClickHouse only: another dialect
     /// has no meeting type (`common_type_where_none` is `None` there, as
     /// before) and holds NULL arrays natively.
     pub(super) fn list_meeting_type(&self, xs: &[LogicalExpr]) -> Option<String> {
@@ -1255,6 +1261,24 @@ impl<'s> Lowerer<'s> {
                 Some(self.options.dialect.cast_target(&target))
             }
         }
+    }
+
+    /// Whether list literal `xs` meets only as `Dynamic`
+    /// ([`Self::list_meeting_type`], #1419(a)).
+    pub(super) fn list_meets_as_dynamic(&self, xs: &[LogicalExpr]) -> bool {
+        let dynamic = self
+            .options
+            .dialect
+            .cast_target(&KeyPartType::parse("Dynamic"));
+        self.list_meeting_type(xs)
+            .is_some_and(|t| t.eq_ignore_ascii_case(&dynamic))
+    }
+
+    /// Whether `e` is a list literal `UNWIND` spreads spelled `Dynamic`
+    /// (#1419(a), review round 2): its element may read back NULL as a
+    /// `Dynamic` NULL, which `count` must skip (#1624 present-only).
+    fn unwind_spreads_dynamic(&self, e: &LogicalExpr) -> bool {
+        matches!(e, LogicalExpr::List(xs) if self.list_meets_as_dynamic(xs))
     }
 
     /// The concrete type of list element `x` (`None` inside: the NULL
@@ -1788,7 +1812,12 @@ impl<'s> Lowerer<'s> {
         // An expression can still be refused (a node in a list), and can be
         // NULL by the schema (a property of an element that matches nothing).
         // (A NULL list held as `[]`: no rows, as of NULL.)
-        let probe = self.held_list(expr, &HashMap::new())?;
+        // (#1419 review round 2: the spread list alone may spell
+        // `Dynamic`; set for this rendering, cleared right after.)
+        self.allow_dynamic_spread_list.set(true);
+        let probe = self.held_list(expr, &HashMap::new());
+        self.allow_dynamic_spread_list.set(false);
+        let probe = probe?;
         // (`split(null, …)` lowers to `[]`, `null_list.rs`.)
         if empty
             || matches!(&probe, RenderExpr::Literal(Literal::Null))
@@ -1812,7 +1841,10 @@ impl<'s> Lowerer<'s> {
             self.per_row_var = Some(var);
         }
         self.unwind_count += 1;
-        let e = self.held_list(expr, &HashMap::new())?;
+        self.allow_dynamic_spread_list.set(true);
+        let e = self.held_list(expr, &HashMap::new());
+        self.allow_dynamic_spread_list.set(false);
+        let e = e?;
         // (A NULL `split()` whose NULL `null_list.rs` does not know: no rows.)
         let e = match self.list_null(expr, &HashMap::new())? {
             super::null_list::ListNull::Unknown => self.split_of_null(expr, e, &spelling)?,
@@ -1879,10 +1911,17 @@ impl<'s> Lowerer<'s> {
                 // itself is exported as it is (casting it to `Dynamic`
                 // breaks `IN`, joins and ordering — review); only the
                 // consumers that miscount its NULL spell present-only
-                // (`expr.rs`, option 2). A map, a list or a graph element
-                // is never tracked.
-                let variant = self.unwind_may_hold_variant(expr)
-                    && matches!(element, Kind::Scalar | Kind::Unknown);
+                // (`expr.rs`, option 2). A map or a graph element is
+                // never tracked; a list element is tracked only where
+                // the spread list spells `Dynamic` (#1419(a) review
+                // round 2): its NULL element is a `Dynamic` NULL, which
+                // `count` counts as a value (live on 26.7: 3, not 2), so
+                // `count(l)` spells present-only as a variant scalar's
+                // does. `isNull` reads a `Dynamic` NULL as NULL, and the
+                // element itself still exports plain.
+                let variant = (self.unwind_may_hold_variant(expr)
+                    && matches!(element, Kind::Scalar | Kind::Unknown))
+                    || (matches!(element, Kind::List(_)) && self.unwind_spreads_dynamic(expr));
                 if variant {
                     self.variant_unwound.insert(var);
                 }

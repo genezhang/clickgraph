@@ -547,7 +547,19 @@ impl Lowerer<'_> {
             }
             LogicalExpr::List(xs) => {
                 // T4a (#1396): elements of no common type meet in one.
-                let target = self.list_meeting_type(xs);
+                // (#1419 review round 2: the `Dynamic` meeting is only for
+                // the list `UNWIND` spreads — `allow_dynamic_spread_list`,
+                // consumed here so nested lists keep main's spelling;
+                // elsewhere the list stands as main spells it.)
+                let spread = self.allow_dynamic_spread_list.replace(false);
+                let dynamic = self
+                    .options
+                    .dialect
+                    .cast_target(&KeyPartType::parse("Dynamic"));
+                let target = match self.list_meeting_type(xs) {
+                    Some(t) if !spread && t.eq_ignore_ascii_case(&dynamic) => None,
+                    other => other,
+                };
                 for x in xs {
                     self.no_null_element_list(x, items)?;
                 }

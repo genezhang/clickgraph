@@ -6403,8 +6403,9 @@ graph_schema:
 /// both `CAST(NULL AS Array(...))` (Code 70) and `Nullable(Array(...))`
 /// (Code 43) on 25.8 and 26.7 alike (live oracle), and a typed empty array
 /// in the NULL slot would read back as `[]`, not NULL, wherever no row
-/// condition carries it (RETURN, WITH): so the elements are spelled as
-/// `Dynamic`, which holds a NULL list beside lists on both versions.
+/// condition carries it: so where `UNWIND` spreads it, the elements are
+/// spelled as `Dynamic`, which holds a NULL list beside lists on both
+/// versions (review round 2 scopes the spelling to the spread list).
 #[test]
 fn unwind_a_list_literal_with_a_null_list_element_1419() {
     has(
@@ -6413,13 +6414,42 @@ fn unwind_a_list_literal_with_a_null_list_element_1419() {
     );
 }
 
-/// #1419(a) sibling: the same literal in RETURN fails the same way (the
-/// type is the literal's, not UNWIND's), and meets the same way.
+/// #1419(a) sibling, review round 2: the same literal in RETURN keeps
+/// main's plain spelling — the `Dynamic` meeting is only for the list
+/// `UNWIND` spreads (above). Spelling it here too is what broke the
+/// `#1478` comparisons main answers (the printer folds plain literal
+/// lists; it cannot fold `CAST`s).
 #[test]
 fn a_list_literal_with_a_null_list_element_1419() {
-    has(
+    has("RETURN [[1, 2], [3], null] AS l", &["[[1, 2], [3], NULL]"]);
+    let got = sql("RETURN [[1, 2], [3], null] AS l");
+    assert!(!got.contains("AS Dynamic"), "{got}");
+}
+
+/// #1419 review round 2: the `Dynamic` spelling is only for the list
+/// `UNWIND` spreads. A list that is returned, compared or carried by
+/// `WITH` keeps main's spelling (plain literal lists fold at print time
+/// and compare as main's do); `count(l)` of the unwound element skips
+/// its NULL element present-only, as a variant-unwound scalar's does
+/// (#1624).
+#[test]
+fn dynamic_list_spelling_is_scoped_to_unwind_spread_lists_1419() {
+    for q in [
         "RETURN [[1, 2], [3], null] AS l",
-        &["[CAST([1, 2] AS Dynamic), CAST([3] AS Dynamic), CAST(NULL AS Dynamic)]"],
+        "WITH [[1], null] AS a RETURN a = [[1], [2]] AS e",
+        "WITH [[1], null] AS a RETURN a = [[1], null] AS e",
+        "WITH [[1, 2], [3], null] AS a RETURN a AS l",
+    ] {
+        let got = sql(q);
+        assert!(
+            !got.contains("AS Dynamic"),
+            "{q}: no Dynamic spelling outside UNWIND spread:\n{got}"
+        );
+    }
+    // The spread list keeps it, and the element counts present-only.
+    has(
+        "UNWIND [[1, 2], [3], null] AS l RETURN count(l) AS c",
+        &["countIf(NOT isNull("],
     );
 }
 

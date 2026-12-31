@@ -1,9 +1,13 @@
 //! #1419: the three UNWIND facets, live on ClickHouse (25.8 and 26.7).
 //!
-//! (a) A list literal of lists and NULL (`[[1, 2], [3], null]`) meets in
-//! `Dynamic` elements: ClickHouse refuses `CAST(NULL AS Array(...))`
-//! (Code 70) and `Nullable(Array(...))` (Code 43) on both versions, and a
-//! NULL list beside lists reads back as a NULL only as `Dynamic`.
+//! (a) A list literal of lists and NULL (`[[1, 2], [3], null]`) spread by
+//! UNWIND meets in `Dynamic` elements: ClickHouse refuses
+//! `CAST(NULL AS Array(...))` (Code 70) and `Nullable(Array(...))`
+//! (Code 43) on both versions, and a NULL list beside lists reads back
+//! as a NULL only as `Dynamic`. Review round 2 scopes that spelling to
+//! the spread list only: the same literal returned or WITH-carried
+//! keeps main's plain spelling (on 26.7 that is main's Code 386 — a
+//! pre-existing main answer, not this PR's regression to fix).
 //! (b) `size()` of an unwound string element counts codepoints
 //! (`lengthUTF8`), not bytes; an array's `size()` is unchanged.
 //! (c) UNWIND of a scalar property whose column type is known (declared
@@ -114,8 +118,10 @@ fn live() -> bool {
     }
 }
 
-/// #1419(a): three rows, the third NULL; the same literal in RETURN gives
-/// one row whose third element is NULL.
+/// #1419(a): three rows, the third NULL. (The same literal in RETURN is
+/// deliberately not asserted here: review round 2 scopes `Dynamic` to
+/// the spread list, so RETURN keeps main's plain spelling — answered on
+/// 25.8, Code 386 on 26.7, as on main.)
 #[tokio::test]
 async fn a_list_literal_with_a_null_list_element_on_live_clickhouse() {
     if !live() {
@@ -134,12 +140,29 @@ async fn a_list_literal_with_a_null_list_element_on_live_clickhouse() {
         ],
         "{got:?}"
     );
-    let got = rows("RETURN [[1, 2], [3], null] AS l", &schema).await;
-    assert_eq!(
-        got[0]["l"],
-        serde_json::json!([[1, 2], [3], null]),
-        "{got:?}"
-    );
+}
+
+/// #1419 review round 2 (reviewer queries verbatim): a WITH-carried list
+/// holding a NULL list compares as on main (NULL both ways it is NULL),
+/// and `count(l)` after UNWIND skips the NULL element. The sole returned
+/// value is read by position: these queries carry no alias.
+#[tokio::test]
+async fn reviewer_round2_queries_on_live_clickhouse() {
+    if !live() {
+        return;
+    }
+    setup("users_r2").await;
+    let schema = schema("users_r2", UNKNOWN, "");
+    let sole = |got: &[Value]| -> Value {
+        let row = got[0].as_object().unwrap();
+        row.values().next().unwrap().clone()
+    };
+    let got = rows("WITH [[1], null] AS a RETURN a = [[1], [2]]", &schema).await;
+    assert_eq!(sole(&got), Value::Null, "{got:?}");
+    let got = rows("WITH [[1], null] AS a RETURN a = [[1], null]", &schema).await;
+    assert_eq!(sole(&got), Value::Null, "{got:?}");
+    let got = rows("UNWIND [[1, 2], [3], null] AS l RETURN count(l)", &schema).await;
+    assert_eq!(sole(&got), serde_json::json!(2), "{got:?}");
 }
 
 /// #1419(b): codepoints, not bytes: `héllo` is 5 (its `é` is two bytes),
