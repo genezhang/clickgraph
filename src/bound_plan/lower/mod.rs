@@ -121,11 +121,92 @@ fn unsupported<T>(what: impl Into<String>) -> Result<T, LowerError> {
     Err(LowerError::Unsupported(what.into()))
 }
 
+/// What a bound parameter's value is, as far as list comparison needs
+/// (#1664): the server holds the value before translating, so a list
+/// parameter of all numbers (integers and floats together: numbers
+/// compare across their types, as `Plain` has them) or of all strings
+/// pairs its elements NULL-aware (#1478),
+/// and a scalar's kind does the same inside a literal list (`[$i]`).
+/// Anything else (a boolean, an empty or all-NULL list, mixed or nested
+/// values, an object) has no kind here and keeps the plain comparison:
+/// ClickHouse refuses the zip for some of those (Code 48/43).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamKind {
+    /// A JSON number.
+    Num,
+    /// A JSON string.
+    Str,
+    /// JSON `null`.
+    Null,
+    /// A JSON array of numbers and NULLs (never empty, never all NULL).
+    ListNum,
+    /// A JSON array of strings and NULLs (never empty, never all NULL).
+    ListStr,
+}
+
+impl ParamKind {
+    /// The kind's name in a query-cache scope (#1664): the spelling of a
+    /// list comparison depends on the kinds alone, never on the values.
+    pub fn label(self) -> &'static str {
+        match self {
+            ParamKind::Num => "num",
+            ParamKind::Str => "str",
+            ParamKind::Null => "null",
+            ParamKind::ListNum => "list_num",
+            ParamKind::ListStr => "list_str",
+        }
+    }
+}
+
+/// The [`ParamKind`] of one parameter `value`, or `None` where it proves
+/// nothing (#1664). Shared by HTTP and Bolt, the two transports that hold
+/// parameter values before translation.
+pub fn param_kind(value: &serde_json::Value) -> Option<ParamKind> {
+    use serde_json::Value;
+    match value {
+        Value::Null => Some(ParamKind::Null),
+        Value::Number(_) => Some(ParamKind::Num),
+        Value::String(_) => Some(ParamKind::Str),
+        Value::Bool(_) | Value::Object(_) => None,
+        Value::Array(items) => {
+            let mut kind = None;
+            for item in items {
+                let element = match item {
+                    Value::Null => continue,
+                    Value::Number(_) => ParamKind::ListNum,
+                    Value::String(_) => ParamKind::ListStr,
+                    _ => return None,
+                };
+                match kind {
+                    None => kind = Some(element),
+                    Some(k) if k == element => {}
+                    _ => return None,
+                }
+            }
+            kind
+        }
+    }
+}
+
+/// The [`ParamKind`] of each parameter that has one (#1664).
+pub fn param_kinds_of(
+    parameters: &HashMap<String, serde_json::Value>,
+) -> HashMap<String, ParamKind> {
+    parameters
+        .iter()
+        .filter_map(|(name, value)| param_kind(value).map(|kind| (name.clone(), kind)))
+        .collect()
+}
+
 /// Request inputs the lowering needs.
 #[derive(Debug, Clone, Default)]
 pub struct LowerOptions {
     /// Values for parameterized views (`ReadOptions::view_parameter_values`).
     pub view_parameter_values: Option<HashMap<String, String>>,
+    /// The bound parameters' kinds (#1664, [`param_kinds_of`]), by name:
+    /// empty where no transport bound the parameters (the library,
+    /// SQL-only output), and a parameter absent here compares as before.
+    pub parameter_kinds: HashMap<String, ParamKind>,
     /// Neo4j-compat mode: an undeclared property is NULL on every element,
     /// not only on those whose columns were discovered.
     pub neo4j_compat: bool,
@@ -338,6 +419,8 @@ fn lower_pass(
         as_values: BTreeSet::new(),
         unstable: &unstable,
         stable,
+        text_columns: Default::default(),
+        refuse_columns: Default::default(),
     };
     if let BoundOp::Union {
         arms,
@@ -376,6 +459,14 @@ struct Query<'a> {
     /// Lower what depends on the order an evaluation produces rows in to
     /// the same rows and values on every evaluation ([`Lowerer::stable`]).
     stable: bool,
+    /// Columns of this plain (not ALL) UNION mixing a built list arm with
+    /// a `nodes(p)` / `relationships(p)` arm (`union.rs`): only theirs
+    /// take the canonical text identity, keyed alike in every arm
+    /// (#1362). Every other column keeps main's raw identity keys.
+    text_columns: BTreeSet<String>,
+    /// The `text_columns` whose path arm is a walk: a built arm's texts
+    /// a walk casts are refused there (#1362 review).
+    refuse_columns: BTreeSet<String>,
 }
 
 /// A lowered query ending in RETURN ([`Query::lower`]).
@@ -497,6 +588,8 @@ impl Query<'_> {
             unordered_numbers: HashSet::new(),
             unstable: BTreeSet::new(),
             stable: self.stable,
+            text_columns: self.text_columns.clone(),
+            refuse_columns: self.refuse_columns.clone(),
             final_items: false,
             collect_by_any: false,
             grouped_with: None,
@@ -1751,6 +1844,11 @@ struct Lowerer<'s> {
     /// after their own keys (ties broken). Set for a second lowering when
     /// the first reads such a CTE more than once ([`lower_over`]).
     stable: bool,
+    /// This lowering is a plain UNION arm: the columns taking the
+    /// canonical text identity ([`Query::text_columns`]), and those
+    /// whose walk-cast texts are refused ([`Query::refuse_columns`]).
+    text_columns: BTreeSet<String>,
+    refuse_columns: BTreeSet<String>,
     /// The final SELECT's items are being lowered.
     final_items: bool,
     /// The projection being lowered collects in the order of such a number.
@@ -2212,6 +2310,8 @@ impl<'s> Lowerer<'s> {
                     as_values: BTreeSet::new(),
                     unstable: &unstable,
                     stable: self.stable,
+                    text_columns: Default::default(),
+                    refuse_columns: Default::default(),
                 };
                 let mut ctes = std::mem::take(&mut self.ctes);
                 let arm = query.lower(plan, &mut ctes);
@@ -2279,6 +2379,8 @@ impl<'s> Lowerer<'s> {
             as_values: BTreeSet::new(),
             unstable: &unstable,
             stable: self.stable,
+            text_columns: Default::default(),
+            refuse_columns: Default::default(),
         };
         // The arms' CTEs name themselves after the ones already lowered.
         let lowered = union::lower(&query, arms, arm_columns, all, self.ctes.len(), false)?;
@@ -8566,7 +8668,12 @@ impl<'s> Lowerer<'s> {
                     }
                     RenderExpr::Raw(value)
                 }
-                None => self.expr(&it.expr, &HashMap::new())?,
+                None => match cte {
+                    // #1068 round 2: the final RETURN is the ISO output
+                    // boundary for a duration; a WITH keeps the interval.
+                    None => self.return_expr(&it.expr, &HashMap::new())?,
+                    Some(_) => self.expr(&it.expr, &HashMap::new())?,
+                },
             };
             // A map or a list of maps (of `Dynamic` values) is grouped, and
             // made distinct, by its key (`CypherUnion::distinct_key`, as a
@@ -8668,7 +8775,12 @@ impl<'s> Lowerer<'s> {
                             body.distinct_keys.push(e.clone());
                         }
                     }
-                    self.identities.push((it.name.clone(), vec![e]));
+                    // A list's identity is its elements' canonical identity
+                    // texts (#1362), not its tuple list: the one spelling a
+                    // `nodes(p)` / `relationships(p)` arm also registers.
+                    let identity = self.elements_identity(&it.expr, &e, &it.name)?;
+                    self.identities
+                        .push((it.name.clone(), vec![identity.unwrap_or(e)]));
                     shape.push(ResultColumn {
                         name: it.name.clone(),
                         kind: ResultKind::Graph(ty),

@@ -1040,9 +1040,9 @@ impl<'a> Planner<'a> {
         let inner = render_plan_to_sql_plain(rows.plan.clone());
         let label_filter = match rows.labeled {
             true => format!(
-                " WHERE {} = '{}'",
+                " WHERE {} = {}",
                 rows.columns[0],
-                label.replace('\'', "''")
+                crate::utils::sql_literal::string_value_to_sql_literal(label)
             ),
             false => String::new(),
         };
@@ -1150,9 +1150,9 @@ impl<'a> Planner<'a> {
         let inner = render_plan_to_sql_plain(rows.plan.clone());
         let label_filter = match rows.labeled {
             true => format!(
-                " WHERE {} = '{}'",
+                " WHERE {} = {}",
                 rows.columns[0],
-                label.replace('\'', "''")
+                crate::utils::sql_literal::string_value_to_sql_literal(label)
             ),
             false => String::new(),
         };

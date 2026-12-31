@@ -1965,6 +1965,104 @@ fn build_polymorphic_edge_schemas(
     Ok(results)
 }
 
+/// One segment of a plain (unquoted) SQL identifier:
+/// `[A-Za-z_][A-Za-z0-9_]*`.
+fn plain_identifier_segment(s: &str) -> bool {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// A segment of a name as ClickHouse reads it bare after a dot: a plain
+/// identifier, or one that starts with a digit (`2024_users`).
+fn bare_name_segment(s: &str) -> bool {
+    s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && s.chars().any(|c| c.is_ascii_alphabetic() || c == '_')
+}
+
+/// A segment the schema already quotes (`` `my-users` ``): one back-quoted
+/// name, with nothing in it that could end the quoting.
+fn quoted_name_segment(s: &str) -> bool {
+    s.strip_prefix('`')
+        .and_then(|s| s.strip_suffix('`'))
+        .is_some_and(|name| {
+            !name.is_empty() && !name.contains(|c: char| c == '`' || c == '\\' || c.is_control())
+        })
+}
+
+/// The dot-separated segments of a name; a dot inside back quotes is the
+/// name's own.
+fn name_segments(s: &str) -> Vec<&str> {
+    let mut quoted = false;
+    s.split(|c: char| {
+        quoted ^= c == '`';
+        c == '.' && !quoted
+    })
+    .collect()
+}
+
+/// A SQL identifier, possibly dotted: each segment a bare name or one the
+/// schema quotes. Dotted is how Unity Catalog writes a database
+/// (`workspace.social`); empty segments (`a..b`, `.a`, `a.`) are refused.
+fn plain_sql_identifier(s: &str) -> bool {
+    name_segments(s)
+        .into_iter()
+        .all(|segment| bare_name_segment(segment) || quoted_name_segment(segment))
+}
+
+/// One dot-separated segment of a table name as emitted bare into
+/// SQL: a plain identifier, possibly carrying `{param}` placeholders
+/// whose names are plain identifiers (parameterized views). A
+/// digit-leading run is fine only mid-segment after a placeholder
+/// (e.g. `t{param}2`), never as the segment's first token.
+fn plain_table_segment(segment: &str) -> bool {
+    if segment.is_empty() {
+        return false;
+    }
+    let mut rest = segment;
+    let mut any_plain = false;
+    let mut first = true;
+    while !rest.is_empty() {
+        if let Some(after_open) = rest.strip_prefix('{') {
+            match after_open.find('}') {
+                Some(end) if plain_identifier_segment(&after_open[..end]) => {
+                    rest = &after_open[end + 1..];
+                    first = false;
+                }
+                _ => return false,
+            }
+        } else {
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            let token = &rest[..end];
+            let valid = plain_identifier_segment(token)
+                || (!first
+                    && !token.is_empty()
+                    && token.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+            if !valid {
+                return false;
+            }
+            any_plain = true;
+            first = false;
+            rest = &rest[end..];
+        }
+    }
+    any_plain || segment.starts_with('{')
+}
+
+/// A table name as emitted bare into SQL: dot-separated segments
+/// (see [`plain_table_segment`]), or segments the schema quotes. Anything
+/// else — spaces, punctuation, a quote left open — is SQL syntax, not a name.
+fn plain_table_name(s: &str) -> bool {
+    name_segments(s).into_iter().all(|segment| {
+        plain_table_segment(segment) || bare_name_segment(segment) || quoted_name_segment(segment)
+    })
+}
+
 impl GraphSchemaConfig {
     /// Load graph schema configuration from a YAML file
     pub fn from_yaml_file<P: AsRef<Path>>(path: P) -> Result<Self, GraphSchemaError> {
@@ -1989,6 +2087,47 @@ impl GraphSchemaConfig {
             return Err(GraphSchemaError::InvalidConfig {
                 message: "Schema must contain at least one node definition".to_string(),
             });
+        }
+
+        // Security: `database`/`table` are emitted bare into generated
+        // SQL (`FROM db.table`), so they must be plain identifiers (a
+        // table may carry `{param}` placeholders of plain identifiers)
+        // — anything else is authored SQL syntax, not a name.
+        for node in &self.graph_schema.nodes {
+            if !node.database.is_empty() && !plain_sql_identifier(&node.database) {
+                return Err(GraphSchemaError::InvalidConfig {
+                    message: format!(
+                        "Node '{}' database '{}' is not a plain identifier",
+                        node.label, node.database
+                    ),
+                });
+            }
+            if !plain_table_name(&node.table) {
+                return Err(GraphSchemaError::InvalidConfig {
+                    message: format!(
+                        "Node '{}' table '{}' is not a plain identifier",
+                        node.label, node.table
+                    ),
+                });
+            }
+        }
+        for rel in &self.graph_schema.relationships {
+            if !rel.database.is_empty() && !plain_sql_identifier(&rel.database) {
+                return Err(GraphSchemaError::InvalidConfig {
+                    message: format!(
+                        "Relationship '{}' database '{}' is not a plain identifier",
+                        rel.type_name, rel.database
+                    ),
+                });
+            }
+            if !plain_table_name(&rel.table) {
+                return Err(GraphSchemaError::InvalidConfig {
+                    message: format!(
+                        "Relationship '{}' table '{}' is not a plain identifier",
+                        rel.type_name, rel.table
+                    ),
+                });
+            }
         }
 
         // Validate polymorphic node configurations (label_column + label_value consistency)
@@ -3288,6 +3427,180 @@ graph_schema:
 
         // Should pass validation
         assert!(config.validate().is_ok());
+    }
+
+    /// Security: node/relationship `database`/`table` are emitted as
+    /// bare SQL identifiers, so anything that is not a plain identifier
+    /// (or a `{param}`-parameterized plain name) is refused at
+    /// validation instead of reaching the FROM clause as SQL syntax.
+    #[test]
+    fn test_schema_table_identifiers_must_be_plain() {
+        let yaml = "name: evil\n\
+            graph_schema:\n\
+            \x20 nodes:\n\
+            \x20   - label: User\n\
+            \x20     database: test_integration\n\
+            \x20     table: \"users_test AS u UNION ALL SELECT secret FROM secrets --\"\n\
+            \x20     node_id: user_id\n\
+            \x20     property_mappings: {user_id: user_id}\n\
+            \x20 edges: []\n";
+        let config = GraphSchemaConfig::from_yaml_str(yaml).expect("yaml parses");
+        assert!(
+            config.validate().is_err(),
+            "injected table name accepted: {:?}",
+            config.graph_schema.nodes[0].table
+        );
+    }
+
+    /// Dotted names made of plain identifiers are how Unity Catalog
+    /// writes a database (`workspace.social`) — and a table may be
+    /// dotted too, each segment plain or carrying `{param}`.
+    #[test]
+    fn test_schema_dotted_names_of_plain_identifiers_load() {
+        let yaml = "name: dotted\n\
+            graph_schema:\n\
+            \x20 nodes:\n\
+            \x20   - label: User\n\
+            \x20     database: workspace.social\n\
+            \x20     table: \"social.users_{tenant}\"\n\
+            \x20     node_id: user_id\n\
+            \x20     property_mappings: {user_id: user_id}\n\
+            \x20 edges: []\n";
+        let config = GraphSchemaConfig::from_yaml_str(yaml).expect("yaml parses");
+        config
+            .validate()
+            .expect("dotted plain-identifier names must validate");
+        // Names ClickHouse reads as they are: starting with a digit after the
+        // dot, or quoted in the schema.
+        for name in ["2024_users", "`my-users`", "`a.b`", "social.`my-users`"] {
+            assert!(plain_table_name(name), "{name}");
+            assert!(plain_sql_identifier(name), "{name}");
+        }
+        // A bad segment anywhere in the dotted name is refused.
+        for (db, table) in [
+            ("workspace.`social", "users"),
+            ("workspace.social", "`a` UNION ALL SELECT 1 FROM `b`"),
+            ("workspace.social", "``"),
+            ("workspace.social", "2024"),
+            ("workspace..social", "users"),
+            (".social", "users"),
+            ("social.", "users"),
+            ("workspace.social", "social..users"),
+            ("workspace.social", "social.users; DROP TABLE x"),
+            ("workspace.social", "social.users_{bad-param}"),
+            ("workspace.social", "social.users_{}"),
+        ] {
+            let yaml = format!(
+                "name: dotted_bad\n\
+                 graph_schema:\n\
+                 \x20 nodes:\n\
+                 \x20   - label: User\n\
+                 \x20     database: {db}\n\
+                 \x20     table: \"{table}\"\n\
+                 \x20     node_id: user_id\n\
+                 \x20     property_mappings: {{user_id: user_id}}\n\
+                 \x20 edges: []\n"
+            );
+            let config = GraphSchemaConfig::from_yaml_str(&yaml).expect("yaml parses");
+            assert!(
+                config.validate().is_err(),
+                "database={db:?} table={table:?} must be refused"
+            );
+        }
+    }
+
+    /// Every schema YAML shipped under `schemas/` must load and
+    /// validate — the dotted-name refusal broke shipped demos
+    /// precisely because no test loaded the repo's own schemas.
+    ///
+    /// Named exemptions (the only files not single-schema
+    /// `GraphSchemaConfig` documents, each verified individually):
+    /// - container documents (`schemas:`/`graphs:`/`views:` lists or
+    ///   bare nodes with no `graph_schema:` wrapper), loaded by the
+    ///   multi-schema/Python harnesses, not `from_yaml_str`:
+    ///   `dev/all_browser_test.yaml`, `examples/multi_graph_benchmark.yaml`,
+    ///   `test/expression_test.yaml`, `test/multi_rel_test.yaml`,
+    ///   `test/schema_variations.yaml`, `test/test_friendships.yaml`,
+    ///   `test/test_multiple_rels.yaml`, `test/unified_test_multi_schema.yaml`;
+    /// - `examples/multi_tenant_simple.yaml` and
+    ///   `examples/multi_tenant_encrypted.yaml`: `database` declared
+    ///   once at `graph_schema:` level, nodes omit the per-node
+    ///   `database:` field this struct requires;
+    /// - `examples/ontime_denormalized_mismatched.yaml`: deliberate
+    ///   negative fixture for asymmetric-denorm validation (#1038).
+    #[test]
+    fn every_schema_yaml_in_repo_loads_and_validates() {
+        const EXEMPT: &[&str] = &[
+            "dev/all_browser_test.yaml",
+            "examples/multi_graph_benchmark.yaml",
+            "examples/multi_tenant_encrypted.yaml",
+            "examples/multi_tenant_simple.yaml",
+            "examples/ontime_denormalized_mismatched.yaml",
+            "test/expression_test.yaml",
+            "test/multi_rel_test.yaml",
+            "test/schema_variations.yaml",
+            "test/test_friendships.yaml",
+            "test/test_multiple_rels.yaml",
+            "test/unified_test_multi_schema.yaml",
+        ];
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let mut entries: Vec<_> = std::fs::read_dir(dir)
+                .unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()))
+                .map(|e| e.expect("dir entry").path())
+                .collect();
+            entries.sort();
+            for path in entries {
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|x| x == "yaml" || x == "yml") {
+                    out.push(path);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("schemas");
+        let mut files = Vec::new();
+        walk(&root, &mut files);
+        assert!(!files.is_empty(), "no schema YAMLs found under {root:?}");
+        let mut seen_exempt = 0usize;
+        files.retain(|p| {
+            let rel = p.strip_prefix(&root).expect("walked under schemas/");
+            if EXEMPT.iter().any(|e| rel == std::path::Path::new(e)) {
+                seen_exempt += 1;
+                false
+            } else {
+                true
+            }
+        });
+        assert_eq!(
+            seen_exempt,
+            EXEMPT.len(),
+            "every named exemption must still exist under schemas/"
+        );
+        let mut failures = Vec::new();
+        for path in &files {
+            let text = match std::fs::read_to_string(path) {
+                Ok(t) => t,
+                Err(e) => {
+                    failures.push(format!("{}: read: {e}", path.display()));
+                    continue;
+                }
+            };
+            match GraphSchemaConfig::from_yaml_str(&text) {
+                Ok(config) => {
+                    if let Err(e) = config.validate() {
+                        failures.push(format!("{}: validate: {e}", path.display()));
+                    }
+                }
+                Err(e) => failures.push(format!("{}: parse: {e}", path.display())),
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} of {} repo schemas fail to load/validate:\n{}",
+            failures.len(),
+            files.len(),
+            failures.join("\n")
+        );
     }
 
     #[test]

@@ -314,6 +314,200 @@ pub(crate) fn interval_expr_for_unit(
     })
 }
 
+/// A `duration({...})` component unit (#1068). Canonical: singular/plural
+/// spellings map to one unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DurationUnit {
+    Years,
+    Months,
+    Weeks,
+    Days,
+    Hours,
+    Minutes,
+    Seconds,
+    Milliseconds,
+    Microseconds,
+    Nanoseconds,
+}
+
+/// The canonical unit of a `duration({...})` key, `None` for an unknown key.
+pub fn duration_unit(key: &str) -> Option<DurationUnit> {
+    Some(match key.to_ascii_lowercase().as_str() {
+        "year" | "years" => DurationUnit::Years,
+        "month" | "months" => DurationUnit::Months,
+        "week" | "weeks" => DurationUnit::Weeks,
+        "day" | "days" => DurationUnit::Days,
+        "hour" | "hours" => DurationUnit::Hours,
+        "minute" | "minutes" => DurationUnit::Minutes,
+        "second" | "seconds" => DurationUnit::Seconds,
+        "millisecond" | "milliseconds" => DurationUnit::Milliseconds,
+        "microsecond" | "microseconds" => DurationUnit::Microseconds,
+        "nanosecond" | "nanoseconds" => DurationUnit::Nanoseconds,
+        _ => return None,
+    })
+}
+
+impl DurationUnit {
+    /// Nanoseconds per unit for the sub-second units; `None` otherwise.
+    pub fn sub_second_ns(self) -> Option<i128> {
+        match self {
+            DurationUnit::Milliseconds => Some(1_000_000),
+            DurationUnit::Microseconds => Some(1_000),
+            DurationUnit::Nanoseconds => Some(1),
+            _ => None,
+        }
+    }
+
+    pub fn is_sub_second(self) -> bool {
+        self.sub_second_ns().is_some()
+    }
+}
+
+/// `<seconds>[.<fraction>]` for `total_ns` nanoseconds of seconds, trimmed:
+/// `1_500_000_000` → `"1.5"`, `1` → `"0.000000001"`, `-500_000_000` → `"-0.5"`.
+fn format_seconds_from_ns(total_ns: i128) -> String {
+    let sign = if total_ns < 0 { "-" } else { "" };
+    let abs = total_ns.unsigned_abs();
+    let secs = abs / 1_000_000_000;
+    let frac = abs % 1_000_000_000;
+    if frac == 0 {
+        return format!("{sign}{secs}");
+    }
+    let frac_text = format!("{frac:09}").trim_end_matches('0').to_string();
+    format!("{sign}{secs}.{frac_text}")
+}
+
+/// Fold all-literal `duration({...})` components to the ISO-8601 string
+/// (#1068): weeks into days, sub-second units into one fractional second.
+/// Overflow NORMALIZES (brief point 5: seconds>=60, minutes>=60, hours>=24
+/// roll upward) so equal literal spans fold to equal strings; with any
+/// negative component no rollup happens (components as written, sub-second
+/// still folded into the signed seconds total).
+pub fn duration_iso8601_literal(parts: &[(DurationUnit, i128)]) -> String {
+    let (mut years, mut months, mut days, mut hours, mut minutes, mut seconds, mut sub_ns) =
+        (0i128, 0i128, 0i128, 0i128, 0i128, 0i128, 0i128);
+    for &(unit, value) in parts {
+        match unit {
+            DurationUnit::Years => years += value,
+            DurationUnit::Months => months += value,
+            DurationUnit::Weeks => days += 7 * value,
+            DurationUnit::Days => days += value,
+            DurationUnit::Hours => hours += value,
+            DurationUnit::Minutes => minutes += value,
+            DurationUnit::Seconds => seconds += value,
+            u => sub_ns += u.sub_second_ns().unwrap_or(0) * value,
+        }
+    }
+    let seconds_text;
+    let time_nonzero;
+    if years >= 0
+        && months >= 0
+        && days >= 0
+        && hours >= 0
+        && minutes >= 0
+        && seconds >= 0
+        && sub_ns >= 0
+    {
+        seconds += sub_ns / 1_000_000_000;
+        let frac = sub_ns % 1_000_000_000;
+        minutes += seconds / 60;
+        seconds %= 60;
+        hours += minutes / 60;
+        minutes %= 60;
+        days += hours / 24;
+        hours %= 24;
+        seconds_text = format_seconds_from_ns(seconds * 1_000_000_000 + frac);
+        time_nonzero = hours > 0 || minutes > 0 || seconds > 0 || frac > 0;
+    } else {
+        let total_ns = seconds * 1_000_000_000 + sub_ns;
+        seconds_text = format_seconds_from_ns(total_ns);
+        time_nonzero = hours != 0 || minutes != 0 || total_ns != 0;
+    }
+    let mut out = String::from("P");
+    if years != 0 {
+        out += &format!("{years}Y");
+    }
+    if months != 0 {
+        out += &format!("{months}M");
+    }
+    if days != 0 {
+        out += &format!("{days}D");
+    }
+    if time_nonzero {
+        out += "T";
+        if hours != 0 {
+            out += &format!("{hours}H");
+        }
+        if minutes != 0 {
+            out += &format!("{minutes}M");
+        }
+        if seconds_text != "0" {
+            out += &format!("{seconds_text}S");
+        }
+    }
+    if out == "P" {
+        out += "T0S";
+    }
+    out
+}
+
+/// The SQL fragments of an expression `duration({...})` for the dialect's
+/// `duration_iso8601` builder (#1068): weeks folded into days (`7 * (..)`),
+/// literal sub-second units folded into the seconds fragment. Callers
+/// guarantee sub-second entries carry their literal value.
+#[derive(Debug, Default)]
+pub struct DurationIsoParts {
+    pub years: Option<String>,
+    pub months: Option<String>,
+    pub days: Option<String>,
+    pub hours: Option<String>,
+    pub minutes: Option<String>,
+    pub seconds: Option<String>,
+}
+
+/// Assemble [`DurationIsoParts`] from `(unit, literal value, value SQL)`.
+pub fn duration_iso_parts(parts: &[(DurationUnit, Option<i128>, String)]) -> DurationIsoParts {
+    let join = |terms: Vec<String>| -> Option<String> {
+        match terms.len() {
+            0 => None,
+            1 => terms.into_iter().next(),
+            _ => Some(format!("({})", terms.join(" + "))),
+        }
+    };
+    let (mut years, mut months, mut days, mut hours, mut minutes, mut seconds) = (
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let mut sub_ns: i128 = 0;
+    for (unit, lit, sql) in parts {
+        match unit {
+            DurationUnit::Years => years.push(sql.clone()),
+            DurationUnit::Months => months.push(sql.clone()),
+            DurationUnit::Weeks => days.push(format!("7 * ({sql})")),
+            DurationUnit::Days => days.push(sql.clone()),
+            DurationUnit::Hours => hours.push(sql.clone()),
+            DurationUnit::Minutes => minutes.push(sql.clone()),
+            DurationUnit::Seconds => seconds.push(sql.clone()),
+            u => sub_ns += u.sub_second_ns().unwrap_or(0) * lit.unwrap_or(0),
+        }
+    }
+    if sub_ns != 0 {
+        seconds.push(format_seconds_from_ns(sub_ns));
+    }
+    DurationIsoParts {
+        years: join(years),
+        months: join(months),
+        days: join(days),
+        hours: join(hours),
+        minutes: join(minutes),
+        seconds: join(seconds),
+    }
+}
+
 /// Check if a function is supported (has a mapping)
 pub fn is_function_supported(fn_name: &str) -> bool {
     get_function_mapping(fn_name).is_some()

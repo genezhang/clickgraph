@@ -97,6 +97,18 @@ Every server option except `--disable-bolt` (use `CLICKGRAPH_BOLT_ENABLED=false`
 | `CLICKGRAPH_BOLT_HOST` | `--bolt-host` | `0.0.0.0` |
 | `CLICKGRAPH_BOLT_PORT` | `--bolt-port` | `7687` |
 | `CLICKGRAPH_BOLT_ENABLED` | `--bolt-enabled <BOOL>` (and `--disable-bolt`, which always wins) | `true` |
+| `CLICKGRAPH_TLS_ENABLED` | — (env only) | `false` |
+| `CLICKGRAPH_TLS_CERT_FILE` | — | unset |
+| `CLICKGRAPH_TLS_KEY_FILE` | — | unset |
+| `CLICKGRAPH_TLS_CERT_SECRET` | — | unset |
+| `CLICKGRAPH_TLS_KEY_SECRET` | — | unset |
+| `CLICKGRAPH_TLS_CLIENT_CA_FILE` | — | unset |
+| `CLICKGRAPH_AUDIT_ENABLED` | — (env only) | `false` |
+| `CLICKGRAPH_AUDIT_FILE` | — | unset |
+| `CLICKGRAPH_AUDIT_INCLUDE_QUERY` | — | `false` |
+| `CLICKGRAPH_RBAC_ENABLED` | — (env only) | `false` |
+| `CLICKGRAPH_RBAC_HTTP_HEADER_TRUST` | — | `false` |
+| `CLICKGRAPH_RBAC_PRINCIPALS` | — | unset |
 | `CLICKGRAPH_MAX_CTE_DEPTH` | `--max-cte-depth` | `100` |
 | `CLICKGRAPH_VALIDATE_SCHEMA` | `--validate-schema` | `false` |
 | `CLICKGRAPH_NEO4J_COMPAT_MODE` | `--neo4j-compat-mode` | `false` |
@@ -125,6 +137,114 @@ export CLICKGRAPH_BOLT_ENABLED="true"         # Enable/disable Bolt
 # Schema configuration (required)
 export GRAPH_CONFIG_PATH="./schemas/my_schema.yaml"
 ```
+
+### TLS Termination
+
+Both listeners can serve TLS instead of plaintext (#1560). This is opt-in
+and compile-time gated: build with `--features tls`, then set
+`CLICKGRAPH_TLS_ENABLED=true`. The ports do not change and there is no
+plaintext/TLS coexistence mode — with TLS on, the HTTP port serves
+`https://` through the same router and the Bolt port accepts
+`bolt+tls://` (Bolt-over-WebSocket inside TLS included); with it off,
+nothing changes and the default build compiles no TLS crates. Enabling
+TLS on a binary built without the `tls` feature is a startup error.
+
+Certificate and key each come from exactly one source — a `*_FILE` path
+read directly, or a `*_SECRET` name resolved through the env secret
+provider as `CLICKGRAPH_SECRET_<NAME>`; setting both or neither for an
+item is a startup error. `CLICKGRAPH_TLS_CLIENT_CA_FILE` additionally
+requires clients to present a valid client certificate (mTLS).
+
+```bash
+cargo build --release --features tls
+export CLICKGRAPH_TLS_ENABLED="true"
+export CLICKGRAPH_TLS_CERT_FILE="/etc/clickgraph/tls-cert.pem"
+export CLICKGRAPH_TLS_KEY_FILE="/etc/clickgraph/tls-key.pem"
+# optional mTLS:
+# export CLICKGRAPH_TLS_CLIENT_CA_FILE="/etc/clickgraph/client-ca.pem"
+./target/release/clickgraph --http-port 7475 --bolt-port 7687
+# HTTPS on 7475, bolt+tls:// on 7687
+```
+
+Each TLS handshake runs in its own task with a 10 s budget, so a silent
+or half-open client cannot block the accept loop for everyone else.
+
+The published Docker image is built without the `tls` feature; see
+[TLS termination in Docker](docker-deployment.md#4-tls-termination) for
+how to build an image with it.
+
+### Audit Logging
+
+Audit logging is opt-in (#1561). Set `CLICKGRAPH_AUDIT_ENABLED=true` to
+record one JSON event per HTTP query, schema load/delete/read,
+SQL-generation request, Bolt auth attempt and Bolt `RUN` (plus `system`
+events for schemas restored at boot). Each event carries a per-sink
+monotonic `seq`, timestamp, principal, action, schema, outcome, error
+class, duration and peer. Parameter values are never recorded (only
+sorted parameter names); query text is included only with
+`CLICKGRAPH_AUDIT_INCLUDE_QUERY=true`, and then only in
+literals-stripped form.
+
+Events go to the structured log (target `clickgraph::audit`) by default,
+or append as JSON-lines to `CLICKGRAPH_AUDIT_FILE` (created `0600`) when
+set. A file that cannot be opened at startup is fatal. A failed write
+to the audit file after startup is logged (`audit sink write failed`)
+and the event is dropped, not retried — the audited operation still
+proceeds, and the missing `seq` shows the gap. With
+`CLICKGRAPH_AUDIT_ENABLED` unset (the default) no sink is built and no
+file is created.
+
+### Role-Based Access Control
+
+RBAC is opt-in (#1562). Set `CLICKGRAPH_RBAC_ENABLED=true` with
+`CLICKGRAPH_RBAC_PRINCIPALS=alice=admin,bob=write,carol=read` (roles
+`read < write < admin`; an unknown role, a duplicate or empty principal,
+or two principals that map to the same Bolt password variable — see
+below — is a startup error). With RBAC off (the default) nothing
+changes. With it on there is no anonymous-role knob: an unmapped or
+absent principal is denied everything except `GET /health`.
+
+| Operation | Required role |
+|---|---|
+| `GET /health` | anyone (including anonymous) |
+| Read queries, `POST /query/sql`, `GET /schemas`, `GET /schemas/{name}`, `POST /schemas/draft` | `read` |
+| Write queries, `COPY … TO`, `apoc.export.*.query()` (both transports) | `write` |
+| `POST /schemas/introspect`, `POST /schemas/discover-prompt`, `POST /schemas/load`, `DELETE /schemas/{name}`, `GET /metrics`, `GET /stats`, `GET /stats/queries` | `admin` |
+
+Introspection and discovery are admin-only because they enumerate any
+database the service user can see (with sample rows), not only graph
+schemas. Denials are returned before execution — HTTP
+`403 {"error":"forbidden","reason":"principal '<id>' may not <action>"}`,
+Bolt `Neo.ClientError.Security.Forbidden` — and are written to the audit
+log first when audit is on. With RBAC on, a client-presented ClickHouse
+`role` is ignored (never passed to the executor) and recorded in audit
+events as `attempted_ch_role`.
+
+**HTTP identity and the trust warning.** The HTTP principal is the
+gateway-asserted `X-ClickGraph-Principal` header; the role is always
+resolved server-side from the principals map, never taken from the
+client. The header is honoured **only** when
+`CLICKGRAPH_RBAC_HTTP_HEADER_TRUST=true` is also set. Without it (the
+default) the header is ignored entirely: every HTTP caller is
+`anonymous`, so only `GET /health` is reachable over HTTP — startup does
+not error either way. **Set the trust variable only behind a
+gateway/proxy that strips any client-supplied header and sets its own,
+or on a trusted network:** v1 has no HTTP credential verification, so
+anyone who can reach the port could otherwise name any principal,
+admin included. A request carrying more than one
+`X-ClickGraph-Principal` header is refused with `400` before any handler
+runs (only when RBAC and trust are both on).
+
+**Bolt passwords.** Bolt identity is the authenticated username. With
+RBAC on, Bolt auth is forced on with no default user, and each mapped
+principal's password is provisioned from
+`CLICKGRAPH_BOLT_PASSWORD_<NAME>` — the principal name upper-cased with
+every non-alphanumeric character replaced by `_` (`alice` →
+`CLICKGRAPH_BOLT_PASSWORD_ALICE`) — into the one shared authenticator; a
+mapped principal without a resolvable password is a startup error
+naming the principal (never the value). Two principals that munge to
+the same variable (`bob`/`BOB`, `a-b`/`a_b`) would share a password, so
+that combination is a startup error naming the collision.
 
 ## Schema Configuration
 

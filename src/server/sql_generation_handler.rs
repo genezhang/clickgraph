@@ -1,6 +1,10 @@
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
-use axum::{extract::State, http::StatusCode, response::Json};
+use axum::{
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Json, Response},
+};
 
 use crate::{
     open_cypher_parser,
@@ -23,18 +27,128 @@ use super::{
 
 /// Handler for POST /query/sql - Generate SQL without execution (production API)
 pub async fn sql_generation_handler(
-    State(_app_state): State<Arc<AppState>>,
-    Json(payload): Json<SqlGenerationRequest>,
-) -> Result<Json<SqlGenerationResponse>, (StatusCode, Json<SqlGenerationError>)> {
+    State(app_state): State<Arc<AppState>>,
+    Json(mut payload): Json<SqlGenerationRequest>,
+) -> Result<Response, (StatusCode, Json<SqlGenerationError>)> {
+    let principal = super::handlers::current_http_principal();
+    // Audit capture before the payload moves (#1561): names only, plus
+    // the raw text only when the sink includes sanitized query text.
+    let audit_on = app_state.security.audit.is_some();
+    let start = Instant::now();
+    // RBAC (#1562, §3.3): SQL generation is read-tier. Deny before any
+    // generation, audited first (§2.4); the payload CH `role` is
+    // attempted-and-ignored (§3.5) — never emitted as SET ROLE or echoed.
+    let rbac_on = app_state.security.rbac_on();
+    let attempted_ch_role = if rbac_on { payload.role.clone() } else { None };
+    if rbac_on {
+        use crate::server::security::{Action, Authorization};
+        if let Authorization::Deny { reason } = app_state
+            .security
+            .authorize(&principal, &Action::SqlGeneration)
+        {
+            if audit_on {
+                let mut event = super::handlers::rbac_deny_event(
+                    &principal,
+                    crate::server::security::AuditKind::SqlGeneration,
+                    Action::SqlGeneration,
+                    attempted_ch_role,
+                    "forbidden",
+                );
+                event.duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+                app_state.security.record_audit(&event);
+            }
+            return Ok((
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "forbidden", "reason": reason })),
+            )
+                .into_response());
+        }
+        payload.role = None;
+    }
+    let audit_schema = if audit_on {
+        // The resolved graph (the inner handler applies the same rule).
+        payload.schema_name.clone().or_else(|| {
+            crate::translate::PreparedStatement::parse(&payload.query)
+                .ok()
+                .and_then(|prepared| prepared.targets.graph(None).ok())
+                .map(|graph| graph.as_str().to_string())
+        })
+    } else {
+        None
+    };
+    let audit_raw = if audit_on && app_state.security.audit_include_query() {
+        payload.query.clone()
+    } else {
+        String::new()
+    };
+    let audit_param_keys = if audit_on {
+        let mut keys: Vec<String> = Vec::new();
+        if let Some(params) = &payload.parameters {
+            keys.extend(params.keys().cloned());
+        }
+        if let Some(params) = &payload.view_parameters {
+            keys.extend(params.keys().cloned());
+        }
+        crate::server::security::sorted_param_keys(keys)
+    } else {
+        Vec::new()
+    };
+    // Shares the `/query` concurrency permit: SQL generation is the
+    // same parse/plan CPU work the semaphore bounds there, and this
+    // route must not be the unbounded parallel path around it.
+    let _permit = match app_state.query_semaphore.clone() {
+        Some(sem) => match sem.try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(SqlGenerationError {
+                        cypher_query: payload.query.clone(),
+                        error: "Server is at maximum query capacity. Please retry later."
+                            .to_string(),
+                        error_type: "CapacityError".to_string(),
+                        error_details: None,
+                    }),
+                ));
+            }
+        },
+        None => None,
+    };
     // Like `/query`: the whole request runs in its own task-local query
     // context (schema, dialect, table stats, per-query alias counters).
     // Without it, translation fell back to process-global state, and
     // concurrent requests rewound each other's generated aliases.
-    with_query_context(
+    let result = with_query_context(
         QueryContext::new(None),
         sql_generation_handler_inner(payload),
     )
-    .await
+    .await;
+    if audit_on {
+        use crate::server::security::{Action, AuditEvent, AuditKind, PrincipalSource};
+        let mut event = AuditEvent::new(
+            AuditKind::SqlGeneration,
+            "anonymous",
+            PrincipalSource::HttpGateway,
+        );
+        event.action = Some(Action::SqlGeneration);
+        event.schema = audit_schema;
+        if let Ok(response) = &result {
+            event.query_type = Some(response.0.metadata.query_type.clone());
+        }
+        event.with_query_text(&audit_raw, app_state.security.audit_include_query());
+        event.param_keys = audit_param_keys;
+        event.stamp_rbac(&principal, rbac_on, attempted_ch_role);
+        if let Err((status, _)) = &result {
+            event.failed(
+                crate::server::metrics::ErrorClass::from_status(status.as_u16())
+                    .as_str()
+                    .to_string(),
+            );
+        }
+        event.duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+        app_state.security.record_audit(&event);
+    }
+    result.map(|json| json.into_response())
 }
 
 async fn sql_generation_handler_inner(

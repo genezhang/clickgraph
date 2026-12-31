@@ -175,6 +175,28 @@ impl QueryCacheKey {
         }
     }
 
+    /// Records the bound parameters' kinds (#1664) in the scope: a list
+    /// comparison's spelling depends on them, so one kind's template
+    /// must not serve another. The kinds alone — values still substitute
+    /// per request.
+    pub fn with_param_kinds(
+        &mut self,
+        kinds: &HashMap<String, crate::bound_plan::lower::ParamKind>,
+    ) {
+        if kinds.is_empty() {
+            return;
+        }
+        let mut parts: Vec<String> = kinds
+            .iter()
+            .map(|(name, kind)| format!("{name}={}", kind.label()))
+            .collect();
+        parts.sort();
+        if !self.view_scope.is_empty() {
+            self.view_scope.push(',');
+        }
+        self.view_scope.push_str(&parts.join(","));
+    }
+
     /// The same key, scoped to another endpoint's entries.
     pub fn for_route(mut self, route: &'static str) -> Self {
         self.route = route;
@@ -345,7 +367,16 @@ impl QueryCache {
             return;
         }
 
-        let entry = CacheEntry::new(sql_template, query_type);
+        let mut entry = CacheEntry::new(sql_template, query_type);
+        // The stored key is retained memory too (the request text is
+        // mostly key): count it, or max_size_bytes bounds nothing.
+        entry.size_bytes += key.normalized_query.len()
+            + key.schema_name.len()
+            + key.view_scope.len()
+            + key.route.len();
+        if entry.size_bytes > self.config.max_size_bytes {
+            return; // larger than the whole budget: retain nothing
+        }
 
         let mut cache = lock_cache!(self.cache, "insert", void);
 
@@ -498,6 +529,24 @@ mod tests {
     }
 
     #[test]
+    fn test_cache_key_param_kinds_separate_templates() {
+        // #1664: the same text with a list parameter of numbers and with
+        // one of mixed values spells two SQL templates (the three-valued
+        // CASE and the plain `=`) and must not share an entry; the kinds
+        // alone separate them, whatever the values.
+        use crate::bound_plan::lower::ParamKind;
+        let mut nums = QueryCacheKey::new("RETURN $l = [1]", "s");
+        nums.with_param_kinds(&HashMap::from([("l".to_string(), ParamKind::ListNum)]));
+        let mut unbound = QueryCacheKey::new("RETURN $l = [1]", "s");
+        unbound.with_param_kinds(&HashMap::new());
+        assert_ne!(nums, unbound);
+        assert_eq!(unbound.view_scope, "");
+        let mut same_kind = QueryCacheKey::new("RETURN $l = [1]", "s");
+        same_kind.with_param_kinds(&HashMap::from([("l".to_string(), ParamKind::ListNum)]));
+        assert_eq!(nums, same_kind);
+    }
+
+    #[test]
     fn test_cache_key_creation() {
         let key1 = QueryCacheKey::new("MATCH (n) RETURN n", "default");
         let key2 = QueryCacheKey::new("CYPHER replan=force MATCH (n) RETURN n", "default");
@@ -523,6 +572,32 @@ mod tests {
         // Cache hit
         assert_eq!(cache.get(&key), Some("SELECT * FROM nodes".to_string()));
         assert_eq!(cache.metrics().hits, 1);
+    }
+
+    /// Memory accounting includes the stored key (a ~1MiB request body
+    /// is mostly key text), and an entry larger than the whole cache
+    /// budget is not retained at all.
+    #[test]
+    fn test_cache_entry_size_includes_key_and_oversized_skips() {
+        let config = QueryCacheConfig {
+            enabled: true,
+            max_entries: 1000,
+            max_size_bytes: 2048,
+        };
+        let cache = QueryCache::new(config);
+        // Oversized alone (key 4096B > the 2048B budget): never retained.
+        let big_key = QueryCacheKey::new(&"x".repeat(4096), "default");
+        cache.insert(big_key.clone(), "SELECT 1".to_string());
+        assert_eq!(cache.get(&big_key), None, "oversized entry retained");
+
+        // Two ~1.2KB-key entries cannot both fit a 2048B budget once
+        // keys are counted: inserting the second evicts the first.
+        let k1 = QueryCacheKey::new(&"a".repeat(1200), "default");
+        let k2 = QueryCacheKey::new(&"b".repeat(1200), "default");
+        cache.insert(k1.clone(), "SELECT 1".to_string());
+        cache.insert(k2.clone(), "SELECT 2".to_string());
+        assert_eq!(cache.get(&k1), None, "first entry not evicted by size");
+        assert_eq!(cache.get(&k2), Some("SELECT 2".to_string()));
     }
 
     #[test]
