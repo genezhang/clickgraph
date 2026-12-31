@@ -174,6 +174,60 @@ async fn duration_and_datetime_iso_values_on_live_clickhouse_1068() {
     let rows = live_rows("RETURN duration({weeks: 2}).weeks AS d").await;
     assert_eq!(rows[0]["d"], json!(2), "{rows:?}");
 
+    // Round 2 (review): a carried duration stays an interval inside the
+    // query, so date arithmetic works however the duration arrived.
+    for (q, want) in [
+        (
+            "WITH duration({days: 2}) AS x RETURN date('2024-01-01') + x AS d",
+            "2024-01-03",
+        ),
+        (
+            "UNWIND [duration({days: 1})] AS x RETURN date('2024-01-01') + x AS d",
+            "2024-01-02",
+        ),
+        (
+            "WITH [duration({days: 1})] AS l RETURN date('2024-01-01') + l[0] AS d",
+            "2024-01-02",
+        ),
+        (
+            "RETURN date('2024-01-01') + CASE WHEN true THEN duration({days: 1}) \
+             ELSE duration({days: 2}) END AS d",
+            "2024-01-02",
+        ),
+        (
+            "RETURN date('2024-01-01') + coalesce(null, duration({days: 1})) AS d",
+            "2024-01-02",
+        ),
+    ] {
+        let rows = live_rows(q).await;
+        assert_eq!(rows[0]["d"], json!(want), "{q}\n{rows:?}");
+    }
+
+    // Round 2 (review): component reads convert within their group.
+    for (q, want) in [
+        ("RETURN duration({minutes: 90}).hours AS d", 1),
+        ("RETURN duration({hours: 2}).minutes AS d", 120),
+        ("RETURN duration({years: 2}).months AS d", 24),
+        ("RETURN duration({months: 14}).years AS d", 1),
+        ("RETURN duration({hours: 1}).seconds AS d", 3600),
+        (
+            "RETURN duration({seconds: 1, milliseconds: 500}).nanoseconds AS d",
+            1500000000,
+        ),
+    ] {
+        let rows = live_rows(q).await;
+        assert_eq!(rows[0]["d"], json!(want), "{q}\n{rows:?}");
+    }
+
+    // Round 2 (review): equality compares normalized group totals, and
+    // toString(duration) is still the ISO text.
+    let rows = live_rows("RETURN duration({years: 1}) = duration({months: 12}) AS e").await;
+    assert_eq!(rows[0]["e"], json!(true), "{rows:?}");
+    let rows = live_rows("RETURN duration({years: 1}) IN [duration({months: 12})] AS e").await;
+    assert_eq!(rows[0]["e"], json!(true), "{rows:?}");
+    let rows = live_rows("RETURN toString(duration({days: 2, hours: 3})) AS s").await;
+    assert_eq!(rows[0]["s"], json!("P2DT3H"), "{rows:?}");
+
     // HTTP transport: the same production router seam, live executor.
     ensure_default_schema().await;
     let app = build_router(test_state(), &ServerConfig::default());

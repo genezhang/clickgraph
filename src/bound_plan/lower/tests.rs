@@ -14851,10 +14851,10 @@ fn duration_literal_overflow_normalizes_1068() {
 }
 
 /// Point-5 decision, expression side (#1068): the `duration_iso8601` builder
-/// does NOT normalize expression components, so cross-unit equality of
-/// expression durations may miss (`duration({minutes: x})` at x=60 spells
-/// `PT60M`, not `PT1H`). Pinned residual; literal-vs-literal equality is
-/// exact (see above).
+/// does NOT normalize expression components (`duration({minutes: x})` at
+/// x=60 spells `PT60M`, not `PT1H`). Pinned residual for the bare ISO
+/// spelling; equality compares group totals instead (round 2, see
+/// `duration_equality_compares_group_totals_1068`).
 #[test]
 fn duration_expression_components_are_not_normalized_1068() {
     let got = squash(&sql(
@@ -14944,13 +14944,32 @@ fn duration_component_access_folds_1068() {
     );
     has(
         "MATCH (a:User) RETURN duration({weeks: a.user_id}).days AS d",
-        &["7 * (v0.user_id)"],
+        &["(v0.user_id * 7)"],
     );
-    // Settled pins: `.weeks` is the as-written component; other components
-    // are as-written too (no overflow normalization in access — the spec
-    // secures normalization for the folded literal VALUE, and only the
-    // weeks->days fold is mandated for access). Neo4j oracle unavailable
-    // in this environment; revisit if an oracle disagrees.
+    // Round 2 (#1068 review): components convert within their group by
+    // totals — months_total = years*12+months, days_total = weeks*7+days,
+    // nanos_total over hours..nanoseconds; an accessor is the total
+    // truncated toward zero by its unit (`.months`/`.days`/`.nanoseconds`
+    // are the totals themselves). Neo4j examples from the review:
+    has("RETURN duration({minutes: 90}).hours AS d", &["1 AS \"d\""]);
+    has(
+        "RETURN duration({hours: 2}).minutes AS d",
+        &["120 AS \"d\""],
+    );
+    has("RETURN duration({years: 2}).months AS d", &["24 AS \"d\""]);
+    has("RETURN duration({months: 14}).years AS d", &["1 AS \"d\""]);
+    has(
+        "RETURN duration({hours: 1}).seconds AS d",
+        &["3600 AS \"d\""],
+    );
+    has(
+        "RETURN duration({seconds: 1, milliseconds: 500}).nanoseconds AS d",
+        &["1500000000 AS \"d\""],
+    );
+    has(
+        "RETURN duration({seconds: 1, milliseconds: 500}).milliseconds AS d",
+        &["1500 AS \"d\""],
+    );
     has("RETURN duration({weeks: 2}).weeks AS d", &["2 AS \"d\""]);
     has(
         "RETURN duration({minutes: 60}).minutes AS d",
@@ -14958,14 +14977,128 @@ fn duration_component_access_folds_1068() {
     );
 }
 
+/// Round 2 (#1068 review): a duration not written in place stays an
+/// interval inside the query — carried by WITH / UNWIND / a list index /
+/// CASE / coalesce, it still adds to a date (never ISO text mid-query).
+#[test]
+fn duration_carried_arithmetic_stays_interval_1068() {
+    for (q, interval) in [
+        (
+            "WITH duration({days: 2}) AS x RETURN date('2024-01-01') + x AS d",
+            "toIntervalDay(2)",
+        ),
+        (
+            "UNWIND [duration({days: 1})] AS x RETURN date('2024-01-01') + x AS d",
+            "toIntervalDay(1)",
+        ),
+        (
+            "WITH [duration({days: 1})] AS l RETURN date('2024-01-01') + l[0] AS d",
+            "toIntervalDay(1)",
+        ),
+        (
+            "RETURN date('2024-01-01') + CASE WHEN true THEN duration({days: 1}) \
+             ELSE duration({days: 2}) END AS d",
+            "toIntervalDay(1)",
+        ),
+        (
+            "RETURN date('2024-01-01') + coalesce(null, duration({days: 1})) AS d",
+            "toIntervalDay(1)",
+        ),
+    ] {
+        let got = squash(&sql(q));
+        assert!(
+            got.contains(interval),
+            "{q}\nmissing `{interval}` in\n{got}"
+        );
+        assert!(
+            !got.contains("'P1D'") && !got.contains("'P2D'"),
+            "{q}\nduration spelled ISO mid-query in\n{got}"
+        );
+    }
+}
+
+/// Round 2 (#1068 review): ISO text only at output boundaries — a bare
+/// syntactic `duration({...})` RETURN item (also inside CASE / coalesce /
+/// a list) and `toString(duration({...}))`. A carried duration at those
+/// boundaries is refused loudly, never returned as an interval number.
+#[test]
+fn duration_iso_only_at_output_boundaries_1068() {
+    has(
+        "RETURN toString(duration({days: 2, hours: 3})) AS s",
+        &["'P2DT3H'"],
+    );
+    has(
+        "RETURN CASE WHEN true THEN duration({days: 1}) ELSE duration({days: 2}) END AS d",
+        &["'P1D'", "'P2D'"],
+    );
+    has(
+        "RETURN coalesce(null, duration({days: 1})) AS d",
+        &["'P1D'"],
+    );
+    has("RETURN [duration({days: 1})] AS l", &["'P1D'"]);
+    not_lowered(
+        "WITH duration({days: 2}) AS x RETURN x AS d",
+        "duration returned other than",
+    );
+    not_lowered(
+        "UNWIND [duration({days: 1})] AS x RETURN x AS d",
+        "duration returned other than",
+    );
+    not_lowered(
+        "WITH duration({days: 2}) AS x RETURN toString(x) AS s",
+        "toString() of a duration other than",
+    );
+}
+
+/// Round 2 (#1068 review): duration equality compares the normalized
+/// group totals (months / days / nanoseconds), so `{years: 1}` equals
+/// `{months: 12}`.
+#[test]
+fn duration_equality_compares_group_totals_1068() {
+    has(
+        "RETURN duration({years: 1}) = duration({months: 12}) AS e",
+        &["true"],
+    );
+    has(
+        "RETURN duration({years: 1}) <> duration({months: 12}) AS e",
+        &["false"],
+    );
+    has(
+        "RETURN duration({minutes: 60}) = duration({hours: 1}) AS e",
+        &["true"],
+    );
+    // `IN` of syntactic durations rides the engine's interval equality
+    // (CH normalizes year = 12 months; verified live on 25.8 and 26.7).
+    has(
+        "RETURN duration({years: 1}) IN [duration({months: 12})] AS e",
+        &["toIntervalYear(1)", "toIntervalMonth(12)"],
+    );
+    // Expression components compare by totals too (years fold to months).
+    has(
+        "MATCH (a:User) RETURN duration({years: a.user_id}) = duration({months: a.user_id * 12}) AS e",
+        &["* 12"],
+    );
+    // One syntactic side against a carried duration: loud, not a guess.
+    not_lowered(
+        "WITH duration({months: 12}) AS x RETURN duration({years: 1}) = x AS e",
+        "equality of a duration",
+    );
+}
+
 #[test]
 fn duration_plus_duration_refused_1068() {
+    // Bare at RETURN, the output boundary refuses first (round 2);
+    // nested in temporal arithmetic, the operator refuses.
     not_lowered(
         "RETURN duration({days: 1}) + duration({days: 2}) AS d",
+        "duration returned other than",
+    );
+    not_lowered(
+        "RETURN date('2024-01-01') + (duration({days: 1}) + duration({days: 2})) AS d",
         "adding or subtracting two durations",
     );
     not_lowered(
-        "RETURN duration({days: 1}) - duration({days: 2}) AS d",
+        "RETURN date('2024-01-01') + (duration({days: 1}) - duration({days: 2})) AS d",
         "adding or subtracting two durations",
     );
     // Ordering comparisons over durations are loud (ISO strings do not

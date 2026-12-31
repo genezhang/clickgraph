@@ -36,14 +36,13 @@ use crate::render_plan::render_expr::{
     RenderExpr, ScalarFnCall, TableAlias,
 };
 use crate::sql_generator::emitters::clickhouse::to_sql_query::render_expr_to_sql_plain;
-use crate::sql_generator::function_mapper::{
-    current_function_mapper, ElemType, MapEntry, LIST_EQUAL_MAX_DEPTH,
-};
 use crate::sql_generator::emitters::clickhouse::{
     duration_iso8601_literal, duration_iso_parts, duration_unit, interval_expr_for_unit,
     DurationUnit,
 };
-use crate::sql_generator::function_mapper::{current_function_mapper, MapEntry};
+use crate::sql_generator::function_mapper::{
+    current_function_mapper, ElemType, MapEntry, LIST_EQUAL_MAX_DEPTH,
+};
 
 use super::elements::Elem;
 use super::null_list;
@@ -74,6 +73,14 @@ fn literal_list(e: &RenderExpr) -> bool {
             .all(|x| matches!(x, RenderExpr::Literal(_)) || literal_list(x)),
         _ => false,
     }
+}
+
+/// A syntactic `duration({...})`'s normalized group totals (#1068 round
+/// 2), each `(all-literal value, SQL)`: months, days, nanoseconds.
+struct DurationTotals {
+    months: (Option<i128>, String),
+    days: (Option<i128>, String),
+    nanos: (Option<i128>, String),
 }
 
 /// The entries of a syntactic `duration({...})` (#1068), `None` otherwise.
@@ -742,12 +749,13 @@ impl Lowerer<'_> {
                      of several labels or types",
                 );
             }
-            // `duration({...}).days` folds to that component (#1068): the
-            // syntactic form only (a carried variable's access stays loud in
-            // the `PropertyAccessExp` arm below). Weeks fold into `.days`
-            // (as the bare value and the interval spell them); other
-            // components are as written, a missing component is 0, and
-            // `nanoseconds` combines the sub-second components.
+            // `duration({...}).days` folds to that component (#1068 round
+            // 2): the syntactic form only (a carried variable's access
+            // stays loud in the `PropertyAccessExp` arm below). Components
+            // convert within their group by totals (`duration_totals`):
+            // `.months`/`.days`/`.nanoseconds` are the group totals,
+            // every other accessor truncates its group's total toward
+            // zero by its unit.
             LogicalExpr::ArraySubscript { array, index }
                 if duration_map_entries(array).is_some() =>
             {
@@ -759,93 +767,28 @@ impl Lowerer<'_> {
                 let Some(unit) = duration_unit(&key) else {
                     return unsupported(format!("component '{key}' of a duration"));
                 };
-                for (k, _) in entries {
-                    if duration_unit(k).is_none() {
-                        return unsupported(format!("duration() with unknown unit '{k}'"));
+                let totals = self.duration_totals(entries, items)?;
+                match unit {
+                    DurationUnit::Years => self.duration_component(totals.months, Some(12)),
+                    DurationUnit::Months => self.duration_component(totals.months, None),
+                    DurationUnit::Weeks => self.duration_component(totals.days, Some(7)),
+                    DurationUnit::Days => self.duration_component(totals.days, None),
+                    DurationUnit::Hours => {
+                        self.duration_component(totals.nanos, Some(3_600_000_000_000))
                     }
-                }
-                if unit == DurationUnit::Nanoseconds {
-                    let mut terms: Vec<String> = Vec::new();
-                    let mut total: i128 = 0;
-                    let mut all_literal = true;
-                    for (k, v) in entries {
-                        let factor = duration_unit(k).and_then(|u| u.sub_second_ns());
-                        let Some(factor) = factor else { continue };
-                        match v {
-                            LogicalExpr::Literal(lx::Literal::Integer(i)) => {
-                                total += factor * i128::from(*i);
-                                terms.push(format!("({i} * {factor})"));
-                            }
-                            _ => {
-                                all_literal = false;
-                                let sql = render_expr_to_sql_plain(&self.expr(v, items)?);
-                                terms.push(format!("({sql} * {factor})"));
-                            }
-                        }
+                    DurationUnit::Minutes => {
+                        self.duration_component(totals.nanos, Some(60_000_000_000))
                     }
-                    if terms.is_empty() {
-                        RenderExpr::Literal(Literal::Integer(0))
-                    } else if all_literal {
-                        match i64::try_from(total) {
-                            Ok(total) => RenderExpr::Literal(Literal::Integer(total)),
-                            Err(_) => RenderExpr::Raw(format!("({})", terms.join(" + "))),
-                        }
-                    } else {
-                        RenderExpr::Raw(format!("({})", terms.join(" + ")))
+                    DurationUnit::Seconds => {
+                        self.duration_component(totals.nanos, Some(1_000_000_000))
                     }
-                } else if unit.is_sub_second() {
-                    return unsupported(format!("component '{key}' of a duration"));
-                } else if unit == DurationUnit::Days {
-                    // Weeks fold into days (#1068): the bare value spells the
-                    // weeks as days (`P14D`) and the interval is 14 days, so
-                    // `.days` is `days + 7 * weeks`, expression-aware like
-                    // the nanoseconds arm above.
-                    let mut terms: Vec<String> = Vec::new();
-                    let mut total: i128 = 0;
-                    let mut all_literal = true;
-                    for (k, v) in entries {
-                        let factor = match duration_unit(k) {
-                            Some(DurationUnit::Days) => 1i128,
-                            Some(DurationUnit::Weeks) => 7,
-                            _ => continue,
-                        };
-                        match v {
-                            LogicalExpr::Literal(lx::Literal::Integer(i)) => {
-                                total += factor * i128::from(*i);
-                                terms.push(if factor == 1 {
-                                    i.to_string()
-                                } else {
-                                    format!("(7 * {i})")
-                                });
-                            }
-                            _ => {
-                                all_literal = false;
-                                let sql = render_expr_to_sql_plain(&self.expr(v, items)?);
-                                terms.push(if factor == 1 {
-                                    sql
-                                } else {
-                                    format!("(7 * ({sql}))")
-                                });
-                            }
-                        }
+                    DurationUnit::Milliseconds => {
+                        self.duration_component(totals.nanos, Some(1_000_000))
                     }
-                    if terms.is_empty() {
-                        RenderExpr::Literal(Literal::Integer(0))
-                    } else if all_literal {
-                        match i64::try_from(total) {
-                            Ok(total) => RenderExpr::Literal(Literal::Integer(total)),
-                            Err(_) => RenderExpr::Raw(format!("({})", terms.join(" + "))),
-                        }
-                    } else if terms.len() == 1 {
-                        RenderExpr::Raw(terms.remove(0))
-                    } else {
-                        RenderExpr::Raw(format!("({})", terms.join(" + ")))
+                    DurationUnit::Microseconds => {
+                        self.duration_component(totals.nanos, Some(1_000))
                     }
-                } else {
-                    match entries.iter().find(|(k, _)| duration_unit(k) == Some(unit)) {
-                        Some((_, value)) => self.expr(value, items)?,
-                        None => RenderExpr::Literal(Literal::Integer(0)),
-                    }
+                    DurationUnit::Nanoseconds => self.duration_component(totals.nanos, None),
                 }
             }
             // `m['k']` of a map: as `m.k` (S11m), for a literal key.
@@ -1651,10 +1594,9 @@ impl Lowerer<'_> {
         Ok(RenderExpr::MapLiteral(entries))
     }
 
-    /// The interval-sum SQL of a syntactic `duration({...})` in arithmetic
-    /// context (#1068): the emitter arm's spelling, requested here by the
-    /// operator lowering when the other operand is temporal-typed (any
-    /// non-duration operand keeps today's interval form byte-identical).
+    /// The interval-sum SQL of a syntactic `duration({...})` (#1068 round
+    /// 2): its production spelling everywhere inside a query, byte-identical
+    /// to the emitter arm's interval form.
     fn duration_interval_sql(
         &self,
         entries: &[(String, LogicalExpr)],
@@ -1684,10 +1626,11 @@ impl Lowerer<'_> {
         }
     }
 
-    /// A bare `duration({...})` (#1068): the ISO-8601 string. All-literal
-    /// components fold at lowering (normalized, point 5); expression
-    /// components spell the dialect's `duration_iso8601` builder. A
-    /// non-literal sub-second component is loud (named cut).
+    /// An output-boundary `duration({...})` (#1068 round 2): the ISO-8601
+    /// string, spelled only by `return_expr` / the `toString()` arm.
+    /// All-literal components fold at lowering (normalized, point 5);
+    /// expression components spell the dialect's `duration_iso8601`
+    /// builder. A non-literal sub-second component is loud (named cut).
     fn duration_bare(
         &self,
         entries: &[(String, LogicalExpr)],
@@ -1728,6 +1671,349 @@ impl Lowerer<'_> {
             assembled.minutes.as_deref(),
             assembled.seconds.as_deref(),
         )))
+    }
+
+    /// The normalized group totals of a syntactic `duration({...})`
+    /// (#1068 round 2): months (`years*12 + months`), days
+    /// (`weeks*7 + days`) and nanoseconds (hours..nanoseconds), each as
+    /// `(all-literal value, SQL)`. Component reads and duration equality
+    /// compare these totals, never the as-written components.
+    fn duration_totals(
+        &self,
+        entries: &[(String, LogicalExpr)],
+        items: &Items,
+    ) -> Result<DurationTotals, LowerError> {
+        let mut groups: [(Vec<String>, i128, bool); 3] = [
+            (Vec::new(), 0, true),
+            (Vec::new(), 0, true),
+            (Vec::new(), 0, true),
+        ];
+        for (key, value) in entries {
+            let Some(unit) = duration_unit(key) else {
+                return unsupported(format!("duration() with unknown unit '{key}'"));
+            };
+            if self.holds_maps(value) || self.holds_elements(value) {
+                return unsupported("duration() with a map or element component");
+            }
+            let (group, factor): (usize, i128) = match unit {
+                DurationUnit::Years => (0, 12),
+                DurationUnit::Months => (0, 1),
+                DurationUnit::Weeks => (1, 7),
+                DurationUnit::Days => (1, 1),
+                DurationUnit::Hours => (2, 3_600_000_000_000),
+                DurationUnit::Minutes => (2, 60_000_000_000),
+                DurationUnit::Seconds => (2, 1_000_000_000),
+                DurationUnit::Milliseconds => (2, 1_000_000),
+                DurationUnit::Microseconds => (2, 1_000),
+                DurationUnit::Nanoseconds => (2, 1),
+            };
+            let sql = render_expr_to_sql_plain(&self.expr(value, items)?);
+            let (terms, total, all_literal) = &mut groups[group];
+            match value {
+                LogicalExpr::Literal(lx::Literal::Integer(i)) => {
+                    *total += factor * i128::from(*i);
+                }
+                _ => *all_literal = false,
+            }
+            terms.push(if factor == 1 {
+                sql
+            } else {
+                format!("({sql} * {factor})")
+            });
+        }
+        let finish = |(terms, total, all_literal): (Vec<String>, i128, bool)| {
+            let sql = match terms.len() {
+                0 => "0".to_string(),
+                1 => terms.into_iter().next().unwrap(),
+                _ => format!("({})", terms.join(" + ")),
+            };
+            (all_literal.then_some(total), sql)
+        };
+        let [months, days, nanos] = groups.map(finish);
+        Ok(DurationTotals {
+            months,
+            days,
+            nanos,
+        })
+    }
+
+    /// One component read off `duration_totals` (#1068 round 2): the
+    /// total itself (`unit` = `None`), or the total truncated toward
+    /// zero by `unit` (the dialect's integer division). All-literal
+    /// totals fold to a literal.
+    fn duration_component(&self, total: (Option<i128>, String), unit: Option<i128>) -> RenderExpr {
+        let (lit, sql) = total;
+        let Some(unit) = unit else {
+            return match lit.and_then(|v| i64::try_from(v).ok()) {
+                Some(v) => RenderExpr::Literal(Literal::Integer(v)),
+                None => RenderExpr::Raw(sql),
+            };
+        };
+        if let Some(v) = lit {
+            if let Ok(v) = i64::try_from(v / unit) {
+                return RenderExpr::Literal(Literal::Integer(v));
+            }
+        }
+        RenderExpr::Raw(format!(
+            "{}({sql}, {unit})",
+            current_function_mapper().integer_division()
+        ))
+    }
+
+    /// Whether `e` is a duration value (#1068 round 2): a syntactic
+    /// `duration({...})`, a variable traced through the WITH items it was
+    /// projected from (`projected`) or the list it was unwound from, a
+    /// CASE / `coalesce` of durations, a duration list's element, or
+    /// `duration +- duration`. Products, quotients and unary negation are
+    /// not classified here: they keep round 1's interval spelling.
+    fn is_duration_expr(&self, e: &LogicalExpr, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let null = |x: &LogicalExpr| matches!(x, LogicalExpr::Literal(lx::Literal::Null));
+        match e {
+            LogicalExpr::ScalarFnCall(f) if duration_map_entries(e).is_some() => true,
+            LogicalExpr::ScalarFnCall(f) if f.name.eq_ignore_ascii_case("coalesce") => {
+                f.args.iter().any(|a| self.is_duration_expr(a, depth + 1))
+                    && f.args
+                        .iter()
+                        .all(|a| null(a) || self.is_duration_expr(a, depth + 1))
+            }
+            LogicalExpr::Case(c) => {
+                let branches: Vec<&LogicalExpr> = c
+                    .when_then
+                    .iter()
+                    .map(|(_, t)| t)
+                    .chain(c.else_expr.iter().map(|b| b.as_ref()))
+                    .collect();
+                branches.iter().any(|t| self.is_duration_expr(t, depth + 1))
+                    && branches
+                        .iter()
+                        .all(|t| null(t) || self.is_duration_expr(t, depth + 1))
+            }
+            LogicalExpr::TableAlias(lx::TableAlias(name)) => {
+                let Some(v) = parse_var(name) else {
+                    return false;
+                };
+                if self.union_outputs.contains(&v) {
+                    return false;
+                }
+                match self.projected.get(&v) {
+                    Some(source) => self.is_duration_expr(source, depth + 1),
+                    None => match self.unwound_lists.get(&v) {
+                        Some(list) => self.is_duration_list_expr(list, depth + 1),
+                        None => false,
+                    },
+                }
+            }
+            LogicalExpr::ArraySubscript { array, index }
+                if !matches!(index.as_ref(), LogicalExpr::Literal(lx::Literal::String(_))) =>
+            {
+                self.is_duration_list_expr(array, depth + 1)
+            }
+            LogicalExpr::Operator(op) | LogicalExpr::OperatorApplicationExp(op) => {
+                matches!(
+                    op.operator,
+                    lx::Operator::Addition | lx::Operator::Subtraction
+                ) && op.operands.len() == 2
+                    && op
+                        .operands
+                        .iter()
+                        .all(|o| self.is_duration_expr(o, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `e` is a list of durations (#1068 round 2): a list literal
+    /// of them, a `collect()` of one, a traced variable's list, or a
+    /// CASE / `coalesce` of such lists.
+    fn is_duration_list_expr(&self, e: &LogicalExpr, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let null = |x: &LogicalExpr| matches!(x, LogicalExpr::Literal(lx::Literal::Null));
+        match e {
+            LogicalExpr::List(xs) => {
+                !xs.is_empty()
+                    && xs
+                        .iter()
+                        .all(|x| null(x) || self.is_duration_expr(x, depth + 1))
+            }
+            LogicalExpr::AggregateFnCall(f) if f.name.eq_ignore_ascii_case("collect") => {
+                match f.args.as_slice() {
+                    [arg] => self.is_duration_expr(arg, depth + 1),
+                    _ => false,
+                }
+            }
+            LogicalExpr::ScalarFnCall(f) if f.name.eq_ignore_ascii_case("coalesce") => {
+                f.args
+                    .iter()
+                    .any(|a| self.is_duration_list_expr(a, depth + 1))
+                    && f.args
+                        .iter()
+                        .all(|a| null(a) || self.is_duration_list_expr(a, depth + 1))
+            }
+            LogicalExpr::Case(c) => {
+                let branches: Vec<&LogicalExpr> = c
+                    .when_then
+                    .iter()
+                    .map(|(_, t)| t)
+                    .chain(c.else_expr.iter().map(|b| b.as_ref()))
+                    .collect();
+                branches
+                    .iter()
+                    .any(|t| self.is_duration_list_expr(t, depth + 1))
+                    && branches
+                        .iter()
+                        .all(|t| null(t) || self.is_duration_list_expr(t, depth + 1))
+            }
+            LogicalExpr::TableAlias(lx::TableAlias(name)) => {
+                let Some(v) = parse_var(name) else {
+                    return false;
+                };
+                if self.union_outputs.contains(&v) {
+                    return false;
+                }
+                match self.projected.get(&v) {
+                    Some(source) => self.is_duration_list_expr(source, depth + 1),
+                    None => match self.unwound_lists.get(&v) {
+                        Some(list) => self.is_duration_list_expr(list, depth + 1),
+                        None => false,
+                    },
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `e` holds a duration a final RETURN would spell as an
+    /// interval number: a duration, a list of them, or a map holding one
+    /// (#1068 round 2).
+    fn holds_duration(&self, e: &LogicalExpr) -> bool {
+        self.is_duration_expr(e, 0)
+            || self.is_duration_list_expr(e, 0)
+            || match e {
+                LogicalExpr::MapLiteral(entries) => {
+                    entries.iter().any(|(_, v)| self.holds_duration(v))
+                }
+                LogicalExpr::List(xs) => xs.iter().any(|x| self.holds_duration(x)),
+                _ => false,
+            }
+    }
+
+    /// `e` at an ISO output boundary (#1068 round 2): ISO text where the
+    /// duration is written in place (`duration({...})`, also inside CASE /
+    /// `coalesce` / a list / a map of them), `None` where it is carried
+    /// and its components are no longer spelled here — the caller refuses
+    /// loudly rather than returning the interval as a number.
+    fn duration_iso_expr(
+        &self,
+        e: &LogicalExpr,
+        items: &Items,
+    ) -> Result<Option<RenderExpr>, LowerError> {
+        match e {
+            LogicalExpr::Literal(lx::Literal::Null) => Ok(Some(RenderExpr::Literal(Literal::Null))),
+            _ if duration_map_entries(e).is_some() => Ok(Some(
+                self.duration_bare(duration_map_entries(e).unwrap(), items)?,
+            )),
+            LogicalExpr::Case(c) => {
+                let mut when_then = Vec::new();
+                for (condition, (_, t)) in self
+                    .case_conditions(c, items)?
+                    .into_iter()
+                    .zip(&c.when_then)
+                {
+                    let Some(t) = self.duration_iso_expr(t, items)? else {
+                        return Ok(None);
+                    };
+                    if let Some(w) = condition {
+                        when_then.push((w, t));
+                    }
+                }
+                let else_expr = match &c.else_expr {
+                    Some(t) => match self.duration_iso_expr(t, items)? {
+                        Some(t) => Some(Box::new(t)),
+                        None => return Ok(None),
+                    },
+                    None => None,
+                };
+                if when_then.is_empty() {
+                    return Ok(Some(
+                        else_expr.map_or(RenderExpr::Literal(Literal::Null), |t| *t),
+                    ));
+                }
+                Ok(Some(RenderExpr::Case(RenderCase {
+                    expr: None,
+                    when_then,
+                    else_expr,
+                })))
+            }
+            LogicalExpr::ScalarFnCall(f) if f.name.eq_ignore_ascii_case("coalesce") => {
+                let mut args = Vec::new();
+                for a in &f.args {
+                    let Some(a) = self.duration_iso_expr(a, items)? else {
+                        return Ok(None);
+                    };
+                    args.push(a);
+                }
+                Ok(Some(RenderExpr::ScalarFnCall(ScalarFnCall {
+                    name: f.name.clone(),
+                    args,
+                })))
+            }
+            LogicalExpr::List(xs) => {
+                let mut out = Vec::new();
+                for x in xs {
+                    if self.is_duration_expr(x, 0)
+                        || matches!(x, LogicalExpr::Literal(lx::Literal::Null))
+                    {
+                        let Some(x) = self.duration_iso_expr(x, items)? else {
+                            return Ok(None);
+                        };
+                        out.push(x);
+                    } else {
+                        out.push(self.expr(x, items)?);
+                    }
+                }
+                Ok(Some(RenderExpr::List(out)))
+            }
+            LogicalExpr::MapLiteral(entries) => {
+                let mut out = Vec::new();
+                for (k, v) in entries {
+                    if self.holds_duration(v) {
+                        let Some(v) = self.duration_iso_expr(v, items)? else {
+                            return Ok(None);
+                        };
+                        out.push((k.clone(), v));
+                    } else {
+                        out.push((k.clone(), self.expr(v, items)?));
+                    }
+                }
+                Ok(Some(RenderExpr::MapLiteral(out)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// A final RETURN item (#1068 round 2): ISO text at the boundary for
+    /// a duration written in place, a loud refusal for a carried one,
+    /// the interval value everywhere else is the caller's `expr`.
+    pub(super) fn return_expr(
+        &self,
+        e: &LogicalExpr,
+        items: &Items,
+    ) -> Result<RenderExpr, LowerError> {
+        if !self.holds_duration(e) {
+            return self.expr(e, items);
+        }
+        match self.duration_iso_expr(e, items)? {
+            Some(iso) => Ok(iso),
+            None => unsupported(
+                "a duration returned other than as duration({...}), CASE, coalesce or a \
+                 list or map of them (#1068)",
+            ),
+        }
     }
 
     fn all(&self, xs: &[LogicalExpr], items: &Items) -> Result<Vec<RenderExpr>, LowerError> {
@@ -1876,12 +2162,12 @@ impl Lowerer<'_> {
         filter: bool,
     ) -> Result<RenderExpr, LowerError> {
         use lx::Operator as O;
-        // #1068 remainder: a syntactic `duration({...})` operand chooses its
-        // spelling by context here — interval form in `+`/`-`/`*`/`/`
-        // arithmetic beside a non-duration operand (the emitter's
-        // `render_interval_arithmetic` seam), loud for duration op duration
-        // and for ordering comparisons. Equality and bare contexts take the
-        // ISO string (`duration_bare`).
+        // #1068 round 2: a syntactic `duration({...})` is an interval
+        // everywhere inside the query (its production in `scalar_fn`), so
+        // arithmetic needs no context choice here. What stays loud:
+        // ordering comparisons over a syntactic duration, duration op
+        // duration, and equality against a carried duration (only two
+        // syntactic durations compare, by their normalized group totals).
         {
             let orders = matches!(
                 op.operator,
@@ -1894,6 +2180,52 @@ impl Lowerer<'_> {
                     .any(|o| duration_map_entries(o).is_some())
             {
                 return unsupported("an ordering comparison over durations");
+            }
+            if matches!(op.operator, O::Equal | O::NotEqual) && op.operands.len() == 2 {
+                let (a, b) = (&op.operands[0], &op.operands[1]);
+                match (duration_map_entries(a), duration_map_entries(b)) {
+                    (Some(ea), Some(eb)) => {
+                        let (ta, tb) = (
+                            self.duration_totals(ea, items)?,
+                            self.duration_totals(eb, items)?,
+                        );
+                        if ta.months.0.is_some()
+                            && ta.days.0.is_some()
+                            && ta.nanos.0.is_some()
+                            && tb.months.0.is_some()
+                            && tb.days.0.is_some()
+                            && tb.nanos.0.is_some()
+                        {
+                            let eq = ta.months.0 == tb.months.0
+                                && ta.days.0 == tb.days.0
+                                && ta.nanos.0 == tb.nanos.0;
+                            return Ok(RenderExpr::Literal(Literal::Boolean(
+                                eq == (op.operator == O::Equal),
+                            )));
+                        }
+                        let eq = format!(
+                            "(({} = {}) AND ({} = {}) AND ({} = {}))",
+                            ta.months.1, tb.months.1, ta.days.1, tb.days.1, ta.nanos.1, tb.nanos.1,
+                        );
+                        return Ok(RenderExpr::Raw(match op.operator {
+                            O::Equal => eq,
+                            _ => format!("NOT {eq}"),
+                        }));
+                    }
+                    (Some(_), None) | (None, Some(_)) => {
+                        let other = if duration_map_entries(a).is_some() {
+                            b
+                        } else {
+                            a
+                        };
+                        if self.is_duration_expr(other, 0) {
+                            return unsupported(
+                                "equality of a duration with a carried duration (#1068)",
+                            );
+                        }
+                    }
+                    (None, None) => {}
+                }
             }
             // `+`/`-` (unary minus is `0 - duration{...}`) and `*`/`/` of one
             // syntactic duration keep the interval form (#1068 round 1);
@@ -1913,26 +2245,6 @@ impl Lowerer<'_> {
                         O::Multiplication | O::Division => "multiplying or dividing two durations",
                         _ => "adding or subtracting two durations",
                     });
-                }
-                if let Some(idx) = durations.iter().position(|d| *d) {
-                    let entries = duration_map_entries(&op.operands[idx]).unwrap();
-                    let interval = self.duration_interval_sql(entries, items)?;
-                    let operands = op
-                        .operands
-                        .iter()
-                        .enumerate()
-                        .map(|(i, o)| {
-                            if i == idx {
-                                Ok(RenderExpr::Raw(interval.clone()))
-                            } else {
-                                self.expr(o, items)
-                            }
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    return Ok(RenderExpr::OperatorApplicationExp(OperatorApplication {
-                        operator: op.operator,
-                        operands,
-                    }));
                 }
             }
         }
@@ -3855,6 +4167,17 @@ impl Lowerer<'_> {
         // it as `UInt8` (`'1'`), so it is cast first, as a returned one is
         // (#1470).
         if let (true, [arg]) = (f.name.eq_ignore_ascii_case("tostring"), f.args.as_slice()) {
+            // #1068 round 2: `toString()` is an ISO output boundary for a
+            // duration written in place; a carried duration there is loud.
+            if self.is_duration_expr(arg, 0) {
+                return match self.duration_iso_expr(arg, items)? {
+                    Some(iso) => Ok(iso),
+                    None => unsupported(
+                        "toString() of a duration other than as duration({...}), CASE or \
+                         coalesce of it (#1068)",
+                    ),
+                };
+            }
             // #1574 option 2: `toString` of a `Variant` NULL is `''`, not
             // NULL (live-proved on 25.8 and 26.7).
             if self.is_variant_unwound(arg) {
@@ -3873,12 +4196,12 @@ impl Lowerer<'_> {
                 }));
             }
         }
-        // #1068 remainder: a bare `duration({...})` spells its ISO-8601
-        // string (arithmetic contexts are intercepted in `operator_body`
-        // before this is reached).
+        // #1068 round 2: `duration({...})` production is the interval
+        // everywhere inside the query; ISO text is spelled only at the
+        // output boundaries (`return_expr`, and `toString()` below).
         if f.name.eq_ignore_ascii_case("duration") {
             if let [LogicalExpr::MapLiteral(entries)] = f.args.as_slice() {
-                return self.duration_bare(entries, items);
+                return Ok(RenderExpr::Raw(self.duration_interval_sql(entries, items)?));
             }
         }
         // A map given to another function: its values are held as values of
