@@ -118,6 +118,7 @@ SELECT DISTINCT
 FROM vlp_v7_path AS v7
 JOIN with_w4 AS w4 ON v7.start_id = w4.v5__id
 JOIN ldbc.Person AS v8 ON v7.end_id = v8.id
+WHERE v8.id <> w4.v5__id
 ), 
 with_w8 AS (
 SELECT 

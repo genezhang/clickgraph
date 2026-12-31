@@ -1205,6 +1205,70 @@ fn subgraph_nodes_empty_range_binds_the_walk_of_none() {
 }
 
 #[test]
+fn subgraph_nodes_min_level_apoc_semantics_1585_review() {
+    use crate::query_planner::logical_expr::{Operator, OperatorApplication};
+    // APOC 5.26: omitted `minLevel` defaults to 0, so the start node
+    // (distance 0) is included.
+    let s = ok("MATCH (a:User) CALL apoc.path.subgraphNodes(a, \
+         {relationshipFilter: \"FOLLOWS\", maxLevel: 2}) \
+         YIELD node RETURN count(node) AS c");
+    assert_eq!(walk_rel(&s).length, Some((0, Some(2))), "omitted minLevel");
+    // `minLevel: 1`: a cycle (or backtrack) back to the start at distance
+    // >= 1 must never yield the start node again (APOC visited it at 0).
+    let s = ok("MATCH (a:User) CALL apoc.path.subgraphNodes(a, \
+         {relationshipFilter: \"FOLLOWS\", minLevel: 1, maxLevel: 2}) \
+         YIELD node RETURN count(node) AS c");
+    assert_eq!(walk_rel(&s).length, Some((1, Some(2))));
+    let start = named(&s, "a")[0].id;
+    let node = named(&s, "node")[0].id;
+    let pred = matches(&s.plan).iter().find_map(|m| match m {
+        BoundOp::Match {
+            pattern, predicate, ..
+        } if !pattern.parts[0].rels.is_empty() => Some(predicate.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        pred,
+        Some(Some(LogicalExpr::OperatorApplicationExp(
+            OperatorApplication {
+                operator: Operator::NotEqual,
+                operands: vec![
+                    LogicalExpr::TableAlias(TableAlias(node.name())),
+                    LogicalExpr::TableAlias(TableAlias(start.name())),
+                ],
+            }
+        ))),
+        "minLevel 1 excludes the start node: {:?}",
+        s.plan
+    );
+    // `minLevel: 0` carries no exclusion (the start is yielded at 0).
+    let s = ok("MATCH (a:User) CALL apoc.path.subgraphNodes(a, \
+         {relationshipFilter: \"FOLLOWS\", minLevel: 0, maxLevel: 2}) \
+         YIELD node RETURN count(node) AS c");
+    let pred0 = matches(&s.plan).iter().find_map(|m| match m {
+        BoundOp::Match {
+            pattern, predicate, ..
+        } if !pattern.parts[0].rels.is_empty() => Some(predicate.clone()),
+        _ => None,
+    });
+    assert_eq!(pred0, Some(None), "minLevel 0 excludes nothing");
+    // APOC allows only 0 or 1: anything else (2, a folded 2, negative, a
+    // non-integer) is a loud refusal naming the procedure and the key.
+    for lvl in ["2", "3", "1 + 1", "-1", "0 - 1", "1.5"] {
+        let q = format!(
+            "MATCH (a:User) CALL apoc.path.subgraphNodes(a, \
+             {{relationshipFilter: \"FOLLOWS\", minLevel: {lvl}, maxLevel: 3}}) \
+             YIELD node RETURN node"
+        );
+        match bind(&q) {
+            Err(BindError::Unsupported(m))
+                if m.contains("apoc.path.subgraphNodes") && m.contains("minLevel") => {}
+            other => panic!("minLevel {lvl}: expected named Unsupported, got {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn uuid_base64_binds_as_a_string_literal() {
     // Evaluated once when the expression binds, never per row (#1585).
     let s = ok("RETURN apoc.create.uuidBase64() AS id");

@@ -16711,6 +16711,12 @@ fn subgraph_nodes_lowers_to_a_bounded_walk() {
     for part in ["vlp_v1", "hop_count", "user_follows_test"] {
         assert!(got.contains(part), "missing `{part}` in\n{got}");
     }
+    // #1585 review: `minLevel: 1` excludes the start node (v0) from the
+    // walk's endpoint (v2), so a cycle back to it yields no row for it.
+    assert!(
+        got.contains("v2.user_id <> v0.user_id"),
+        "minLevel 1 start exclusion in\n{got}"
+    );
 }
 
 /// #1585 slice 1: the same walk on Databricks, in native Spark spellings
@@ -16742,6 +16748,10 @@ fn databricks_subgraph_nodes_walk_spellings() {
     assert!(
         !got.contains("UInt64"),
         "ClickHouse spelling leaked in\n{got}"
+    );
+    assert!(
+        got.contains("v2.user_id <> v0.user_id"),
+        "minLevel 1 start exclusion in\n{got}"
     );
 }
 

@@ -6,6 +6,9 @@
 //!
 //! The corpus golden pins the SQL text; only a real ClickHouse proves the
 //! walk seeding/dedup and the downstream joins return the Neo4j rows.
+//! The same test then closes a cycle back to the start and pins the APOC
+//! `minLevel` rows (#1585 review): omitted/0 includes the start, 1 never
+//! yields it, and 2 is refused.
 //! Skipped without `CLICKHOUSE_URL`, like the schema-registry live tier.
 
 use serde_json::Value;
@@ -141,5 +144,57 @@ async fn bi_10_subgraph_nodes_difference_on_live_clickhouse() {
             "messageCount": 1,
         }]),
         "{text}"
+    );
+    // #1585 review (APOC 5.26), same fixture extended: `minLevel: 2` is an
+    // error rather than an answer (the refusal is at binding).
+    let bad = "MATCH (p:Person {id: 14}) CALL apoc.path.subgraphNodes(p, \
+         {relationshipFilter: \"KNOWS\", minLevel: 2, maxLevel: 3}) \
+         YIELD node RETURN node.id AS id";
+    match clickgraph::clickhouse_query_generator::cypher_to_sql(bad, &schema()) {
+        Err(e) => assert!(
+            format!("{e:?}").contains("minLevel"),
+            "minLevel 2 refusal names minLevel: {e:?}"
+        ),
+        Ok(sql) => panic!("minLevel 2 answered instead of refusing:\n{sql}"),
+    }
+    // Close a cycle 14-15-16-14 (undirected KNOWS): the start is reachable
+    // again at distance 2 (backtrack) and 3 (around the triangle).
+    post("INSERT INTO ldbc.Person_knows_Person VALUES (16,14,'')").await;
+    let ids = |config: &str| {
+        format!(
+            "MATCH (p:Person {{id: 14}}) CALL apoc.path.subgraphNodes(p, \
+             {{relationshipFilter: \"KNOWS\"{config}}}) YIELD node \
+             RETURN node.id AS id ORDER BY id"
+        )
+    };
+    let run = |config: &'static str| async move {
+        let sql =
+            clickgraph::clickhouse_query_generator::cypher_to_sql(&ids(config), &schema()).unwrap();
+        let text = post(&sql).await;
+        let json: Value = serde_json::from_str(&text).unwrap();
+        json["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    // Omitted minLevel is 0: the start node itself is included (17 is at
+    // distance 2 via 16, 15/19/16 at distance 1).
+    assert_eq!(
+        run(", maxLevel: 2").await,
+        vec![14, 15, 16, 17, 19],
+        "omitted minLevel defaults to 0"
+    );
+    assert_eq!(
+        run(", minLevel: 0, maxLevel: 2").await,
+        vec![14, 15, 16, 17, 19],
+        "minLevel 0 includes the start"
+    );
+    // minLevel 1: the start is never returned, even via the cycle.
+    assert_eq!(
+        run(", minLevel: 1, maxLevel: 3").await,
+        vec![15, 16, 17, 18, 19],
+        "minLevel 1 excludes the start reached by a cycle"
     );
 }

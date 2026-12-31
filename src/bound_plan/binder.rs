@@ -682,7 +682,9 @@ impl Binder {
     /// `apoc.path.subgraphNodes(start, {relationshipFilter, minLevel,
     /// maxLevel}) YIELD node`: the bounded variable-length walk from the
     /// start scan's seed (`start` bound before the clause), undirected when
-    /// the filter carries no direction arrow, `DISTINCT` per row.
+    /// the filter carries no direction arrow, `DISTINCT` per row. APOC
+    /// levels: `minLevel` defaults to 0, only 0 or 1 is allowed, and at 1
+    /// the start node (visited at level 0) is excluded even on a cycle.
     /// shortcut: `minLevel`/`maxLevel` must fold to constants at bind;
     /// a loud refusal names the procedure (a dynamic bound in the walk's
     /// step is a later slice).
@@ -738,16 +740,23 @@ impl Binder {
             }
         }
         let (types, direction) = relationship_filter(filter.as_deref().unwrap_or(""), proc)?;
-        let (min, max) = (min_level.unwrap_or(1), max_level.unwrap_or(None));
+        // APOC 5.26: `minLevel` defaults to 0 and only 0 or 1 is allowed;
+        // anything higher (a negative or non-integer already failed at
+        // `const_level`) is an error there, so it is refused here too.
+        if let Some(m) = min_level {
+            if m > 1 {
+                return Err(unsupported(format!("minLevel {m}: only 0 or 1 is allowed")));
+            }
+        }
+        let (min, max) = (min_level.unwrap_or(0), max_level.unwrap_or(None));
         // An empty range (levels 1..=0) is the walk of none: a zero-hop
         // walk filtered false, so the endpoint still scans as a node and
         // collect of it is the empty list.
-        let (length, predicate) = match max {
-            Some(max) if max < min => (
-                Some((0, Some(0))),
-                Some(LogicalExpr::Literal(Literal::Boolean(false))),
-            ),
-            _ => (Some((min, max)), None),
+        let empty_range = matches!(max, Some(max) if max < min);
+        let length = if empty_range {
+            Some((0, Some(0)))
+        } else {
+            Some((min, max))
         };
         let yield_name = match call.yield_items.as_deref() {
             None => "node",
@@ -779,6 +788,23 @@ impl Binder {
             false,
             BindingSource::Pattern { clause },
         );
+        // APOC visits the start at level 0 before any step, so with
+        // `minLevel: 1` it is never yielded again, not even when a cycle
+        // leads back to it at distance >= 1 (the walk's `DISTINCT` per row
+        // would otherwise re-emit it). At level 0 it is yielded once.
+        let predicate = if empty_range {
+            Some(LogicalExpr::Literal(Literal::Boolean(false)))
+        } else if min == 1 {
+            Some(LogicalExpr::OperatorApplicationExp(OperatorApplication {
+                operator: LogicalOperator::NotEqual,
+                operands: vec![
+                    LogicalExpr::TableAlias(TableAlias(node_var.name())),
+                    LogicalExpr::TableAlias(TableAlias(start.name())),
+                ],
+            }))
+        } else {
+            None
+        };
         let mut parts = vec![PatternPart {
             path_var: None,
             shortest: None,
