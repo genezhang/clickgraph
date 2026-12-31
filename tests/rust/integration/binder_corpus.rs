@@ -156,8 +156,8 @@ fn the_corpus_lowers_on_databricks() {
 /// census is one less — the first dialect split of this count.
 /// #1605: ten operand-class corpus rows. Unproved operands keep today's
 /// SQL (VALUE_TYPES.md §1), so no row is refused for type unknowns.
-const LOWERED_CLICKHOUSE: usize = 1570;
-const LOWERED_DATABRICKS: usize = 1569;
+const LOWERED_CLICKHOUSE: usize = 1581;
+const LOWERED_DATABRICKS: usize = 1580;
 /// #1099: eleven `w6_vlp_*` rows (all lower on both dialects, as their
 /// recursive spellings did; no existing row changed status).
 
