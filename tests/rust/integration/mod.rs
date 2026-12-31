@@ -22,7 +22,7 @@ mod id_number_endpoint_tests;
 mod list_null_equality_live_tests;
 mod metrics_endpoint_tests;
 mod negated_float_live_tests;
-<<<<mod node_list_live_tests;
+mod node_list_live_tests;
 mod operand_class_live_tests;
 mod order_key_live_tests;
 mod plain_union_live_tests;

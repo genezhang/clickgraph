@@ -2503,9 +2503,10 @@ impl Lowerer<'_> {
         // today's plain `/` (VALUE_TYPES.md §1: an unknown type keeps
         // today's SQL exactly).
         if let (O::Division, [a, b]) = (op.operator, op.operands.as_slice()) {
-            if let (Some(Class::Int), Some(Class::Int)) =
-                (self.operand_class(a), self.operand_class(b))
-            {
+            // A discovered `UInt8` divides as an integer (#1605 review
+            // round 2) even though it proves no family against a boolean.
+            let int_like = |c: Option<Class>| matches!(c, Some(Class::Int | Class::UInt8));
+            if int_like(self.operand_class(a)) && int_like(self.operand_class(b)) {
                 let a_sql = render_expr_to_sql_plain(&self.expr(a, items)?);
                 let b_sql = render_expr_to_sql_plain(&self.expr(b, items)?);
                 return Ok(RenderExpr::Raw(format!(

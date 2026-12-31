@@ -16345,3 +16345,186 @@ fn null_literal_comparison_stays_null_1605() {
     );
     assert!(!got.contains("ELSE false"), "NULL CASE in\n{got}");
 }
+
+/// #1605 review round 2: a `User` schema declaring NO types, with the
+/// column types a server discovers at load (`is_active UInt8`,
+/// `registration_date Date`, `last_seen DateTime`).
+fn discovered_user_schema_1605() -> GraphSchema {
+    let config = GraphSchemaConfig::from_yaml_str(
+        r#"
+name: discovered_1605
+graph_schema:
+  nodes:
+    - label: User
+      database: db
+      table: users
+      node_id: user_id
+      property_mappings: { user_id: user_id, name: full_name, is_active: is_active, registration_date: registration_date, last_seen: last_seen }
+  edges: []
+"#,
+    )
+    .unwrap();
+    let col = |n: &str, t: &str| {
+        crate::graph_catalog::column_info::ColumnInfo::new(n.to_string(), t.to_string())
+    };
+    let mut columns = crate::graph_catalog::column_info::DiscoveredColumns::default();
+    columns.insert(
+        "db",
+        "users",
+        vec![
+            col("user_id", "UInt64"),
+            col("full_name", "String"),
+            col("is_active", "UInt8"),
+            col("registration_date", "Date"),
+            col("last_seen", "DateTime"),
+        ],
+    );
+    config.to_graph_schema_with_columns(&columns).unwrap()
+}
+
+/// #1605 review round 2 (maintainer): a discovered `UInt8` does not prove
+/// a number rather than a boolean, so against a boolean it is unknown:
+/// the plain comparison (today's SQL), in both orders, in a pattern, and
+/// under `NOT`. Division keeps treating it as an integer.
+#[test]
+fn discovered_uint8_flag_vs_boolean_stays_plain_1605() {
+    let schema = discovered_user_schema_1605();
+    for q in [
+        "MATCH (u:User) WHERE u.is_active = true RETURN count(u) AS c",
+        "MATCH (u:User) WHERE true = u.is_active RETURN count(u) AS c",
+        "MATCH (u:User) WHERE u.is_active = false RETURN count(u) AS c",
+        "MATCH (u:User {is_active: true}) RETURN count(u) AS c",
+        "MATCH (u:User) WHERE NOT u.is_active = true RETURN count(u) AS c",
+        "MATCH (u:User) WHERE u.is_active = 1 RETURN count(u) AS c",
+    ] {
+        let got = squash(
+            &translate_bound_plan(q, &schema, &ReadOptions::default())
+                .unwrap_or_else(|e| panic!("{q}: {e}"))
+                .sql,
+        );
+        assert!(
+            got.contains("is_active"),
+            "{q}: no plain flag read in\n{got}"
+        );
+        assert!(
+            !got.contains("ELSE false") && !got.contains("ELSE true"),
+            "{q}: proved-disjoint CASE for a discovered UInt8 in\n{got}"
+        );
+    }
+    let got = squash(
+        &translate_bound_plan(
+            "MATCH (u:User) WHERE u.is_active = true RETURN count(u) AS c",
+            &schema,
+            &ReadOptions::default(),
+        )
+        .unwrap()
+        .sql,
+    );
+    assert!(
+        got.contains("is_active = true"),
+        "no plain boolean comparison in\n{got}"
+    );
+    let got = squash(
+        &translate_bound_plan(
+            "MATCH (u:User) RETURN u.is_active / 2 AS d",
+            &schema,
+            &ReadOptions::default(),
+        )
+        .unwrap()
+        .sql,
+    );
+    assert!(
+        got.contains("intDiv("),
+        "discovered UInt8 division lost intDiv in\n{got}"
+    );
+}
+
+/// #1605 review round 2: a DECLARED integer is still proof, discovered
+/// column or not: against a boolean it answers false.
+#[test]
+fn declared_int_flag_vs_boolean_stays_false_1605() {
+    // The discovered schema with `is_active` declared an integer (the
+    // seam is the discovered type, so the declaration must still win).
+    let schema = {
+        let config = GraphSchemaConfig::from_yaml_str(
+            r#"
+name: discovered_declared_1605
+graph_schema:
+  nodes:
+    - label: User
+      database: db
+      table: users
+      node_id: user_id
+      property_mappings: { user_id: user_id, name: full_name, is_active: is_active, registration_date: registration_date, last_seen: last_seen }
+      property_types: { is_active: integer }
+  edges: []
+"#,
+        )
+        .unwrap();
+        let col = |n: &str, t: &str| {
+            crate::graph_catalog::column_info::ColumnInfo::new(n.to_string(), t.to_string())
+        };
+        let mut columns = crate::graph_catalog::column_info::DiscoveredColumns::default();
+        columns.insert(
+            "db",
+            "users",
+            vec![
+                col("user_id", "UInt64"),
+                col("full_name", "String"),
+                col("is_active", "UInt8"),
+                col("registration_date", "Date"),
+                col("last_seen", "DateTime"),
+            ],
+        );
+        config.to_graph_schema_with_columns(&columns).unwrap()
+    };
+    let got = squash(
+        &translate_bound_plan(
+            "MATCH (u:User) WHERE u.is_active = true RETURN count(u) AS c",
+            &schema,
+            &ReadOptions::default(),
+        )
+        .unwrap()
+        .sql,
+    );
+    assert!(
+        got.contains("ELSE false"),
+        "declared integer lost its false arm in\n{got}"
+    );
+}
+
+/// #1605 review round 2 (maintainer): a date or datetime column against
+/// a string keeps today's SQL (no refusal, no NULL/false arm).
+#[test]
+fn discovered_date_vs_string_stays_plain_1605() {
+    let schema = discovered_user_schema_1605();
+    for (q, plain) in [
+        (
+            "MATCH (u:User) WHERE u.registration_date >= '2020-01-01' RETURN count(u) AS c",
+            "registration_date >= '2020-01-01'",
+        ),
+        (
+            "MATCH (u:User) WHERE u.registration_date = '2021-01-01' RETURN count(u) AS c",
+            "registration_date = '2021-01-01'",
+        ),
+        (
+            "MATCH (u:User) WHERE u.last_seen >= '2020-01-01 00:00:00' RETURN count(u) AS c",
+            "last_seen >= '2020-01-01 00:00:00'",
+        ),
+    ] {
+        let got = squash(
+            &translate_bound_plan(q, &schema, &ReadOptions::default())
+                .unwrap_or_else(|e| panic!("{q}: {e}"))
+                .sql,
+        );
+        assert!(got.contains(plain), "{q}: no plain comparison in\n{got}");
+        assert!(
+            !got.contains("ELSE false") && !got.contains("ELSE true"),
+            "{q}: proved-disjoint CASE for a date against a string in\n{got}"
+        );
+        assert!(
+            !got.contains("NULL AS"),
+            "{q}: ordering NULL arm for a date against a string in\n{got}"
+        );
+    }
+}

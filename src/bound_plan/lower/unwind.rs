@@ -638,6 +638,11 @@ impl Lowerer<'_> {
 pub(super) enum Class {
     Bool,
     Int,
+    /// A discovered `UInt8` column (#1605 review round 2): a flag stored
+    /// as `UInt8` proves no family — against a boolean it is unknown, so
+    /// it is never proved disjoint — but division and arithmetic keep
+    /// treating it as an integer.
+    UInt8,
     Float,
     Str,
     Date,
@@ -651,7 +656,7 @@ impl Class {
     fn family(&self) -> u8 {
         match self {
             Class::Bool => 0,
-            Class::Int | Class::Float => 1,
+            Class::Int | Class::UInt8 | Class::Float => 1,
             Class::Str => 2,
             Class::Date => 3,
             Class::DateTime => 4,
@@ -663,6 +668,15 @@ impl Class {
     pub(super) fn disjoint(&self, other: &Class) -> bool {
         match (self, other) {
             (Class::List(a), Class::List(b)) => a.disjoint(b),
+            // A discovered `UInt8` proves no family against anything
+            // (#1605 review round 2): a `UInt8` flag against a boolean
+            // keeps today's SQL, which matches.
+            (Class::UInt8, _) | (_, Class::UInt8) => false,
+            // A date or datetime against a string keeps today's SQL
+            // (#1605 review round 2): the dialect reads the string as
+            // the date, as it always has.
+            (Class::Date | Class::DateTime, Class::Str)
+            | (Class::Str, Class::Date | Class::DateTime) => false,
             _ => self.family() != other.family(),
         }
     }
@@ -673,6 +687,9 @@ impl Class {
     fn meet(a: Class, b: Class) -> Option<Class> {
         match (a, b) {
             (x, y) if x == y => Some(x),
+            // The weaker proof wins: a met `UInt8` and integer stays a
+            // discovered `UInt8` (#1605 review round 2).
+            (Class::UInt8, Class::Int) | (Class::Int, Class::UInt8) => Some(Class::UInt8),
             (Class::Int, Class::Float) | (Class::Float, Class::Int) => Some(Class::Float),
             (Class::List(x), Class::List(y)) => {
                 Class::meet(*x, *y).map(|e| Class::List(Box::new(e)))
@@ -716,6 +733,12 @@ fn column_class(t: &KeyPartType, depth: usize) -> Option<Class> {
         .any(|x| raw.starts_with(x))
     {
         return None;
+    }
+    // A discovered `UInt8` is the weak class, not a proved integer
+    // (#1605 review round 2): booleans are stored as `UInt8`, and
+    // nothing declares the column's Cypher type.
+    if raw == "uint8" {
+        return Some(Class::UInt8);
     }
     match t.schema {
         SchemaType::Integer => Some(Class::Int),
@@ -849,12 +872,22 @@ impl Lowerer<'_> {
                             (Class::Str, Class::Str) if op.operator == O::Addition => {
                                 Some(Class::Str)
                             }
-                            (Class::Int, Class::Int) if op.operator != O::Exponentiation => {
-                                Some(Class::Int)
+                            // A discovered `UInt8` operand keeps the weak
+                            // class (`u.flag + 0` is still unproved against
+                            // a boolean); two proved integers stay proved.
+                            (x @ (Class::Int | Class::UInt8), y @ (Class::Int | Class::UInt8))
+                                if op.operator != O::Exponentiation =>
+                            {
+                                Some(if matches!((x, y), (Class::UInt8, _) | (_, Class::UInt8)) {
+                                    Class::UInt8
+                                } else {
+                                    Class::Int
+                                })
                             }
-                            (Class::Int | Class::Float, Class::Int | Class::Float) => {
-                                Some(Class::Float)
-                            }
+                            (
+                                Class::Int | Class::UInt8 | Class::Float,
+                                Class::Int | Class::UInt8 | Class::Float,
+                            ) => Some(Class::Float),
                             _ => None,
                         }
                     }
@@ -1040,7 +1073,7 @@ impl Lowerer<'_> {
             FnReturnKind::Date => Some(Class::Date),
             FnReturnKind::DateTime => Some(Class::DateTime),
             FnReturnKind::Num => match arg(0) {
-                Some(c @ (Class::Int | Class::Float)) => Some(c),
+                Some(c @ (Class::Int | Class::UInt8 | Class::Float)) => Some(c),
                 // A nullary numeric (`rand()`, `pi()`, `e()`) is a float in Cypher.
                 None if args.is_empty() => Some(Class::Float),
                 _ => None,

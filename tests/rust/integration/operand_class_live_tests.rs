@@ -217,3 +217,106 @@ async fn undeclared_operands_keep_todays_sql_on_live_clickhouse_1605() {
         vec![serde_json::json!(1)]
     );
 }
+
+/// A schema declaring NO types, with the column types a server discovers
+/// at load: `is_active UInt8` (a flag stored as `UInt8`), a `Date` and a
+/// `DateTime`.
+fn discovered_schema(table: &str) -> GraphSchema {
+    let config = GraphSchemaConfig::from_yaml_str(&format!(
+        "graph_schema:\n  nodes:\n    - label: User\n      database: live_1605\n      \
+         table: {table}\n      node_id: user_id\n      property_mappings:\n        \
+         user_id: user_id\n        name: name\n        is_active: is_active\n        \
+         registration_date: registration_date\n        last_seen: last_seen\n  edges: []\n"
+    ))
+    .unwrap();
+    let col = |n: &str, t: &str| {
+        clickgraph::graph_catalog::column_info::ColumnInfo::new(n.to_string(), t.to_string())
+    };
+    let mut columns = clickgraph::graph_catalog::column_info::DiscoveredColumns::default();
+    columns.insert(
+        "live_1605",
+        table,
+        vec![
+            col("user_id", "UInt64"),
+            col("name", "String"),
+            col("is_active", "UInt8"),
+            col("registration_date", "Date"),
+            col("last_seen", "DateTime"),
+        ],
+    );
+    config.to_graph_schema_with_columns(&columns).unwrap()
+}
+
+/// Maintainer review round 2: a discovered `UInt8` flag compared with a
+/// boolean keeps today's SQL and matches (5 active rows, not 0; `NOT`
+/// inverts), a date/datetime column against a string keeps today's SQL
+/// (5 rows), and division of the flag still truncates.
+#[tokio::test]
+async fn discovered_flag_and_dates_keep_todays_sql_on_live_clickhouse_1605() {
+    if std::env::var("CLICKHOUSE_URL").is_err() {
+        println!("skipping: CLICKHOUSE_URL not set (offline suite)");
+        return;
+    }
+    let t = "t1605_users_discovered";
+    for sql in [
+        "CREATE DATABASE IF NOT EXISTS live_1605".to_string(),
+        format!("DROP TABLE IF EXISTS live_1605.{t}"),
+        format!(
+            "CREATE TABLE live_1605.{t} (user_id UInt64, name String, is_active UInt8, \
+             registration_date Date, last_seen DateTime) ENGINE = MergeTree ORDER BY user_id"
+        ),
+        format!(
+            "INSERT INTO live_1605.{t} VALUES \
+             (1, 'Alice', 1, '2021-01-01', '2021-06-01 10:00:00'), \
+             (2, 'Bob', 1, '2022-01-01', '2022-06-01 10:00:00'), \
+             (3, 'Carol', 1, '2023-01-01', '2023-06-01 10:00:00'), \
+             (4, 'Dave', 1, '2024-01-01', '2024-06-01 10:00:00'), \
+             (5, 'Erin', 1, '2025-01-01', '2025-06-01 10:00:00'), \
+             (6, 'Frank', 0, '2019-01-01', '2019-06-01 10:00:00')"
+        ),
+    ] {
+        post(&sql).await;
+    }
+    let schema = discovered_schema(t);
+    for (q, want) in [
+        (
+            "MATCH (u:User) WHERE u.is_active = true RETURN count(u) AS c",
+            5,
+        ),
+        ("MATCH (u:User {is_active: true}) RETURN count(u) AS c", 5),
+        (
+            "MATCH (u:User) WHERE u.is_active = false RETURN count(u) AS c",
+            1,
+        ),
+        (
+            "MATCH (u:User) WHERE NOT u.is_active = true RETURN count(u) AS c",
+            1,
+        ),
+        (
+            "MATCH (u:User) WHERE u.registration_date >= '2020-01-01' RETURN count(u) AS c",
+            5,
+        ),
+        (
+            "MATCH (u:User) WHERE u.last_seen >= '2021-01-01 00:00:00' RETURN count(u) AS c",
+            5,
+        ),
+    ] {
+        assert_eq!(
+            col(&rows_over(q, &schema).await, "c"),
+            vec![serde_json::json!(want)],
+            "{q}"
+        );
+    }
+    assert_eq!(
+        col(
+            &rows_over(
+                "MATCH (u:User) RETURN u.is_active / 2 AS v ORDER BY u.user_id",
+                &schema
+            )
+            .await,
+            "v"
+        ),
+        vec![serde_json::json!(0); 6],
+        "discovered UInt8 division must truncate (intDiv), not give 0.5"
+    );
+}
