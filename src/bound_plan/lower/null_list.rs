@@ -404,6 +404,24 @@ impl Lowerer<'_> {
                         }
                         ListNull::any(parts)
                     }
+                    // Of a list of lists of nodes or relationships (#1378
+                    // residual): NULL where the list is, or empty (its
+                    // held `[]` would read as the empty list).
+                    ("head" | "last", [l])
+                        if matches!(self.kind(l), Kind::List(inner) if matches!(*inner, Kind::List(_)))
+                            && self.holds_elements(l) =>
+                    {
+                        let empty = RenderExpr::Raw(format!(
+                            "{} = 0",
+                            current_function_mapper()
+                                .list_size(&render_expr_to_sql_plain(&self.held_list(l, items)?))
+                        ));
+                        match self.list_null(l, items)? {
+                            ListNull::Never => ListNull::When(empty),
+                            ListNull::When(c) => ListNull::When(super::or_all(vec![c, empty])),
+                            ListNull::Unknown => ListNull::Unknown,
+                        }
+                    }
                     ("tail" | "reverse", [l]) => self.list_null(l, items)?,
                     ("coalesce", args) => {
                         let mut parts = Vec::new();

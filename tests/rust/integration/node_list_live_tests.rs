@@ -3,6 +3,9 @@
 //! DISTINCT of node lists answer as Neo4j does (the #1378 table:
 //! counts 5 / 2 / 0), on a real ClickHouse. `min()` of a node list
 //! stays refused by name. Skipped without `CLICKHOUSE_URL`.
+//!
+//! The #1378-residual block at the end (`head`/`last`/`tail`, three
+//! levels) is LIVE PROOF OWED: written offline, not yet run live.
 
 use serde_json::Value;
 
@@ -231,6 +234,153 @@ async fn node_list_shapes_on_live_clickhouse_1380_1378() {
     .unwrap_err();
     assert!(
         err.contains("min() of lists of nodes or relationships"),
+        "{err}"
+    );
+    // ---- #1378 residual shapes: LIVE PROOF OWED (not run offline) ----
+    // Expected values hand-computed from the fixture above: KNOWS is
+    // 1->2, 1->3, 2->3, 3->4, 4->5, so `bs = collect(b)` per `a` is
+    // [2, 3], [3], [4], [5] (its order unspecified: asserted as a set
+    // wherever more than one element is read).
+    // `head` / `last` / `tail` of a node list.
+    let got = rows(
+        "MATCH (a:Person)-[:KNOWS]->(b:Person) WITH a, collect(b) AS bs \
+         RETURN a.id AS id, head(bs) AS h, last(bs) AS l, tail(bs) AS t ORDER BY id",
+    )
+    .await;
+    assert_eq!(got[1]["h"]["elementId"], "Person:3-", "{got:?}");
+    assert_eq!(got[1]["l"]["elementId"], "Person:3-", "{got:?}");
+    assert_eq!(got[2]["h"]["properties"]["name"], "Dan", "{got:?}");
+    assert_eq!(got[3]["h"]["elementId"], "Person:5-", "{got:?}");
+    assert_eq!(got[1]["t"], serde_json::json!([]), "{got:?}");
+    let mut hl = vec![
+        got[0]["h"]["elementId"].as_str().unwrap().to_string(),
+        got[0]["l"]["elementId"].as_str().unwrap().to_string(),
+    ];
+    hl.sort();
+    assert_eq!(hl, ["Person:2-", "Person:3-"], "{got:?}");
+    assert_eq!(got[0]["t"].as_array().unwrap().len(), 1, "{got:?}");
+    assert_eq!(
+        got[0]["t"][0]["elementId"], got[0]["l"]["elementId"],
+        "{got:?}"
+    );
+    // A property of the head, and of `last`.
+    let got = rows(
+        "MATCH (a:Person)-[:KNOWS]->(b:Person) WITH a, collect(b) AS bs \
+         RETURN a.id AS id, last(bs).name AS n ORDER BY id",
+    )
+    .await;
+    assert_eq!(got[1]["n"], "Cat", "{got:?}");
+    assert_eq!(got[3]["n"], "Eve", "{got:?}");
+    assert!(
+        ["Bob", "Cat"].contains(&got[0]["n"].as_str().unwrap()),
+        "{got:?}"
+    );
+    // `head` / `last` / `tail` of a path's nodes: the first is `a` itself.
+    let got = rows(
+        "MATCH p = (a:Person)-[:KNOWS]->(b:Person) WHERE a.id = 1 \
+         RETURN head(nodes(p)) AS h, last(nodes(p)) AS l, tail(nodes(p)) AS t",
+    )
+    .await;
+    assert_eq!(got[0]["h"]["elementId"], "Person:1-", "{got:?}");
+    assert!(
+        ["Person:2-", "Person:3-"].contains(&got[0]["l"]["elementId"].as_str().unwrap()),
+        "{got:?}"
+    );
+    assert_eq!(got[0]["t"].as_array().unwrap().len(), 1, "{got:?}");
+    assert_eq!(got[0]["t"][0], got[0]["l"], "{got:?}");
+    // `head` / `tail` of a list of node lists (`collect(nodes(p))`):
+    // a=1: [[1,2],[1,3]], a=2: [[2,3]], a=3: [[3,4]], a=4: [[4,5]].
+    let got = rows(
+        "MATCH p = (a:Person)-[:KNOWS]->(b:Person) WITH a, collect(nodes(p)) AS nss \
+         RETURN a.id AS id, head(nss) AS h, tail(nss) AS t ORDER BY id",
+    )
+    .await;
+    assert_eq!(
+        element_ids(&got[1]["h"]),
+        ["Person:2-", "Person:3-"],
+        "{got:?}"
+    );
+    assert_eq!(
+        element_ids(&got[2]["h"]),
+        ["Person:3-", "Person:4-"],
+        "{got:?}"
+    );
+    assert_eq!(
+        element_ids(&got[3]["h"]),
+        ["Person:4-", "Person:5-"],
+        "{got:?}"
+    );
+    assert_eq!(got[1]["t"], serde_json::json!([]), "{got:?}");
+    assert_eq!(got[0]["h"].as_array().unwrap().len(), 2, "{got:?}");
+    assert_eq!(got[0]["h"][0]["elementId"], "Person:1-", "{got:?}");
+    assert_eq!(got[0]["t"].as_array().unwrap().len(), 1, "{got:?}");
+    // `head` of a list of node lists that is NULL (older ages) is NULL,
+    // not `[]`.
+    let got = rows(
+        "MATCH (a:Person) WITH a, CASE WHEN a.age > 26 THEN [[a]] END AS nss \
+         RETURN a.id AS id, head(nss) AS h ORDER BY id",
+    )
+    .await;
+    assert_eq!(element_ids(&got[0]["h"]), ["Person:1-"], "{got:?}");
+    assert_eq!(element_ids(&got[1]["h"]), ["Person:2-"], "{got:?}");
+    assert_eq!(got[2]["h"], Value::Null, "{got:?}");
+    assert_eq!(got[4]["h"], Value::Null, "{got:?}");
+    // Three levels: `count` / `count(DISTINCT)` count rows (5 persons),
+    // never per-row sizes.
+    let got = rows("MATCH (a:Person) RETURN count([[[a]]]) AS c").await;
+    assert_eq!(got[0]["c"], 5, "{got:?}");
+    let got = rows("MATCH (a:Person) RETURN count(DISTINCT [[[a]]]) AS c").await;
+    assert_eq!(got[0]["c"], 5, "{got:?}");
+    // Collecting a collected list in the NEXT pipe stage works (the
+    // outer collect aggregates the carried lists); nesting the two
+    // collects in one RETURN is a nested aggregate and refuses loudly
+    // (it previously inlined into aggregate-in-aggregate SQL, Code 184).
+    let got = rows(
+        "MATCH (a:Person)-[:KNOWS]->(b:Person) WITH a, collect(b) AS bs \
+         WITH collect(bs) AS x RETURN x",
+    )
+    .await;
+    let mut lists: Vec<Vec<String>> = got[0]["x"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| {
+            let mut ids = element_ids(l);
+            ids.sort();
+            ids
+        })
+        .collect();
+    lists.sort();
+    assert_eq!(
+        lists,
+        [
+            vec!["Person:2-".to_string(), "Person:3-".to_string()],
+            vec!["Person:3-".to_string()],
+            vec!["Person:4-".to_string()],
+            vec!["Person:5-".to_string()],
+        ],
+        "{got:?}"
+    );
+    let err = clickgraph::clickhouse_query_generator::cypher_to_sql(
+        "MATCH (a:Person)-[:KNOWS]->(b:Person) WITH a, collect(b) AS bs \
+         RETURN collect(collect(bs)) AS x",
+        &schema(),
+    )
+    .unwrap_err();
+    assert!(err.contains("nested aggregate"), "{err}");
+    // A returned three-level list nests its nodes' values.
+    let got = rows("MATCH (a:Person) WHERE a.id = 1 RETURN [[[a]]] AS x").await;
+    assert_eq!(got[0]["x"][0][0][0]["elementId"], "Person:1-", "{got:?}");
+    assert_eq!(got[0]["x"][0][0][0]["properties"]["name"], "Ann", "{got:?}");
+    // `max()` of a node list stays refused by name, like `min()` above.
+    let err = clickgraph::clickhouse_query_generator::cypher_to_sql(
+        "MATCH (a:Person)-[:KNOWS]->(b:Person) WITH a, collect(b) AS bs \
+         RETURN max(bs) AS m",
+        &schema(),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("max() of lists of nodes or relationships"),
         "{err}"
     );
     cleanup().await;

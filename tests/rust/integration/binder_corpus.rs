@@ -139,7 +139,12 @@ fn the_corpus_lowers_on_databricks() {
 /// #1607: `social_integration/subscript_map_key_1607_*` (typed casts; +4 → 1487).
 /// #1574: `unwind_variant_null_literal_1574` and
 /// `unwind_variant_null_literal_count_1574` (two rows, both lower → 1485).
-const LOWERED: usize = 1537;
+/// #1378 residual: four `*_1378` rows (`head`/`last`/`tail` of node lists
+/// and of lists of them, `count`/`collect` at three levels), minus two
+/// nested-aggregate rows that now refuse loudly instead of emitting
+/// aggregate-in-aggregate SQL (`collect_of_three_levels...` and the
+/// pre-existing `test_nested_aggregate_error`); net +2 → 1539.
+const LOWERED: usize = 1539;
 
 /// The census of the corpus (not of `CENSUS_CORPUS`) lowers [`LOWERED`].
 fn locked(lowered: usize) {

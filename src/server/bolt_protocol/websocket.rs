@@ -9,15 +9,20 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_tungstenite::{accept_async, tungstenite::Message, WebSocketStream};
 
-/// Adapter that wraps a WebSocket connection to implement AsyncRead/AsyncWrite
-pub struct WebSocketBoltAdapter {
-    ws_stream: WebSocketStream<TcpStream>,
+/// Adapter that wraps a WebSocket connection to implement AsyncRead/AsyncWrite.
+/// Generic over the transport so Bolt-over-WebSocket works unchanged inside
+/// a TLS stream (#1560); plain `TcpStream` stays the default.
+pub struct WebSocketBoltAdapter<S = TcpStream> {
+    ws_stream: WebSocketStream<S>,
     read_buffer: Vec<u8>,
     read_pos: usize,
 }
 
-impl WebSocketBoltAdapter {
-    pub async fn new(stream: TcpStream) -> io::Result<Self> {
+impl<S> WebSocketBoltAdapter<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    pub async fn new(stream: S) -> io::Result<Self> {
         let ws_stream = accept_async(stream).await.map_err(|e| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -35,7 +40,10 @@ impl WebSocketBoltAdapter {
     }
 }
 
-impl AsyncRead for WebSocketBoltAdapter {
+impl<S> AsyncRead for WebSocketBoltAdapter<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -110,7 +118,10 @@ impl AsyncRead for WebSocketBoltAdapter {
     }
 }
 
-impl AsyncWrite for WebSocketBoltAdapter {
+impl<S> AsyncWrite for WebSocketBoltAdapter<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
