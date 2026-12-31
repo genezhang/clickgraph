@@ -2257,6 +2257,7 @@ fn probe_category(ch_type: &str) -> Option<(PropertyCategory, String)> {
 }
 
 /// What static inference over a rendered SQL expression decided.
+#[derive(Debug, PartialEq)]
 enum Inferred {
     /// Always NULL: allowed anywhere, sets nothing.
     Null,
@@ -2411,6 +2412,9 @@ enum Tok {
     Op(String),
     LParen,
     RParen,
+    LBracket,
+    RBracket,
+    Arrow,
     Comma,
     Dot,
 }
@@ -2426,6 +2430,9 @@ impl Tok {
             Tok::Word(w) | Tok::QWord(w) | Tok::Op(w) => w.clone(),
             Tok::LParen => "(".to_string(),
             Tok::RParen => ")".to_string(),
+            Tok::LBracket => "[".to_string(),
+            Tok::RBracket => "]".to_string(),
+            Tok::Arrow => "->".to_string(),
             Tok::Comma => ",".to_string(),
             Tok::Dot => ".".to_string(),
             Tok::Str => "''".to_string(),
@@ -2449,6 +2456,12 @@ fn tokenize_raw(sql: &str) -> Option<Vec<Tok>> {
             c if c.is_whitespace() => {}
             '(' => toks.push(Tok::LParen),
             ')' => toks.push(Tok::RParen),
+            '[' => toks.push(Tok::LBracket),
+            ']' => toks.push(Tok::RBracket),
+            '-' if chars.get(i) == Some(&'>') => {
+                toks.push(Tok::Arrow);
+                i += 1;
+            }
             ',' => toks.push(Tok::Comma),
             '.' if !(i < chars.len() && chars[i].is_ascii_digit()) => toks.push(Tok::Dot),
             '\'' => {
@@ -2671,7 +2684,27 @@ impl<'a> RawParser<'a> {
                 _ => ExprCat::Boolean,
             };
         }
-        self.parse_primary()
+        let cat = self.parse_primary();
+        // Subscript postfix (`arr[expr]`): the element category is not
+        // decided here; consume the balanced brackets so parsing stays
+        // in sync (wrapping calls like `length(...)` decide anyway).
+        if matches!(self.peek(), Some(Tok::LBracket)) {
+            let mut depth = 0usize;
+            while let Some(tok) = self.advance() {
+                match tok {
+                    Tok::LBracket => depth += 1,
+                    Tok::RBracket => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return ExprCat::Unknown;
+        }
+        cat
     }
 
     fn parse_primary(&mut self) -> ExprCat {
@@ -2700,7 +2733,51 @@ impl<'a> RawParser<'a> {
                 self.advance();
                 ExprCat::Unknown
             }
+            Some(Tok::LBracket) => {
+                // A list literal: elements decide nothing here (the
+                // wrapping call does); consume through the matching ].
+                self.advance();
+                if !matches!(self.peek(), Some(Tok::RBracket)) {
+                    loop {
+                        let _ = self.parse_expr();
+                        if matches!(self.peek(), Some(Tok::Comma)) {
+                            self.advance();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if matches!(self.peek(), Some(Tok::RBracket)) {
+                    self.advance();
+                }
+                ExprCat::Unknown
+            }
             Some(Tok::LParen) => {
+                // A parenthesized lambda's parameter list `(a, b) -> …`:
+                // if the matching close is followed by `->`, consume the
+                // whole lambda and decide nothing.
+                let mut depth = 0usize;
+                let mut close = None;
+                for (j, t) in self.toks[self.pos..].iter().enumerate() {
+                    match t {
+                        Tok::LParen => depth += 1,
+                        Tok::RParen => {
+                            depth -= 1;
+                            if depth == 0 {
+                                close = Some(self.pos + j);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(close) = close {
+                    if matches!(self.toks.get(close + 1), Some(Tok::Arrow)) {
+                        self.pos = close + 2;
+                        let _ = self.parse_expr();
+                        return ExprCat::Unknown;
+                    }
+                }
                 self.advance();
                 let inner = self.parse_expr();
                 if matches!(self.peek(), Some(Tok::RParen)) {
@@ -2717,6 +2794,12 @@ impl<'a> RawParser<'a> {
                     return ExprCat::Unknown;
                 }
                 self.advance();
+                // A single-parameter lambda (`v -> …`): decide nothing.
+                if matches!(self.peek(), Some(Tok::Arrow)) {
+                    self.advance();
+                    let _ = self.parse_expr();
+                    return ExprCat::Unknown;
+                }
                 // A function call.
                 if matches!(self.peek(), Some(Tok::LParen)) {
                     if lower == "cast" {
@@ -3173,6 +3256,32 @@ graph_schema:
             3,
             "every relationship should end at x: {}",
             sql
+        );
+    }
+
+    /// #1665 follow-up (live writes_e2e catch): a computed SET whose
+    /// RHS wraps a lambda/list in deciding calls (`toString(length(
+    /// arrayFilter(v -> v > 1, [1, 2, 3])))`) classifies statically —
+    /// the tokenizer/parser must survive brackets and arrows instead
+    /// of falling to Unknown (which the probe also refused).
+    #[test]
+    fn infer_computed_lambda_and_list_shapes() {
+        let columns = HashMap::new();
+        assert_eq!(
+            infer_raw_category(
+                "toString(length(arrayFilter(v1 -> v1 > 1, [1, 2, 3])))",
+                &columns
+            ),
+            Inferred::Typed(PropertyCategory::String, "String".to_string())
+        );
+        assert_eq!(
+            infer_raw_category("length(arrayMap((x, y) -> x + y, [1], [2]))", &columns),
+            Inferred::Typed(PropertyCategory::Integer, "Int64".to_string())
+        );
+        assert_eq!(
+            infer_raw_category("arr[0] + 1", &columns),
+            Inferred::Unknown,
+            "subscript stays undecided (probe/refuse path)"
         );
     }
 
