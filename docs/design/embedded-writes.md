@@ -196,52 +196,49 @@ Defer if Phase 1–4 burns more than estimated. CREATE/SET/DELETE covers the com
 
 ## Wave 4 embedded fidelity (2026-12-28)
 
-### #1436 — chdb quotes 64-bit integers in embedded reads
+### #1436 — undeclared property types are created as String (rewritten 2026-12-29)
 
-**Problem.** On a writable schema (no `source:`, and no declared property
-types), a value written by a Cypher write reads back as text: `SET a.age = 26`
-then `RETURN a.age` yields `String("26")`, not an integer, and counts come
-back quoted the same way. `clickgraph-embedded/tests/writes_e2e.rs` fails
-its first read-backs on main for this reason. Cause: the chdb session's
-default `output_format_json_quote_64bit_integers` quotes 64-bit integers in
-JSON output, and the embedded executor parses that text with `serde_json`
-(`ChdbExecutor::execute_json`, `JSONEachRow`), so a quoted `26` is a JSON
-string. No production path sets this setting today — a grep finds it only in
-comments (`node_property_check.rs`, `function_mapper/clickhouse.rs`) and in
-oracle scripts. The remote/server paths never set it either (their session
-settings are `join_use_nulls` / `use_variant_as_common_type` only); they rely
-on their clients' row parsing and server defaults and do not exhibit the
-quoted-integer read-back on these shapes. Setting the option to `0` in the
-chdb session therefore aligns the embedded text parse with the numeric JSON
-the rest of the pipeline expects; it changes no SQL semantics.
+**Problem.** On a writable schema with no declared property type, a value
+written by a Cypher write reads back as text: `SET a.age = 26` then
+`RETURN a.age` yields `String("26")`, and counts come back quoted the same
+way. `clickgraph-embedded/tests/writes_e2e.rs`
+(`create_node_then_match_back`, `set_property_changes_value`) fails its
+read-backs on a Linux chdb host.
 
-**Rejected alternative: add it to `SEMANTIC_SESSION_SETTINGS`.** That list is
-the settings generated SQL depends on for *result correctness*, applied by
-every executor (server pool, remote client) and spelled into `portable_sql`
-output. Adding an output-format setting there would churn the `SETTINGS`
-clause in countless corpus goldens (byte-level changes with no semantic
-change), would push an embedded-serialization concern onto remote/server
-sessions that neither need nor set it today, and would break the existing
-precedent that serialization settings stay out of the semantic list (the
-opt-in `WIDE_NUMBERS_SETTING` / `DATETIME_ISO8601_SETTING` are likewise kept
-out of `SEMANTIC_SESSION_SETTINGS` and ride on `session_settings_with`).
+**Cause (corrected).** The writable table's column is created as `String`
+when no type is declared (`data_loader.rs`, the `"String"` fallback), so
+the database itself holds the text `26` — there is no quoted integer to
+unquote. The chdb session setting
+`output_format_json_quote_64bit_integers = 0` therefore has no effect
+(verified on Linux: the tests fail identically with and without it, and
+with `property_types: {age: integer}` the value reads back as
+`Int64(9007199254740993)` without it). An earlier version of this section
+blamed the setting; that was wrong.
 
-**Resolution: chdb-session-only `SET`.** `sql_generator::chdb_session_settings()`
-returns `session_settings()` plus
-`output_format_json_quote_64bit_integers = 0`, and the chdb executor applies
-exactly that list at session creation. The seam is the single chdb session
-factory: a grep finds one `SessionBuilder` site,
-`ChdbExecutor::new_with_credentials` (`src/executor/chdb_embedded.rs`), and
-every embedded entry point funnels through it — `Database`'s
-`open_chdb_session`, `ChdbExecutor::new` / `new_ephemeral` (including the
-server's embedded mode in `src/server/mod.rs`). Reads and writes in embedded
-mode therefore get the setting on the very session that created the writable
-tables, while `SEMANTIC_SESSION_SETTINGS`, `session_settings_with` and
-`portable_sql` are untouched, so SQL-only output and the corpus goldens stay
-byte-identical. Acceptance: a unit pin that the chdb list contains
-`quote_64bit = 0` and the semantic/portable lists do not; `corpus_sweep` with
-zero golden changes; and `writes_e2e` green on a host where chdb links
-(locally blocked — see #1447 below).
+**Rejected: `Dynamic` columns.** ClickHouse's `Dynamic` type keeps each
+value's type, which is the shape wanted, but `sum`, `max` and `IN` fail
+on it, and so do `ORDER BY` and grouping without extra settings.
+
+**Decision: the first value written sets an undeclared property's type.**
+After `CREATE (:Person {age: 26})`, `age` is an integer column.
+
+- NULL doesn't set a type; the next real value does. Until then the
+  property reads as NULL.
+- A later value of another type is an error, and nothing is written.
+  ClickHouse raises no such error, so the check is ours — one check
+  serves both this rule and declared-type mismatches (the strict-types
+  Decision 0.5 gap tracked in #1665; it is not enforced today even for
+  declared types).
+- The type must survive reopening a `session_dir`. A column that is text
+  only because no value has set its type yet must be distinguishable
+  from one that really is text.
+- Tables that already exist keep their columns.
+- It applies to edges, and to `create_node` / `create_nodes` and the
+  other write methods as well as Cypher writes.
+
+**Acceptance.** `writes_e2e` (`create_node_then_match_back`,
+`set_property_changes_value`) passes on a host where chdb links; the
+`COUNT { }` in `SET` test stays. The chdb session setting is dropped.
 
 ### #1447 — write dispatch over every UNION arm (already fixed; live proof pending)
 
