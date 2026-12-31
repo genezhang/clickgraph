@@ -121,11 +121,92 @@ fn unsupported<T>(what: impl Into<String>) -> Result<T, LowerError> {
     Err(LowerError::Unsupported(what.into()))
 }
 
+/// What a bound parameter's value is, as far as list comparison needs
+/// (#1664): the server holds the value before translating, so a list
+/// parameter of all numbers (integers and floats together: numbers
+/// compare across their types, as `Plain` has them) or of all strings
+/// pairs its elements NULL-aware (#1478),
+/// and a scalar's kind does the same inside a literal list (`[$i]`).
+/// Anything else (a boolean, an empty or all-NULL list, mixed or nested
+/// values, an object) has no kind here and keeps the plain comparison:
+/// ClickHouse refuses the zip for some of those (Code 48/43).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamKind {
+    /// A JSON number.
+    Num,
+    /// A JSON string.
+    Str,
+    /// JSON `null`.
+    Null,
+    /// A JSON array of numbers and NULLs (never empty, never all NULL).
+    ListNum,
+    /// A JSON array of strings and NULLs (never empty, never all NULL).
+    ListStr,
+}
+
+impl ParamKind {
+    /// The kind's name in a query-cache scope (#1664): the spelling of a
+    /// list comparison depends on the kinds alone, never on the values.
+    pub fn label(self) -> &'static str {
+        match self {
+            ParamKind::Num => "num",
+            ParamKind::Str => "str",
+            ParamKind::Null => "null",
+            ParamKind::ListNum => "list_num",
+            ParamKind::ListStr => "list_str",
+        }
+    }
+}
+
+/// The [`ParamKind`] of one parameter `value`, or `None` where it proves
+/// nothing (#1664). Shared by HTTP and Bolt, the two transports that hold
+/// parameter values before translation.
+pub fn param_kind(value: &serde_json::Value) -> Option<ParamKind> {
+    use serde_json::Value;
+    match value {
+        Value::Null => Some(ParamKind::Null),
+        Value::Number(_) => Some(ParamKind::Num),
+        Value::String(_) => Some(ParamKind::Str),
+        Value::Bool(_) | Value::Object(_) => None,
+        Value::Array(items) => {
+            let mut kind = None;
+            for item in items {
+                let element = match item {
+                    Value::Null => continue,
+                    Value::Number(_) => ParamKind::ListNum,
+                    Value::String(_) => ParamKind::ListStr,
+                    _ => return None,
+                };
+                match kind {
+                    None => kind = Some(element),
+                    Some(k) if k == element => {}
+                    _ => return None,
+                }
+            }
+            kind
+        }
+    }
+}
+
+/// The [`ParamKind`] of each parameter that has one (#1664).
+pub fn param_kinds_of(
+    parameters: &HashMap<String, serde_json::Value>,
+) -> HashMap<String, ParamKind> {
+    parameters
+        .iter()
+        .filter_map(|(name, value)| param_kind(value).map(|kind| (name.clone(), kind)))
+        .collect()
+}
+
 /// Request inputs the lowering needs.
 #[derive(Debug, Clone, Default)]
 pub struct LowerOptions {
     /// Values for parameterized views (`ReadOptions::view_parameter_values`).
     pub view_parameter_values: Option<HashMap<String, String>>,
+    /// The bound parameters' kinds (#1664, [`param_kinds_of`]), by name:
+    /// empty where no transport bound the parameters (the library,
+    /// SQL-only output), and a parameter absent here compares as before.
+    pub parameter_kinds: HashMap<String, ParamKind>,
     /// Neo4j-compat mode: an undeclared property is NULL on every element,
     /// not only on those whose columns were discovered.
     pub neo4j_compat: bool,

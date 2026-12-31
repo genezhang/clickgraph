@@ -3088,6 +3088,10 @@ impl BoltHandler {
             let context = lock_context!(self.context);
             context.id_mapper.clone()
         };
+        // The RUN parameters' kinds (#1664): from the same map substituted
+        // into the SQL below, so translation spells a list comparison
+        // NULL-aware exactly for the values this RUN substitutes.
+        let parameter_kinds = crate::bound_plan::lower::param_kinds_of(&parameters);
         let translated = if let Some(parse_error) = legacy_parse_error {
             match crate::translate::translate_text_read(
                 query,
@@ -3095,6 +3099,7 @@ impl BoltHandler {
                 crate::translate::ReadOptions {
                     tenant_id,
                     view_parameter_values: view_parameters,
+                    parameter_kinds: parameter_kinds.clone(),
                     cypher: query.to_string(),
                     id_mapper: Some(id_mapper_snapshot.clone()),
                     neo4j_compat: None,
@@ -3121,6 +3126,7 @@ impl BoltHandler {
                 crate::translate::ReadOptions {
                     tenant_id,
                     view_parameter_values: view_parameters,
+                    parameter_kinds,
                     cypher: query.to_string(),
                     id_mapper: Some(id_mapper_snapshot.clone()),
                     neo4j_compat: None,

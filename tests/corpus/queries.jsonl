@@ -1594,6 +1594,10 @@
 {"cypher": "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN count(CASE WHEN a.age > 26 THEN bs END) AS c", "name": "count_of_case_of_list_of_nodes", "schema": "social_integration"}
 {"cypher": "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN bs[0].name AS n, count(bs[null..1]) AS c", "name": "element_and_slice_of_list_of_nodes", "schema": "social_integration"}
 {"cypher": "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN min(bs) AS m", "name": "min_of_list_of_nodes", "schema": "social_integration"}
+{"cypher": "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN head(bs) AS h, last(bs) AS l, tail(bs) AS t", "name": "head_last_tail_of_list_of_nodes_1378", "schema": "social_integration"}
+{"cypher": "MATCH p = (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(nodes(p)) AS nss RETURN head(nss) AS h, tail(nss) AS t", "name": "head_of_list_of_node_lists_1378", "schema": "social_integration"}
+{"cypher": "MATCH (a:User) RETURN count([[[a]]]) AS c", "name": "count_of_three_levels_of_node_lists_1378", "schema": "social_integration"}
+{"cypher": "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN collect(collect(bs)) AS x", "name": "collect_of_three_levels_of_node_lists_1378", "schema": "social_integration"}
 {"cypher": "MATCH (u:User) OPTIONAL MATCH (u)-[:FOLLOWS]->(f:User) WITH u, collect(f) + [u] AS l RETURN [x IN l | x.user_id] AS ids", "name": "collect_plus_grouped_node", "schema": "social_integration"}
 {"cypher": "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN reduce(acc = [], x IN collect(b) | acc + [x]) AS r", "name": "reduce_collect_nodes_1381", "schema": "reduce1381"}
 {"cypher": "RETURN reduce(acc = [], x IN [[1, 2], [3]] | acc + x) AS r", "name": "reduce_list_of_lists_1381", "schema": "reduce1381"}
