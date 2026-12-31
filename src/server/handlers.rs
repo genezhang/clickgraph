@@ -429,15 +429,33 @@ fn schema_restore_in_progress_response(app_state: &AppState) -> Option<Response>
 /// static copy to rot). Bounded by construction: everything is fixed-size
 /// except the procedure list, which is the registry's own names.
 ///
-/// Like `/health` this is public (no RBAC gate/audit): it is the discovery
-/// probe clients make before they can authenticate. The registry stores fn
-/// pointers only — no argument metadata — so a procedure's `signature` is
-/// the same `{name}()` derivation `dbms.procedures()` already uses; the
-/// SQL-routed procedures (vector/fulltext search, APOC export) bypass the
+/// RBAC-gated at the read tier (like the schema list): public only when
+/// RBAC is off. The registry stores fn pointers only — no argument
+/// metadata — so a procedure's `signature` is the same `{name}()`
+/// derivation `dbms.procedures()` already uses; the SQL-routed
+/// procedures (vector/fulltext search, APOC export) bypass the
 /// registry and are not listed here.
-pub async fn capabilities_handler(
-    State(app_state): State<Arc<AppState>>,
-) -> Json<serde_json::Value> {
+pub async fn capabilities_handler(State(app_state): State<Arc<AppState>>) -> Response {
+    // RBAC (§3.3): read tier, denied (and audited) first.
+    let principal = current_http_principal();
+    if app_state.security.rbac_on() {
+        if let security::Authorization::Deny { reason } = app_state
+            .security
+            .authorize(&principal, &security::Action::SchemaRead)
+        {
+            let start = Instant::now();
+            let mut event = rbac_deny_event(
+                &principal,
+                security::AuditKind::AuthzDeny,
+                security::Action::SchemaRead,
+                None,
+                "forbidden",
+            );
+            event.duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+            app_state.security.record_audit(&event);
+            return forbidden_response(&reason);
+        }
+    }
     let config = &app_state.config;
     let mut dialects = vec!["clickhouse"];
     if cfg!(feature = "databricks") {
@@ -482,6 +500,7 @@ pub async fn capabilities_handler(
             },
         },
     }))
+    .into_response()
 }
 
 /// Simple test endpoint
