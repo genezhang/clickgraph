@@ -68,7 +68,11 @@ multiple-versions = "warn"
 wildcards = "deny"
 
 [sources]
-# Only allow crates from crates.io
+# Crates.io, plus the one git dependency below: chdb-rust pinned to a
+# fork commit whose build downloads libchdb with ureq instead of
+# reqwest 0.11 (#1098). Drop this entry (and the git pin) when the
+# upstream fix (chdb-io/chdb-rust#81) releases.
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = ["https://github.com/hari2353/chdb-rust"]
