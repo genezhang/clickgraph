@@ -453,11 +453,12 @@ impl Lowerer<'_> {
     /// Whether list expression `e` is spelled with `Dynamic` elements
     /// as a bool-and-number list (#1573 review): a literal list meeting
     /// as bool-and-number at any depth, a property list
-    /// [`Self::list_is_bool_and_number`] proves, a parameter (its value
-    /// may be one, and is spelled so at substitution), or a variable a
-    /// `WITH` projected one. Its element reads are `Dynamic` reads:
-    /// guarded in a filter join (#1623 pattern), cast back where an
-    /// index picks a known type.
+    /// [`Self::list_is_bool_and_number`] proves, or a variable a
+    /// `WITH` projected one. A list parameter is never one (#1573
+    /// review round 2): it keeps main's spelling, and a `dynamicType`
+    /// guard on its element is Code 43 (the value is not `Dynamic`).
+    /// Its element reads are `Dynamic` reads: guarded in a filter join
+    /// (#1623 pattern), cast back where an index picks a known type.
     pub(super) fn is_dynamic_bool_number_list(&self, e: &LogicalExpr) -> bool {
         self.is_dynamic_bool_number_list_at(e, 8)
     }
@@ -467,7 +468,7 @@ impl Lowerer<'_> {
             return false;
         }
         match e {
-            LogicalExpr::Parameter(_) => true,
+            LogicalExpr::Parameter(_) => false,
             LogicalExpr::List(xs) => {
                 self.list_is_bool_and_number(xs)
                     || matches!(

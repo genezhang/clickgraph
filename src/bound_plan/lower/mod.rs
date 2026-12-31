@@ -6932,6 +6932,14 @@ impl<'s> Lowerer<'s> {
                     operator: Operator::Equal,
                     operands: vec![read, value.clone()],
                 };
+                // #1573 round 2: a `Dynamic` bool-and-number element read
+                // here (directly, carried through a `WITH`, or itself)
+                // takes the filter path whole — null-safe guard plus the
+                // cross-kind exclusion — or it joins on a `Dynamic` key
+                // (no rows on 25.8, Code 44 on 26.7).
+                if self.reads_dynamic_bool_number_element(value) {
+                    return self.operator(&equal, &HashMap::new(), true);
+                }
                 // #1607: an unproved subscript map-key read here is a join
                 // key in waiting; guarded null-safe, as a WHERE equality is.
                 let guarded = |e: RenderExpr| match self.reads_unproved_subscript_key(value) {

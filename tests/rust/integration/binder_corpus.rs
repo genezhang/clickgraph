@@ -144,7 +144,6 @@ fn the_corpus_lowers_on_databricks() {
 /// `bool_number_list_subscript`; +4 → 1541).
 const LOWERED: usize = 1541;
 
-
 /// The census of the corpus (not of `CENSUS_CORPUS`) lowers [`LOWERED`].
 fn locked(lowered: usize) {
     if std::env::var("CENSUS_CORPUS").is_err() {

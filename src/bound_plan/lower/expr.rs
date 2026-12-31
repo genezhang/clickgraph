@@ -1589,10 +1589,30 @@ impl Lowerer<'_> {
     /// Whether `e` reads an element of a bool-and-number list spelled
     /// `Dynamic` (#1573 review): an unwound element of such a list, a
     /// subscript of one whose element type the index does not prove
-    /// (a proved read casts back, [`Self::bool_number_subscript_target`]),
-    /// or a parameter's element — containment, at any depth.
+    /// (a proved read casts back, [`Self::bool_number_subscript_target`])
+    /// — containment, at any depth. A list parameter's element is never
+    /// one (round 2: parameters keep main's spelling).
     pub(super) fn reads_dynamic_bool_number_element(&self, e: &LogicalExpr) -> bool {
         self.dynamic_bool_number_read(e).is_some()
+    }
+
+    /// Whether variable `v` is an unwound element of a bool-and-number
+    /// list, following `WITH` carryings to the unwound variable
+    /// (`WITH DISTINCT x`, `WITH x AS y`): the guard must see through
+    /// the alias chain or the read becomes a join on a `Dynamic` key.
+    fn unwound_dynamic_bool_number(&self, mut v: crate::bound_plan::types::VarId) -> bool {
+        loop {
+            if let Some(list) = self.unwound_lists.get(&v) {
+                return self.is_dynamic_bool_number_list(list);
+            }
+            match self.projected.get(&v) {
+                Some(LogicalExpr::TableAlias(lx::TableAlias(n))) => match parse_var(n) {
+                    Some(next) => v = next,
+                    None => return false,
+                },
+                _ => return false,
+            }
+        }
     }
 
     /// The `Dynamic` bool-and-number element read contained in `e`, if
@@ -1604,9 +1624,9 @@ impl Lowerer<'_> {
                 return;
             }
             let hit = match x {
-                LogicalExpr::TableAlias(lx::TableAlias(n)) => parse_var(n)
-                    .and_then(|v| self.unwound_lists.get(&v))
-                    .is_some_and(|list| self.is_dynamic_bool_number_list(list)),
+                LogicalExpr::TableAlias(lx::TableAlias(n)) => {
+                    parse_var(n).is_some_and(|v| self.unwound_dynamic_bool_number(v))
+                }
                 LogicalExpr::ArraySubscript { array, index } => {
                     self.is_dynamic_bool_number_list(array)
                         && self.bool_number_subscript_target(array, index).is_none()
@@ -1621,7 +1641,12 @@ impl Lowerer<'_> {
     }
 
     /// `filter`: of a condition ([`Self::condition`]).
-    fn operator(&self, op: &LOp, items: &Items, filter: bool) -> Result<RenderExpr, LowerError> {
+    pub(super) fn operator(
+        &self,
+        op: &LOp,
+        items: &Items,
+        filter: bool,
+    ) -> Result<RenderExpr, LowerError> {
         use lx::Operator as O;
         let list = |e: &LogicalExpr| matches!(self.kind(e), Kind::List(_));
         match (op.operator, op.operands.as_slice()) {

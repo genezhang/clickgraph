@@ -334,3 +334,159 @@ async fn bool_number_join_and_reads_on_live_clickhouse() {
     let got = rows("WITH [true, 1] AS l RETURN l[0] AND true AS e").await;
     assert_eq!(got[0]["e"], serde_json::json!(true), "{got:?}");
 }
+
+/// Translate with `$param` placeholders, then substitute the literal
+/// text main's parameter substitution writes for the value (the
+/// substitution module itself is pinned in its unit tests).
+async fn param_rows_with(cypher: &str, schema: &GraphSchema, subs: &[(&str, &str)]) -> Vec<Value> {
+    let mut sql = clickgraph::clickhouse_query_generator::cypher_to_sql(cypher, schema).unwrap();
+    for (token, literal) in subs {
+        sql = sql.replace(token, literal);
+    }
+    let json: Value = serde_json::from_str(&post(&sql).await).unwrap();
+    json["data"].as_array().unwrap().clone()
+}
+
+async fn make_users() {
+    for sql in [
+        "CREATE DATABASE IF NOT EXISTS live_boolnum",
+        "DROP TABLE IF EXISTS live_boolnum.bn_users",
+        "CREATE TABLE live_boolnum.bn_users (user_id UInt64, name String) \
+         ENGINE = MergeTree ORDER BY user_id",
+        "INSERT INTO live_boolnum.bn_users VALUES \
+         (1, 'Alice Smith'), (2, 'Bob Johnson'), (3, 'Carol')",
+    ] {
+        post(sql).await;
+    }
+}
+
+fn names_of(got: &[Value]) -> Vec<String> {
+    got.iter()
+        .map(|r| r["u.name"].as_str().expect("name").to_string())
+        .collect()
+}
+
+/// #1573 review round 2, item 1: a plain `[1, 2]` list parameter (and
+/// float/bool/null/nested parameters) behave as on main — no
+/// `dynamicType` on a non-`Dynamic` value (Code 43).
+#[tokio::test]
+async fn bool_number_list_parameters_on_live_clickhouse() {
+    if !live() {
+        return;
+    }
+    make_users().await;
+    let users = user_schema();
+    let alice_bob = vec!["Alice Smith".to_string(), "Bob Johnson".to_string()];
+    let got = param_rows_with(
+        "UNWIND $ids AS x MATCH (u:User) WHERE u.user_id = x \
+         RETURN u.name ORDER BY u.name",
+        &users,
+        &[("$ids", "[1, 2]")],
+    )
+    .await;
+    assert_eq!(names_of(&got), alice_bob, "{got:?}");
+    let got = param_rows_with(
+        "MATCH (u:User) WHERE u.user_id = $ids[0] RETURN u.name",
+        &users,
+        &[("$ids", "[1, 2]")],
+    )
+    .await;
+    assert_eq!(names_of(&got), ["Alice Smith"], "{got:?}");
+    let got = param_rows_with(
+        "UNWIND $ids AS x OPTIONAL MATCH (u:User) WHERE u.user_id = x \
+         RETURN x, u.name ORDER BY x",
+        &users,
+        &[("$ids", "[1, 2]")],
+    )
+    .await;
+    let xs: Vec<Value> = got.iter().map(|r| r["x"].clone()).collect();
+    assert_eq!(xs, [serde_json::json!(1), serde_json::json!(2)], "{got:?}");
+    assert_eq!(names_of(&got), alice_bob, "{got:?}");
+    // Float list parameter.
+    let got = param_rows_with(
+        "UNWIND $xs AS x RETURN x ORDER BY x",
+        &users,
+        &[("$xs", "[1.5, 2.5]")],
+    )
+    .await;
+    let xs: Vec<Value> = got.iter().map(|r| r["x"].clone()).collect();
+    assert_eq!(
+        xs,
+        [serde_json::json!(1.5), serde_json::json!(2.5)],
+        "{got:?}"
+    );
+    // Boolean list parameter subscripted in a join (main spells the
+    // parameter `[1, 0]`).
+    let got = param_rows_with(
+        "MATCH (u:User) WHERE u.user_id = $bs[0] RETURN u.name",
+        &users,
+        &[("$bs", "[1, 0]")],
+    )
+    .await;
+    assert_eq!(names_of(&got), ["Alice Smith"], "{got:?}");
+    // Null-bearing list parameter subscripted in a join.
+    let got = param_rows_with(
+        "MATCH (u:User) WHERE u.user_id = $ns[0] RETURN u.name",
+        &users,
+        &[("$ns", "[1, NULL]")],
+    )
+    .await;
+    assert_eq!(names_of(&got), ["Alice Smith"], "{got:?}");
+    // Nested list parameter.
+    let got = param_rows_with(
+        "UNWIND $p AS l RETURN l[0] AS v ORDER BY v",
+        &users,
+        &[("$p", "[[1, 2], [3]]")],
+    )
+    .await;
+    let vs: Vec<Value> = got.iter().map(|r| r["v"].clone()).collect();
+    assert_eq!(vs, [serde_json::json!(1), serde_json::json!(3)], "{got:?}");
+}
+
+/// #1573 review round 2, item 2: the join guard follows `WITH`
+/// carryings (`DISTINCT`, a rename) and inline map patterns; the
+/// `true` element never equals the number `1`.
+#[tokio::test]
+async fn bool_number_carried_and_inline_joins_on_live_clickhouse() {
+    if !live() {
+        return;
+    }
+    make_users().await;
+    let users = user_schema();
+    for q in [
+        "UNWIND [true, 1] AS x WITH DISTINCT x MATCH (u:User) \
+         WHERE u.user_id = x RETURN u.name",
+        "UNWIND [true, 1] AS x WITH x AS y MATCH (u:User) \
+         WHERE u.user_id = y RETURN u.name",
+        "UNWIND [true, 1] AS x MATCH (u:User {user_id: x}) RETURN u.name",
+    ] {
+        let got = rows_with(q, &users).await;
+        assert_eq!(names_of(&got), ["Alice Smith"], "{q}: {got:?}");
+    }
+}
+
+/// #1573 review round 2, item 3: `count(x)` of an unwound
+/// `[true, null, 1]` is 2 (the `NULL` is not counted), and
+/// `toString(x)` of the `NULL` element is `NULL`.
+#[tokio::test]
+async fn bool_number_unwind_null_count_and_tostring_on_live_clickhouse() {
+    if !live() {
+        return;
+    }
+    let got = rows("UNWIND [true, null, 1] AS x RETURN count(x) AS c, count(*) AS t").await;
+    assert_eq!(got[0], serde_json::json!({"c": 2, "t": 3}), "{got:?}");
+    let got = rows("UNWIND [true, null, 1] AS x RETURN count(DISTINCT x) AS c").await;
+    assert_eq!(got[0]["c"], serde_json::json!(2), "{got:?}");
+    let got = rows("UNWIND [true, null, 1] AS x RETURN collect(x) AS c").await;
+    assert_eq!(got[0]["c"], serde_json::json!([true, 1]), "{got:?}");
+    let got = rows("UNWIND [true, null, 1] AS x RETURN toString(x) AS s").await;
+    let mut ss: Vec<String> = got
+        .iter()
+        .map(|r| match &r["s"] {
+            Value::Null => "NULL".to_string(),
+            v => v.as_str().expect("string").to_string(),
+        })
+        .collect();
+    ss.sort();
+    assert_eq!(ss, ["1", "NULL", "true"], "{got:?}");
+}

@@ -173,7 +173,9 @@ LOWERED count is recorded in the PR and any drop is justified line-by-line.
   unwound from a list that may hold a Variant keeps its plain Variant
   export, and only the consumers that miscount its NULL (`count`,
   `count(DISTINCT)`, `collect`, `toString`) spell present-only (§3a).
-  #1574 merged (#1624); #1573 is open (PR #1621).
+  #1574 merged (#1624); #1573 in PR #1621 (parameters keep main's
+  spelling; an unwound bool-and-number `NULL` element counts
+  present-only, as a Variant's does).
 - [x] **T4e — three-valued list equality** (#1478): `=`/`<>`/`IN` of lists
   holding NULL elements answer NULL where Neo4j does, through the mapper's
   `list_equal`/`list_not_equal` (§3a; #1622, merged 2026-12-29).
@@ -397,23 +399,44 @@ list through a new `cast_dynamic` mapper hook (CH `CAST(e AS Dynamic)`,
 Spark `CAST(e AS VARIANT)`) via `mixed_array_literal`, else the plain
 array literal — the uniform cast-all form the issue proves on both
 versions (`array(CAST(true AS Dynamic), CAST(1 AS Dynamic))` →
-`Array(Dynamic)`, `[true, 1]`). Parameters take the same classification
-(booleans inside the casts spell `true`/`false`, not bare `1`/`0`); that
-module is ClickHouse-only, so no mapper branch there. Property-
-expression lists (`[n.flag, n.count]`): spell the same form only where
-the lowering proves a Bool element beside a numeric element; unproved
-mixes stay unchanged (named residual — the printer cannot see column
-types). Rejected: casting only the booleans (relies on promotion at
-every arity/nesting); treating bool+number as no-common-type
-(`array(true, 1)` is `Array(Bool)` — the Variant never appears).
+`Array(Dynamic)`, `[true, 1]`). Parameters do **not** take this
+classification (review round 2): a `$list` parameter keeps main's
+spelling exactly (substitution and lowering alike), because a
+`dynamicType` guard or cast-back on its element is Code 43 — the
+substituted value is not `Dynamic`. Only lists proved bool-and-number
+in the query (literals, and property lists the lowering proves) spell
+`Dynamic` elements. Property-expression lists (`[n.flag, n.count]`):
+spell the same form only where the lowering proves a Bool element
+beside a numeric element; unproved mixes stay unchanged (named
+residual — the printer cannot see column types). Rejected: casting
+only the booleans (relies on promotion at every arity/nesting);
+treating bool+number as no-common-type (`array(true, 1)` is
+`Array(Bool)` — the Variant never appears).
 
-Acceptance: unit rows for the meeting rule and both literal/parameter
-spellings (one-kind lists byte-identical); corpus rows (`[true, 1]`,
-`[1, true]`, UNWIND, subscript); live on both versions the repros
-preserve element types, and `[true, 1] = [true, 1]` → true, `= [1, true]`
-→ false, `true`/`1`/`2 IN [true, 1]` → true/true/false, `1 IN [true]` →
-false, ORDER BY/DISTINCT keep the two orders apart. Databricks goldens
-show the `VARIANT` casts; Spark live where available.
+Filter joins over a `Dynamic` element read are guarded null-safe
+(`join_key_guard`, #1623) with a cross-kind exclusion where the other
+operand is proved boolean or number (`dynamicType(...)`): the guard
+follows `WITH` carryings (`WITH DISTINCT x`, `WITH x AS y`) to the
+unwound variable and covers inline map patterns
+(`MATCH (u:User {user_id: x})`), which take the filter path whole. An
+unwound bool-and-number list that may hold a `NULL` element is tracked
+like a variant-unwound one (#1624), so `count(x)` / `count(DISTINCT x)`
+/ `collect(x)` / `toString(x)` spell present-only: `count(x)` over
+`UNWIND [true, null, 1]` is 2, and `toString(x)` of the `NULL` element
+is `NULL`.
+
+Acceptance: unit rows for the meeting rule and the literal spelling
+(one-kind lists byte-identical; a list parameter's SQL carries no
+`Dynamic` cast and no `dynamicType`); corpus rows (`[true, 1]`,
+`[1, true]`, UNWIND, subscript); live on both versions (25.8, 26.7) the
+repros preserve element types, `[true, 1] = [true, 1]` → true,
+`= [1, true]` → false (raw), `true`/`1`/`2 IN [true, 1]` →
+true/true/false, `1 IN [true]` → false, ORDER BY/DISTINCT keep the two
+orders apart, a plain `[1, 2]` parameter joins and subscripts as on
+main, carried and inline-map joins return the matching rows, and
+`count`/`toString` over `UNWIND [true, null, 1]` are 2 / `NULL` on the
+`NULL` row. Databricks goldens show the `VARIANT` casts; Spark live
+where available.
 
 ### #1478 — List equality with NULL elements (#1478, PR #1622)
 

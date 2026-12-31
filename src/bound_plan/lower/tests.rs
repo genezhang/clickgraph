@@ -14366,6 +14366,84 @@ fn bool_number_join_key_guarded_1573() {
     assert!(!got.contains("ifNull("), "{got}");
 }
 
+/// #1573 review round 2: a `$list` parameter keeps main's spelling (it
+/// is not classified a bool-and-number list: no `Dynamic` cast-back, no
+/// `dynamicType` guard, which ClickHouse refuses on a non-`Dynamic`
+/// value, Code 43); a carried join (`WITH DISTINCT`, a renamed `WITH`)
+/// and an inline map pattern are guarded like a direct join; `count`
+/// of a possibly-NULL unwound bool-and-number element counts
+/// present-only (#1624 spellings).
+#[test]
+fn bool_number_round2_pins_1573() {
+    for q in [
+        "UNWIND $ids AS x MATCH (u:User) WHERE u.user_id = x RETURN u.name",
+        "MATCH (u:User) WHERE u.user_id = $ids[0] RETURN u.name",
+        "UNWIND $ids AS x OPTIONAL MATCH (u:User) WHERE u.user_id = x RETURN u.name",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WHERE a.user_id = $ids[0] RETURN b.name",
+        "WITH $ids AS l RETURN l[0] AS v",
+        "UNWIND $p AS l RETURN l[0] AS v",
+        "UNWIND $xs AS x MATCH (u:User) WHERE u.user_id = x RETURN u.name",
+        "UNWIND $bs AS x MATCH (u:User) WHERE u.user_id = x RETURN u.name",
+        "MATCH (u:User) WHERE u.user_id = $ns[0] RETURN u.name",
+    ] {
+        let got = squash(&sql(q));
+        assert!(!got.contains("dynamicType"), "{q}: {got}");
+        assert!(!got.contains("AS Dynamic"), "{q}: {got}");
+    }
+    for q in [
+        "UNWIND [true, 1] AS x WITH DISTINCT x MATCH (u:User) WHERE u.user_id = x RETURN u.name",
+        "UNWIND [true, 1] AS x WITH x AS y MATCH (u:User) WHERE u.user_id = y RETURN u.name",
+        "UNWIND [true, 1] AS x MATCH (u:User {user_id: x}) RETURN u.name",
+    ] {
+        let got = squash(&sql(q));
+        assert!(got.contains("ifNull("), "{q}: {got}");
+    }
+    let got = squash(&sql("UNWIND [true, null, 1] AS x RETURN count(x) AS c"));
+    assert!(got.contains("countIf(NOT isNull("), "{got}");
+    // With a proved-number partner (a typed column) the pre-fix
+    // classification emitted the `dynamicType` exclusion (Code 43
+    // live); on a typed schema no parameter shape may spell it.
+    let typed_users = GraphSchemaConfig::from_yaml_str(
+        "name: boolnum_param\n\
+         graph_schema:\n  \
+         nodes:\n    - label: User\n      database: db\n      table: u\n      \
+          node_id: user_id\n      property_mappings: {user_id: user_id, name: name}\n      \
+          column_types: {user_id: UInt64, name: String}\n  \
+         edges:\n    - type: FOLLOWS\n      database: db\n      table: f\n      \
+          from_id: from_id\n      to_id: to_id\n      from_node: User\n      to_node: User\n      \
+          property_mappings: {}\n",
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap();
+    for q in [
+        "UNWIND $ids AS x MATCH (u:User) WHERE u.user_id = x RETURN u.name",
+        "MATCH (u:User) WHERE u.user_id = $ids[0] RETURN u.name",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WHERE a.user_id = $ids[0] RETURN b.name",
+    ] {
+        let got = squash(
+            &translate_bound_plan(q, &typed_users, &ReadOptions::default())
+                .unwrap_or_else(|e| panic!("{q}: {e}"))
+                .sql,
+        );
+        assert!(!got.contains("dynamicType($"), "{q}: {got}");
+        assert!(!got.contains("dynamicType(w"), "{q}: {got}");
+    }
+    // The carried literal join on the typed schema does guard, with
+    // the cross-kind exclusion (the partner is a proved number).
+    let got = squash(
+        &translate_bound_plan(
+            "UNWIND [true, 1] AS x WITH x AS y MATCH (u:User) WHERE u.user_id = y RETURN u.name",
+            &typed_users,
+            &ReadOptions::default(),
+        )
+        .unwrap()
+        .sql,
+    );
+    assert!(got.contains("dynamicType("), "{got}");
+    assert!(got.contains("ifNull("), "{got}");
+}
+
 /// #1573 review: a subscript read off a bool-and-number list whose
 /// element type is known casts back to that type, so `sum`/`AND`/a
 /// filter consume a native value (`sum` of a `Dynamic` is Code 43);
