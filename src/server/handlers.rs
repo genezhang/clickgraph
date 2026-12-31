@@ -424,6 +424,66 @@ fn schema_restore_in_progress_response(app_state: &AppState) -> Option<Response>
     Some(resp)
 }
 
+/// `GET /capabilities` — what this build/process actually supports, derived
+/// live from `ServerConfig` and the procedure registry at request time (no
+/// static copy to rot). Bounded by construction: everything is fixed-size
+/// except the procedure list, which is the registry's own names.
+///
+/// Like `/health` this is public (no RBAC gate/audit): it is the discovery
+/// probe clients make before they can authenticate. The registry stores fn
+/// pointers only — no argument metadata — so a procedure's `signature` is
+/// the same `{name}()` derivation `dbms.procedures()` already uses; the
+/// SQL-routed procedures (vector/fulltext search, APOC export) bypass the
+/// registry and are not listed here.
+pub async fn capabilities_handler(
+    State(app_state): State<Arc<AppState>>,
+) -> Json<serde_json::Value> {
+    let config = &app_state.config;
+    let mut dialects = vec!["clickhouse"];
+    if cfg!(feature = "databricks") {
+        dialects.push("databricks");
+    }
+    let registry = crate::procedures::ProcedureRegistry::new();
+    let mut names: Vec<&str> = registry.names();
+    names.sort_unstable();
+    let procedures: Vec<serde_json::Value> = names
+        .into_iter()
+        .map(|name| serde_json::json!({ "name": name, "signature": format!("{name}()") }))
+        .collect();
+    Json(serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "http": { "host": config.http_host, "port": config.http_port },
+        "bolt": {
+            "host": config.bolt_host,
+            "port": config.bolt_port,
+            "enabled": config.bolt_enabled,
+        },
+        "dialects": dialects,
+        "procedures": procedures,
+        "limits": {
+            "max_concurrent_queries": config.max_concurrent_queries,
+            "max_bolt_connections": config.max_bolt_connections,
+            "max_request_body_bytes": config.max_request_body_bytes,
+            "query_timeout_secs": config.query_timeout_secs,
+            "max_cte_depth": config.max_cte_depth,
+            "schema_replay_max_rows": config.schema_replay_max_rows,
+            "schema_replay_max_bytes": config.schema_replay_max_bytes,
+        },
+        "features": {
+            "tls_compiled": cfg!(feature = "tls"),
+            "tls_enabled": config.tls_enabled,
+            "embedded_compiled": cfg!(feature = "embedded"),
+            "embedded": config.embedded,
+            "databricks_compiled": cfg!(feature = "databricks"),
+            "databricks": config.databricks,
+            "schema_persistence": match config.schema_persistence {
+                crate::config::SchemaPersistenceMode::Off => "off",
+                crate::config::SchemaPersistenceMode::Clickhouse => "clickhouse",
+            },
+        },
+    }))
+}
+
 /// Simple test endpoint
 pub async fn simple_test_handler() -> impl IntoResponse {
     "Hello from simple test"
@@ -3124,13 +3184,29 @@ pub async fn get_schema_handler(
             let node_count = schema.all_node_schemas().len();
             let relationship_count = schema.get_relationships_schemas().len();
 
-            Ok(Json(serde_json::json!({
+            let mut body = serde_json::json!({
                 "schema_name": schema_name,
                 "node_types": node_count,
                 "relationship_types": relationship_count,
                 "nodes": schema.all_node_schemas().keys().collect::<Vec<_>>(),
                 "relationships": schema.get_relationships_schemas().keys().collect::<Vec<_>>()
-            })))
+            });
+            // Additive: the schema's config as YAML, serialized from the
+            // live parsed `GraphSchemaConfig` (the raw text a POST carried
+            // is dropped at load). This is what `cg schema export` bundles;
+            // comments/formatting of the original are not retained, the
+            // parsed config is. Omitted (not null) when this name has no
+            // view config — the pre-existing shape is unchanged then.
+            if let Ok(view_config) = graph_catalog::get_view_config_by_name(&schema_name).await {
+                match serde_yaml::to_string(&view_config) {
+                    Ok(yaml) => body["config_content"] = serde_json::json!(yaml),
+                    Err(e) => log::warn!(
+                        "schema '{}': serializing its config for GET failed: {e}",
+                        schema_registry::log_safe(&schema_name)
+                    ),
+                }
+            }
+            Ok(Json(body))
         }
         Err(e) => {
             if let Some(resp) = schema_restore_in_progress_response(&app_state) {
