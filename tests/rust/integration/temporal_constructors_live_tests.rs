@@ -12,7 +12,10 @@ use clickgraph::graph_catalog::graph_schema::GraphSchema;
 fn schema() -> GraphSchema {
     GraphSchemaConfig::from_yaml_str(
         "graph_schema:\n  nodes:\n    - label: M\n      database: live_1487\n      \
-         table: m\n      node_id: id\n      property_mappings:\n        id: id\n  edges: []\n",
+         table: m\n      node_id: id\n      property_mappings:\n        id: id\n    - label: User\n      \
+         database: live_1487\n      table: users\n      node_id: id\n      property_mappings:\n        \
+         id: id\n    - label: TY\n      database: live_1487\n      table: tys\n      node_id: id\n      \
+         property_mappings:\n        id: id\n        dt: dt\n  edges: []\n",
     )
     .unwrap()
     .to_graph_schema()
@@ -91,6 +94,8 @@ async fn temporal_constructors_answer_on_live_clickhouse_1487() {
     // The formatted-String spelling is exact on both generations, so
     // pin exact value + meta per version (discriminated by `version()`):
     // a regression to either typed encoding fails the meta assertion.
+    // #1629 round 2: the NULL-safe `OrNull` parse makes the meta type
+    // `Nullable(String)` (was `String`); the value is unchanged.
     let version_json: Value =
         serde_json::from_str(&post("SELECT version() AS v FORMAT JSON").await).unwrap();
     let version = version_json["data"][0]["v"].as_str().unwrap().to_string();
@@ -107,15 +112,24 @@ async fn temporal_constructors_answer_on_live_clickhouse_1487() {
         // out per arm so a typed-encoding regression fails by name.
         match generation.as_str() {
             "25.8" => {
-                assert_eq!(ty, "String", "{cypher} on 25.8: {meta:?} {rows:?}");
+                assert_eq!(
+                    ty, "Nullable(String)",
+                    "{cypher} on 25.8: {meta:?} {rows:?}"
+                );
                 assert_eq!(v, "10:30:00", "{cypher} on 25.8: {meta:?} {rows:?}");
             }
             "26.7" => {
-                assert_eq!(ty, "String", "{cypher} on 26.7: {meta:?} {rows:?}");
+                assert_eq!(
+                    ty, "Nullable(String)",
+                    "{cypher} on 26.7: {meta:?} {rows:?}"
+                );
                 assert_eq!(v, "10:30:00", "{cypher} on 26.7: {meta:?} {rows:?}");
             }
             other => {
-                assert_eq!(ty, "String", "{cypher} on {other}: {meta:?} {rows:?}");
+                assert_eq!(
+                    ty, "Nullable(String)",
+                    "{cypher} on {other}: {meta:?} {rows:?}"
+                );
                 assert_eq!(v, "10:30:00", "{cypher} on {other}: {meta:?} {rows:?}");
             }
         }
@@ -137,6 +151,61 @@ async fn temporal_constructors_answer_on_live_clickhouse_1487() {
     let (_, rows) = live("RETURN datetime({epochMillis: 1710000000000}) AS v").await;
     assert_eq!(rows[0]["v"].as_i64(), Some(1710000000000), "{rows:?}");
 
+    // #1629 round 2: the time spelling is NULL-safe — a NULL input (a
+    // literal null, an UNWIND element, or an unmatched OPTIONAL MATCH
+    // property) answers NULL, never a ClickHouse Code 70/41/349.
+    let (_, rows) = live("RETURN localtime(null) AS v").await;
+    assert!(rows[0]["v"].is_null(), "localtime(null): {rows:?}");
+    let (_, rows) = live("UNWIND ['10:30:15', null] AS s RETURN localtime(s) AS v").await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0]["v"].as_str(), Some("10:30:15"), "{rows:?}");
+    assert!(rows[1]["v"].is_null(), "{rows:?}");
+    post("CREATE DATABASE IF NOT EXISTS live_1487").await;
+    post("DROP TABLE IF EXISTS live_1487.users").await;
+    post("CREATE TABLE live_1487.users (id UInt64) ENGINE = MergeTree ORDER BY id").await;
+    post("INSERT INTO live_1487.users VALUES (1)").await;
+    post("DROP TABLE IF EXISTS live_1487.tys").await;
+    post(
+        "CREATE TABLE live_1487.tys (id UInt64, dt Nullable(String)) ENGINE = MergeTree ORDER BY id",
+    )
+    .await;
+    let (_, rows) =
+        live("MATCH (u:User) OPTIONAL MATCH (t:TY {id: 99}) RETURN localtime(t.dt) AS v").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0]["v"].is_null(), "OPTIONAL MATCH localtime: {rows:?}");
+    // A component of a NULL time is NULL too.
+    let (_, rows) = live("RETURN time(null).hour AS v").await;
+    assert!(rows[0]["v"].is_null(), "time(null).hour: {rows:?}");
+
+    // #1629 round 2: duration arithmetic on a time wraps at midnight and
+    // stays a time (the interval applies before the time-of-day format).
+    for (cypher, want) in [
+        (
+            "RETURN localtime('10:30:15') + duration({hours: 1}) AS v",
+            "11:30:15",
+        ),
+        (
+            "RETURN localtime('10:30:15') - duration({hours: 1}) AS v",
+            "09:30:15",
+        ),
+        (
+            "RETURN duration({hours: 1}) + localtime('10:30:15') AS v",
+            "11:30:15",
+        ),
+        (
+            "RETURN localtime('23:30:15') + duration({hours: 2}) AS v",
+            "01:30:15",
+        ),
+    ] {
+        let (_, rows) = live(cypher).await;
+        assert_eq!(rows[0]["v"].as_str(), Some(want), "{cypher}: {rows:?}");
+    }
+
+    // #1629 round 2: `makeDate32` spells 1900 exactly (the old `makeDate`
+    // clamped it to 1970-01-01).
+    let (_, rows) = live("RETURN date({year: 1900, month: 1, day: 1}) AS v").await;
+    assert_eq!(rows[0]["v"].as_str(), Some("1900-01-01"), "{rows:?}");
+
     // Refused forms stay loud with ClickGraph's `Unsupported` at
     // translation — no SQL reaches ClickHouse, so no CH error code.
     for (cypher, why) in [
@@ -152,6 +221,28 @@ async fn temporal_constructors_answer_on_live_clickhouse_1487() {
         ("RETURN time('10:30:00+01:00') AS v", "time()"),
         ("RETURN time('10:30:00Z') AS v", "time()"),
         ("RETURN time({hour: 10, minute: 30}) AS v", "temporal map"),
+        // #1629 round 2: literal out-of-range components are refused at
+        // lowering, never silently clamped/rolled by the engine.
+        (
+            "RETURN date({year: 2024, month: 13, day: 1}) AS v",
+            "temporal map",
+        ),
+        (
+            "RETURN date({year: 2024, month: 2, day: 30}) AS v",
+            "temporal map",
+        ),
+        (
+            "RETURN date({year: 2023, month: 2, day: 29}) AS v",
+            "temporal map",
+        ),
+        (
+            "RETURN datetime({year: 1800, month: 1, day: 1}) AS v",
+            "temporal map",
+        ),
+        (
+            "RETURN datetime({year: 2024, month: 1, day: 1, hour: 25}) AS v",
+            "temporal map",
+        ),
     ] {
         let err =
             clickgraph::clickhouse_query_generator::cypher_to_sql(cypher, &schema()).unwrap_err();

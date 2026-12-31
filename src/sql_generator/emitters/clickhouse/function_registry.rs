@@ -1059,7 +1059,7 @@ lazy_static::lazy_static! {
         });
 
         // localtime()/time() spell as the Neo4j time-of-day string
-        // `formatDateTime(CAST(toTime(parse(arg)) AS DateTime), '%H:%i:%S')`
+        // `formatDateTime(parseDateTime64BestEffortOrNull(toString(arg), 3), '%H:%i:%S')`
         // (#1487, live-verified 25.8.12 + 26.7.38): plain `toTime(x)`
         // rejects a String argument on 25.8 (Code 43), and through the
         // parse it returns that version's fixed-date DateTime
@@ -1067,9 +1067,11 @@ lazy_static::lazy_static! {
         // the server forwards ClickHouse JSON verbatim. 26.7's `toTime`
         // returns its new Time type (`10:30:00`), but 25.8 has no Time
         // type outside `enable_time_time64_type`, so the exact value on
-        // both versions is the formatted String. `toString` in the parse
-        // accepts a DateTime/Date argument unchanged and keeps NULL NULL.
-        // Databricks is refused at lowering, never spelled here.
+        // both versions is the formatted String. The `OrNull` parse keeps
+        // a NULL argument NULL (#1629 round 2: the CAST/toTime spelling
+        // errored Code 70 on NULL on both versions); `toString` accepts a
+        // DateTime/Date argument unchanged. Databricks is refused at
+        // lowering, never spelled here.
         m.insert("localtime", FunctionMapping {
             neo4j_name: "localtime",
             clickhouse_name: "formatDateTime",
@@ -1083,7 +1085,7 @@ lazy_static::lazy_static! {
                 } else {
                     vec![
                         format!(
-                            "CAST(toTime(parseDateTime64BestEffort(toString({}), 3)) AS DateTime)",
+                            "parseDateTime64BestEffortOrNull(toString({}), 3)",
                             args[0]
                         ),
                         "'%H:%i:%S'".to_string(),
@@ -1106,7 +1108,7 @@ lazy_static::lazy_static! {
                 } else {
                     vec![
                         format!(
-                            "CAST(toTime(parseDateTime64BestEffort(toString({}), 3)) AS DateTime)",
+                            "parseDateTime64BestEffortOrNull(toString({}), 3)",
                             args[0]
                         ),
                         "'%H:%i:%S'".to_string(),

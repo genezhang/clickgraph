@@ -526,9 +526,68 @@ fn quoted_literal_has_zone_offset(sql: &str) -> bool {
         && b[b.len() - 1].is_ascii_digit()
 }
 
+/// An integer-literal component value, if the rendered SQL is one.
+/// Anything else (a column, a parameter, a float, an expression) is not a
+/// literal and skips the range refusal below — column values stay as
+/// today (a separate issue, #1629 round 2).
+fn literal_int(sql: &str) -> Option<i64> {
+    sql.trim().parse().ok()
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 31,
+    }
+}
+
+/// Whether literal `year`/`month`/`day` components (the effective values
+/// after defaults) are in range (#1629 round 2): month 1..=12 and day
+/// valid for the month/year are refused on both dialects; ClickHouse's
+/// `makeDate32`/`makeDateTime64` silently clamp a year outside
+/// 1900..=2299 (live-verified 25.8 + 26.7), so a literal year there is
+/// refused on ClickHouse only. Non-literal components are not judged.
+fn literal_ymd_in_range(
+    year_sql: &str,
+    month_sql: &str,
+    day_sql: &str,
+    dialect: crate::sql_generator::SqlDialect,
+) -> bool {
+    use crate::sql_generator::SqlDialect;
+    let month = literal_int(month_sql);
+    if let Some(m) = month {
+        if !(1..=12).contains(&m) {
+            return false;
+        }
+    }
+    let year = literal_int(year_sql);
+    if !matches!(dialect, SqlDialect::Databricks) {
+        if let Some(y) = year {
+            if !(1900..=2299).contains(&y) {
+                return false;
+            }
+        }
+    }
+    if let (Some(y), Some(m), Some(d)) = (year, month, literal_int(day_sql)) {
+        if d < 1 || d > days_in_month(y, m) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Component-map spelling for the temporal constructors (#1487), beside
 /// [`interval_expr_for_unit`]: `date({year[, month[, day]]})` spells
-/// `makeDate(y, m, d)` / `make_date(y, m, d)`, and
+/// `makeDate32(y, m, d)` / `make_date(y, m, d)`, and
 /// `datetime({…})` / `localdatetime({…})` spell
 /// `makeDateTime64(y, m, d, h, mi, s, nanosecond / 1e6, 3)`
 /// (a `'UTC'` timezone argument only when `timezone: 'UTC'`) /
@@ -540,8 +599,10 @@ fn quoted_literal_has_zone_offset(sql: &str) -> bool {
 /// `None` — the caller refuses with `unsupported`, never a dialect branch
 /// of its own — for: a missing `year`, an unknown component (including
 /// `epochseconds`), any `timezone` other than the literal `'UTC'`, a
-/// `time({map})`/`localtime({map})` map, a zone-offset string literal, and
-/// `time`/`localtime` in a dialect with no TIME value (Databricks).
+/// `time({map})`/`localtime({map})` map, a zone-offset string literal,
+/// `time`/`localtime` in a dialect with no TIME value (Databricks), and
+/// an out-of-range literal component (#1629 round 2: the engines clamp
+/// or roll those silently, e.g. month 13 → the 1970 sentinel).
 /// `datetime({epochmillis: x})` never reaches here: its identity path
 /// takes precedence at the caller.
 pub(crate) fn temporal_component_expr(
@@ -567,9 +628,14 @@ pub(crate) fn temporal_component_expr(
             let year = get("year")?;
             let month = get("month").unwrap_or("1");
             let day = get("day").unwrap_or("1");
+            if !literal_ymd_in_range(year, month, day, dialect) {
+                return None;
+            }
             Some(match dialect {
                 SqlDialect::Databricks => format!("make_date({year}, {month}, {day})"),
-                _ => format!("makeDate({year}, {month}, {day})"),
+                // `makeDate32`, not `makeDate`: the latter clamps 1900 to
+                // 1970-01-01; Date32 spans 1900..=2299 exactly (#1629).
+                _ => format!("makeDate32({year}, {month}, {day})"),
             })
         }
         "datetime" | "localdatetime" => {
@@ -603,6 +669,22 @@ pub(crate) fn temporal_component_expr(
                 get("hour").unwrap_or("0"),
                 get("minute").unwrap_or("0"),
             );
+            // #1629 round 2: literal out-of-range components refused loud
+            // (the engines clamp/roll them silently — hour 25 rolls into
+            // the next day, year 1800 clamps to 1900).
+            if !literal_ymd_in_range(y, mo, d, dialect) {
+                return None;
+            }
+            let hms_in_range = [
+                (literal_int(h), 0..=23),
+                (literal_int(mi), 0..=59),
+                (literal_int(second), 0..=59),
+            ]
+            .iter()
+            .all(|(v, range)| v.is_none_or(|n| range.contains(&n)));
+            if !hms_in_range {
+                return None;
+            }
             Some(match dialect {
                 SqlDialect::Databricks => {
                     let second = match get("nanosecond") {
@@ -644,13 +726,14 @@ pub(crate) fn temporal_component_expr(
                     if quoted_literal_has_zone_offset(&entry.1) {
                         None
                     } else {
-                        // The registry entry's spelling (#1487): `toTime`
-                        // rejects a String argument on 25.8 (Code 43) and
-                        // otherwise renders that version's fixed-date
-                        // DateTime, not the Neo4j time; the formatted
-                        // String is exact on 25.8 and 26.7 alike.
+                        // The registry entry's spelling (#1487, #1629 round
+                        // 2): `parseDateTime64BestEffortOrNull` keeps a NULL
+                        // argument NULL — the CAST/toTime spelling errored
+                        // Code 70 on NULL input on both versions. The
+                        // formatted String is the exact Neo4j time-of-day
+                        // on 25.8 and 26.7 alike.
                         Some(format!(
-                            "formatDateTime(CAST(toTime(parseDateTime64BestEffort(toString({}), 3)) AS DateTime), '%H:%i:%S')",
+                            "formatDateTime(parseDateTime64BestEffortOrNull(toString({}), 3), '%H:%i:%S')",
                             entry.1
                         ))
                     }
@@ -778,7 +861,7 @@ mod tests {
                 &pairs(&[("year", "2024"), ("month", "3"), ("day", "15")]),
                 ClickHouse
             ),
-            Some("makeDate(2024, 3, 15)".to_string())
+            Some("makeDate32(2024, 3, 15)".to_string())
         );
         assert_eq!(
             temporal_component_expr("date", &pairs(&[("year", "2024")]), Databricks),
@@ -824,7 +907,7 @@ mod tests {
         assert_eq!(
             temporal_component_expr("time", &pairs(&[("value", "'10:30:00'")]), ClickHouse),
             Some(
-                "formatDateTime(CAST(toTime(parseDateTime64BestEffort(toString('10:30:00'), 3)) AS DateTime), '%H:%i:%S')"
+                "formatDateTime(parseDateTime64BestEffortOrNull(toString('10:30:00'), 3), '%H:%i:%S')"
                     .to_string(),
             )
         );

@@ -664,6 +664,29 @@ fn render_interval_arithmetic(op: &OperatorApplication, rendered: &[String]) -> 
                 } else {
                     "-"
                 };
+                // #1629 round 2: a `time()`/`localtime()` operand spells as
+                // a formatted String, so `{time} +/- {interval}` verbatim
+                // adds the interval to the text and answers a date
+                // (`2026-01-01 11:30:15.000`). Splice the arithmetic
+                // inside the format instead: the interval applies to the
+                // parsed time-of-day (wrapping past midnight) and the
+                // formatted result stays a time. ClickHouse only — the
+                // spelling never occurs on Databricks (refused there).
+                if !matches!(dialect, SqlDialect::Databricks) {
+                    let time_sql = &rendered[idx];
+                    if let Some(inner) = time_sql
+                        .strip_prefix("formatDateTime(")
+                        .and_then(|s| s.strip_suffix(", '%H:%i:%S')"))
+                    {
+                        let interval_sql = &rendered[1 - idx];
+                        let spliced = if idx == 0 {
+                            format!("{inner} {sql_op} {interval_sql}")
+                        } else {
+                            format!("{interval_sql} {sql_op} {inner}")
+                        };
+                        return Some(format!("formatDateTime({spliced}, '%H:%i:%S')"));
+                    }
+                }
                 let (lhs, rhs) = (&rendered[0], &rendered[1]);
                 return Some(format!("{} {} {}", lhs, sql_op, rhs));
             }
@@ -2445,10 +2468,11 @@ impl RenderExpr {
                             if let Some(mapping) = get_function_mapping(&fn_name_lower) {
                                 let dialect = crate::server::query_context::get_current_dialect();
                                 // #1487: a component of `time()`/`localtime()`
-                                // reads its typed form cast to DateTime — the
-                                // value spelling is a formatted String, which
-                                // `toHour` &c. reject, and 26.7's Time type
-                                // they reject too.
+                                // reads the typed parse — the value spelling
+                                // is a formatted String, which `toHour` &c.
+                                // reject, and 26.7's Time type they reject
+                                // too. The `OrNull` parse keeps a NULL time's
+                                // component NULL (#1629 round 2).
                                 let arg_sql = match &fn_call.args[0] {
                                     RenderExpr::ScalarFnCall(inner)
                                         if matches!(
@@ -2457,11 +2481,9 @@ impl RenderExpr {
                                         ) =>
                                     {
                                         match inner.args.as_slice() {
-                                            [] => {
-                                                "CAST(toTime(now()) AS DateTime)".to_string()
-                                            }
+                                            [] => "CAST(toTime(now()) AS DateTime)".to_string(),
                                             [a] => format!(
-                                                "CAST(toTime(parseDateTime64BestEffort(toString({}), 3)) AS DateTime)",
+                                                "parseDateTime64BestEffortOrNull(toString({}), 3)",
                                                 a.to_sql()
                                             ),
                                             _ => fn_call.args[0].to_sql(),

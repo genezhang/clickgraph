@@ -6219,16 +6219,19 @@ fn datetime_constructors_lower_to_now_or_a_parse_1487() {
 }
 
 /// #1487: component-map temporal constructors spell from their components
-/// (`makeDate` / `makeDateTime64` on ClickHouse, `make_date` /
+/// (`makeDate32` / `makeDateTime64` on ClickHouse, `make_date` /
 /// `make_timestamp` on Databricks) instead of feeding a map to a parse
 /// function (Code 43); unspellable forms are refused at lowering.
 #[test]
 fn temporal_map_constructors_1487() {
     has(
         "RETURN date({year: 2024, month: 3, day: 15}) AS d",
-        &["makeDate(2024, 3, 15)"],
+        &["makeDate32(2024, 3, 15)"],
     );
-    has("RETURN date({year: 2024}) AS d", &["makeDate(2024, 1, 1)"]);
+    has(
+        "RETURN date({year: 2024}) AS d",
+        &["makeDate32(2024, 1, 1)"],
+    );
     has(
         "RETURN datetime({year: 2024}) AS d",
         &["makeDateTime64(2024, 1, 1, 0, 0, 0, 0, 3)"],
@@ -6263,6 +6266,36 @@ fn temporal_map_constructors_1487() {
     not_lowered(
         "RETURN datetime({epochseconds: 1700000000}) AS d",
         "temporal map",
+    );
+    // #1629 round 2: literal out-of-range components refused at lowering
+    // (the engines clamp/roll them silently); leap-day and 1900 spell.
+    not_lowered(
+        "RETURN date({year: 2024, month: 13, day: 1}) AS d",
+        "temporal map",
+    );
+    not_lowered(
+        "RETURN date({year: 2024, month: 2, day: 30}) AS d",
+        "temporal map",
+    );
+    not_lowered(
+        "RETURN date({year: 2023, month: 2, day: 29}) AS d",
+        "temporal map",
+    );
+    not_lowered(
+        "RETURN datetime({year: 1800, month: 1, day: 1}) AS d",
+        "temporal map",
+    );
+    not_lowered(
+        "RETURN datetime({year: 2024, month: 1, day: 1, hour: 25}) AS d",
+        "temporal map",
+    );
+    has(
+        "RETURN date({year: 2024, month: 2, day: 29}) AS d",
+        &["makeDate32(2024, 2, 29)"],
+    );
+    has(
+        "RETURN date({year: 1900, month: 1, day: 1}) AS d",
+        &["makeDate32(1900, 1, 1)"],
     );
     // `datetime({epochmillis: x})` keeps today's identity path.
     let got = sql("RETURN datetime({epochMillis: 1710000000000}) AS d");
@@ -6308,11 +6341,11 @@ fn time_constructor_maps_to_time_1487() {
     // fix round 2, live-verified).
     has(
         "RETURN time('10:30:00') AS t",
-        &["formatDateTime(CAST(toTime(parseDateTime64BestEffort(toString('10:30:00'), 3)) AS DateTime), '%H:%i:%S')"],
+        &["formatDateTime(parseDateTime64BestEffortOrNull(toString('10:30:00'), 3), '%H:%i:%S')"],
     );
     has(
         "RETURN localtime('10:30:00') AS t",
-        &["formatDateTime(CAST(toTime(parseDateTime64BestEffort(toString('10:30:00'), 3)) AS DateTime), '%H:%i:%S')"],
+        &["formatDateTime(parseDateTime64BestEffortOrNull(toString('10:30:00'), 3), '%H:%i:%S')"],
     );
     has(
         "RETURN localtime() AS t",
@@ -6321,7 +6354,21 @@ fn time_constructor_maps_to_time_1487() {
     // A component of a `time()` reads the typed form, not the String.
     has(
         "RETURN time('10:30:00').hour AS h",
-        &["toHour(CAST(toTime(parseDateTime64BestEffort(toString('10:30:00'), 3)) AS DateTime))"],
+        &["toHour(parseDateTime64BestEffortOrNull(toString('10:30:00'), 3))"],
+    );
+    // #1629 round 2: the interval applies before the time-of-day format
+    // (wrapping past midnight), never to the formatted text.
+    has(
+        "RETURN localtime('10:30:15') + duration({hours: 1}) AS v",
+        &["formatDateTime(parseDateTime64BestEffortOrNull(toString('10:30:15'), 3) + toIntervalHour(1), '%H:%i:%S')"],
+    );
+    has(
+        "RETURN localtime('10:30:15') - duration({hours: 1}) AS v",
+        &["formatDateTime(parseDateTime64BestEffortOrNull(toString('10:30:15'), 3) - toIntervalHour(1), '%H:%i:%S')"],
+    );
+    has(
+        "RETURN duration({hours: 1}) + localtime('10:30:15') AS v",
+        &["formatDateTime(toIntervalHour(1) + parseDateTime64BestEffortOrNull(toString('10:30:15'), 3), '%H:%i:%S')"],
     );
     not_lowered("RETURN time('10:30:00+01:00') AS t", "time()");
     not_lowered("RETURN time('10:30:00Z') AS t", "time()");
