@@ -202,7 +202,22 @@ pub struct CallClause<'a> {
     pub procedure_name: &'a str,
     pub arguments: Vec<CallArgument<'a>>,
     /// Optional YIELD clause to select specific return fields
-    pub yield_items: Option<Vec<&'a str>>,
+    pub yield_items: Option<Vec<YieldItem<'a>>>,
+}
+
+/// One `YIELD` item: an output column and its optional `AS` alias
+/// (complex-14 yields `graphName AS graphNameremoved`).
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub struct YieldItem<'a> {
+    pub name: &'a str,
+    pub alias: Option<&'a str>,
+}
+
+impl YieldItem<'_> {
+    /// The name the output binds in the scope.
+    pub fn output_name(&self) -> &str {
+        self.alias.unwrap_or(self.name)
+    }
 }
 
 #[derive(Debug, PartialEq, Clone)]

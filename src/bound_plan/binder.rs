@@ -82,6 +82,9 @@ pub fn bind_statement(
         clause: 0,
         writes: None,
         created: Vec::new(),
+        schema: schema.clone(),
+        graphs: HashMap::new(),
+        graph_vars: HashMap::new(),
     };
     let (first_plan, first_cols) = b.bind_query(&stmt.first)?;
     if first_cols.is_empty() {
@@ -164,6 +167,16 @@ struct Binder {
     /// The variables a CREATE of the write statement named: not readable
     /// by a later clause yet.
     created: Vec<String>,
+    /// The schema statements bind against (a projection's subqueries bind
+    /// against it too, #1585 slice 2).
+    schema: GraphSchema,
+    /// Statement-scoped projections (#1585 slice 2): graph name -> its
+    /// relationship query's weight column name, when it declares one.
+    /// Never catalog state: a fresh statement starts empty.
+    graphs: HashMap<String, Option<String>>,
+    /// A YIELDed graph-name binding -> the graph it names, when the name
+    /// is known at bind.
+    graph_vars: HashMap<VarId, String>,
 }
 
 /// Bind a statement of updating clauses (SET / REMOVE / DELETE) after a
@@ -186,6 +199,9 @@ pub fn bind_write_statement(
         clause: 0,
         writes: Some(Vec::new()),
         created: Vec::new(),
+        schema: schema.clone(),
+        graphs: HashMap::new(),
+        graph_vars: HashMap::new(),
     };
     let (plan, columns) = b.bind_query(&stmt.first)?;
     let writes = b.writes.take().unwrap_or_default();
@@ -526,6 +542,14 @@ impl Binder {
                 Clause::Call(call) => {
                     (op, scope) = self.bind_procedure_call(op, scope, call, idx)?;
                 }
+                Clause::Filter(w) => {
+                    let predicate = self.expr(&w.conditions, &[&scope])?;
+                    no_aggregate(&predicate, AGGREGATE_MISPLACED)?;
+                    op = BoundOp::Filter {
+                        input: Box::new(op),
+                        predicate,
+                    };
+                }
                 Clause::CallSubquery(c) => {
                     if self.writes.is_some() {
                         return Err(BindError::Unsupported(
@@ -546,14 +570,7 @@ impl Binder {
                                 }),
                                 _ => false,
                             });
-                    if !c.query.unions.is_empty() {
-                        if !imports {
-                            return Err(BindError::Unsupported(
-                                "a CALL { } subquery with UNION that does not import outer \
-                                 names"
-                                    .to_string(),
-                            ));
-                        }
+                    if !c.query.unions.is_empty() && imports {
                         // Every arm is bound on its own copy of the outer
                         // plan: a non-deterministic call in it would be drawn
                         // once per arm, where Neo4j draws it once.
@@ -597,7 +614,13 @@ impl Binder {
                         scope = body_scope;
                     } else {
                         // A fresh scope: the body reads no outer variable.
-                        let (plan, outputs) = self.bind_query(&c.query.first)?;
+                        // A UNION body binds arm by arm on the same
+                        // bindings (bi-15's dijkstra arm + its -1 arm).
+                        let (plan, outputs) = if c.query.unions.is_empty() {
+                            self.bind_query(&c.query.first)?
+                        } else {
+                            self.bind_fresh_union(&c.query)?
+                        };
                         if outputs.is_empty() {
                             return Err(BindError::Invalid(
                                 "A CALL { } subquery must conclude with RETURN".to_string(),
@@ -642,10 +665,11 @@ impl Binder {
 
     /// Bind an in-query procedure `CALL` as a plan segment (#1585), never
     /// handler text routing. A standalone CALL (no clause yet) keeps
-    /// `NotARead` for its entry point. The SQL-native subset
-    /// (`apoc.path.subgraphNodes`) binds here; the host segment (`gds.*`,
-    /// slice 2) and every other in-query procedure are a loud
-    /// `Unsupported` naming the procedure.
+    /// `NotARead` for its entry point — except the `gds.*` segments, which
+    /// bind from the empty input too (bi-15 opens with a drop). The
+    /// SQL-native subset (`apoc.path.subgraphNodes`) and the host segment
+    /// (`gds.*`, slice 2) bind here; every other in-query procedure is a
+    /// loud `Unsupported` naming it.
     fn bind_procedure_call(
         &mut self,
         input: BoundOp,
@@ -654,29 +678,341 @@ impl Binder {
         clause: usize,
     ) -> Result<(BoundOp, Scope), BindError> {
         let name = call.procedure_name;
-        if name == "apoc.path.subgraphNodes" {
-            if self.writes.is_some() {
-                return Err(BindError::Unsupported(
-                    "procedure `apoc.path.subgraphNodes` in a write statement".to_string(),
-                ));
-            }
-            return self.bind_subgraph_nodes(input, scope, call, clause);
+        if self.writes.is_some() {
+            return Err(BindError::Unsupported(format!(
+                "procedure `{name}` in a write statement"
+            )));
         }
-        if matches!(input, BoundOp::Unit) && scope.entries().is_empty() {
-            return Err(BindError::NotARead("CALL"));
-        }
-        let host = matches!(
-            name,
-            "gds.graph.project.cypher" | "gds.graph.drop" | "gds.shortestPath.dijkstra.stream"
-        );
-        Err(BindError::Unsupported(format!(
-            "in-query procedure `{name}`{}",
-            if host {
-                " (host segment, #1585 slice 2)"
-            } else {
-                ""
+        match name {
+            "apoc.path.subgraphNodes" => self.bind_subgraph_nodes(input, scope, call, clause),
+            "gds.graph.project.cypher" => self.bind_project_graph(input, scope, call, clause),
+            "gds.graph.drop" => self.bind_drop_graph(input, scope, call, clause),
+            "gds.shortestPath.dijkstra.stream" => self.bind_dijkstra(input, scope, call, clause),
+            _ if matches!(input, BoundOp::Unit) && scope.entries().is_empty() => {
+                Err(BindError::NotARead("CALL"))
             }
-        )))
+            _ => Err(BindError::Unsupported(format!(
+                "in-query procedure `{name}`"
+            ))),
+        }
+    }
+
+    /// The bindings a `YIELD` produces from `canonical` (name, declared
+    /// type) in declaration order: no YIELD binds them all; a YIELD binds
+    /// the named subset, in YIELD order. An unknown output names the
+    /// procedure and the output.
+    fn yield_bindings(
+        &mut self,
+        scope: &Scope,
+        call: &CallClause<'_>,
+        proc: &str,
+        canonical: &[(&str, SegType)],
+        clause: usize,
+    ) -> Result<Vec<(String, VarId, SegType)>, BindError> {
+        let wanted: Vec<(&str, SegType)> = match call.yield_items.as_deref() {
+            None => canonical.to_vec(),
+            Some(items) => {
+                let mut out: Vec<(&str, SegType)> = Vec::new();
+                for item in items {
+                    let Some((_, ty)) = canonical.iter().find(|(n, _)| *n == item.name) else {
+                        return Err(BindError::Invalid(format!(
+                            "procedure `{proc}`: unknown output `{}`",
+                            item.name
+                        )));
+                    };
+                    let bound = item.output_name();
+                    if out.iter().any(|(n, _)| *n == bound) || scope.lookup(bound).is_some() {
+                        return Err(BindError::AlreadyDeclared(bound.to_string()));
+                    }
+                    out.push((bound, ty.clone()));
+                }
+                out
+            }
+        };
+        let mut out = Vec::new();
+        for (name, ty) in wanted {
+            if scope.lookup(name).is_some() {
+                return Err(BindError::AlreadyDeclared(name.to_string()));
+            }
+            let var = self.new_binding(
+                Some(name),
+                BindingKind::Value,
+                false,
+                BindingSource::Projection { clause, of: None },
+            );
+            out.push((name.to_string(), var, ty));
+        }
+        Ok(out)
+    }
+
+    /// Insert YIELD outputs into `scope` (their names were checked fresh).
+    fn insert_yielded(scope: &mut Scope, outputs: &[(String, VarId, SegType)]) {
+        for (name, var, _) in outputs {
+            scope.insert(name, *var);
+        }
+    }
+
+    /// A string-literal procedure argument (`a projection's node query`).
+    fn literal_string(e: &Expression<'_>, proc: &str, what: &str) -> Result<String, BindError> {
+        match e {
+            Expression::Literal(AstLiteral::String(s)) => Ok(s.to_string()),
+            _ => Err(BindError::Unsupported(format!(
+                "procedure `{proc}`: {what} must be a string literal"
+            ))),
+        }
+    }
+
+    /// A projection's Cypher string through the clause-list parser, bound
+    /// against this statement's schema (#1585 slice 2).
+    fn projection_query(
+        &self,
+        text: &str,
+        what: &str,
+        proc: &str,
+    ) -> Result<BoundStatement, BindError> {
+        let (_, stmt) = crate::open_cypher_parser::clause_list::parse_clause_statement(text)
+            .map_err(|e| BindError::Invalid(format!("procedure `{proc}`: {what}: {e:?}")))?;
+        bind_statement(&stmt, &self.schema).map_err(|e| match e {
+            BindError::Invalid(m) | BindError::Unsupported(m) => {
+                BindError::Invalid(format!("procedure `{proc}`: {what}: {m}"))
+            }
+            other => other,
+        })
+    }
+
+    /// The graph name a bound expression names at bind, when it is a
+    /// string literal.
+    fn known_name(e: &LogicalExpr) -> Option<String> {
+        match e {
+            LogicalExpr::Literal(Literal::String(s)) => Some(s.clone()),
+            _ => None,
+        }
+    }
+
+    /// `gds.graph.project.cypher(name, nodeQuery, relQuery) YIELD graphName`:
+    /// registers a statement-scoped projection; the executor fetches its
+    /// relations once per statement. One row per input row.
+    fn bind_project_graph(
+        &mut self,
+        input: BoundOp,
+        mut scope: Scope,
+        call: &CallClause<'_>,
+        clause: usize,
+    ) -> Result<(BoundOp, Scope), BindError> {
+        let proc = "gds.graph.project.cypher";
+        if call.arguments.len() != 3 {
+            return Err(BindError::Unsupported(format!(
+                "procedure `{proc}`: expected (name, nodeQuery, relQuery)"
+            )));
+        }
+        let name = self.expr(&call.arguments[0].value, &[&scope])?;
+        let node_text = Self::literal_string(&call.arguments[1].value, proc, "node query")?;
+        let rel_text = Self::literal_string(&call.arguments[2].value, proc, "relationship query")?;
+        let node_query = self.projection_query(&node_text, "node query", proc)?;
+        let rel_query = self.projection_query(&rel_text, "relationship query", proc)?;
+        if node_query.columns.len() != 1 {
+            return Err(BindError::Invalid(format!(
+                "procedure `{proc}`: node query must return exactly one column (the node id), \
+                 got {}",
+                node_query.columns.len()
+            )));
+        }
+        if !(2..=3).contains(&rel_query.columns.len()) {
+            return Err(BindError::Invalid(format!(
+                "procedure `{proc}`: relationship query must return source and target \
+                 (and optionally a weight), got {} column(s)",
+                rel_query.columns.len()
+            )));
+        }
+        let weight = (rel_query.columns.len() == 3).then(|| rel_query.columns[2].0.clone());
+        if let Some(n) = Self::known_name(&name) {
+            if self.graphs.contains_key(&n) {
+                return Err(BindError::Invalid(format!(
+                    "procedure `{proc}`: graph `{n}` already exists"
+                )));
+            }
+            self.graphs.insert(n, weight);
+        }
+        let outputs =
+            self.yield_bindings(&scope, call, proc, &[("graphName", SegType::Str)], clause)?;
+        let graph = outputs[0].1;
+        if let Some(n) = Self::known_name(&name) {
+            self.graph_vars.insert(graph, n);
+        }
+        Self::insert_yielded(&mut scope, &outputs);
+        Ok((
+            BoundOp::ProjectGraph {
+                input: Box::new(input),
+                name,
+                graph,
+                node_query: Box::new(node_query),
+                rel_query: Box::new(rel_query),
+            },
+            scope,
+        ))
+    }
+
+    /// `gds.graph.drop(name, require) YIELD graphName`: removes the
+    /// statement-scoped registration and echoes the name.
+    fn bind_drop_graph(
+        &mut self,
+        input: BoundOp,
+        mut scope: Scope,
+        call: &CallClause<'_>,
+        clause: usize,
+    ) -> Result<(BoundOp, Scope), BindError> {
+        let proc = "gds.graph.drop";
+        if call.arguments.len() != 2 {
+            return Err(BindError::Unsupported(format!(
+                "procedure `{proc}`: expected (name, require)"
+            )));
+        }
+        let name = self.expr(&call.arguments[0].value, &[&scope])?;
+        let require = self.expr(&call.arguments[1].value, &[&scope])?;
+        if let (Some(n), LogicalExpr::Literal(Literal::Boolean(true))) =
+            (Self::known_name(&name), &require)
+        {
+            if !self.graphs.contains_key(&n) {
+                return Err(BindError::Invalid(format!(
+                    "procedure `{proc}`: graph `{n}` does not exist"
+                )));
+            }
+        }
+        if let Some(n) = Self::known_name(&name) {
+            self.graphs.remove(&n);
+            self.graph_vars.retain(|_, g| *g != n);
+        }
+        let outputs =
+            self.yield_bindings(&scope, call, proc, &[("graphName", SegType::Str)], clause)?;
+        let graph = outputs[0].1;
+        Self::insert_yielded(&mut scope, &outputs);
+        Ok((
+            BoundOp::DropGraph {
+                input: Box::new(input),
+                name,
+                graph,
+                require,
+            },
+            scope,
+        ))
+    }
+
+    /// The outputs `gds.shortestPath.dijkstra.stream` yields, with their
+    /// declared types.
+    fn dijkstra_outputs() -> Vec<(&'static str, SegType)> {
+        use SegType::{Float, Int, List};
+        vec![
+            ("index", Int),
+            ("sourceNode", Int),
+            ("targetNode", Int),
+            ("totalCost", Float),
+            ("nodeIds", List(Box::new(Int))),
+            ("costs", List(Box::new(Float))),
+            ("path", List(Box::new(Int))),
+        ]
+    }
+
+    /// `gds.shortestPath.dijkstra.stream(graph, {sourceNode, targetNode,
+    /// relationshipWeightProperty}) YIELD …`: a per-row host segment over
+    /// a projection this statement registered.
+    fn bind_dijkstra(
+        &mut self,
+        input: BoundOp,
+        mut scope: Scope,
+        call: &CallClause<'_>,
+        clause: usize,
+    ) -> Result<(BoundOp, Scope), BindError> {
+        let proc = "gds.shortestPath.dijkstra.stream";
+        if call.arguments.len() != 2 {
+            return Err(BindError::Unsupported(format!(
+                "procedure `{proc}`: expected (graph, config)"
+            )));
+        }
+        let Expression::MapLiteral(entries) = &call.arguments[1].value else {
+            return Err(BindError::Unsupported(format!(
+                "procedure `{proc}`: config must be a map literal"
+            )));
+        };
+        let mut source: Option<Expression<'_>> = None;
+        let mut target: Option<Expression<'_>> = None;
+        let mut weight_property: Option<String> = None;
+        for (key, value) in entries {
+            match key.as_ref() {
+                "sourceNode" => source = Some(value.clone()),
+                "targetNode" => target = Some(value.clone()),
+                "relationshipWeightProperty" => {
+                    weight_property = Some(Self::literal_string(
+                        value,
+                        proc,
+                        "relationshipWeightProperty",
+                    )?);
+                }
+                other => {
+                    return Err(BindError::Unsupported(format!(
+                        "procedure `{proc}`: unknown config key `{other}`"
+                    )))
+                }
+            }
+        }
+        let (Some(source_ast), Some(target_ast)) = (source, target) else {
+            return Err(BindError::Invalid(format!(
+                "procedure `{proc}`: config must carry sourceNode and targetNode"
+            )));
+        };
+        // The graph must be one this statement projected: a literal name
+        // in the registry, or a YIELDed name binding that names one.
+        let graph_name = match &call.arguments[0].value {
+            Expression::Literal(AstLiteral::String(n)) => n.to_string(),
+            Expression::Variable(v) => {
+                let Some(var) = scope.lookup(v) else {
+                    return Err(BindError::UndefinedVariable(v.to_string()));
+                };
+                match self.graph_vars.get(&var) {
+                    Some(n) => n.clone(),
+                    None => {
+                        return Err(BindError::Invalid(format!(
+                            "procedure `{proc}`: `{v}` names no graph this statement projected"
+                        )))
+                    }
+                }
+            }
+            _ => {
+                return Err(BindError::Unsupported(format!(
+                    "procedure `{proc}`: graph must be a name or a projected graphName"
+                )))
+            }
+        };
+        let Some(declared_weight) = self.graphs.get(&graph_name).cloned() else {
+            return Err(BindError::Invalid(format!(
+                "procedure `{proc}`: unknown graph `{graph_name}` \
+                 (projections are statement-scoped)"
+            )));
+        };
+        if let Some(w) = &weight_property {
+            if declared_weight.as_ref() != Some(w) {
+                return Err(BindError::Invalid(format!(
+                    "procedure `{proc}`: graph `{graph_name}` has no relationship \
+                     weight property `{w}`"
+                )));
+            }
+        }
+        let graph = self.expr(&call.arguments[0].value, &[&scope])?;
+        let source = self.expr(&source_ast, &[&scope])?;
+        let target = self.expr(&target_ast, &[&scope])?;
+        let canonical = Self::dijkstra_outputs();
+        let outputs = self.yield_bindings(&scope, call, proc, &canonical, clause)?;
+        Self::insert_yielded(&mut scope, &outputs);
+        Ok((
+            BoundOp::Dijkstra {
+                input: Box::new(input),
+                graph,
+                source,
+                target,
+                weight_property,
+                outputs,
+            },
+            scope,
+        ))
     }
 
     /// `apoc.path.subgraphNodes(start, {relationshipFilter, minLevel,
@@ -760,11 +1096,11 @@ impl Binder {
         };
         let yield_name = match call.yield_items.as_deref() {
             None => "node",
-            Some([y]) if *y == "node" => *y,
+            Some([y]) if y.name == "node" => y.output_name(),
             Some(items) => {
                 return Err(unsupported(format!(
                     "YIELD {} (only `node` is yielded)",
-                    items.join(", ")
+                    items.iter().map(|i| i.name).collect::<Vec<_>>().join(", ")
                 )))
             }
         };
@@ -862,6 +1198,9 @@ impl Binder {
                 aggregate: false,
                 carried: false,
             });
+            if let Some(g) = self.graph_vars.get(var).cloned() {
+                self.graph_vars.insert(item_var, g);
+            }
             out.insert(name, item_var);
         }
         Ok((
@@ -878,6 +1217,63 @@ impl Binder {
                 },
             },
             out,
+        ))
+    }
+
+    /// Bind the arms of an uncorrelated `CALL { }` body's UNION, each on a
+    /// fresh scope: the UNION's columns are the first arm's, matched by
+    /// name in its order (as a statement's UNION).
+    fn bind_fresh_union(
+        &mut self,
+        q: &ClauseStatement<'_>,
+    ) -> Result<(BoundOp, Vec<(String, VarId)>), BindError> {
+        let all = matches!(q.unions[0].0, UnionType::All);
+        if q.unions
+            .iter()
+            .any(|(t, _)| matches!(t, UnionType::All) != all)
+        {
+            return Err(BindError::Invalid(
+                "Invalid combination of UNION and UNION ALL".to_string(),
+            ));
+        }
+        let mut arms = Vec::new();
+        let mut arm_columns = Vec::new();
+        let mut first: Option<Vec<(String, VarId)>> = None;
+        for arm in std::iter::once(&q.first).chain(q.unions.iter().map(|(_, q)| q)) {
+            let (plan, _, cols) = self.bind_clauses_from(arm, None, None)?;
+            if cols.is_empty() {
+                return Err(BindError::Invalid(
+                    "A CALL { } subquery must conclude with RETURN".to_string(),
+                ));
+            }
+            match &first {
+                None => {
+                    arm_columns.push(cols.iter().map(|(_, v)| *v).collect());
+                    first = Some(cols);
+                }
+                Some(names) => {
+                    let aligned: Option<Vec<VarId>> = names
+                        .iter()
+                        .map(|(n, _)| cols.iter().find(|(m, _)| m == n).map(|(_, v)| *v))
+                        .collect();
+                    match aligned {
+                        Some(vars) if cols.len() == names.len() => arm_columns.push(vars),
+                        _ => return Err(BindError::Invalid(
+                            "All sub queries in an UNION must have the same return column names"
+                                .to_string(),
+                        )),
+                    }
+                }
+            }
+            arms.push(plan);
+        }
+        Ok((
+            BoundOp::Union {
+                arms,
+                arm_columns,
+                all,
+            },
+            first.unwrap_or_default(),
         ))
     }
 
@@ -1028,11 +1424,14 @@ impl Binder {
             | BoundOp::Unwind { input, .. }
             | BoundOp::Sort { input, .. }
             | BoundOp::Filter { input, .. }
-            | BoundOp::Call { input, .. } => Self::inexact_union_arm(input, rest, single),
+            | BoundOp::Call { input, .. }
+            | BoundOp::ProjectGraph { input, .. }
+            | BoundOp::DropGraph { input, .. }
+            | BoundOp::Dijkstra { input, .. } => Self::inexact_union_arm(input, rest, single),
             BoundOp::Union { arms, .. } => arms
                 .iter()
                 .find_map(|a| Self::inexact_union_arm(a, rest, single)),
-            BoundOp::Unit => None,
+            BoundOp::Unit | BoundOp::Input { .. } => None,
         }
     }
 
@@ -1049,13 +1448,19 @@ impl Binder {
             }
             BoundOp::Filter { input, .. }
             | BoundOp::Sort { input, .. }
-            | BoundOp::Skip { input, .. } => Self::at_most_one_row(input),
+            | BoundOp::Skip { input, .. }
+            | BoundOp::ProjectGraph { input, .. }
+            | BoundOp::DropGraph { input, .. }
+            | BoundOp::Dijkstra { input, .. } => Self::at_most_one_row(input),
             BoundOp::Limit { input, count } => *count <= 1 || Self::at_most_one_row(input),
             // A cross join: one row iff each side has one.
             BoundOp::Call { input, plan, .. } => {
                 Self::at_most_one_row(input) && Self::at_most_one_row(plan)
             }
-            BoundOp::Match { .. } | BoundOp::Unwind { .. } | BoundOp::Union { .. } => false,
+            BoundOp::Match { .. }
+            | BoundOp::Unwind { .. }
+            | BoundOp::Union { .. }
+            | BoundOp::Input { .. } => false,
         }
     }
 
@@ -1070,7 +1475,11 @@ impl Binder {
             | BoundOp::Skip { input, .. }
             | BoundOp::Limit { input, .. }
             | BoundOp::Filter { input, .. }
-            | BoundOp::Call { input, .. } => 1 + Self::op_depth(input),
+            | BoundOp::Call { input, .. }
+            | BoundOp::ProjectGraph { input, .. }
+            | BoundOp::DropGraph { input, .. }
+            | BoundOp::Dijkstra { input, .. } => 1 + Self::op_depth(input),
+            BoundOp::Input { .. } => 1,
             BoundOp::Union { arms, .. } => 1 + arms.iter().map(Self::op_depth).max().unwrap_or(0),
         }
     }
@@ -1146,9 +1555,13 @@ impl Binder {
             }
             BoundOp::Match { input, .. }
             | BoundOp::Unwind { input, .. }
-            | BoundOp::Filter { input, .. } => {
+            | BoundOp::Filter { input, .. }
+            | BoundOp::ProjectGraph { input, .. }
+            | BoundOp::DropGraph { input, .. }
+            | BoundOp::Dijkstra { input, .. } => {
                 Self::inexact_correlated_body(input, rest, single, outer_distinct)
             }
+            BoundOp::Input { .. } => None,
             BoundOp::Union { arms, .. } => arms
                 .iter()
                 .find_map(|a| Self::inexact_correlated_body(a, rest, single, outer_distinct)),
@@ -1713,6 +2126,12 @@ impl Binder {
                 nullable,
                 BindingSource::Projection { clause, of },
             );
+            // A graph name passed through keeps naming its graph (#1585).
+            if let Some(src) = of {
+                if let Some(g) = self.graph_vars.get(&src).cloned() {
+                    self.graph_vars.insert(it.var, g);
+                }
+            }
             out.insert(&it.name, it.var);
         }
         // ORDER BY and WHERE: projected names, then (without aggregation or

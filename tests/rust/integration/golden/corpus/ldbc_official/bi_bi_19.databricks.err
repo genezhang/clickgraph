@@ -1,1 +1,1 @@
-not supported: in-query procedure `gds.shortestPath.dijkstra.stream` (host segment, #1585 slice 2)
+query error: procedure `gds.shortestPath.dijkstra.stream`: unknown graph `bi19` (projections are statement-scoped)

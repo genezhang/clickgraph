@@ -63,8 +63,11 @@ fn matches(op: &BoundOp) -> Vec<&BoundOp> {
             | BoundOp::Filter { input, .. }
             | BoundOp::Skip { input, .. }
             | BoundOp::Limit { input, .. }
-            | BoundOp::Call { input, .. } => cur = input,
-            BoundOp::Union { .. } => break,
+            | BoundOp::Call { input, .. }
+            | BoundOp::ProjectGraph { input, .. }
+            | BoundOp::DropGraph { input, .. }
+            | BoundOp::Dijkstra { input, .. } => cur = input,
+            BoundOp::Input { .. } | BoundOp::Union { .. } => break,
         }
     }
     out.reverse();
@@ -126,9 +129,12 @@ fn has_call(op: &BoundOp) -> bool {
         | BoundOp::Sort { input, .. }
         | BoundOp::Filter { input, .. }
         | BoundOp::Skip { input, .. }
-        | BoundOp::Limit { input, .. } => has_call(input),
+        | BoundOp::Limit { input, .. }
+        | BoundOp::ProjectGraph { input, .. }
+        | BoundOp::DropGraph { input, .. }
+        | BoundOp::Dijkstra { input, .. } => has_call(input),
         BoundOp::Union { arms, .. } => arms.iter().any(has_call),
-        BoundOp::Unit => false,
+        BoundOp::Unit | BoundOp::Input { .. } => false,
     }
 }
 
@@ -262,10 +268,10 @@ fn a_call_subquery_with_union_replaces_the_outer_scope() {
 
 #[test]
 fn a_call_subquery_with_union_imports_outer_names() {
-    assert!(matches!(
-        bind("UNWIND [1] AS x CALL { RETURN 1 AS y UNION ALL RETURN 2 AS y } RETURN y"),
-        Err(BindError::Unsupported(m)) if m.contains("does not import outer names")
-    ));
+    // An uncorrelated UNION body binds fresh (bi-15's dijkstra arm and
+    // its -1 arm, #1585 slice 2): its columns join the outer scope.
+    let s = ok("UNWIND [1] AS x CALL { RETURN 1 AS y UNION ALL RETURN 2 AS y } RETURN y");
+    assert!(has_call(&s.plan), "{:?}", s.plan);
 }
 
 #[test]
@@ -1151,35 +1157,179 @@ fn subgraph_nodes_refuses_what_it_cannot_bind() {
 
 #[test]
 fn gds_and_unnamed_in_query_procedures_are_refused_by_name() {
-    // The host segment (`gds.*`) is slice 2: loud refusal naming each
-    // procedure, never a silent mis-bind. Any other in-query procedure is
-    // refused the same way, narrowed to unnamed procedures.
-    for (q, name) in [
-        (
-            "MATCH (n:User) CALL gds.graph.project.cypher('g', 'x', 'y') \
-             YIELD graphName RETURN graphName",
-            "gds.graph.project.cypher",
-        ),
-        (
-            "MATCH (n:User) CALL gds.graph.drop('g', false) \
-             YIELD graphName RETURN graphName",
-            "gds.graph.drop",
-        ),
-        (
-            "MATCH (n:User) CALL gds.shortestPath.dijkstra.stream('g', \
-             {sourceNode: 1, targetNode: 2}) YIELD totalCost RETURN totalCost",
-            "gds.shortestPath.dijkstra.stream",
-        ),
-        (
-            "MATCH (n:User) CALL com.example.foo(n) YIELD x RETURN x",
-            "com.example.foo",
-        ),
-    ] {
-        match bind(q) {
-            Err(BindError::Unsupported(m)) if m.contains(name) => {}
-            other => panic!("{q}: expected Unsupported naming {name}, got {other:?}"),
+    // Unnamed in-query procedures stay loud `Unsupported` by name.
+    match bind("MATCH (n:User) CALL com.example.foo(n) YIELD x RETURN x") {
+        Err(BindError::Unsupported(m)) if m.contains("com.example.foo") => {}
+        other => panic!("expected Unsupported naming com.example.foo, got {other:?}"),
+    }
+}
+
+/// Every host op in a plan, outermost last.
+fn host_ops(op: &BoundOp) -> Vec<&BoundOp> {
+    let mut out = Vec::new();
+    let mut cur = op;
+    loop {
+        match cur {
+            BoundOp::Unit => break,
+            BoundOp::Match { input, .. }
+            | BoundOp::Unwind { input, .. }
+            | BoundOp::Project { input, .. }
+            | BoundOp::Sort { input, .. }
+            | BoundOp::Filter { input, .. }
+            | BoundOp::Skip { input, .. }
+            | BoundOp::Limit { input, .. }
+            | BoundOp::Call { input, .. } => cur = input,
+            BoundOp::ProjectGraph { input, .. }
+            | BoundOp::DropGraph { input, .. }
+            | BoundOp::Dijkstra { input, .. } => {
+                out.push(cur);
+                cur = input;
+            }
+            BoundOp::Input { .. } | BoundOp::Union { .. } => break,
         }
     }
+    out.reverse();
+    out
+}
+
+const GDS_PROJECT: &str = "CALL gds.graph.project.cypher('g', \
+    'MATCH (p:User) RETURN id(p) AS id', \
+    'MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN id(a) AS source, id(b) AS target, 1.0 AS weight') \
+    YIELD graphName";
+
+#[test]
+fn gds_project_drop_and_dijkstra_bind_as_host_segments() {
+    // The complex-14 order: names/ids flow through YIELDed values.
+    let s = ok(&format!(
+        "MATCH (a:User), (b:User) {GDS_PROJECT} \
+         CALL gds.shortestPath.dijkstra.stream(graphName, \
+           {{sourceNode: a, targetNode: b, relationshipWeightProperty: 'weight'}}) \
+         YIELD index, sourceNode, targetNode, totalCost, nodeIds, costs, path \
+         WITH totalCost, path, graphName \
+         CALL gds.graph.drop(graphName, false) YIELD graphName AS removed \
+         RETURN totalCost AS c"
+    ));
+    let ops = host_ops(&s.plan);
+    assert_eq!(ops.len(), 3, "{:?}", s.plan);
+    assert!(
+        matches!(ops[0], BoundOp::ProjectGraph { .. }),
+        "{:?}",
+        ops[0]
+    );
+    assert!(matches!(ops[1], BoundOp::Dijkstra { .. }), "{:?}", ops[1]);
+    assert!(matches!(ops[2], BoundOp::DropGraph { .. }), "{:?}", ops[2]);
+    // Declared typed outputs: totalCost is a DOUBLE at the segment.
+    let BoundOp::Dijkstra { outputs, .. } = ops[1] else {
+        panic!("{:?}", ops[1])
+    };
+    let declared: Vec<(&str, SegType)> = outputs
+        .iter()
+        .map(|(n, _, t)| (n.as_str(), t.clone()))
+        .collect();
+    assert_eq!(
+        declared,
+        [
+            ("index", SegType::Int),
+            ("sourceNode", SegType::Int),
+            ("targetNode", SegType::Int),
+            ("totalCost", SegType::Float),
+            ("nodeIds", SegType::List(Box::new(SegType::Int))),
+            ("costs", SegType::List(Box::new(SegType::Float))),
+            ("path", SegType::List(Box::new(SegType::Int))),
+        ]
+    );
+    for name in ["graphName", "totalCost", "path", "removed"] {
+        assert!(!named(&s, name).is_empty(), "no binding named {name}");
+    }
+    // A drop first (bi-15 opens with one): statement segments bind from
+    // the empty input too; `false` + missing is a no-op row there.
+    ok(&format!(
+        "CALL gds.graph.drop('g', false) YIELD graphName \
+         WITH count(*) AS dummy {GDS_PROJECT} RETURN graphName"
+    ));
+}
+
+#[test]
+fn gds_host_segments_refuse_loudly_by_name() {
+    // Unknown graph: a statement-scoped projection never registered (the
+    // bi-19/bi-20 pre-projected shape is out of scope and loud).
+    match bind(
+        "MATCH (a:User) CALL gds.shortestPath.dijkstra.stream('bi19', \
+         {sourceNode: a, targetNode: a}) YIELD totalCost RETURN totalCost",
+    ) {
+        Err(BindError::Invalid(m))
+            if m.contains("gds.shortestPath.dijkstra.stream") && m.contains("bi19") => {}
+        other => panic!("expected Invalid naming graph, got {other:?}"),
+    }
+    // Referencing it through a value no project yielded is just as loud.
+    match bind(
+        "MATCH (a:User) CALL gds.shortestPath.dijkstra.stream(a, \
+         {sourceNode: a, targetNode: a}) YIELD totalCost RETURN totalCost",
+    ) {
+        Err(BindError::Invalid(m)) if m.contains("gds.shortestPath.dijkstra.stream") => {}
+        other => panic!("expected Invalid naming graph, got {other:?}"),
+    }
+    // A weight property the projection does not declare.
+    match bind(
+        "MATCH (a:User) CALL gds.graph.project.cypher('g', \
+         'MATCH (p:User) RETURN id(p) AS id', \
+         'MATCH (x:User)-[:FOLLOWS]->(y:User) RETURN id(x) AS source, id(y) AS target') \
+         YIELD graphName \
+         CALL gds.shortestPath.dijkstra.stream('g', \
+           {sourceNode: a, targetNode: a, relationshipWeightProperty: 'weight'}) \
+         YIELD totalCost RETURN totalCost",
+    ) {
+        Err(BindError::Invalid(m))
+            if m.contains("gds.shortestPath.dijkstra.stream") && m.contains("weight") => {}
+        other => panic!("expected Invalid naming weight, got {other:?}"),
+    }
+    // Drop of a missing graph when one is required.
+    match bind("MATCH (a:User) CALL gds.graph.drop('nope', true) YIELD graphName RETURN graphName")
+    {
+        Err(BindError::Invalid(m)) if m.contains("gds.graph.drop") && m.contains("nope") => {}
+        other => panic!("expected Invalid naming drop, got {other:?}"),
+    }
+    // A dynamic projection query cannot be bound against the schema.
+    match bind(
+        "MATCH (a:User) CALL gds.graph.project.cypher('g', \
+         'MATCH (p:User) RETURN id(p) AS id', 'MATCH (x:User) RETURN id(x) AS source, id(x) AS target' + 'x') \
+         YIELD graphName RETURN graphName",
+    ) {
+        Err(BindError::Unsupported(m)) if m.contains("gds.graph.project.cypher") => {}
+        other => panic!("expected Unsupported naming project, got {other:?}"),
+    }
+    // A YIELD the procedure does not produce.
+    match bind(&format!(
+        "MATCH (a:User) {GDS_PROJECT} \
+         CALL gds.shortestPath.dijkstra.stream('g', {{sourceNode: a, targetNode: a}}) \
+         YIELD bogus RETURN bogus"
+    )) {
+        Err(BindError::Invalid(m))
+            if m.contains("gds.shortestPath.dijkstra.stream") && m.contains("bogus") => {}
+        other => panic!("expected Invalid naming output, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_free_standing_where_after_a_call_filters() {
+    // bi-20's shape: `CALL … YIELD … WHERE …`.
+    let s = ok(
+        "MATCH (a:User) CALL apoc.path.subgraphNodes(a, {minLevel: 1, maxLevel: 1}) \
+         YIELD node WHERE a.user_id <> 1 RETURN node.user_id AS id",
+    );
+    let mut found = false;
+    let mut cur = &s.plan;
+    loop {
+        match cur {
+            BoundOp::Filter { .. } => {
+                found = true;
+                break;
+            }
+            BoundOp::Project { input, .. } => cur = input,
+            _ => break,
+        }
+    }
+    assert!(found, "{:?}", s.plan);
 }
 
 #[test]

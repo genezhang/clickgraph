@@ -1779,6 +1779,9 @@ async fn query_handler_inner(
     // Result columns holding an element id that JSON results return as
     // Bolt's number for it (`id(r)`, P-4c S11l).
     let mut id_number_columns: Vec<String> = Vec::new();
+    // Rows a host segment (#1585 slice 2) already executed, when the read
+    // held one: Phase 5 serves them instead of running SQL.
+    let mut segmented_rows: Option<Vec<Value>> = None;
     let (ch_sql_queries, maybe_schema_elem, is_read, query_type_str, graph_ctx) = {
         // ✅ FAIL LOUDLY: If schema not found, return clear error (no silent fallback)
         let graph_schema = match graph_catalog::get_graph_schema_by_name(&schema_name).await {
@@ -1806,6 +1809,69 @@ async fn query_handler_inner(
         // startup). Must happen before planning so select_anchor can see it.
         crate::server::query_context::attach_current_table_stats(&graph_schema).await;
 
+        // The bound plan reads `id()` values through this mapper. HTTP is
+        // stateless: a temporary IdMapper per request, of its scope.
+        // (Created here, before the legacy parse: a host segment runs
+        // before that parse exists, its AST holding `Rc`s across the
+        // segment's awaits would make this handler's future `!Send`.)
+        let id_mapper = request_id_mapper(&schema_name, &payload);
+
+        // A host segment (#1585 slice 2) executes stage by stage through
+        // the executor; it generates no SQL to translate. SQL-only mode
+        // keeps the translate path, which refuses it by name.
+        let segmented = if sql_only {
+            None
+        } else {
+            match crate::executor::host_segment::plan_if_segmented(&clean_query, &graph_schema) {
+                Some(bound) => {
+                    let params = merge_parameters(&payload.parameters, &payload.view_parameters)
+                        .unwrap_or_default();
+                    let view_parameter_values: Option<HashMap<String, String>> = payload
+                        .view_parameters
+                        .as_ref()
+                        .map(|params: &HashMap<String, serde_json::Value>| {
+                            params
+                                .iter()
+                                .map(|(k, v): (&String, &serde_json::Value)| {
+                                    let string_value = match v {
+                                        serde_json::Value::String(s) => s.clone(),
+                                        serde_json::Value::Number(n) => n.to_string(),
+                                        serde_json::Value::Bool(b) => b.to_string(),
+                                        _ => v.to_string(),
+                                    };
+                                    (k.clone(), string_value)
+                                })
+                                .collect()
+                        });
+                    let options = crate::executor::host_segment::segment_options(
+                        Some(id_mapper.clone()),
+                        view_parameter_values,
+                        payload.tenant_id.as_deref(),
+                    );
+                    match crate::executor::host_segment::execute_statement_with_timeout(
+                        &bound,
+                        &graph_schema,
+                        &*app_state.executor,
+                        &params,
+                        &options,
+                        payload.role.as_deref(),
+                        app_state.config.query_timeout_secs,
+                    )
+                    .await
+                    {
+                        Ok(result) => Some(result),
+                        Err(e) => {
+                            return Err((
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                format!("Host segment execution failed: {e}"),
+                            ))
+                        }
+                    }
+                }
+                None => None,
+            }
+        };
+
         // Phase 1: Parse query with UNION support
         // IMPORTANT: Parse the CLEAN query without CYPHER prefix
         let parse_start = Instant::now();
@@ -1830,9 +1896,6 @@ async fn query_handler_inner(
                 }
             };
 
-        // The bound plan reads `id()` values through this mapper. HTTP is
-        // stateless: a temporary IdMapper per request, of its scope.
-        let id_mapper = request_id_mapper(&schema_name, &payload);
         let cypher_statement = parsed_stmt;
 
         metrics.parse_time = parse_start.elapsed().as_secs_f64();
@@ -1996,23 +2059,32 @@ async fn query_handler_inner(
                 neo4j_compat: None,
                 check_node_properties: None,
             };
-            let translated = match cypher_statement {
-                Some(statement) => {
-                    crate::translate::translate_read(statement, &graph_schema, read_options)
-                }
-                None => match crate::translate::translate_text_read(
-                    &clean_query,
-                    &graph_schema,
-                    read_options,
-                ) {
-                    Ok(Some(t)) => Ok(t),
-                    Ok(None) => {
-                        metrics.planning_time = planning_start.elapsed().as_secs_f64();
-                        let e = legacy_parse_error.unwrap_or_default();
-                        return Err((StatusCode::BAD_REQUEST, e));
+            let translated = if let Some(seg) = &segmented {
+                Ok(crate::translate::ReadTranslation {
+                    sql: String::new(),
+                    shape: seg.shape.clone(),
+                    timings: Default::default(),
+                    session_ids: false,
+                })
+            } else {
+                match cypher_statement {
+                    Some(statement) => {
+                        crate::translate::translate_read(statement, &graph_schema, read_options)
                     }
-                    Err(e) => Err(e),
-                },
+                    None => match crate::translate::translate_text_read(
+                        &clean_query,
+                        &graph_schema,
+                        read_options,
+                    ) {
+                        Ok(Some(t)) => Ok(t),
+                        Ok(None) => {
+                            metrics.planning_time = planning_start.elapsed().as_secs_f64();
+                            let e = legacy_parse_error.unwrap_or_default();
+                            return Err((StatusCode::BAD_REQUEST, e));
+                        }
+                        Err(e) => Err(e),
+                    },
+                }
             };
             let translation = match translated {
                 Ok(t) => t,
@@ -2057,7 +2129,8 @@ async fn query_handler_inner(
             // reading of `id()` numbers, which holds only now. The
             // statement's classification rides with the template so a later
             // hit is recorded under this type (see `record_cache_hit`).
-            let cacheable = id_number_columns.is_empty() && !translation.session_ids;
+            let cacheable =
+                segmented.is_none() && id_number_columns.is_empty() && !translation.session_ids;
             if let (Some(cache), true) = (GLOBAL_QUERY_CACHE.get(), cacheable) {
                 cache.insert_typed(cache_key.clone(), ch_query.clone(), query_type_str.clone());
                 log::debug!("Stored SQL template in cache");
@@ -2103,6 +2176,7 @@ async fn query_handler_inner(
                 None
             };
 
+            segmented_rows = segmented.map(|seg| seg.rows);
             (vec![ch_query], None, true, query_type_str, graph_ctx)
         } else {
             // DDL operations not supported - ClickGraph is read-only
@@ -2122,13 +2196,18 @@ async fn query_handler_inner(
 
     // Graph format: execute SQL, get rows, transform to nodes/edges
     if let Some((return_metadata, graph_schema)) = graph_ctx {
-        let rows = execute_json_rows(
-            &app_state,
-            &ch_sql_queries,
-            all_params,
-            payload.role.clone(),
-        )
-        .await?;
+        let rows = match &segmented_rows {
+            Some(rows) => rows.clone(),
+            None => {
+                execute_json_rows(
+                    &app_state,
+                    &ch_sql_queries,
+                    all_params.clone(),
+                    payload.role.clone(),
+                )
+                .await?
+            }
+        };
 
         metrics.execution_time = execution_start.elapsed().as_secs_f64();
         metrics.total_time = start_time.elapsed().as_secs_f64();
@@ -2157,15 +2236,51 @@ async fn query_handler_inner(
     }
 
     let response = if is_read {
-        execute_cte_queries(
-            app_state,
-            ch_sql_queries,
-            output_format,
-            all_params,
-            payload.role.clone(),
-            &id_number_columns,
-        )
-        .await
+        if let Some(seg_rows) = &segmented_rows {
+            // A host segment already ran: serve its rows as JSON
+            // results. Text formats render SQL, which it never made.
+            if matches!(
+                output_format,
+                OutputFormat::Pretty
+                    | OutputFormat::PrettyCompact
+                    | OutputFormat::Csv
+                    | OutputFormat::CSVWithNames
+            ) {
+                Err((
+                    StatusCode::NOT_IMPLEMENTED,
+                    "text output formats are not supported for a host segment query".to_string(),
+                ))
+            } else {
+                let mut rows = seg_rows.clone();
+                if !id_number_columns.is_empty() {
+                    for row in rows.iter_mut() {
+                        if let Value::Object(map) = row {
+                            for c in &id_number_columns {
+                                if let Some(v) = map.get_mut(c) {
+                                    *v = crate::server::bolt_protocol::result_transformer::element_id_number(
+                                        v.take(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                let row_count = rows.len();
+                let mut resp = Json(serde_json::json!({ "results": rows })).into_response();
+                resp.extensions_mut().insert(ResultRowCount(row_count));
+                Ok(resp)
+            }
+        } else {
+            execute_cte_queries(
+                app_state,
+                ch_sql_queries,
+                output_format,
+                all_params,
+                payload.role.clone(),
+                &id_number_columns,
+            )
+            .await
+        }
     } else {
         let ch_client = app_state.clickhouse_client.clone().ok_or_else(|| {
             (

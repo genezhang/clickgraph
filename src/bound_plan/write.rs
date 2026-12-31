@@ -161,10 +161,13 @@ fn return_sql(
             BoundOp::Match { input, .. }
             | BoundOp::Unwind { input, .. }
             | BoundOp::Sort { input, .. }
-            | BoundOp::Filter { input, .. } => pages(input),
+            | BoundOp::Filter { input, .. }
+            | BoundOp::ProjectGraph { input, .. }
+            | BoundOp::DropGraph { input, .. }
+            | BoundOp::Dijkstra { input, .. } => pages(input),
             BoundOp::Call { input, plan, .. } => pages(input) || pages(plan),
             BoundOp::Union { arms, .. } => arms.iter().any(pages),
-            BoundOp::Unit => false,
+            BoundOp::Unit | BoundOp::Input { .. } => false,
         }
     }
     if pages(&bound.read.plan) {
@@ -486,12 +489,15 @@ fn definitions<'e>(
         | BoundOp::Sort { input, .. }
         | BoundOp::Skip { input, .. }
         | BoundOp::Limit { input, .. }
-        | BoundOp::Filter { input, .. } => definitions(input, out),
+        | BoundOp::Filter { input, .. }
+        | BoundOp::ProjectGraph { input, .. }
+        | BoundOp::DropGraph { input, .. }
+        | BoundOp::Dijkstra { input, .. } => definitions(input, out),
         BoundOp::Call { input, plan, .. } => {
             definitions(input, out);
             definitions(plan, out);
         }
-        BoundOp::Union { .. } | BoundOp::Unit => {}
+        BoundOp::Union { .. } | BoundOp::Unit | BoundOp::Input { .. } => {}
     }
 }
 

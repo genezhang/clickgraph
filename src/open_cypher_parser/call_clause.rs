@@ -1,4 +1,4 @@
-use crate::open_cypher_parser::ast::{CallArgument, CallClause, Expression};
+use crate::open_cypher_parser::ast::{CallArgument, CallClause, Expression, YieldItem};
 use crate::open_cypher_parser::common::ws;
 use crate::open_cypher_parser::errors::OpenCypherParsingError;
 use crate::open_cypher_parser::expression;
@@ -102,10 +102,18 @@ fn expression_parser(input: &str) -> IResult<&str, Expression<'_>, OpenCypherPar
 
 fn parse_yield_clause<'a>(
     input: &'a str,
-) -> IResult<&'a str, Vec<&'a str>, OpenCypherParsingError<'a>> {
+) -> IResult<&'a str, Vec<YieldItem<'a>>, OpenCypherParsingError<'a>> {
+    use nom::bytes::complete::tag_no_case;
     use nom::multi::separated_list0;
+    use nom::sequence::preceded;
+    fn item(input: &str) -> IResult<&str, YieldItem<'_>, OpenCypherParsingError<'_>> {
+        let (input, name) = ws(alphanumeric1).parse(input)?;
+        let (input, alias) =
+            opt(preceded(ws(tag_no_case("AS")), ws(alphanumeric1))).parse(input)?;
+        Ok((input, YieldItem { name, alias }))
+    }
     let (input, _) = ws(tag("YIELD")).parse(input)?;
-    separated_list0(ws(char(',')), ws(alphanumeric1)).parse(input)
+    separated_list0(ws(char(',')), item).parse(input)
 }
 
 #[cfg(test)]
