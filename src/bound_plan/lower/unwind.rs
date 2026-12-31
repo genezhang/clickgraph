@@ -667,7 +667,12 @@ impl Class {
     /// Whether no value of this class equals a value of `other`'s.
     pub(super) fn disjoint(&self, other: &Class) -> bool {
         match (self, other) {
-            (Class::List(a), Class::List(b)) => a.disjoint(b),
+            // Two lists are never proved apart by their elements' classes:
+            // both may be empty (`[] = []` is true) or hold a NULL where they
+            // differ (`[null] = ['a']` is NULL), which no class shows. The
+            // comparison keeps today's SQL, an error where the elements have
+            // no common type, rather than a `false` that may be wrong.
+            (Class::List(_), Class::List(_)) => false,
             // A discovered `UInt8` proves no family against anything
             // (#1605 review round 2): a `UInt8` flag against a boolean
             // keeps today's SQL, which matches.
