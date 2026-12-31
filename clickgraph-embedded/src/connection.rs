@@ -1664,13 +1664,24 @@ async fn read_ids(
         }
     }
     let mut ops = flatten(plan);
-    // An INSERT of a SELECT read first: its rows, as VALUES (none: no INSERT).
+    // An INSERT of a SELECT read first: its rows, as VALUES (none: no
+    // INSERT). Both READs (a statement of several, read before any runs)
+    // and a single CREATE's `Sql` select: materializing the latter is
+    // what lets the first-value typing below see a CREATE's per-record
+    // values at all (#1665b: UNWIND/MATCH-sourced values otherwise reach
+    // ClickHouse as an unchecked INSERT…SELECT, which casts a wrong-type
+    // string into an integer column as NULL instead of erroring, and
+    // never sets an undeclared column's type).
     let mut kept = Vec::with_capacity(ops.len());
     for mut op in ops {
         if let WriteRenderPlan::Insert(insert) = &mut op {
-            if let Some(RowSource::Read(sql)) = &insert.select {
+            let select_sql = match &insert.select {
+                Some(RowSource::Sql(sql) | RowSource::Read(sql)) => Some(sql.clone()),
+                _ => None,
+            };
+            if let Some(sql) = select_sql {
                 let rows = executor
-                    .execute_json(sql, None)
+                    .execute_json(&sql, None)
                     .await
                     .map_err(EmbeddedError::from)?;
                 let mut values = Vec::with_capacity(rows.len());
@@ -1680,11 +1691,22 @@ async fn read_ids(
                             "the rows of a CREATE (`{sql}`) are not records"
                         )));
                     };
-                    values.push(
-                        obj.values()
-                            .map(json_literal)
-                            .collect::<Result<Vec<_>, _>>()?,
-                    );
+                    // The planner aliases a CREATE value `__cg_v{i}` in
+                    // column order; take them by that name (positional
+                    // fallback for any other shape).
+                    let mut row_values = Vec::with_capacity(insert.columns.len());
+                    for i in 0..insert.columns.len() {
+                        let cell = obj
+                            .get(&format!("__cg_v{i}"))
+                            .or_else(|| obj.values().nth(i))
+                            .ok_or_else(|| {
+                                EmbeddedError::Query(format!(
+                                    "the rows of a CREATE (`{sql}`) miss column {i}"
+                                ))
+                            })?;
+                        row_values.push(json_literal(cell)?);
+                    }
+                    values.push(row_values);
                 }
                 if values.is_empty() {
                     continue;
@@ -3474,12 +3496,13 @@ graph_schema:
     fn make_registry_db(
         schema: Arc<GraphSchema>,
     ) -> (Database, Arc<std::sync::Mutex<Vec<String>>>) {
-        make_registry_db_inner(schema, None)
+        make_registry_db_inner(schema, None, Vec::new())
     }
 
     fn make_registry_db_inner(
         schema: Arc<GraphSchema>,
         probe_type: Option<String>,
+        insert_rows: Vec<serde_json::Value>,
     ) -> (Database, Arc<std::sync::Mutex<Vec<String>>>) {
         use async_trait::async_trait;
         use clickgraph::executor::{ExecutorError, QueryExecutor};
@@ -3489,6 +3512,7 @@ graph_schema:
             captured: Arc<std::sync::Mutex<Vec<String>>>,
             store: RegistryStore,
             probe_type: Option<String>,
+            insert_rows: Vec<serde_json::Value>,
         }
         #[async_trait]
         impl QueryExecutor for RegistryExecutor {
@@ -3528,6 +3552,11 @@ graph_schema:
                         return Ok(vec![serde_json::json!({"__cg_type": t})]);
                     }
                 }
+                // #1665b: canned rows of a CREATE's INSERT…SELECT
+                // (`__cg_v{i}` aliases, in property order).
+                if sql.contains("__cg_v") {
+                    return Ok(self.insert_rows.clone());
+                }
                 Ok(vec![])
             }
             async fn execute_text(
@@ -3562,6 +3591,7 @@ graph_schema:
                 captured: Arc::clone(&captured),
                 store: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 probe_type,
+                insert_rows,
             }),
             remote_executor: None,
             schema,
@@ -3582,7 +3612,17 @@ graph_schema:
         schema: Arc<GraphSchema>,
         probe_type: &str,
     ) -> (Database, Arc<std::sync::Mutex<Vec<String>>>) {
-        make_registry_db_inner(schema, Some(probe_type.to_string()))
+        make_registry_db_inner(schema, Some(probe_type.to_string()), Vec::new())
+    }
+
+    /// Like [`make_registry_db`], but a CREATE's INSERT…SELECT reads
+    /// back `insert_rows` (#1665b rows: the executor materializes the
+    /// read part's rows per record).
+    fn make_registry_db_with_insert_rows(
+        schema: Arc<GraphSchema>,
+        insert_rows: Vec<serde_json::Value>,
+    ) -> (Database, Arc<std::sync::Mutex<Vec<String>>>) {
+        make_registry_db_inner(schema, None, insert_rows)
     }
 
     fn person_props(id: &str, age: Value) -> HashMap<String, Value> {
@@ -3945,6 +3985,145 @@ graph_schema:
             .query("CREATE (a:Person {person_id: 'c2', age: toString(1)})")
             .unwrap_err();
         assert!(err.to_string().contains("property type mismatch"), "{err}");
+    }
+
+    fn build_create_values_schema() -> Arc<GraphSchema> {
+        // `age` declared integer; `h` mapped but undeclared.
+        let yaml = "name: test_create_values\ngraph_schema:\n  nodes:\n    - label: Person\n      database: test_db\n      table: persons\n      node_id: person_id\n      property_mappings:\n        person_id: person_id\n        name: full_name\n        age: age\n        h: h\n      property_types:\n        name: string\n        age: integer\n  edges: []\n";
+        let config: GraphSchemaConfig = serde_yaml::from_str(yaml).expect("valid yaml");
+        Arc::new(config.to_graph_schema().expect("valid schema"))
+    }
+
+    /// #1665b row 1: `UNWIND ['a','b'] AS s CREATE (:Person {age: s})` —
+    /// the unwound strings into the declared-integer age are an error
+    /// and nothing is written (no ALTER, no persons INSERT).
+    #[test]
+    fn unwind_var_create_into_declared_int_is_an_error() {
+        let rows = vec![
+            serde_json::json!({"__cg_v0": "r1_a", "__cg_v1": "a"}),
+            serde_json::json!({"__cg_v0": "r1_b", "__cg_v1": "b"}),
+        ];
+        let (db, captured) = make_registry_db_with_insert_rows(build_create_values_schema(), rows);
+        let conn = Connection::new(&db).unwrap();
+        let err = conn
+            .query("UNWIND ['a', 'b'] AS s CREATE (:Person {person_id: 'r1_' + s, age: s})")
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("property type mismatch"), "{msg}");
+        assert!(msg.contains("is integer (Int64)"), "{msg}");
+        assert!(msg.contains("has string"), "{msg}");
+        assert!(
+            !captured
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.starts_with("INSERT INTO `test_db`.`persons`")),
+            "nothing inserted"
+        );
+    }
+
+    /// #1665b row 2: `MATCH (p) CREATE (:Person {age: p.name})` — a
+    /// cross-node string into the declared-integer age is an error;
+    /// the same-type cross-node CREATE (`age: p.age`) runs.
+    #[test]
+    fn cross_node_create_values_are_checked() {
+        let rows = vec![serde_json::json!({"__cg_v0": "q1", "__cg_v1": "Alice"})];
+        let (db, captured) = make_registry_db_with_insert_rows(build_create_values_schema(), rows);
+        let conn = Connection::new(&db).unwrap();
+        let err = conn
+            .query("MATCH (p:Person) CREATE (:Person {person_id: 'q1', age: p.name})")
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("property type mismatch"), "{msg}");
+        assert!(msg.contains("has string"), "{msg}");
+        assert!(
+            !captured
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.starts_with("INSERT INTO `test_db`.`persons`")),
+            "nothing inserted"
+        );
+
+        let rows = vec![serde_json::json!({"__cg_v0": "q2", "__cg_v1": 30})];
+        let (db, captured) = make_registry_db_with_insert_rows(build_create_values_schema(), rows);
+        let conn = Connection::new(&db).unwrap();
+        conn.query("MATCH (p:Person) CREATE (:Person {person_id: 'q2', age: p.age})")
+            .expect("same-type cross-node CREATE");
+        assert!(
+            captured
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.starts_with("INSERT INTO `test_db`.`persons`") && s.contains("VALUES")),
+            "the INSERT ran"
+        );
+    }
+
+    /// #1665b row 3 + edges: `UNWIND [3, 4] AS i CREATE (:Person {h: i})`
+    /// — the first integer sets the undeclared `h` column to Int64
+    /// before the INSERT; a mixed `[5, 'x']` unwound into the same
+    /// undeclared column errors on the later row with nothing written
+    /// (whole-statement atomicity, as `plan_writes` validates before
+    /// any statement runs); a NULL unwound element into the declared
+    /// integer age stays allowed.
+    #[test]
+    fn unwind_var_create_sets_undeclared_type_and_mixed_errors_atomically() {
+        let rows = vec![
+            serde_json::json!({"__cg_v0": "u3", "__cg_v1": 3}),
+            serde_json::json!({"__cg_v0": "u4", "__cg_v1": 4}),
+        ];
+        let (db, captured) = make_registry_db_with_insert_rows(build_create_values_schema(), rows);
+        let conn = Connection::new(&db).unwrap();
+        conn.query("UNWIND [3, 4] AS i CREATE (:Person {person_id: 'u' + toString(i), h: i})")
+            .expect("int unwound into undeclared h");
+        {
+            let sqls = captured.lock().unwrap();
+            let alter = sqls
+                .iter()
+                .position(|s| s.contains("MODIFY COLUMN `h` Nullable(Int64)"))
+                .expect("h altered to Int64 on first row");
+            let insert = sqls
+                .iter()
+                .position(|s| {
+                    s.starts_with("INSERT INTO `test_db`.`persons`") && s.contains("VALUES")
+                })
+                .expect("a persons INSERT VALUES");
+            assert!(alter < insert, "ALTER before INSERT: {sqls:?}");
+            assert!(
+                sqls.iter()
+                    .any(|s| s.contains("'persons', 'h', 'set', 'integer', 'Int64'")),
+                "registry row for h: {sqls:?}"
+            );
+        }
+
+        let rows = vec![
+            serde_json::json!({"__cg_v0": "m5", "__cg_v1": 5}),
+            serde_json::json!({"__cg_v0": "mx", "__cg_v1": "x"}),
+        ];
+        let (db, captured) = make_registry_db_with_insert_rows(build_create_values_schema(), rows);
+        let conn = Connection::new(&db).unwrap();
+        let err = conn
+            .query("UNWIND [5, 'x'] AS i CREATE (:Person {person_id: 'm' + toString(i), h: i})")
+            .unwrap_err();
+        assert!(err.to_string().contains("property type mismatch"), "{err}");
+        assert!(
+            !captured
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.starts_with("INSERT INTO `test_db`.`persons`")),
+            "nothing inserted (atomic)"
+        );
+
+        let rows = vec![
+            serde_json::json!({"__cg_v0": "n1", "__cg_v1": serde_json::Value::Null}),
+            serde_json::json!({"__cg_v0": "n2", "__cg_v1": 7}),
+        ];
+        let (db, _captured) = make_registry_db_with_insert_rows(build_create_values_schema(), rows);
+        let conn = Connection::new(&db).unwrap();
+        conn.query("UNWIND [null, 7] AS i CREATE (:Person {person_id: 'n' + toString(i), age: i})")
+            .expect("NULL into a declared column stays allowed");
     }
 
     /// #1665: a computed value neither static inference nor a probe

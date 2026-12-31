@@ -48,6 +48,8 @@ graph_schema:
         name: full_name
         age: age
         score: score
+        h: h
+        hm: hm
   edges:
     - type: KNOWS
       database: default
@@ -369,6 +371,113 @@ fn computed_set_values_are_type_checked() {
         .or_else(|| score.as_i64().map(|v| v as f64))
         .expect("score is numeric");
     assert_eq!(score, 41.0);
+}
+
+/// #1665b: CREATE values sourced from a variable or a column are typed
+/// before writing, per record, with whole-statement atomicity (the
+/// statement validates before any INSERT runs, as every other write):
+/// a string unwound or read off another node into the integer `age`
+/// is an error and writes nothing; integers unwound into the
+/// undeclared `h` set its type on the first row (read back as
+/// integers, a later string mismatches by the existing rule); a
+/// mixed unwound list into the undeclared `hm` errors on the later
+/// row with nothing written; NULL stays allowed; a same-type
+/// cross-node CREATE runs. (`h`/`hm` are written only here.)
+#[test]
+fn create_values_from_variables_and_columns_are_type_checked() {
+    let Some(conn) = conn() else { return };
+    person(&conn, "cv1", 30);
+
+    // Row 1: UNWIND strings into the integer age.
+    let err = conn
+        .query("UNWIND ['a', 'b'] AS s CREATE (:Person {person_id: 'cv_r1_' + s, age: s})")
+        .expect_err("a string unwound into the integer age column");
+    assert!(err.to_string().contains("property type mismatch"), "{err}");
+    assert!(err.to_string().contains("has string"), "{err}");
+    assert_eq!(
+        count(
+            &conn,
+            "MATCH (a:Person) WHERE a.person_id STARTS WITH 'cv_r1_' RETURN count(a) AS c"
+        ),
+        0,
+        "nothing written"
+    );
+
+    // Row 2: a cross-node string into the integer age.
+    let err = conn
+        .query(
+            "MATCH (p:Person) WHERE p.person_id = 'cv1' \
+             CREATE (:Person {person_id: 'cv2', age: p.name})",
+        )
+        .expect_err("a computed string into the integer age column");
+    assert!(err.to_string().contains("property type mismatch"), "{err}");
+    assert_eq!(
+        count(
+            &conn,
+            "MATCH (a:Person) WHERE a.person_id = 'cv2' RETURN count(a) AS c"
+        ),
+        0,
+        "nothing written"
+    );
+
+    // Same-type cross-node CREATE runs.
+    conn.query(
+        "MATCH (p:Person) WHERE p.person_id = 'cv1' \
+         CREATE (:Person {person_id: 'cv3', age: p.age})",
+    )
+    .expect("an integer read off a node into the integer age column");
+    let mut result = conn
+        .query("MATCH (a:Person) WHERE a.person_id = 'cv3' RETURN a.age AS v")
+        .expect("read back");
+    assert_eq!(result.next().unwrap().get("v").unwrap().as_i64(), Some(30));
+
+    // NULL read off a node into the integer age stays allowed.
+    conn.query("CREATE (a:Person {person_id: 'cv_null', name: 'cv_null'})")
+        .expect("CREATE with no age");
+    conn.query(
+        "MATCH (p:Person) WHERE p.person_id = 'cv_null' \
+         CREATE (:Person {person_id: 'cv_n1', age: p.age})",
+    )
+    .expect("NULL into the integer age column");
+    assert_eq!(
+        count(
+            &conn,
+            "MATCH (a:Person) WHERE a.person_id = 'cv_n1' RETURN count(a) AS c"
+        ),
+        1
+    );
+
+    // Row 3: unwound integers set the undeclared `h` on the first row.
+    conn.query("UNWIND [3, 4] AS i CREATE (:Person {person_id: 'cv_u' + toString(i), h: i})")
+        .expect("integers unwound into the undeclared h");
+    let mut result = conn
+        .query(
+            "MATCH (a:Person) WHERE a.person_id IN ['cv_u3', 'cv_u4'] \
+             RETURN a.h AS v ORDER BY a.person_id",
+        )
+        .expect("read back h");
+    assert_eq!(result.next().unwrap().get("v").unwrap().as_i64(), Some(3));
+    assert_eq!(result.next().unwrap().get("v").unwrap().as_i64(), Some(4));
+    // A later string into the now-integer h mismatches (existing rule).
+    let err = conn
+        .query("CREATE (a:Person {person_id: 'cv_u9', h: 'x'})")
+        .expect_err("a string into the integer h column");
+    assert!(err.to_string().contains("property type mismatch"), "{err}");
+
+    // Mixed unwound list into the undeclared `hm`: the later string
+    // errors, and the whole statement writes nothing.
+    let err = conn
+        .query("UNWIND [5, 'x'] AS i CREATE (:Person {person_id: 'cv_m' + toString(i), hm: i})")
+        .expect_err("a mixed list into an undeclared column");
+    assert!(err.to_string().contains("property type mismatch"), "{err}");
+    assert_eq!(
+        count(
+            &conn,
+            "MATCH (a:Person) WHERE a.person_id STARTS WITH 'cv_m' RETURN count(a) AS c"
+        ),
+        0,
+        "nothing written (whole statement)"
+    );
 }
 
 /// A node with relationships is not deleted without DETACH (Neo4j's rule):
