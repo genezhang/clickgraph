@@ -43,7 +43,7 @@ use crate::sql_generator::function_mapper::{current_function_mapper, Unwind};
 use super::elements::Elem;
 use super::{
     col_at, parse_var, select, table_ref, unsupported, Body, Exports, LowerError, Lowerer, MapKeys,
-    RowOrder, Scan,
+    ParamKind, RowOrder, Scan,
 };
 use crate::bound_plan::types::{BindingKind, VarId};
 
@@ -271,10 +271,14 @@ impl Lowerer<'_> {
     /// What every value of `e` is, where that is proved (#1478): the one
     /// condition on which the mapper's three-valued list comparison pairs
     /// elements. `None` keeps today's SQL (`VALUE_TYPES.md` §1): a value
-    /// not known here (a parameter, an undeclared property, a map's key),
-    /// `[]` and a list of NULLs (no element type), values of several types
-    /// (a `Variant`), a date or a duration, and a list that may hold a NULL
-    /// list. A NULL among scalars is what the comparison is for.
+    /// not known here (an unbound parameter, an undeclared property, a
+    /// map's key), `[]` and a list of NULLs (no element type), values of
+    /// several types (a `Variant`), a date or a duration, and a list that
+    /// may hold a NULL list. A NULL among scalars is what the comparison
+    /// is for. A bound parameter is known by its kind (#1664,
+    /// [`ParamKind`]): the server computed it from the value it
+    /// substitutes; a NULL-valued parameter is a NULL element here (its
+    /// list's plain value is read by skipping it, as a NULL literal).
     pub(super) fn plain_value(&self, e: &LogicalExpr) -> Option<Plain> {
         self.plain_value_of(e, &[], 8)
     }
@@ -291,7 +295,12 @@ impl Lowerer<'_> {
             return None;
         }
         let plain = |x: &LogicalExpr| self.plain_value_of(x, params, depth - 1);
-        let null = |x: &LogicalExpr| matches!(x, LogicalExpr::Literal(lx::Literal::Null));
+        // A NULL element: the literal, or a parameter bound to NULL
+        // (#1664, `[$i]` with `i = null`): both substitute to NULL.
+        let null = |x: &LogicalExpr| {
+            matches!(x, LogicalExpr::Literal(lx::Literal::Null))
+                || matches!(x, LogicalExpr::Parameter(p) if self.options.parameter_kinds.get(p) == Some(&ParamKind::Null))
+        };
         let list = |x: Plain| Plain::List(Box::new(x));
         match e {
             LogicalExpr::List(xs) => {
@@ -363,6 +372,16 @@ impl Lowerer<'_> {
                 Shape::Str => Some(Plain::Str),
                 Shape::Bool => Some(Plain::Bool),
                 _ => None,
+            },
+            // A bound parameter (#1664): its kind, computed by the
+            // transports from the value substituted for it. Unbound (or
+            // a kind that proves nothing): `None`, today's SQL.
+            LogicalExpr::Parameter(p) => match self.options.parameter_kinds.get(p) {
+                Some(ParamKind::Num) => Some(Plain::Num),
+                Some(ParamKind::Str) => Some(Plain::Str),
+                Some(ParamKind::ListNum) => Some(list(Plain::Num)),
+                Some(ParamKind::ListStr) => Some(list(Plain::Str)),
+                Some(ParamKind::Null) | None => None,
             },
             _ => None,
         }

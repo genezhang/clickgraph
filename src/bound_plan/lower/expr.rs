@@ -43,7 +43,7 @@ use crate::sql_generator::function_mapper::{
 use super::elements::Elem;
 use super::null_list;
 use super::unwind::{comprehension, Comprehension, KeyValue, Kind, Plain};
-use super::{parse_var, unsupported, At, LowerError, Lowerer, Scan};
+use super::{parse_var, unsupported, At, LowerError, Lowerer, ParamKind, Scan};
 use crate::bound_plan::expr::subquery_var;
 use crate::bound_plan::types::{BindingKind, BindingSource, SubqueryKind, VarId};
 
@@ -1896,10 +1896,27 @@ impl Lowerer<'_> {
         if self.in_reduce.get() || (literal_only(a) && literal_only(b)) {
             return None;
         }
-        let plain = self.plain_value(a)?;
-        let depth = plain.list_depth();
-        ((1..=LIST_EQUAL_MAX_DEPTH).contains(&depth) && self.plain_value(b)? == plain)
-            .then_some(depth)
+        if let Some(plain) = self.plain_value(a) {
+            let depth = plain.list_depth();
+            if (1..=LIST_EQUAL_MAX_DEPTH).contains(&depth)
+                && self.plain_value(b).as_ref() == Some(&plain)
+            {
+                return Some(depth);
+            }
+        }
+        // #1664: a literal list of NULLs, at least one a null-valued
+        // parameter (`[$i]`, `i = null`): its elements are NULL whatever
+        // the other side holds, so it pairs with a depth-1 list of
+        // numbers or strings (the CASE's NULL-pair arm; lengths differ
+        // first), and with another such list. A pure `[null]` is #1478's,
+        // unchanged.
+        if (self.param_null_list(a) && self.depth1_plain(b))
+            || (self.param_null_list(b) && self.depth1_plain(a))
+            || (self.param_null_list(a) && self.param_null_list(b))
+        {
+            return Some(1);
+        }
+        None
     }
 
     /// The depth at which list `x` compares with the elements of `list`
@@ -1908,11 +1925,46 @@ impl Lowerer<'_> {
         if self.in_reduce.get() || (literal_only(x) && literal_only(list)) {
             return None;
         }
-        let plain = self.plain_value(x)?;
-        let depth = plain.list_depth();
-        ((1..=LIST_EQUAL_MAX_DEPTH).contains(&depth)
-            && self.plain_value(list)? == Plain::List(Box::new(plain)))
-        .then_some(depth)
+        if let Some(plain) = self.plain_value(x) {
+            let depth = plain.list_depth();
+            if (1..=LIST_EQUAL_MAX_DEPTH).contains(&depth)
+                && self.plain_value(list).as_ref() == Some(&Plain::List(Box::new(plain)))
+            {
+                return Some(depth);
+            }
+        }
+        // #1664: `[$i] IN [[...]]` (`i = null`), as in `list_comparison`.
+        if self.param_null_list(x) {
+            if let Some(Plain::List(inner)) = self.plain_value(list) {
+                if matches!(*inner, Plain::List(ref e) if matches!(**e, Plain::Num | Plain::Str)) {
+                    return Some(1);
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether `e` is a non-empty literal list of NULLs with at least one
+    /// null-valued parameter element (`[$i]`, `i = null`, #1664): every
+    /// element its substitution spells NULL.
+    fn param_null_list(&self, e: &LogicalExpr) -> bool {
+        let is_null_param = |x: &LogicalExpr| matches!(x, LogicalExpr::Parameter(p) if self.options.parameter_kinds.get(p) == Some(&ParamKind::Null));
+        match e {
+            LogicalExpr::List(xs) => {
+                !xs.is_empty()
+                    && xs.iter().all(|x| {
+                        matches!(x, LogicalExpr::Literal(lx::Literal::Null)) || is_null_param(x)
+                    })
+                    && xs.iter().any(is_null_param)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `e` is proved a depth-1 list of numbers or of strings
+    /// ([`Lowerer::plain_value`], #1664's NULL-element pairing).
+    fn depth1_plain(&self, e: &LogicalExpr) -> bool {
+        matches!(self.plain_value(e), Some(Plain::List(ref inner)) if matches!(**inner, Plain::Num | Plain::Str))
     }
 
     /// `a = b` / `a <> b` of lists (#1478): the mapper's three-valued

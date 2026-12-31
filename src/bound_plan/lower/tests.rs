@@ -5,7 +5,8 @@
 use std::collections::HashMap;
 
 use crate::bound_plan::lower::{
-    lower_statement, GraphType, IdLookup, LowerOptions, ResultColumn, ResultKind,
+    lower_statement, param_kind, param_kinds_of, GraphType, IdLookup, LowerOptions, ParamKind,
+    ResultColumn, ResultKind,
 };
 use crate::graph_catalog::config::GraphSchemaConfig;
 use crate::graph_catalog::graph_schema::GraphSchema;
@@ -11452,6 +11453,274 @@ fn list_equality_depth_cap_1478() {
         depth5.contains("w1.v0 = [[[[[1, 2]]]]]") && !depth5.contains("arrayZip"),
         "not the plain `=` in\n{depth5}"
     );
+}
+
+/// #1664: the kind of a bound parameter's JSON value: all numbers (an
+/// integer and a float together: numbers compare across their types) or
+/// all strings, NULLs among them, prove a list; a scalar number, string
+/// or NULL proves its element kind inside a literal list; booleans, an
+/// empty or all-NULL list, mixed or nested values and objects prove
+/// nothing (the zip refuses some of those, Code 48/43).
+#[test]
+fn param_kind_from_json_value_1664() {
+    use serde_json::json;
+    for (value, want) in [
+        (json!(1), Some(ParamKind::Num)),
+        (json!(1.5), Some(ParamKind::Num)),
+        (json!("a"), Some(ParamKind::Str)),
+        (json!(null), Some(ParamKind::Null)),
+        (json!(true), None),
+        (json!([1, null]), Some(ParamKind::ListNum)),
+        (json!([1, 2.5]), Some(ParamKind::ListNum)),
+        (json!(["a", null]), Some(ParamKind::ListStr)),
+        (json!([null, 1]), Some(ParamKind::ListNum)),
+        (json!([]), None),
+        (json!([null, null]), None),
+        (json!([1, "a"]), None),
+        (json!([[1], null]), None),
+        (json!([true, false]), None),
+        (json!({"a": 1}), None),
+        (json!([{"a": 1}]), None),
+    ] {
+        assert_eq!(param_kind(&value), want, "{value}");
+    }
+    let kinds = param_kinds_of(&HashMap::from([
+        ("l".to_string(), json!([1, null])),
+        ("b".to_string(), json!(true)),
+        ("i".to_string(), json!(null)),
+    ]));
+    assert_eq!(
+        kinds,
+        HashMap::from([
+            ("l".to_string(), ParamKind::ListNum),
+            ("i".to_string(), ParamKind::Null),
+        ])
+    );
+}
+
+/// The issue's schema (#1664), with its column types declared: `Tag.nums`
+/// an `Array(Int64)`, `User.user_id` an `Int64`.
+fn schema_1664() -> GraphSchema {
+    GraphSchemaConfig::from_yaml_str(
+        r#"
+name: lower_param_list_null
+graph_schema:
+  nodes:
+    - label: Tag
+      database: db
+      table: tags
+      node_id: id
+      column_types: {id: UInt64, nums: 'Array(Int64)'}
+      property_mappings: {id: id, nums: nums}
+    - label: User
+      database: db
+      table: users
+      node_id: user_id
+      column_types: {user_id: Int64}
+      property_mappings: {user_id: user_id}
+  edges: []
+"#,
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap()
+}
+
+/// Lower `q` over [`schema_1664`] with `params` bound (#1664).
+fn lowered_typed_with_params(q: &str, params: &[(&str, serde_json::Value)]) -> String {
+    lowered(
+        q,
+        &schema_1664(),
+        &LowerOptions {
+            parameter_kinds: param_kinds_of(
+                &params
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.clone()))
+                    .collect(),
+            ),
+            ..LowerOptions::default()
+        },
+    )
+}
+
+/// Lower `q` with `params` bound (#1664), as HTTP / Bolt bind them.
+fn lowered_with_params(q: &str, params: &[(&str, serde_json::Value)]) -> String {
+    let kinds = param_kinds_of(
+        &params
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect(),
+    );
+    lowered(
+        q,
+        &social(),
+        &LowerOptions {
+            parameter_kinds: kinds,
+            ..LowerOptions::default()
+        },
+    )
+}
+
+/// #1664: a list parameter of all numbers or all strings compares
+/// NULL-aware (#1478's CASE), in `=`, `<>`, `NOT` and `IN`, returned or
+/// in a WHERE; the issue's rows (`t.nums = $l` with `l = [1, null]`,
+/// `$l = $m`) spell the zip over the `$` placeholders substitution fills.
+#[test]
+fn list_parameter_equality_is_null_aware_1664() {
+    use serde_json::json;
+    // `$l = $m`, `l = [1, null]`, `m = [1, 2]`.
+    let got = lowered_with_params(
+        "RETURN $l = $m AS e",
+        &[("l", json!([1, null])), ("m", json!([1, 2]))],
+    );
+    assert!(
+        got.contains("arrayZip($l, arrayResize($m, length($l)))"),
+        "no zip in\n{got}"
+    );
+    assert!(
+        got.contains("p.1 IS NULL OR p.2 IS NULL"),
+        "no NULL-pair predicate in\n{got}"
+    );
+    // The issue's first row itself: `t.nums = $l`, `t.nums` an
+    // `Array(Int64)` column, `l = [1, null]`.
+    let got = lowered_typed_with_params(
+        "MATCH (t:Tag) RETURN t.nums = $l AS e, t.nums <> $l AS f",
+        &[("l", json!([1, null]))],
+    );
+    assert!(
+        got.contains("arrayZip(v0.nums, arrayResize($l, length(v0.nums)))"),
+        "no zip in\n{got}"
+    );
+    assert!(!got.contains("= $l AS"), "plain `=` in\n{got}");
+    // A proved list against `$l` (`t.nums = $l`'s shape), `<>` differs-first.
+    let got = lowered_with_params(
+        "UNWIND [[1, 2]] AS a RETURN a = $l AS e, a <> $l AS f, NOT (a = $l) AS g",
+        &[("l", json!([1, null]))],
+    );
+    assert!(
+        got.contains("arrayResize($l, length(w1.v0))"),
+        "no zip in\n{got}"
+    );
+    assert!(
+        got.contains("length(w1.v0) <> length($l) THEN true"),
+        "no differs-first arm in\n{got}"
+    );
+    assert!(!got.contains("= $l AS"), "plain `=` in\n{got}");
+    // Strings, and an integer/float mix (one number kind).
+    for (q, params) in [
+        (
+            "UNWIND [['a', 'b']] AS a RETURN a = $l AS e",
+            vec![("l", json!(["b", null]))],
+        ),
+        (
+            "RETURN $l = $m AS e",
+            vec![("l", json!([1, 2.5])), ("m", json!([1.5, 2]))],
+        ),
+    ] {
+        let got = lowered_with_params(q, &params);
+        assert!(got.contains("arrayZip("), "{q}: no zip in\n{got}");
+    }
+    // In a WHERE (masked there, spelled alike) and in `IN` of a list.
+    let got = lowered_with_params(
+        "UNWIND [[1, 2], [1, null]] AS a WITH a WHERE a = $l RETURN count(*) AS n",
+        &[("l", json!([1, null]))],
+    );
+    assert!(got.contains("arrayZip("), "no zip in WHERE in\n{got}");
+    let got = lowered_with_params(
+        "UNWIND [[1, 2]] AS a RETURN a IN [$l] AS e",
+        &[("l", json!([1, null]))],
+    );
+    assert!(
+        got.contains("arrayZip(__cg_in,"),
+        "no per-element zip in\n{got}"
+    );
+    // A scalar `IN` keeps its `has()` spelling (#1478): already NULL-aware
+    // through `in_values`, whatever the list's kind.
+    let got = lowered_with_params(
+        "UNWIND [2] AS x RETURN x IN $l AS e",
+        &[("l", json!([1, null]))],
+    );
+    assert!(
+        got.contains("has(") && !got.contains("arrayZip"),
+        "scalar IN changed:\n{got}"
+    );
+}
+
+/// #1664 exclusions: an unbound parameter (SQL-only output), an empty,
+/// mixed, nested, boolean or all-NULL list parameter, an object, and a
+/// NULL whole operand keep today's plain spelling (no zip).
+#[test]
+fn list_parameter_equality_unproved_is_as_before_1664() {
+    use serde_json::json;
+    let q = "UNWIND [[1, 2]] AS a RETURN a = $l AS e, a <> $l AS f, a IN [$l] AS g";
+    for params in [
+        vec![],
+        vec![("l", json!([]))],
+        vec![("l", json!([1, "a"]))],
+        vec![("l", json!([[1], null]))],
+        vec![("l", json!([true, false]))],
+        vec![("l", json!([null, null]))],
+        vec![("l", json!({"a": 1}))],
+        vec![("l", json!(null))],
+    ] {
+        let got = lowered_with_params(q, &params);
+        assert!(!got.contains("arrayZip"), "{params:?}: a zip in\n{got}");
+    }
+    // The same query through the read seam with no kinds bound (the
+    // library / SQL-only path) is the plain spelling too.
+    let got = squash(&sql("UNWIND [[1, 2]] AS a RETURN a = $l AS e"));
+    assert!(!got.contains("arrayZip"), "a zip in\n{got}");
+}
+
+/// #1664: a null-valued scalar parameter inside a literal list proves
+/// that list's elements NULL: its pair is NULL whatever the other side
+/// holds (lengths still differ first), so `[$i]` (`i = null`) pairs with
+/// a proved list of numbers or strings at depth 1, and a NULL parameter
+/// among proved elements is skipped as a NULL literal is. A pure `[null]`
+/// keeps #1478's plain spelling.
+#[test]
+fn null_parameter_element_in_literal_list_1664() {
+    use serde_json::json;
+    // The issue's row: `[u.user_id] = [$i]`, `i = null`.
+    let got = lowered_typed_with_params(
+        "MATCH (u:User) RETURN [u.user_id] = [$i] AS e",
+        &[("i", json!(null))],
+    );
+    assert!(
+        got.contains("arrayZip(") && got.contains("p.1 IS NULL OR p.2 IS NULL"),
+        "no zip in\n{got}"
+    );
+    assert!(!got.contains("= [$i]"), "plain `=` in\n{got}");
+    // The same seam over an unwound number, a numbered scalar parameter,
+    // proved elements beside the NULL one, and a string.
+    for (q, params) in [
+        (
+            "UNWIND [1] AS u RETURN [u] = [$i] AS e",
+            vec![("i", json!(null))],
+        ),
+        (
+            "UNWIND [1] AS u RETURN [u] = [$i] AS e",
+            vec![("i", json!(5))],
+        ),
+        (
+            "UNWIND [1] AS u RETURN [u, $i] = [1, 2] AS e",
+            vec![("i", json!(null))],
+        ),
+        (
+            "UNWIND [['a']] AS a RETURN a = [$i] AS e",
+            vec![("i", json!("b"))],
+        ),
+        (
+            "UNWIND [1] AS u RETURN [$i] IN [[1, 2]] AS e",
+            vec![("i", json!(null))],
+        ),
+    ] {
+        let got = lowered_with_params(q, &params);
+        assert!(got.contains("arrayZip("), "{q}: no zip in\n{got}");
+    }
+    // A pure `[null]` (no parameter) is #1478's as before.
+    let got = squash(&sql("UNWIND [1] AS u RETURN [u] = [null] AS e"));
+    assert!(!got.contains("arrayZip"), "a zip in\n{got}");
 }
 
 /// #1412: a simple CASE compares with `=`, three-valued: a NULL input or
