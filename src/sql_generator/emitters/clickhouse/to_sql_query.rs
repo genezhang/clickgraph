@@ -343,6 +343,26 @@ fn is_known_scalar(expr: &RenderExpr) -> bool {
 // `render_interval_arithmetic` + the `FunctionMapper` epoch/timestamp methods).
 // ---------------------------------------------------------------------------
 
+// Set while an `ARRAY JOIN` (UNWIND) expression renders (#1660
+// review): the list it spreads spells whole-number float elements
+// in float form, so arithmetic over the unwound values cannot
+// wrap (`UNWIND [1e18] AS x` → `x * 100`). Everywhere else a list
+// keeps the plain spelling.
+thread_local! {
+    static UNWIND_LIST_FLOAT_ELEMENTS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+fn with_unwind_list_float_elements<R>(render: impl FnOnce() -> R) -> R {
+    UNWIND_LIST_FLOAT_ELEMENTS.with(|c| {
+        let prev = c.get();
+        c.set(true);
+        let rendered = render();
+        c.set(prev);
+        rendered
+    })
+}
+
 /// An operand `sql` of `outer`, parenthesized when it is a comparison, `IN`,
 /// `IS [NOT] NULL` or `NOT` and `outer` is one of those (but `NOT`) or
 /// arithmetic: SQL has no precedence that keeps Cypher's grouping there
@@ -358,9 +378,21 @@ fn is_known_scalar(expr: &RenderExpr) -> bool {
 /// The tree keeps the list, so what folds a list of literals at print time
 /// (`[1, 'a', null] = [1, 'a', null]`) still sees one.
 fn list_sql(items: &[RenderExpr], plain: bool) -> String {
+    // #1660 review: list elements keep the plain spelling, except in
+    // the list an UNWIND spreads (above). A returned, compared or
+    // concatenated list keeps the element type its plain spelling
+    // gives (`[9007199254740993, 1.0]`, `t.nums = [1, 2]`).
+    let unwind = UNWIND_LIST_FLOAT_ELEMENTS.with(|c| c.get());
     let inner = items
         .iter()
-        .map(|e| e.to_sql())
+        .map(|e| match e {
+            RenderExpr::Literal(Literal::Float(f))
+                if unwind && f.is_finite() && f.fract() == 0.0 =>
+            {
+                crate::render_plan::render_expr::float_literal_sql_operand(*f)
+            }
+            _ => e.to_sql(),
+        })
         .collect::<Vec<_>>()
         .join(", ");
     let mapper = crate::sql_generator::function_mapper::current_function_mapper();
@@ -418,6 +450,20 @@ fn operand_sql(outer: Operator, operand: &RenderExpr, sql: String) -> String {
             | O::ModuloDivision
             | O::Exponentiation
     );
+    // #1625: a whole-number float literal operand of `+`/`-`/`*` spells
+    // in float form (never an integer token, which ClickHouse would
+    // do wrapping 64-bit integer arithmetic on). The unary-minus
+    // lowering `0 - <float>` is a `Subtraction`, so negated literals
+    // are covered by the same arm. Division is deliberately excluded:
+    // it cannot wrap, CH `/` is float division, and float literals
+    // never match `is_integer_constant`, so float division never
+    // becomes `intDiv` (#847 arms classify on the `RenderExpr` literal
+    // kind, not the spelled text).
+    if matches!(outer, O::Addition | O::Subtraction | O::Multiplication) {
+        if let RenderExpr::Literal(Literal::Float(f)) = operand {
+            return crate::render_plan::render_expr::float_literal_sql_operand(*f);
+        }
+    }
     match operand {
         RenderExpr::OperatorApplicationExp(inner)
             if (loose(outer) || arithmetic)
@@ -520,7 +566,24 @@ fn render_exponentiation(op: &OperatorApplication, rendered: &[String]) -> Optio
 /// renderer keeps them on the simple `bound (+ 1)` path — which also keeps the
 /// existing positive-slice goldens byte-identical.
 pub(crate) fn is_nonneg_int_literal(expr: &RenderExpr) -> bool {
-    matches!(expr, RenderExpr::Literal(Literal::Integer(n)) if *n >= 0)
+    match expr {
+        RenderExpr::Literal(Literal::Integer(n)) => *n >= 0,
+        // #1660 review: a whole-number float bound is an integer bound.
+        RenderExpr::Literal(Literal::Float(f)) => f.is_finite() && f.fract() == 0.0 && *f >= 0.0,
+        _ => false,
+    }
+}
+
+/// A `range()`/slice bound as SQL (#1660 review): a whole-number
+/// float literal spells as an integer (a float token, band spelling
+/// included, is Code 43 there); anything else spells as itself.
+fn int_bound_sql(expr: &RenderExpr) -> String {
+    match expr {
+        RenderExpr::Literal(Literal::Float(f)) if f.is_finite() && f.fract() == 0.0 => {
+            crate::render_plan::render_expr::whole_float_int_sql(*f)
+        }
+        _ => expr.to_sql(),
+    }
 }
 
 /// Normalize one Cypher list-slice bound into a non-negative index usable by
@@ -1665,7 +1728,11 @@ fn plain_select_sql(mut plan: RenderPlan) -> String {
     // expanded scans, or an expansion and an UNWIND) repeat in sequence
     // (cartesian), as `ArrayJoinItem::to_sql` spells them.
     for a in &plan.array_join.0 {
-        let lists = vec![(a.expression.to_sql(), a.alias.clone(), a.position.clone())];
+        let lists = vec![(
+            with_unwind_list_float_elements(|| a.expression.to_sql()),
+            a.alias.clone(),
+            a.position.clone(),
+        )];
         sql.push_str(
             &crate::sql_generator::function_mapper::current_function_mapper()
                 .array_join_clause(&lists),
@@ -1795,7 +1862,16 @@ impl SelectItems {
             // 🔧 SCALAR FIX: ColumnAlias never gets `.*` expansion - it's a scalar column reference
             // This handles: WITH n.email as group_key ... RETURN group_key
             // where group_key is a scalar column, not a node/table
-            let rendered_expr = if let RenderExpr::ColumnAlias(_) = &item.expression {
+            // #1625: a bare whole-number float literal item spells in
+            // float form, so the column it defines (a WITH/CTE column
+            // or a RETURN result) is Float64, not the Int64 a bare
+            // integer token would give it — later arithmetic on that
+            // column then stays float arithmetic. Only literal items:
+            // general expressions keep their spelling (their own
+            // float operands are covered by `operand_sql`).
+            let rendered_expr = if let RenderExpr::Literal(Literal::Float(f)) = &item.expression {
+                crate::render_plan::render_expr::float_literal_sql_operand(*f)
+            } else if let RenderExpr::ColumnAlias(_) = &item.expression {
                 // ColumnAlias is always rendered as-is (scalar reference)
                 // No wildcard expansion: group_key stays group_key, not group_key.*
                 item.expression.to_sql()
@@ -1959,13 +2035,13 @@ impl ToSql for ArrayJoinItem {
                 // Spark has no ARRAY JOIN; UNWIND maps to LATERAL VIEW explode.
                 sql.push_str(&format!(
                     "LATERAL VIEW explode({}) AS {}\n",
-                    array_join.expression.to_sql(),
+                    with_unwind_list_float_elements(|| array_join.expression.to_sql()),
                     array_join.alias
                 ));
             } else {
                 sql.push_str(&format!(
                     "ARRAY JOIN {} AS {}\n",
-                    array_join.expression.to_sql(),
+                    with_unwind_list_float_elements(|| array_join.expression.to_sql()),
                     array_join.alias
                 ));
             }
@@ -2635,9 +2711,15 @@ impl RenderExpr {
                 // Check if we have a Neo4j -> ClickHouse mapping
                 match get_function_mapping(&fn_name_lower) {
                     Some(mapping) => {
-                        // Convert arguments to SQL
-                        let args_sql: Vec<String> =
-                            fn_call.args.iter().map(|e| e.to_sql()).collect();
+                        // Convert arguments to SQL. #1660 review: a
+                        // `range()` bound that is a whole-number float
+                        // literal spells as an integer — `range()` takes
+                        // integers only (a float token is Code 43).
+                        let args_sql: Vec<String> = if fn_name_lower == "range" {
+                            fn_call.args.iter().map(int_bound_sql).collect()
+                        } else {
+                            fn_call.args.iter().map(|e| e.to_sql()).collect()
+                        };
 
                         // Apply transformation if provided
                         let transformed_args = if let Some(transform_fn) = mapping.arg_transform {
@@ -3386,12 +3468,12 @@ impl RenderExpr {
                         // length means "drop from the end" on ClickHouse arraySlice
                         // (silent wrong data) and errors on Databricks slice().
                         let nf = normalize_slice_bound(
-                            &from_expr.to_sql(),
+                            &int_bound_sql(from_expr),
                             &array_sql,
                             is_nonneg_int_literal(from_expr),
                         );
                         let nt = normalize_slice_bound(
-                            &to_expr.to_sql(),
+                            &int_bound_sql(to_expr),
                             &array_sql,
                             is_nonneg_int_literal(to_expr),
                         );
@@ -3404,7 +3486,7 @@ impl RenderExpr {
                     (Some(from_expr), None) => {
                         // [from..] - slice to end. CH 2-arg form; Spark computes the length.
                         let nf = normalize_slice_bound(
-                            &from_expr.to_sql(),
+                            &int_bound_sql(from_expr),
                             &array_sql,
                             is_nonneg_int_literal(from_expr),
                         );
@@ -3414,7 +3496,7 @@ impl RenderExpr {
                         // [..to) - from index 1, take `to` elements (indices [0, to)).
                         // With offset 1 the length equals the normalized end index.
                         let nt = normalize_slice_bound(
-                            &to_expr.to_sql(),
+                            &int_bound_sql(to_expr),
                             &array_sql,
                             is_nonneg_int_literal(to_expr),
                         );
@@ -4682,6 +4764,74 @@ mod tests {
         };
         let sql = with_query_context(ctx, async { make_expr().to_sql() }).await;
         assert_eq!(sql, "struct(1, 2)");
+    }
+
+    /// #1625: a whole-number float operand of `*` spells in float form
+    /// on every operator path (qualified, alias-stripped, and the
+    /// `OperatorApplication` join/filter path), never as an integer
+    /// token that wraps in 64-bit arithmetic.
+    #[test]
+    fn whole_float_operand_spells_float_on_all_operator_paths_1625() {
+        let expr = RenderExpr::OperatorApplicationExp(OperatorApplication {
+            operator: Operator::Multiplication,
+            operands: vec![
+                RenderExpr::PropertyAccessExp(PropertyAccess {
+                    table_alias: TableAlias("u".to_string()),
+                    column: PropVal::Column("user_id".to_string()),
+                }),
+                RenderExpr::Literal(Literal::Float(1e10)),
+                RenderExpr::Literal(Literal::Float(1e10)),
+            ],
+        });
+        assert_eq!(expr.to_sql(), "u.user_id * 1e10 * 1e10");
+        assert_eq!(expr.to_sql_without_table_alias(), "user_id * 1e10 * 1e10");
+        if let RenderExpr::OperatorApplicationExp(op) = &expr {
+            assert_eq!(op.to_sql(), "u.user_id * 1e10 * 1e10");
+        }
+        // Non-whole floats and integer literals are untouched.
+        let expr = RenderExpr::OperatorApplicationExp(OperatorApplication {
+            operator: Operator::Multiplication,
+            operands: vec![
+                RenderExpr::Literal(Literal::Float(100.5)),
+                RenderExpr::Literal(Literal::Integer(2)),
+            ],
+        });
+        assert_eq!(expr.to_sql(), "100.5 * 2");
+    }
+
+    /// #1660 review (superseding the #1625 follow-up): a list element
+    /// keeps the plain spelling — only a list an UNWIND spreads spells
+    /// whole-number floats in float form (marked by the UNWIND
+    /// lowering, `unwind.rs`). Returned/compared/concatenated lists
+    /// keep the integer element type (`[9007199254740993, 1]` must not
+    /// be Code 386; an `Array(Int64)` column compares equal to `[1, 2]`).
+    #[test]
+    fn whole_float_list_elements_keep_plain_spelling_1660() {
+        let list = RenderExpr::List(vec![
+            RenderExpr::Literal(Literal::Float(1e18)),
+            RenderExpr::Literal(Literal::Float(1.0)),
+            RenderExpr::Literal(Literal::Float(100.5)),
+            RenderExpr::Literal(Literal::Integer(2)),
+        ]);
+        assert_eq!(list.to_sql(), "[1000000000000000000, 1, 100.5, 2]");
+        let nested = RenderExpr::List(vec![RenderExpr::List(vec![RenderExpr::Literal(
+            Literal::Float(2.0),
+        )])]);
+        assert_eq!(nested.to_sql(), "[[2]]");
+        assert_eq!(
+            operand_to_sql(Operator::In, &list),
+            "[1000000000000000000, 1, 100.5, 2]"
+        );
+        // A `range()` bound that is a whole-number float literal spells
+        // as an integer, band values included (never a float token).
+        let range = RenderExpr::ScalarFnCall(ScalarFnCall {
+            name: "range".to_string(),
+            args: vec![
+                RenderExpr::Literal(Literal::Float(1.0)),
+                RenderExpr::Literal(Literal::Float(9.3e18)),
+            ],
+        });
+        assert_eq!(range.to_sql(), "range(1, (9300000000000000000) + 1)");
     }
 
     /// Test: numeric + numeric (no list) → stays as addition, not arrayConcat

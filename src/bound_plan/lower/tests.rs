@@ -6948,7 +6948,10 @@ fn unwound_variant_element_spells_present_only_1574() {
     );
     has(
         "MATCH (x:User) UNWIND [x.name, x.age] AS e RETURN count(DISTINCT e) AS c",
-        &["uniqExactIf(w1.v1, NOT isNull(w1.v1))"],
+        &[
+            "uniqExactIf(tuple(if(dynamicType(CAST(w1.v1 AS Dynamic)) IN (",
+            ", NOT isNull(w1.v1))",
+        ],
     );
     // Over unwound rows `collect` is the ordered form, already
     // conditioned on `NOT isNull` (spec check); the unordered scalar form
@@ -15956,11 +15959,12 @@ fn negated_float_literal_in_wrapped_band_1606() {
         !got.contains("10000000000000000000"),
         "wrapped integer token in\n{got}"
     );
-    // Below the band (Int64 token, value right) and above it (wider
-    // than UInt64, read as a float already): spellings unchanged.
-    assert!(squash(&sql("RETURN -1e18")).contains("0 - 1000000000000000000"));
-    assert!(squash(&sql("RETURN -1e25")).contains("0 - 10000000000000000000000000"));
-    assert!(squash(&sql("RETURN -2.0")).contains("0 - 2"));
+    // Outside the band the bare-literal spelling is unchanged, but a
+    // negation is a `Subtraction` operand, so #1625 spells those in
+    // float form (scientific) like every arithmetic float operand.
+    assert!(squash(&sql("RETURN -1e18")).contains("0 - 1e18"));
+    assert!(squash(&sql("RETURN -1e25")).contains("0 - 1e25"));
+    assert!(squash(&sql("RETURN -2.0")).contains("0 - 2e0"));
     // A float literal never takes the integer-division arm.
     let div = squash(&sql("RETURN -7.0 / 2"));
     assert!(
@@ -17002,4 +17006,135 @@ fn discovered_date_vs_string_stays_plain_1605() {
             "{q}: ordering NULL arm for a date against a string in\n{got}"
         );
     }
+/// #1625: a whole-number float literal that is an operand of `+`, `-` or
+/// `*` spells in float (scientific) form, so ClickHouse does float
+/// arithmetic instead of wrapping 64-bit integer arithmetic. A bare
+/// projection literal spells float form too, so a WITH/RETURN column
+/// keeps its Float64 type. Outside those contexts (comparisons,
+/// function arguments, division) the spelling is unchanged: division
+/// cannot wrap (CH `/` is float division, and `is_integer_constant`
+/// only matches integer literals, so a float operand never takes the
+/// `intDiv` arm).
+#[test]
+fn whole_number_float_arithmetic_1625() {
+    for (q, part, absent) in [
+        (
+            "RETURN 1e18 * 100",
+            "1e18 * 100",
+            "1000000000000000000 * 100",
+        ),
+        (
+            "RETURN 3e9 * 3e9 * 3",
+            "3e9 * 3e9 * 3",
+            "3000000000 * 3000000000",
+        ),
+        (
+            "RETURN -5e18 - 5e18",
+            "0 - 5e18 - 5e18",
+            "5000000000000000000 - 5000000000000000000",
+        ),
+        (
+            "RETURN 1e18 * 100 > 1e19",
+            "1e18 * 100 > 1e19",
+            "1000000000000000000 * 100",
+        ),
+        (
+            "WITH 1e18 AS x RETURN x * 100",
+            "1e18 * 100",
+            "1000000000000000000 * 100",
+        ),
+        (
+            "RETURN 1.0 * 9007199254740993",
+            "1e0 * 9007199254740993",
+            "SELECT 1 * 9007199254740993",
+        ),
+        ("RETURN 1e18 + 1", "1e18 + 1", "1000000000000000000 + 1"),
+        (
+            "RETURN 1e18",
+            "SELECT 1e18 AS",
+            "SELECT 1000000000000000000 AS",
+        ),
+        ("RETURN 2.0", "SELECT 2e0 AS", "SELECT 2 AS"),
+    ] {
+        let got = squash(&sql(q));
+        assert!(got.contains(part), "{q}\nmissing `{part}` in\n{got}");
+        assert!(!got.contains(absent), "{q}\nabsent `{absent}` in\n{got}");
+    }
+    // The row-losing filter: float operands in the multiplication.
+    let got = squash(&sql(
+        "MATCH (u:User) WHERE u.user_id * 1e10 * 1e10 > 5e19 RETURN u.user_id",
+    ));
+    assert!(
+        got.contains("* 1e10 * 1e10 >"),
+        "filter operands not float form in\n{got}"
+    );
+    assert!(
+        !got.contains("* 10000000000 *"),
+        "integer-token operands in\n{got}"
+    );
+    // Division is excluded (see doc): int spelling stands, no intDiv.
+    let got = squash(&sql("RETURN 1e18 / 2"));
+    assert!(
+        got.contains("1000000000000000000 / 2") && !got.contains("intDiv"),
+        "division changed unexpectedly in\n{got}"
+    );
+    // Non-arithmetic positions are byte-identical (narrow scope).
+    let got = squash(&sql("RETURN 1e18 > 0"));
+    assert!(
+        got.contains("1000000000000000000 > 0"),
+        "comparison operand changed in\n{got}"
+    );
+    let got = squash(&sql("RETURN toString(1e18)"));
+    assert!(
+        got.contains("toString(1000000000000000000)"),
+        "function argument changed in\n{got}"
+    );
+    // #1660 review: whole-number float bounds spell as integers.
+    let got = squash(&sql("RETURN range(1.0, 3.0) AS v"));
+    assert!(
+        got.contains("range(1, (3) + 1)") && !got.contains("1e0"),
+        "range bounds not integer form in\n{got}"
+    );
+    let got = squash(&sql("RETURN [10, 20, 30][0.0..2.0] AS v"));
+    assert!(
+        got.contains("arraySlice([10, 20, 30], 0 + 1, greatest(2 - 0, 0))"),
+        "slice bounds not integer form in\n{got}"
+    );
+    // A returned list literal keeps the plain spelling (no Code 386).
+    let got = squash(&sql("RETURN [9007199254740993, 1.0] AS v"));
+    assert!(
+        got.contains("[9007199254740993, 1]"),
+        "returned list not plain spelling in\n{got}"
+    );
+    // Only a list an UNWIND spreads spells float-form elements.
+    for (q, part) in [
+        (
+            "UNWIND [1e18] AS x RETURN x * 100 AS v",
+            "ARRAY JOIN [1e18] AS __cg_element",
+        ),
+        (
+            "UNWIND [[1e18]] AS x RETURN x[0] * 100 AS v",
+            "ARRAY JOIN [[1e18]] AS __cg_element",
+        ),
+        (
+            "WITH [1e18] AS l UNWIND l AS x RETURN x * 100 AS v",
+            "ARRAY JOIN [1e18] AS __cg_element",
+        ),
+    ] {
+        let got = squash(&sql(q));
+        assert!(got.contains(part), "{q}\nmissing `{part}` in\n{got}");
+    }
+    // count(DISTINCT) canonicalizes numeric spellings of one value.
+    let got = squash(&sql(
+        "UNWIND [1, 1.0, 'a'] AS e RETURN count(DISTINCT e) AS c",
+    ));
+    assert!(
+        got.contains("uniqExactIf(tuple(if(dynamicType(CAST(")
+            && got.contains("accurateCastOrNull("),
+        "distinct key not canonical in\n{got}"
+    );
+    assert!(
+        got.contains("ARRAY JOIN array(1, 1e0, 'a') AS __cg_element"),
+        "unwound mixed list not float-form in\n{got}"
+    );
 }

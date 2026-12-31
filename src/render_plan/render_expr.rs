@@ -367,6 +367,30 @@ pub(crate) fn float_literal_sql(f: f64) -> String {
     }
 }
 
+/// SQL spelling of a whole-number float used as an arithmetic operand
+/// or a bare projection literal (#1625): scientific form, which
+/// ClickHouse (and Spark) parse as a float token, whatever the
+/// magnitude — `Display` would print an integer token, and integer
+/// arithmetic on it wraps at 64 bits (`1e18 * 100`). Non-whole and
+/// non-finite values fall back to [`float_literal_sql`].
+pub(crate) fn float_literal_sql_operand(f: f64) -> String {
+    if f.is_finite() && f.fract() == 0.0 {
+        format!("{:e}", f)
+    } else {
+        float_literal_sql(f)
+    }
+}
+
+/// SQL spelling of a whole-number float where an integer is required
+/// (#1660 review): `range()`/slice bounds and list elements that are
+/// returned, compared or concatenated. Integer form (never the band
+/// spelling `float_literal_sql` gives at [2^63, 2^64), which the
+/// integer-only functions reject with Code 43). Caller checks
+/// `f.is_finite() && f.fract() == 0.0`.
+pub(crate) fn whole_float_int_sql(f: f64) -> String {
+    format!("{:.0}", f)
+}
+
 #[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
 pub struct TableAlias(pub String);
 
@@ -826,5 +850,25 @@ mod tests {
         }
         assert_eq!(float_literal_sql(-1e19), "-1e19");
         assert_eq!(float_literal_sql(9.3e18), "9.3e18");
+    }
+
+    /// #1625: the operand/projection spelling is float form for every
+    /// whole-number finite f64, at any magnitude; non-whole and
+    /// non-finite values keep the [`float_literal_sql`] spelling.
+    #[test]
+    fn float_literal_sql_operand_whole_1625() {
+        for (f, want) in [
+            (1e18, "1e18"),
+            (3e9, "3e9"),
+            (1.0, "1e0"),
+            (2.0, "2e0"),
+            (-5e18, "-5e18"),
+            (0.0, "0e0"),
+        ] {
+            assert_eq!(float_literal_sql_operand(f), want, "{f}");
+        }
+        for f in [100.5, 2.72, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            assert_eq!(float_literal_sql_operand(f), float_literal_sql(f), "{f}");
+        }
     }
 }
