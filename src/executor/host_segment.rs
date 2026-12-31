@@ -2025,7 +2025,12 @@ fn input_cte(
     if rows.is_empty() {
         let sels: Vec<String> = columns
             .iter()
-            .map(|(c, t)| format!("CAST(NULL AS {t}) AS {c}"))
+            // ClickHouse refuses NULL as a type that is not Nullable, even in
+            // a relation of no rows.
+            .map(|(c, t)| match spark {
+                true => format!("CAST(NULL AS {t}) AS {c}"),
+                false => format!("defaultValueOfTypeName('{t}') AS {c}"),
+            })
             .collect();
         return Ok(format!("SELECT {} WHERE false", sels.join(", ")));
     }
@@ -2520,7 +2525,12 @@ impl SqlProvider<'_> {
                 p.in_edges(frontier).await
             };
         };
-        let rows = run_query(self.schema, self.executor, self.params, self.options, &stmt).await?;
+        // The frontier holds the graph's own ids, never ids the server gave.
+        let raw_ids = crate::bound_plan::lower::LowerOptions {
+            id_lookup: None,
+            ..self.options.clone()
+        };
+        let rows = run_query(self.schema, self.executor, self.params, &raw_ids, &stmt).await?;
         check_deadline(self.deadline)?;
         self.fetched += rows.len();
         if self.fetched > self.limits.max_edges {
@@ -3531,6 +3541,16 @@ mod tests {
         limits: SegmentLimits,
         deadline: Option<Instant>,
     ) -> Result<SegmentedResult, String> {
+        run_fake_as(q, fake, limits, deadline, Default::default()).await
+    }
+
+    async fn run_fake_as(
+        q: &str,
+        fake: &Fake,
+        limits: SegmentLimits,
+        deadline: Option<Instant>,
+        options: crate::bound_plan::lower::LowerOptions,
+    ) -> Result<SegmentedResult, String> {
         let schema = social();
         let (_, stmt) = crate::open_cypher_parser::clause_list::parse_clause_statement(q)
             .unwrap_or_else(|e| panic!("parse {q}: {e:?}"));
@@ -3540,7 +3560,7 @@ mod tests {
             &schema,
             fake,
             &HashMap::new(),
-            &crate::bound_plan::lower::LowerOptions::default(),
+            &options,
             deadline,
             limits,
         )
@@ -3593,6 +3613,61 @@ mod tests {
             filtered,
             "no frontier-filtered relationship fetch in:\n{}",
             sqls.join("\n")
+        );
+    }
+
+    /// On the server `id(x) = 7` names the node the server numbered 7. A
+    /// round's frontier holds the graph's own ids, so its fetch must not read
+    /// them as the server's: one it never gave names no node, and the search
+    /// would find no path.
+    #[tokio::test]
+    async fn rounds_read_the_frontier_as_the_graphs_own_ids() {
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let options = crate::bound_plan::lower::LowerOptions {
+            id_lookup: Some(crate::bound_plan::lower::IdLookup {
+                node: std::sync::Arc::new(move |id| {
+                    seen.lock().unwrap().push(id);
+                    None
+                }),
+                element: std::sync::Arc::new(|_| None),
+            }),
+            ..Default::default()
+        };
+        let limits = SegmentLimits {
+            small_graph_nodes: 0,
+            ..SegmentLimits::default()
+        };
+        let q = format!(
+            "MATCH (a:User), (b:User) \
+             {PROJECT} \
+             CALL gds.shortestPath.dijkstra.stream(graphName, \
+               {{sourceNode: a, targetNode: b, relationshipWeightProperty: 'weight'}}) \
+             YIELD totalCost \
+             RETURN totalCost AS c"
+        );
+        let result = run_fake_as(&q, &Fake::default(), limits, None, options)
+            .await
+            .unwrap();
+        assert_eq!(result.rows, vec![json!({"c": 5.0})]);
+        assert_eq!(*asked.lock().unwrap(), Vec::<i64>::new());
+    }
+
+    /// No path is no row: the stage after the search reads a typed relation
+    /// without rows, which ClickHouse refuses as `CAST(NULL AS Int64)`.
+    #[test]
+    fn an_empty_segment_input_is_typed_without_null() {
+        let (cost, name) = (VarId(1), VarId(2));
+        let got = input_cte(
+            &[(cost, SegType::Float), (name, SegType::Str)],
+            &[],
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            "SELECT defaultValueOfTypeName('Float64') AS v1, \
+             defaultValueOfTypeName('String') AS v2 WHERE false"
         );
     }
 
