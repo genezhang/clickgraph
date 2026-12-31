@@ -223,6 +223,34 @@ struct LazyEdges {
 
 type Row = HashMap<VarId, Value>;
 
+/// The caller's executor with the caller's ClickHouse role applied to every
+/// statement: a segment sends many (stages, projections, search rounds), and
+/// one sent without the role would read with the server user's own rights.
+struct AsRole<'a> {
+    executor: &'a dyn QueryExecutor,
+    role: Option<&'a str>,
+}
+
+#[async_trait::async_trait]
+impl QueryExecutor for AsRole<'_> {
+    async fn execute_json(
+        &self,
+        sql: &str,
+        _role: Option<&str>,
+    ) -> Result<Vec<Value>, ExecutorError> {
+        self.executor.execute_json(sql, self.role).await
+    }
+
+    async fn execute_text(
+        &self,
+        sql: &str,
+        format: &str,
+        _role: Option<&str>,
+    ) -> Result<String, ExecutorError> {
+        self.executor.execute_text(sql, format, self.role).await
+    }
+}
+
 struct Ctx<'a> {
     schema: &'a GraphSchema,
     executor: &'a dyn QueryExecutor,
@@ -315,25 +343,28 @@ pub async fn run_if_segmented(
     executor: &dyn QueryExecutor,
     params: &HashMap<String, Value>,
     options: &crate::bound_plan::lower::LowerOptions,
+    role: Option<&str>,
 ) -> Option<Result<SegmentedResult, String>> {
     let bound = plan_if_segmented(cypher, schema)?;
-    Some(execute_statement(&bound, schema, executor, params, options).await)
+    Some(execute_statement(&bound, schema, executor, params, options, role).await)
 }
 
 /// Execute a bound statement that may hold host segments, stage by stage.
 /// `params` supplies `$parameter` values for segment expressions and SQL
-/// placeholder substitution in each stage.
+/// placeholder substitution in each stage; `role` is the ClickHouse role
+/// every one of its queries runs as (`None`: the server user's own).
 pub async fn execute_statement(
     stmt: &BoundStatement,
     schema: &GraphSchema,
     executor: &dyn QueryExecutor,
     params: &HashMap<String, Value>,
     options: &crate::bound_plan::lower::LowerOptions,
+    role: Option<&str>,
 ) -> Result<SegmentedResult, String> {
     execute_statement_inner(
         stmt,
         schema,
-        executor,
+        &AsRole { executor, role },
         params,
         options,
         env_deadline(),
@@ -351,13 +382,14 @@ pub async fn execute_statement_with_timeout(
     executor: &dyn QueryExecutor,
     params: &HashMap<String, Value>,
     options: &crate::bound_plan::lower::LowerOptions,
+    role: Option<&str>,
     timeout_secs: u64,
 ) -> Result<SegmentedResult, String> {
     let deadline = (timeout_secs > 0).then(|| Instant::now() + Duration::from_secs(timeout_secs));
     execute_statement_inner(
         stmt,
         schema,
-        executor,
+        &AsRole { executor, role },
         params,
         options,
         deadline,
@@ -375,6 +407,11 @@ async fn execute_statement_inner(
     deadline: Option<Instant>,
     limits: SegmentLimits,
 ) -> Result<SegmentedResult, String> {
+    // The parameters' kinds (#1664), as the read path passes them.
+    let options = &crate::bound_plan::lower::LowerOptions {
+        parameter_kinds: crate::bound_plan::lower::param_kinds_of(params),
+        ..options.clone()
+    };
     let mut ctx = Ctx {
         schema,
         executor,
@@ -3381,13 +3418,20 @@ mod tests {
         let fake = Fake::default();
         let params: HashMap<String, Value> = HashMap::new();
         let options = crate::bound_plan::lower::LowerOptions::default();
-        let f1 = run_if_segmented("MATCH (a:User) RETURN a", &schema, &fake, &params, &options);
+        let f1 = run_if_segmented(
+            "MATCH (a:User) RETURN a",
+            &schema,
+            &fake,
+            &params,
+            &options,
+            None,
+        );
         assert_send(&f1);
         let (_, stmt) =
             crate::open_cypher_parser::clause_list::parse_clause_statement("RETURN 1 AS x")
                 .unwrap();
         let bound = bind_statement(&stmt, &schema).unwrap();
-        let f2 = execute_statement(&bound, &schema, &fake, &params, &options);
+        let f2 = execute_statement(&bound, &schema, &fake, &params, &options, None);
         assert_send(&f2);
     }
 
@@ -3411,6 +3455,7 @@ mod tests {
             &Fake::default(),
             &HashMap::new(),
             &crate::bound_plan::lower::LowerOptions::default(),
+            None,
         )
         .await
         .unwrap();
@@ -3433,8 +3478,64 @@ mod tests {
             fake,
             &HashMap::new(),
             &crate::bound_plan::lower::LowerOptions::default(),
+            None,
         )
         .await
+    }
+
+    /// The caller's ClickHouse role is on every query a segment sends: the
+    /// stage before it, both projections, the search rounds, the stage after.
+    #[tokio::test]
+    async fn every_query_of_a_segment_runs_as_the_callers_role() {
+        struct Roles {
+            fake: Fake,
+            seen: std::sync::Mutex<Vec<(Option<String>, String)>>,
+        }
+        #[async_trait]
+        impl QueryExecutor for Roles {
+            async fn execute_json(
+                &self,
+                sql: &str,
+                role: Option<&str>,
+            ) -> Result<Vec<Value>, ExecutorError> {
+                let seen = (role.map(str::to_string), sql.to_string());
+                self.seen.lock().unwrap().push(seen);
+                self.fake.execute_json(sql, role).await
+            }
+            async fn execute_text(
+                &self,
+                sql: &str,
+                format: &str,
+                role: Option<&str>,
+            ) -> Result<String, ExecutorError> {
+                self.fake.execute_text(sql, format, role).await
+            }
+        }
+        let schema = social();
+        let q = format!(
+            "MATCH (a:User), (b:User) {PROJECT} \
+             CALL gds.shortestPath.dijkstra.stream(graphName, \
+               {{sourceNode: a, targetNode: b, relationshipWeightProperty: 'weight'}}) \
+             YIELD totalCost RETURN totalCost AS c"
+        );
+        let (_, stmt) = crate::open_cypher_parser::clause_list::parse_clause_statement(&q).unwrap();
+        let bound = bind_statement(&stmt, &schema).unwrap();
+        for role in [Some("analyst"), None] {
+            let roles = Roles {
+                fake: Fake::default(),
+                seen: Default::default(),
+            };
+            let options = crate::bound_plan::lower::LowerOptions::default();
+            let params = HashMap::new();
+            execute_statement(&bound, &schema, &roles, &params, &options, role)
+                .await
+                .unwrap();
+            let seen = roles.seen.into_inner().unwrap();
+            assert!(seen.len() >= 4, "{seen:?}");
+            for (got, sql) in &seen {
+                assert_eq!(got.as_deref(), role, "{sql}");
+            }
+        }
     }
 
     /// Fix round 1 (Finding 1): carried float/bool/string variables cross

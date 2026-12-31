@@ -204,6 +204,7 @@ async fn run(cypher: &str) -> Vec<Value> {
             &executor,
             &params,
             &clickgraph::bound_plan::lower::LowerOptions::default(),
+            None,
         )
         .await
     })

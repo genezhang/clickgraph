@@ -1854,6 +1854,7 @@ async fn query_handler_inner(
                         &*app_state.executor,
                         &params,
                         &options,
+                        payload.role.as_deref(),
                         app_state.config.query_timeout_secs,
                     )
                     .await

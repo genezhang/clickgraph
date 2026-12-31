@@ -3326,6 +3326,7 @@ impl BoltHandler {
                         &*self.executor,
                         &parameters,
                         &options,
+                        role.as_deref(),
                     )
                     .await
                     .map_err(BoltError::execution_failed)?,
