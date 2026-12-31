@@ -175,6 +175,28 @@ impl QueryCacheKey {
         }
     }
 
+    /// Records the bound parameters' kinds (#1664) in the scope: a list
+    /// comparison's spelling depends on them, so one kind's template
+    /// must not serve another. The kinds alone — values still substitute
+    /// per request.
+    pub fn with_param_kinds(
+        &mut self,
+        kinds: &HashMap<String, crate::bound_plan::lower::ParamKind>,
+    ) {
+        if kinds.is_empty() {
+            return;
+        }
+        let mut parts: Vec<String> = kinds
+            .iter()
+            .map(|(name, kind)| format!("{name}={}", kind.label()))
+            .collect();
+        parts.sort();
+        if !self.view_scope.is_empty() {
+            self.view_scope.push(',');
+        }
+        self.view_scope.push_str(&parts.join(","));
+    }
+
     /// The same key, scoped to another endpoint's entries.
     pub fn for_route(mut self, route: &'static str) -> Self {
         self.route = route;
@@ -495,6 +517,24 @@ mod tests {
         let sql_endpoint = QueryCacheKey::new("MATCH (n) RETURN n", "s").for_route("query_sql");
         assert_eq!(query.route, "query");
         assert_ne!(query, sql_endpoint);
+    }
+
+    #[test]
+    fn test_cache_key_param_kinds_separate_templates() {
+        // #1664: the same text with a list parameter of numbers and with
+        // one of mixed values spells two SQL templates (the three-valued
+        // CASE and the plain `=`) and must not share an entry; the kinds
+        // alone separate them, whatever the values.
+        use crate::bound_plan::lower::ParamKind;
+        let mut nums = QueryCacheKey::new("RETURN $l = [1]", "s");
+        nums.with_param_kinds(&HashMap::from([("l".to_string(), ParamKind::ListNum)]));
+        let mut unbound = QueryCacheKey::new("RETURN $l = [1]", "s");
+        unbound.with_param_kinds(&HashMap::new());
+        assert_ne!(nums, unbound);
+        assert_eq!(unbound.view_scope, "");
+        let mut same_kind = QueryCacheKey::new("RETURN $l = [1]", "s");
+        same_kind.with_param_kinds(&HashMap::from([("l".to_string(), ParamKind::ListNum)]));
+        assert_eq!(nums, same_kind);
     }
 
     #[test]

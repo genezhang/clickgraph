@@ -177,7 +177,9 @@ LOWERED count is recorded in the PR and any drop is justified line-by-line.
 - [x] **T4e — three-valued list equality** (#1478): `=`/`<>`/`IN` of lists
   holding NULL elements answer NULL where Neo4j does, through the mapper's
   `list_equal`/`list_not_equal` (§3a; #1622, merged 2026-12-29).
-  A NULL inside a list parameter still compares as a value (#1664).
+  A NULL inside a list parameter of all numbers or all strings answers
+  NULL where the server bound the value (#1664); unbound, empty, mixed,
+  nested and boolean list parameters still compare as values.
 - [ ] **T4f — proved operands spell typed; unproved keep today's SQL**
   (#1605): a lowering-side operand classifier types integer division and
   cross-type equality where *both* sides are proved, and leaves today's
@@ -476,6 +478,43 @@ bool/number element lists still refused; corpus rows (issue repro,
 literal and self-equality facets); live on both versions e1/e2/e3/e6
 all NULL, no-NULL variants correct. Databricks goldens show the
 `arrays_zip` spelling.
+
+### #1664 — A NULL inside a list parameter (#1664)
+
+Problem: `t.nums = $l` (`l = [1, null]`), `$l = $m`, `[u.user_id] = [$i]`
+(`i = null`) answer false, where Neo4j answers NULL (#1478's residual).
+An unbound parameter has no element type to zip, and ClickHouse refuses
+the zip for some lists a parameter can hold (`[]` Code 48 on 25.8; mixed
+or nested lists Code 43), so spelling it for every parameter broke
+queries that worked.
+
+Decision — **the kind comes from the bound value**: the server holds the
+parameter values before translating (HTTP `parameters`, Bolt RUN
+parameters; the library and SQL-only output bind none).
+`bound_plan::lower::param_kinds_of` classifies each JSON value once:
+all numbers (integers and floats together — numbers compare across
+their types) → `ListNum`, all strings → `ListStr`, a scalar number /
+string / `null` → `Num` / `Str` / `Null`; booleans, an empty or all-NULL
+list, mixed or nested values and objects prove nothing. The kinds ride
+`ReadOptions::parameter_kinds` → `LowerOptions::parameter_kinds` into
+`plain_value_of`, whose `Parameter` arm and NULL-element skip (a
+null-valued parameter is a NULL element, as the literal is) make a
+bound list parameter prove exactly what a literal list of the same
+shape proves; `list_comparison` / `list_in_lists` are otherwise #1478's.
+A literal list of NULLs holding at least one null-valued parameter
+(`[$i]`) pairs at depth 1 with a proved number/string list (its elements
+are NULL whatever the other side holds; lengths still differ first) —
+a pure `[null]` keeps #1478's plain SQL. HTTP's query cache carries the
+kinds in its scope (`QueryCacheKey::with_param_kinds`), since they
+change the template's spelling. Unchanged residuals: a property of
+unknown type, mixed-type lists in general, and comparisons inside
+`reduce` (`in_reduce` still opts out).
+
+Acceptance: unit pins for the kind table and for the zip spelling iff
+the kind proves it (`=`, `<>`, `NOT`, `IN`, WHERE; unbound/empty/mixed/
+nested/boolean/all-NULL/object parameters plain); the live battery
+(`list_parameter_null_elements_on_live_clickhouse`, the issue's table
+plus differing-pair and empty-parameter rows) is owed a live run.
 
 ### #1474 — A whole-number Float property in a graph value (#1474)
 
