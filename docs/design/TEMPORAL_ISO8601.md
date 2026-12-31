@@ -1,11 +1,11 @@
 # Temporal output: ISO-8601 wire, constructors, durations (#1068, #1487)
 
-Status: **partial, plan below** (2026-12-26, review #1619). The ISO
-datetime output that exists today is opt-in; the #1487 map constructors
-are specced and implemented on a parallel branch (PR #1629, not yet on
-main); the #1068 duration model and fraction trimming are specced and
-pending. Nothing in this file claims a form is landed unless §1 says so
-at upstream/main `1d1c4557`.
+Status: **mostly done** (2026-12-31). The #1487 map constructors and `time()`
+are on main (#1629), and so are the #1068 duration text and fraction trimming
+(#1631). ISO datetime output stays opt-in, so #1068 is open, with
+`duration('P1D')`, `duration.between()` and `duration * 2`, which are still
+errors. The sections below are the plan as written at `1d1c4557`, before
+those merges.
 
 ## 1. True current state (upstream/main `1d1c4557`)
 
@@ -47,7 +47,7 @@ at upstream/main `1d1c4557`.
   `P2DT3H`. Temporal ± duration arithmetic reads through this spelling
   today and keeps doing so under §3.
 
-## 2. #1487 — Temporal map constructors and `time()` (PR #1629, pending)
+## 2. #1487 — Temporal map constructors and `time()` (#1629, merged 2026-12-31)
 
 Problem: `localdatetime({year:2024, month:3, day:15})`,
 `datetime({…})`, `date({…})` are loud engine errors (Code 43);
@@ -134,9 +134,9 @@ returns the Neo4j value with the version-pinned exact value + meta
 type (String `"10:30:00"` for `time()` on both generations), refused
 forms stay loud with `Unsupported`.
 
-## 3. #1068 remainder — Duration model, fraction trimming (pending)
+## 3. #1068 remainder — Duration model, fraction trimming (#1631, merged 2026-12-31)
 
-Nothing in this section is implemented at upstream/main `1d1c4557`
+Nothing in this section was implemented at upstream/main `1d1c4557`
 (verified by grep: no `duration_iso8601` spelling, `to_string_datetime`
 is the plain separator swap). Status per item is stated inline.
 
@@ -228,6 +228,5 @@ Spark oracle where credentials allow.
 
 Implemented-vs-pending ledger: landed today — opt-in ISO setting and
 flag-gated `toString` T-wrap (§1), string constructors, interval-sum
-duration wire. Pending on PR #1629 — §2 map constructors and `time()`.
-Pending on PR #1631 — the duration ISO model. Pending, no branch — §3
-trimming.
+duration wire; §2 map constructors and `time()` (#1629); the duration ISO
+model and §3 trimming (#1631).
