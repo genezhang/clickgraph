@@ -887,16 +887,6 @@ mod tests {
         assert_eq!(pv.to_sql("u"), "now()");
     }
 
-    /// A string literal body ending in a backslash must not escape the
-    /// closing quote in the emitted SQL (odd trailing backslashes are
-    /// doubled so the literal still terminates where authored).
-    #[test]
-    fn string_literal_trailing_backslash_does_not_escape_quote() {
-        assert_eq!(Literal::String("a\\".to_string()).to_sql(), r"'a\\'");
-        assert_eq!(Literal::String("a\\\\".to_string()).to_sql(), r"'a\\'");
-        assert_eq!(Literal::String("plain".to_string()).to_sql(), "'plain'");
-    }
-
     /// #1606/#1625: the schema-filter literal seam uses the shared
     /// float spelling — band values float-form, the rest Display.
     #[test]
@@ -905,6 +895,16 @@ mod tests {
         assert_eq!(Literal::Float(-1e19).to_sql(), "-1e19");
         assert_eq!(Literal::Float(1e18).to_sql(), "1000000000000000000");
         assert_eq!(Literal::Float(100.5).to_sql(), "100.5");
+    }
+
+    /// A string literal body ending in a backslash must not escape the
+    /// closing quote in the emitted SQL (odd trailing backslashes are
+    /// doubled so the literal still terminates where authored).
+    #[test]
+    fn string_literal_trailing_backslash_does_not_escape_quote() {
+        assert_eq!(Literal::String("a\\".to_string()).to_sql(), r"'a\\'");
+        assert_eq!(Literal::String("a\\\\".to_string()).to_sql(), r"'a\\'");
+        assert_eq!(Literal::String("plain".to_string()).to_sql(), "'plain'");
     }
 
     #[test]
