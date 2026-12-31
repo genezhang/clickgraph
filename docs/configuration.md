@@ -97,6 +97,12 @@ Every server option except `--disable-bolt` (use `CLICKGRAPH_BOLT_ENABLED=false`
 | `CLICKGRAPH_BOLT_HOST` | `--bolt-host` | `0.0.0.0` |
 | `CLICKGRAPH_BOLT_PORT` | `--bolt-port` | `7687` |
 | `CLICKGRAPH_BOLT_ENABLED` | `--bolt-enabled <BOOL>` (and `--disable-bolt`, which always wins) | `true` |
+| `CLICKGRAPH_TLS_ENABLED` | — (env only) | `false` |
+| `CLICKGRAPH_TLS_CERT_FILE` | — | unset |
+| `CLICKGRAPH_TLS_KEY_FILE` | — | unset |
+| `CLICKGRAPH_TLS_CERT_SECRET` | — | unset |
+| `CLICKGRAPH_TLS_KEY_SECRET` | — | unset |
+| `CLICKGRAPH_TLS_CLIENT_CA_FILE` | — | unset |
 | `CLICKGRAPH_MAX_CTE_DEPTH` | `--max-cte-depth` | `100` |
 | `CLICKGRAPH_VALIDATE_SCHEMA` | `--validate-schema` | `false` |
 | `CLICKGRAPH_NEO4J_COMPAT_MODE` | `--neo4j-compat-mode` | `false` |
@@ -125,6 +131,41 @@ export CLICKGRAPH_BOLT_ENABLED="true"         # Enable/disable Bolt
 # Schema configuration (required)
 export GRAPH_CONFIG_PATH="./schemas/my_schema.yaml"
 ```
+
+### TLS Termination
+
+Both listeners can serve TLS instead of plaintext (#1560). This is opt-in
+and compile-time gated: build with `--features tls`, then set
+`CLICKGRAPH_TLS_ENABLED=true`. The ports do not change and there is no
+plaintext/TLS coexistence mode — with TLS on, the HTTP port serves
+`https://` through the same router and the Bolt port accepts
+`bolt+tls://` (Bolt-over-WebSocket inside TLS included); with it off,
+nothing changes and the default build compiles no TLS crates. Enabling
+TLS on a binary built without the `tls` feature is a startup error.
+
+Certificate and key each come from exactly one source — a `*_FILE` path
+read directly, or a `*_SECRET` name resolved through the env secret
+provider as `CLICKGRAPH_SECRET_<NAME>`; setting both or neither for an
+item is a startup error. `CLICKGRAPH_TLS_CLIENT_CA_FILE` additionally
+requires clients to present a valid client certificate (mTLS).
+
+```bash
+cargo build --release --features tls
+export CLICKGRAPH_TLS_ENABLED="true"
+export CLICKGRAPH_TLS_CERT_FILE="/etc/clickgraph/tls-cert.pem"
+export CLICKGRAPH_TLS_KEY_FILE="/etc/clickgraph/tls-key.pem"
+# optional mTLS:
+# export CLICKGRAPH_TLS_CLIENT_CA_FILE="/etc/clickgraph/client-ca.pem"
+./target/release/clickgraph --http-port 7475 --bolt-port 7687
+# HTTPS on 7475, bolt+tls:// on 7687
+```
+
+Each TLS handshake runs in its own task with a 10 s budget, so a silent
+or half-open client cannot block the accept loop for everyone else.
+
+The published Docker image is built without the `tls` feature; see
+[TLS termination in Docker](docker-deployment.md#4-tls-termination) for
+how to build an image with it.
 
 ## Schema Configuration
 
