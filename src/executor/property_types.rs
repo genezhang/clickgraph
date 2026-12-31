@@ -65,6 +65,27 @@ pub enum PropertyCategory {
     Boolean,
     String,
     Temporal,
+    /// Text that spells a date or a datetime ([`text_category`]): a string
+    /// everywhere, but one a temporal column takes, as ClickHouse reads it.
+    /// Of a value only: a column is never of this category.
+    TemporalText,
+}
+
+/// The category of a text value: JSON, and a caller with no date type, can
+/// only spell a date as text (`"2024-01-02"`), and a date column accepts it.
+/// Text that spells no date stays a mismatch there: ClickHouse would store
+/// NULL or a wrong date for it.
+pub fn text_category(text: &str) -> PropertyCategory {
+    use chrono::{DateTime, NaiveDate, NaiveDateTime};
+    let datetime = |f| NaiveDateTime::parse_from_str(text, f).is_ok();
+    match NaiveDate::parse_from_str(text, "%Y-%m-%d").is_ok()
+        || datetime("%Y-%m-%d %H:%M:%S%.f")
+        || datetime("%Y-%m-%dT%H:%M:%S%.f")
+        || DateTime::parse_from_rfc3339(text).is_ok()
+    {
+        true => PropertyCategory::TemporalText,
+        false => PropertyCategory::String,
+    }
 }
 
 impl PropertyCategory {
@@ -75,6 +96,7 @@ impl PropertyCategory {
             PropertyCategory::Boolean => "boolean",
             PropertyCategory::String => "string",
             PropertyCategory::Temporal => "temporal",
+            PropertyCategory::TemporalText => "string",
         }
     }
 
@@ -312,6 +334,13 @@ pub fn plan_writes(
             .or_else(|| registry.get(&key).cloned())
             .or_else(|| declared.get(&key).cloned())
             .unwrap_or(ColumnTypeState::Unset);
+        // Text that spells a date is the date to a temporal column, and a
+        // string to any other.
+        let category = match (category, state.category()) {
+            (PropertyCategory::TemporalText, Some(PropertyCategory::Temporal)) => continue,
+            (PropertyCategory::TemporalText, _) => PropertyCategory::String,
+            (category, _) => category,
+        };
         match state {
             ColumnTypeState::Unset => {
                 let ch_type = write
@@ -649,6 +678,46 @@ mod tests {
             &[write("db", "age", INT), write("db", "age", INT)]
         )
         .is_ok());
+    }
+
+    #[test]
+    fn text_that_spells_a_date_is_accepted_by_a_date_column_only() {
+        for text in [
+            "2024-01-02",
+            "2024-01-02 10:00:00",
+            "2024-01-02T10:00:00.5Z",
+        ] {
+            assert_eq!(
+                text_category(text),
+                PropertyCategory::TemporalText,
+                "{text}"
+            );
+        }
+        for text in ["", "x", "2024-13-02", "2024", "10:00:00"] {
+            assert_eq!(text_category(text), PropertyCategory::String, "{text}");
+        }
+        let date = (PropertyCategory::TemporalText, "String");
+        let born = registry_with(
+            "born",
+            ColumnTypeState::set(PropertyCategory::Temporal, "Date32"),
+        );
+        let none = TypeRegistry::new();
+        assert_eq!(
+            plan_writes(&born, &none, &[write("db", "born", date)]),
+            Ok(vec![])
+        );
+        assert!(plan_writes(&born, &none, &[write("db", "born", STR)]).is_err());
+        let age = registry_with(
+            "age",
+            ColumnTypeState::set(PropertyCategory::Integer, "Int64"),
+        );
+        assert!(plan_writes(&age, &none, &[write("db", "age", date)]).is_err());
+        // It sets an unset column to text, as any string does.
+        let set = plan_writes(&none, &none, &[write("db", "born", date)]).unwrap();
+        assert_eq!(
+            (set[0].category, set[0].ch_type.as_str()),
+            (PropertyCategory::String, "String")
+        );
     }
 
     #[test]

@@ -2194,6 +2194,10 @@ async fn resolve_computed_writes(
                     )
                 };
                 match probe_value_category(executor, &probe_sql).await {
+                    // ClickHouse's predicates (`startsWith`, `IN`) are
+                    // `UInt8`, which is what a boolean column holds.
+                    Some((_, ch_type))
+                        if have == PropertyCategory::Boolean && ch_type == "UInt8" => {}
                     Some((category, ch_type)) => all_writes.push(ColumnWrite::typed(
                         cw.database.clone(),
                         cw.table.clone(),
@@ -2393,7 +2397,7 @@ impl ExprCat {
             PropertyCategory::Integer => ExprCat::Integer,
             PropertyCategory::Float => ExprCat::Float,
             PropertyCategory::Boolean => ExprCat::Boolean,
-            PropertyCategory::String => ExprCat::Str,
+            PropertyCategory::String | PropertyCategory::TemporalText => ExprCat::Str,
             PropertyCategory::Temporal => ExprCat::Temporal("Date32"),
         }
     }
@@ -2974,8 +2978,8 @@ fn render_expr_category(
         RenderExpr::Literal(Literal::Boolean(_)) => {
             Some((PropertyCategory::Boolean, "UInt8".to_string()))
         }
-        RenderExpr::Literal(Literal::String(_)) => {
-            Some((PropertyCategory::String, "String".to_string()))
+        RenderExpr::Literal(Literal::String(s)) => {
+            Some((property_types::text_category(s), "String".to_string()))
         }
         RenderExpr::Literal(Literal::Null) => None,
         RenderExpr::Raw(sql) => classify_raw_sql_literal(sql),
@@ -3021,7 +3025,8 @@ fn classify_raw_sql_literal(sql: &str) -> Option<(PropertyCategory, String)> {
         return Some((PropertyCategory::Temporal, "DateTime64(3)".to_string()));
     }
     if text.len() >= 2 && text.starts_with('\'') && text.ends_with('\'') {
-        return Some((PropertyCategory::String, "String".to_string()));
+        let category = property_types::text_category(&text[1..text.len() - 1]);
+        return Some((category, "String".to_string()));
     }
     if text.parse::<i64>().is_ok() {
         return Some((PropertyCategory::Integer, "Int64".to_string()));
