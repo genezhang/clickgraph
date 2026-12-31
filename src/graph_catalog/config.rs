@@ -1976,12 +1976,41 @@ fn plain_identifier_segment(s: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// A plain SQL identifier, possibly dotted: each dot-separated
-/// segment must itself be a plain identifier. Dotted is how Unity
-/// Catalog writes a database (`workspace.social`); empty segments
-/// (`a..b`, `.a`, `a.`) are refused.
+/// A segment of a name as ClickHouse reads it bare after a dot: a plain
+/// identifier, or one that starts with a digit (`2024_users`).
+fn bare_name_segment(s: &str) -> bool {
+    s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && s.chars().any(|c| c.is_ascii_alphabetic() || c == '_')
+}
+
+/// A segment the schema already quotes (`` `my-users` ``): one back-quoted
+/// name, with nothing in it that could end the quoting.
+fn quoted_name_segment(s: &str) -> bool {
+    s.strip_prefix('`')
+        .and_then(|s| s.strip_suffix('`'))
+        .is_some_and(|name| {
+            !name.is_empty() && !name.contains(|c: char| c == '`' || c == '\\' || c.is_control())
+        })
+}
+
+/// The dot-separated segments of a name; a dot inside back quotes is the
+/// name's own.
+fn name_segments(s: &str) -> Vec<&str> {
+    let mut quoted = false;
+    s.split(|c: char| {
+        quoted ^= c == '`';
+        c == '.' && !quoted
+    })
+    .collect()
+}
+
+/// A SQL identifier, possibly dotted: each segment a bare name or one the
+/// schema quotes. Dotted is how Unity Catalog writes a database
+/// (`workspace.social`); empty segments (`a..b`, `.a`, `a.`) are refused.
 fn plain_sql_identifier(s: &str) -> bool {
-    !s.is_empty() && s.split('.').all(plain_identifier_segment)
+    name_segments(s)
+        .into_iter()
+        .all(|segment| bare_name_segment(segment) || quoted_name_segment(segment))
 }
 
 /// One dot-separated segment of a table name as emitted bare into
@@ -2026,10 +2055,12 @@ fn plain_table_segment(segment: &str) -> bool {
 }
 
 /// A table name as emitted bare into SQL: dot-separated segments
-/// (see [`plain_table_segment`]). Anything else — spaces,
-/// punctuation, quoted fragments — is SQL syntax, not a name.
+/// (see [`plain_table_segment`]), or segments the schema quotes. Anything
+/// else — spaces, punctuation, a quote left open — is SQL syntax, not a name.
 fn plain_table_name(s: &str) -> bool {
-    !s.is_empty() && s.split('.').all(plain_table_segment)
+    name_segments(s).into_iter().all(|segment| {
+        plain_table_segment(segment) || bare_name_segment(segment) || quoted_name_segment(segment)
+    })
 }
 
 impl GraphSchemaConfig {
@@ -3439,13 +3470,21 @@ graph_schema:
         config
             .validate()
             .expect("dotted plain-identifier names must validate");
+        // Names ClickHouse reads as they are: starting with a digit after the
+        // dot, or quoted in the schema.
+        for name in ["2024_users", "`my-users`", "`a.b`", "social.`my-users`"] {
+            assert!(plain_table_name(name), "{name}");
+            assert!(plain_sql_identifier(name), "{name}");
+        }
         // A bad segment anywhere in the dotted name is refused.
         for (db, table) in [
-            ("workspace.1social", "users"),
+            ("workspace.`social", "users"),
+            ("workspace.social", "`a` UNION ALL SELECT 1 FROM `b`"),
+            ("workspace.social", "``"),
+            ("workspace.social", "2024"),
             ("workspace..social", "users"),
             (".social", "users"),
             ("social.", "users"),
-            ("workspace.social", "social.1users"),
             ("workspace.social", "social..users"),
             ("workspace.social", "social.users; DROP TABLE x"),
             ("workspace.social", "social.users_{bad-param}"),
