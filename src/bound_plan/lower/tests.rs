@@ -16738,14 +16738,20 @@ fn databricks_subgraph_nodes_walk_spellings() {
         got.contains("vlp_v1_path"),
         "missing the walk CTE in\n{got}"
     );
-    assert!(got.contains("hop_count < 2"), "the bounded step in\n{got}");
+    // #1658: the bounded walk is a flat UNION ALL of hops 1..=2, not recursion.
+    assert!(got.contains("1 as hop_count"), "hop 1 arm in\n{got}");
+    assert!(got.contains("2 as hop_count"), "the bounded step in\n{got}");
+    assert!(
+        !got.contains("3 as hop_count"),
+        "no hop past maxLevel in\n{got}"
+    );
     assert!(
         got.contains("CAST(array() AS ARRAY<STRING>)"),
         "Spark empty-list spelling in\n{got}"
     );
     assert!(
-        got.contains("array_contains("),
-        "Spark contains spelling in\n{got}"
+        got.contains("NOT (rel.follow_id = rel_2.follow_id)"),
+        "flat-walk trail check in\n{got}"
     );
     assert!(
         !got.contains("UInt64"),
