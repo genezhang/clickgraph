@@ -3787,6 +3787,17 @@ impl Lowerer<'_> {
                 }
             }
         }
+        // A nested aggregate in one pipe stage (`collect(collect(bs))`):
+        // Cypher refuses it, and inlining the inner aggregate into the
+        // outer one's argument emits aggregate-in-aggregate SQL
+        // (Code 184). Aggregating over a WITH-carried aggregate result
+        // arrives here as a variable reference, not this shape.
+        if matches!(arg, Some(LogicalExpr::AggregateFnCall(_))) {
+            return unsupported(
+                "a nested aggregate (an aggregate function inside another \
+                 aggregate's argument in the same query part)",
+            );
+        }
         // count(p) / count(DISTINCT p) of a path or a path's list
         // (`value.rs`).
         if let (Some(g), "count") = (arg.and_then(|a| self.graph_ref(a)), name.as_str()) {

@@ -9515,15 +9515,23 @@ fn count_and_collect_of_three_levels_of_node_lists_1378() {
         "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN count(DISTINCT [[[a]]]) AS c",
         "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN count([[[a]]][0..1]) AS c",
         "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
-         RETURN collect(collect(bs)) AS x",
-        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
-         RETURN count(collect(bs)) AS c",
-        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN collect(collect(b)) AS x",
+         WITH collect(bs) AS x RETURN x",
         "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN collect(DISTINCT [[a, b]]) AS x",
         "MATCH (a:User) WITH a, CASE WHEN a.age > 26 THEN [[[a]]] END AS l \
          RETURN count(l) AS c",
     ] {
         sql(q);
+    }
+    // Nested aggregates in one pipe stage refuse loudly (they used to
+    // inline into aggregate-in-aggregate SQL, Code 184 live).
+    for q in [
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
+         RETURN collect(collect(bs)) AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
+         RETURN count(collect(bs)) AS c",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN collect(collect(b)) AS x",
+    ] {
+        not_lowered(q, "nested aggregate");
     }
     // A list of node lists that may be NULL is no `collect()` argument
     // (its held `[]` would be collected as a list).

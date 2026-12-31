@@ -331,10 +331,13 @@ async fn node_list_shapes_on_live_clickhouse_1380_1378() {
     assert_eq!(got[0]["c"], 5, "{got:?}");
     let got = rows("MATCH (a:Person) RETURN count(DISTINCT [[[a]]]) AS c").await;
     assert_eq!(got[0]["c"], 5, "{got:?}");
-    // `collect` at three levels: the four `bs` lists, as sets.
+    // Collecting a collected list in the NEXT pipe stage works (the
+    // outer collect aggregates the carried lists); nesting the two
+    // collects in one RETURN is a nested aggregate and refuses loudly
+    // (it previously inlined into aggregate-in-aggregate SQL, Code 184).
     let got = rows(
         "MATCH (a:Person)-[:KNOWS]->(b:Person) WITH a, collect(b) AS bs \
-         RETURN collect(collect(bs)) AS x",
+         WITH collect(bs) AS x RETURN x",
     )
     .await;
     let mut lists: Vec<Vec<String>> = got[0]["x"]
@@ -358,10 +361,17 @@ async fn node_list_shapes_on_live_clickhouse_1380_1378() {
         ],
         "{got:?}"
     );
+    let err = clickgraph::clickhouse_query_generator::cypher_to_sql(
+        "MATCH (a:Person)-[:KNOWS]->(b:Person) WITH a, collect(b) AS bs \
+         RETURN collect(collect(bs)) AS x",
+        &schema(),
+    )
+    .unwrap_err();
+    assert!(err.contains("nested aggregate"), "{err}");
     // A returned three-level list nests its nodes' values.
     let got = rows("MATCH (a:Person) WHERE a.id = 1 RETURN [[[a]]] AS x").await;
-    assert_eq!(got[0]["x"][0][0]["elementId"], "Person:1-", "{got:?}");
-    assert_eq!(got[0]["x"][0][0]["properties"]["name"], "Ann", "{got:?}");
+    assert_eq!(got[0]["x"][0][0][0]["elementId"], "Person:1-", "{got:?}");
+    assert_eq!(got[0]["x"][0][0][0]["properties"]["name"], "Ann", "{got:?}");
     // `max()` of a node list stays refused by name, like `min()` above.
     let err = clickgraph::clickhouse_query_generator::cypher_to_sql(
         "MATCH (a:Person)-[:KNOWS]->(b:Person) WITH a, collect(b) AS bs \
