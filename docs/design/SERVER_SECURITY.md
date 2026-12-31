@@ -283,8 +283,12 @@ approach above keeps today's `axum::serve` call as the plain branch, byte-identi
   axum's `serve::Listener` seam (chosen over hand-rolled hyper connection serving):
   a small `TlsListener` type wraps the bound `TcpListener` (`src/server/mod.rs:540`) and
   implements `axum::serve::Listener` with `Io = tokio_rustls::server::TlsStream<TcpStream>`
-  — each `accept()` runs `TlsAcceptor::accept` and, on handshake error, logs and loops
-  (a failed handshake never yields a plaintext stream, and never reaches the router).
+  — handshakes run in their own tasks with a 10 s timeout
+  (`TlsAcceptor::accept` per accepted socket, spawned; `accept()` returns the
+  handshakes that finish and drops timed-out/failed ones log-and-loop — a failed
+  handshake never yields a plaintext stream, never reaches the router, and one
+  silent client can no longer block acceptance for everyone else). The Bolt
+  handshake gets the same timeout inside its per-connection task.
   `axum::serve(tls_listener, app)` then has the same shape as today's plain-branch call
   `axum::serve(http_listener, app)` (`src/server/mod.rs:565`), which stays byte-identical.
 - **Bolt:** the acceptor wraps each accepted stream **before** the 4-byte peek
@@ -474,6 +478,7 @@ the permissions below it).
 | Env var | Default | Meaning |
 |---|---|---|
 | `CLICKGRAPH_RBAC_ENABLED` | `false` | Build `StaticRolePolicy`; unset = no policy calls anywhere |
+| `CLICKGRAPH_RBAC_HTTP_HEADER_TRUST` | `false` | Honour `X-ClickGraph-Principal` on HTTP (§3.2). Without it (the default) the header is ignored: every HTTP caller is `anonymous`, so only `GET /health` is reachable over HTTP. Set it only behind a gateway that strips and sets the header |
 | `CLICKGRAPH_RBAC_PRINCIPALS` | unset | `alice=admin,bob=write,carol=read` — strict parse: unknown role, duplicate principal, or empty name is a startup error |
 
 There is deliberately **no anonymous-role knob**: when RBAC is on, an unmapped or absent
@@ -520,7 +525,11 @@ principal is denied everything except `Health`. `StaticRolePolicy` is the only v
   (an unmapped name = denied). Trust boundary, stated plainly: this header is honest
   only behind a gateway/proxy that strips and sets it, or on a trusted network — v1
   ships no HTTP credential verification (no JWT exists to verify against, §3 Problem),
-  and the deployment guide must say so. Absent header = `"anonymous"` principal.
+  and the deployment guide must say so. It is therefore **off unless
+  `CLICKGRAPH_RBAC_HTTP_HEADER_TRUST=true`**: RBAC on without that setting ignores
+  the header entirely (every HTTP caller is `anonymous`; only `GET /health`
+  passes), because anyone who can reach the port could otherwise name any
+  principal, admin included. Absent/untrusted header = `"anonymous"` principal.
 - **System:** boot replay and internal store writes act as `principal:"system"`
   (`src/server/mod.rs:507` replay) and bypass the policy (they are not client actions);
   they are still audited if §2 is on.
@@ -534,7 +543,8 @@ principal is denied everything except `Health`. `StaticRolePolicy` is the only v
 | Write-classified query (§3.4): HTTP `POST /query`, Bolt RUN | ❌ | ❌ | ✅ | ✅ |
 | `COPY (<cypher>) TO …` HTTP (`handlers.rs:598-623`) + Bolt (`handler.rs:2385-2434`); `apoc.export.{csv|json|parquet}.query()` HTTP (`handlers.rs:814-817`) + Bolt (`bolt_protocol/handler.rs:2657-2658`, inside `execute_cypher_query`'s procedure routing at `:2649-2658`) | ❌ | ❌ | ✅ | ✅ |
 | `POST /query/sql` — `sql_generation_handler.rs:25` (no execution, but reveals generated SQL) | ❌ | ✅ | ✅ | ✅ |
-| `GET /schemas`, `GET /schemas/{name}`, `POST /schemas/introspect|discover-prompt|draft` (`handlers.rs:2258`, `:2465`, `:2863-2950`) | ❌ | ✅ | ✅ | ✅ |
+| `GET /schemas`, `GET /schemas/{name}`, `POST /schemas/draft` (`handlers.rs:2258`, `:2465`, `:2931-2950`) | ❌ | ✅ | ✅ | ✅ |
+| `POST /schemas/introspect`, `POST /schemas/discover-prompt` (`handlers.rs:2863-2929`) — enumerate tables/columns and sample rows of **any** database the service user can see, not only graph databases | ❌ | ❌ | ❌ | ✅ |
 | `POST /schemas/load` (`handlers.rs:2323`), `DELETE /schemas/{name}` (`handlers.rs:2556`) | ❌ | ❌ | ❌ | ✅ |
 | `GET /metrics` (`handlers.rs:273`), `GET /stats`, `GET /stats/queries` (`:318`, `:338`) — leak pool CH-role names (`:262-263`) and slow-query previews | ❌ | ❌ | ❌ | ✅ |
 
