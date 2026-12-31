@@ -106,6 +106,9 @@ Every server option except `--disable-bolt` (use `CLICKGRAPH_BOLT_ENABLED=false`
 | `CLICKGRAPH_AUDIT_ENABLED` | — (env only) | `false` |
 | `CLICKGRAPH_AUDIT_FILE` | — | unset |
 | `CLICKGRAPH_AUDIT_INCLUDE_QUERY` | — | `false` |
+| `CLICKGRAPH_RBAC_ENABLED` | — (env only) | `false` |
+| `CLICKGRAPH_RBAC_HTTP_HEADER_TRUST` | — | `false` |
+| `CLICKGRAPH_RBAC_PRINCIPALS` | — | unset |
 | `CLICKGRAPH_MAX_CTE_DEPTH` | `--max-cte-depth` | `100` |
 | `CLICKGRAPH_VALIDATE_SCHEMA` | `--validate-schema` | `false` |
 | `CLICKGRAPH_NEO4J_COMPAT_MODE` | `--neo4j-compat-mode` | `false` |
@@ -190,6 +193,58 @@ and the event is dropped, not retried — the audited operation still
 proceeds, and the missing `seq` shows the gap. With
 `CLICKGRAPH_AUDIT_ENABLED` unset (the default) no sink is built and no
 file is created.
+
+### Role-Based Access Control
+
+RBAC is opt-in (#1562). Set `CLICKGRAPH_RBAC_ENABLED=true` with
+`CLICKGRAPH_RBAC_PRINCIPALS=alice=admin,bob=write,carol=read` (roles
+`read < write < admin`; an unknown role, a duplicate or empty principal,
+or two principals that map to the same Bolt password variable — see
+below — is a startup error). With RBAC off (the default) nothing
+changes. With it on there is no anonymous-role knob: an unmapped or
+absent principal is denied everything except `GET /health`.
+
+| Operation | Required role |
+|---|---|
+| `GET /health` | anyone (including anonymous) |
+| Read queries, `POST /query/sql`, `GET /schemas`, `GET /schemas/{name}`, `POST /schemas/draft` | `read` |
+| Write queries, `COPY … TO`, `apoc.export.*.query()` (both transports) | `write` |
+| `POST /schemas/introspect`, `POST /schemas/discover-prompt`, `POST /schemas/load`, `DELETE /schemas/{name}`, `GET /metrics`, `GET /stats`, `GET /stats/queries` | `admin` |
+
+Introspection and discovery are admin-only because they enumerate any
+database the service user can see (with sample rows), not only graph
+schemas. Denials are returned before execution — HTTP
+`403 {"error":"forbidden","reason":"principal '<id>' may not <action>"}`,
+Bolt `Neo.ClientError.Security.Forbidden` — and are written to the audit
+log first when audit is on. With RBAC on, a client-presented ClickHouse
+`role` is ignored (never passed to the executor) and recorded in audit
+events as `attempted_ch_role`.
+
+**HTTP identity and the trust warning.** The HTTP principal is the
+gateway-asserted `X-ClickGraph-Principal` header; the role is always
+resolved server-side from the principals map, never taken from the
+client. The header is honoured **only** when
+`CLICKGRAPH_RBAC_HTTP_HEADER_TRUST=true` is also set. Without it (the
+default) the header is ignored entirely: every HTTP caller is
+`anonymous`, so only `GET /health` is reachable over HTTP — startup does
+not error either way. **Set the trust variable only behind a
+gateway/proxy that strips any client-supplied header and sets its own,
+or on a trusted network:** v1 has no HTTP credential verification, so
+anyone who can reach the port could otherwise name any principal,
+admin included. A request carrying more than one
+`X-ClickGraph-Principal` header is refused with `400` before any handler
+runs (only when RBAC and trust are both on).
+
+**Bolt passwords.** Bolt identity is the authenticated username. With
+RBAC on, Bolt auth is forced on with no default user, and each mapped
+principal's password is provisioned from
+`CLICKGRAPH_BOLT_PASSWORD_<NAME>` — the principal name upper-cased with
+every non-alphanumeric character replaced by `_` (`alice` →
+`CLICKGRAPH_BOLT_PASSWORD_ALICE`) — into the one shared authenticator; a
+mapped principal without a resolvable password is a startup error
+naming the principal (never the value). Two principals that munge to
+the same variable (`bob`/`BOB`, `a-b`/`a_b`) would share a password, so
+that combination is a startup error naming the collision.
 
 ## Schema Configuration
 

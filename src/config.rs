@@ -266,6 +266,14 @@ pub struct ServerConfig {
     #[serde(default)]
     pub rbac_enabled: bool,
 
+    /// Honour `X-ClickGraph-Principal` on HTTP
+    /// (`CLICKGRAPH_RBAC_HTTP_HEADER_TRUST`, #1562, SERVER_SECURITY
+    /// §3.2). Default false: with RBAC on, the header is ignored
+    /// entirely and every HTTP caller is `anonymous` (only `/health`
+    /// passes). Never a startup error either way.
+    #[serde(default)]
+    pub rbac_http_header_trust: bool,
+
     /// Principal→role map (`CLICKGRAPH_RBAC_PRINCIPALS`):
     /// `alice=admin,bob=write,carol=read`. Strictly parsed when RBAC is
     /// enabled (unknown role/duplicate/empty name = startup error).
@@ -318,6 +326,7 @@ impl Default for ServerConfig {
             audit_file: None,
             audit_include_query: false,
             rbac_enabled: false,
+            rbac_http_header_trust: false,
             rbac_principals: None,
         }
     }
@@ -378,6 +387,7 @@ impl ServerConfig {
             audit_include_query: parse_env_flag("CLICKGRAPH_AUDIT_INCLUDE_QUERY", false)?,
             // RBAC knobs are operational and env-only, like the audit knobs.
             rbac_enabled: parse_env_flag("CLICKGRAPH_RBAC_ENABLED", false)?,
+            rbac_http_header_trust: parse_env_flag("CLICKGRAPH_RBAC_HTTP_HEADER_TRUST", false)?,
             rbac_principals: parse_env_opt("CLICKGRAPH_RBAC_PRINCIPALS"),
         };
 
@@ -446,6 +456,7 @@ impl ServerConfig {
             audit_include_query: parse_env_flag("CLICKGRAPH_AUDIT_INCLUDE_QUERY", false)?,
             // RBAC knobs are operational and env-only, like the audit knobs.
             rbac_enabled: parse_env_flag("CLICKGRAPH_RBAC_ENABLED", false)?,
+            rbac_http_header_trust: parse_env_flag("CLICKGRAPH_RBAC_HTTP_HEADER_TRUST", false)?,
             rbac_principals: parse_env_opt("CLICKGRAPH_RBAC_PRINCIPALS"),
         };
 
@@ -513,6 +524,7 @@ impl ServerConfig {
         self.audit_file = other.audit_file;
         self.audit_include_query = other.audit_include_query;
         self.rbac_enabled = other.rbac_enabled;
+        self.rbac_http_header_trust = other.rbac_http_header_trust;
         self.rbac_principals = other.rbac_principals;
     }
 
