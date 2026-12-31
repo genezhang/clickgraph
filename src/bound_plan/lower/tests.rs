@@ -6224,6 +6224,173 @@ fn datetime_constructors_lower_to_now_or_a_parse_1487() {
     assert!(!got.contains("now64(parseDateTime64BestEffort"), "{got}");
 }
 
+/// #1487: component-map temporal constructors spell from their components
+/// (`makeDate32` / `makeDateTime64` on ClickHouse, `make_date` /
+/// `make_timestamp` on Databricks) instead of feeding a map to a parse
+/// function (Code 43); unspellable forms are refused at lowering.
+#[test]
+fn temporal_map_constructors_1487() {
+    has(
+        "RETURN date({year: 2024, month: 3, day: 15}) AS d",
+        &["makeDate32(2024, 3, 15)"],
+    );
+    has(
+        "RETURN date({year: 2024}) AS d",
+        &["makeDate32(2024, 1, 1)"],
+    );
+    has(
+        "RETURN datetime({year: 2024}) AS d",
+        &["makeDateTime64(2024, 1, 1, 0, 0, 0, 0, 3)"],
+    );
+    has(
+        "RETURN localdatetime({year: 2024, month: 3, day: 15}) AS d",
+        &["makeDateTime64(2024, 3, 15, 0, 0, 0, 0, 3)"],
+    );
+    // `nanosecond` folds into the fraction argument (milliseconds).
+    has(
+        "RETURN datetime({year: 2024, month: 3, day: 15, hour: 10, minute: 30, \
+         second: 5, nanosecond: 500000000}) AS d",
+        &["makeDateTime64(2024, 3, 15, 10, 30, 5, 500000000 / 1e6, 3)"],
+    );
+    has(
+        "RETURN datetime({year: 2024, timezone: 'UTC'}) AS d",
+        &["makeDateTime64(2024, 1, 1, 0, 0, 0, 0, 3, 'UTC')"],
+    );
+    // No map reaches a parse function.
+    let got = sql("RETURN date({year: 2024, month: 3, day: 15}) AS d");
+    assert!(!got.contains("toDate(map("), "{got}");
+    let got = sql("RETURN datetime({year: 2024, month: 3, day: 15}) AS d");
+    assert!(!got.contains("parseDateTime64BestEffort(map("), "{got}");
+    // Refused at lowering: a non-UTC timezone, a missing `year`, and the
+    // `epochseconds` map form.
+    not_lowered(
+        "RETURN datetime({year: 2024, timezone: '+01:00'}) AS d",
+        "temporal map",
+    );
+    not_lowered("RETURN datetime({month: 3}) AS d", "temporal map");
+    not_lowered("RETURN date({month: 3}) AS d", "temporal map");
+    not_lowered(
+        "RETURN datetime({epochseconds: 1700000000}) AS d",
+        "temporal map",
+    );
+    // #1629 round 2: literal out-of-range components refused at lowering
+    // (the engines clamp/roll them silently); leap-day and 1900 spell.
+    not_lowered(
+        "RETURN date({year: 2024, month: 13, day: 1}) AS d",
+        "temporal map",
+    );
+    not_lowered(
+        "RETURN date({year: 2024, month: 2, day: 30}) AS d",
+        "temporal map",
+    );
+    not_lowered(
+        "RETURN date({year: 2023, month: 2, day: 29}) AS d",
+        "temporal map",
+    );
+    not_lowered(
+        "RETURN datetime({year: 1800, month: 1, day: 1}) AS d",
+        "temporal map",
+    );
+    not_lowered(
+        "RETURN datetime({year: 2024, month: 1, day: 1, hour: 25}) AS d",
+        "temporal map",
+    );
+    has(
+        "RETURN date({year: 2024, month: 2, day: 29}) AS d",
+        &["makeDate32(2024, 2, 29)"],
+    );
+    has(
+        "RETURN date({year: 1900, month: 1, day: 1}) AS d",
+        &["makeDate32(1900, 1, 1)"],
+    );
+    // `datetime({epochmillis: x})` keeps today's identity path.
+    let got = sql("RETURN datetime({epochMillis: 1710000000000}) AS d");
+    assert!(got.contains("1710000000000"), "{got}");
+    assert!(
+        !got.contains("makeDateTime64") && !got.contains("parseDateTime64BestEffort"),
+        "{got}"
+    );
+    // Databricks spellings (`make_date` / `make_timestamp` / `to_timestamp`).
+    let got = squash(
+        &databricks_sql(
+            "RETURN date({year: 2024, month: 3, day: 15}) AS d",
+            &social(),
+        )
+        .unwrap(),
+    );
+    assert!(got.contains("make_date(2024, 3, 15)"), "{got}");
+    let got = squash(&databricks_sql("RETURN datetime({year: 2024}) AS d", &social()).unwrap());
+    assert!(got.contains("make_timestamp(2024, 1, 1, 0, 0, 0)"), "{got}");
+    let got =
+        squash(&databricks_sql("RETURN datetime('2024-03-15T10:30:00') AS d", &social()).unwrap());
+    assert!(got.contains("to_timestamp('2024-03-15T10:30:00')"), "{got}");
+    assert!(!got.contains("parseDateTime64BestEffort"), "{got}");
+    let got = squash(
+        &databricks_sql(
+            "RETURN localdatetime('2024-03-15T10:30:00') AS d",
+            &social(),
+        )
+        .unwrap(),
+    );
+    assert!(got.contains("to_timestamp('2024-03-15T10:30:00')"), "{got}");
+}
+
+/// #1487: `time('…')`/`localtime('…')` spell to the exact Neo4j
+/// time-of-day string on ClickHouse 25.8 and 26.7 alike; a zone-offset
+/// literal and the map form are refused, as is either where the dialect
+/// has no TIME value.
+#[test]
+fn time_constructor_maps_to_time_1487() {
+    // Formatted through `toTime`: plain `toTime('…')` is Code 43 on
+    // 25.8 and the parse-through form renders its fixed-date DateTime
+    // there, so the formatted String is the exact value on both (#1487
+    // fix round 2, live-verified).
+    has(
+        "RETURN time('10:30:00') AS t",
+        &["formatDateTime(parseDateTime64BestEffortOrNull(toString('10:30:00'), 3), '%H:%i:%S')"],
+    );
+    has(
+        "RETURN localtime('10:30:00') AS t",
+        &["formatDateTime(parseDateTime64BestEffortOrNull(toString('10:30:00'), 3), '%H:%i:%S')"],
+    );
+    has(
+        "RETURN localtime() AS t",
+        &["formatDateTime(CAST(toTime(now()) AS DateTime), '%H:%i:%S')"],
+    );
+    // A component of a `time()` reads the typed form, not the String.
+    has(
+        "RETURN time('10:30:00').hour AS h",
+        &["toHour(parseDateTime64BestEffortOrNull(toString('10:30:00'), 3))"],
+    );
+    // #1629 round 2: the interval applies before the time-of-day format
+    // (wrapping past midnight), never to the formatted text.
+    has(
+        "RETURN localtime('10:30:15') + duration({hours: 1}) AS v",
+        &["formatDateTime(parseDateTime64BestEffortOrNull(toString('10:30:15'), 3) + toIntervalHour(1), '%H:%i:%S')"],
+    );
+    has(
+        "RETURN localtime('10:30:15') - duration({hours: 1}) AS v",
+        &["formatDateTime(parseDateTime64BestEffortOrNull(toString('10:30:15'), 3) - toIntervalHour(1), '%H:%i:%S')"],
+    );
+    has(
+        "RETURN duration({hours: 1}) + localtime('10:30:15') AS v",
+        &["formatDateTime(toIntervalHour(1) + parseDateTime64BestEffortOrNull(toString('10:30:15'), 3), '%H:%i:%S')"],
+    );
+    // A second duration applies inside the format too: the sum of a time and a
+    // duration is still a time, not text to add an interval to.
+    has(
+        "RETURN localtime('10:30:15') + duration({hours: 1}) - duration({minutes: 5}) AS v",
+        &["formatDateTime(parseDateTime64BestEffortOrNull(toString('10:30:15'), 3) + toIntervalHour(1) - toIntervalMinute(5), '%H:%i:%S')"],
+    );
+    not_lowered("RETURN time('10:30:00+01:00') AS t", "time()");
+    not_lowered("RETURN time('10:30:00Z') AS t", "time()");
+    not_lowered("RETURN time({hour: 10, minute: 30}) AS t", "temporal map");
+    let err = databricks_sql("RETURN time('10:30:00') AS t", &social()).unwrap_err();
+    assert!(err.contains("time()"), "{err}");
+    let err = databricks_sql("RETURN localtime('10:30:00') AS t", &social()).unwrap_err();
+    assert!(err.contains("localtime()"), "{err}");
+}
+
 #[test]
 fn an_undeclared_scalar_property_unwinds_as_a_one_element_list_1419() {
     // #1419: an undeclared property (no `property_types`) whose column is a
@@ -11776,11 +11943,10 @@ fn list_equality_with_null_elements_1478() {
         scalar_in.contains("has(arrayMap(") && !scalar_in.contains("arrayZip"),
         "scalar IN spelling changed:\n{scalar_in}"
     );
-    // Bool/number element lists stay loudly refused, reversed included.
-    not_lowered(
-        "RETURN [true, 1] = [1, true] AS e",
-        "a list of booleans compared with a list of other values",
-    );
+    // Two bool-and-number lists compare by key (#1573); a bool-only list
+    // beside a number list stays loudly refused.
+    let got = squash(&sql("RETURN [true, 1] = [1, true] AS e"));
+    assert!(got.contains("dynamicType("), "{got}");
     not_lowered(
         "WITH 1 < 2 AS b RETURN [true, b] = [1, true] AS e",
         "a list of booleans compared with a list of other values",
@@ -15114,6 +15280,313 @@ fn a_list_of_literals_of_no_common_type_is_an_array_call_1491() {
     ] {
         let got = squash(&sql(q));
         assert!(got.contains(list) && !got.contains("array("), "{q}: {got}");
+    }
+}
+
+/// #1573: `Bool` and a number share a ClickHouse common type, so
+/// `[true, 1]` reads back `[true, true]`. A bool-and-number list spells
+/// every element `CAST(... AS Dynamic)` (`array(...)`, `Array(Dynamic)`);
+/// a list of bools only, or of numbers only, is byte-identical to before.
+#[test]
+fn bool_number_list_spells_dynamic_1573() {
+    let got = squash(&sql("RETURN [true, 1] AS l"));
+    assert!(got.contains("CAST(materialize(true) AS Dynamic)"), "{got}");
+    assert!(got.contains("CAST(materialize(1) AS Dynamic)"), "{got}");
+    for (q, list) in [
+        ("RETURN [true, false] AS l", "[true, false]"),
+        ("RETURN [1, 2.5] AS l", "[1, 2.5]"),
+    ] {
+        let got = squash(&sql(q));
+        assert!(got.contains(list) && !got.contains("Dynamic"), "{q}: {got}");
+    }
+}
+
+/// #1573 property form: `[n.flag, n.cnt]` of a declared boolean beside a
+/// declared number spells every element a `Dynamic`; unproved, it is as
+/// before.
+#[test]
+fn bool_number_property_list_spells_dynamic_1573() {
+    let schema = |typed: bool| {
+        let types = match typed {
+            true => {
+                "      property_types: { flag: boolean, cnt: integer }\n      \
+                      column_types: { flag: Bool, cnt: UInt64 }\n"
+            }
+            false => "",
+        };
+        GraphSchemaConfig::from_yaml_str(&format!(
+            "name: boolnum\n\
+             graph_schema:\n  \
+             nodes:\n    - label: P\n      database: db\n      table: p\n      \
+             node_id: id\n      property_mappings: {{ id: id, flag: flag, cnt: cnt }}\n\
+             {types}  edges: []\n"
+        ))
+        .unwrap()
+        .to_graph_schema()
+        .unwrap()
+    };
+    let lowered = |typed: bool, q: &str| {
+        squash(
+            &translate_bound_plan(q, &schema(typed), &ReadOptions::default())
+                .unwrap_or_else(|e| panic!("{q}: {e}"))
+                .sql,
+        )
+    };
+    let got = lowered(true, "MATCH (n:P) RETURN [n.flag, n.cnt] AS l");
+    assert!(
+        got.contains("CAST(materialize(CAST(v0.flag AS Nullable(Bool))) AS Dynamic)"),
+        "{got}"
+    );
+    assert!(
+        got.contains("CAST(materialize(v0.cnt) AS Dynamic)"),
+        "{got}"
+    );
+    let got = lowered(false, "MATCH (n:P) RETURN [n.flag, n.cnt] AS l");
+    assert!(!got.contains("Dynamic"), "{got}");
+    // The other dialect spells the same cast `VARIANT` (mapper hook, no
+    // call-site branch).
+    use crate::server::query_context::{set_current_schema, with_query_context_sync, QueryContext};
+    let got = with_query_context_sync(
+        QueryContext {
+            dialect: crate::sql_generator::SqlDialect::Databricks,
+            ..QueryContext::default()
+        },
+        || {
+            set_current_schema(std::sync::Arc::new(schema(true)));
+            squash(
+                &translate_bound_plan(
+                    "MATCH (n:P) RETURN [n.flag, n.cnt] AS l",
+                    &schema(true),
+                    &ReadOptions::default(),
+                )
+                .unwrap()
+                .sql,
+            )
+        },
+    );
+    assert!(got.contains("AS VARIANT"), "{got}");
+    assert!(!got.contains("AS Dynamic"), "{got}");
+}
+
+/// Beside a list whose element types are not known, a bool-and-number literal
+/// keeps the plain spelling: the other side is not `Dynamic`, and a `Dynamic`
+/// equals only a value of its own type.
+#[test]
+fn bool_number_literal_beside_an_unproved_list_stays_plain_1573() {
+    for q in [
+        "MATCH (u:User) RETURN [u.is_active, u.user_id] = [true, 1] AS e",
+        "MATCH (u:User) RETURN [true, 1] <> [u.is_active, u.user_id] AS e",
+        "MATCH (u:User) WITH u, [u.is_active, u.user_id] AS l RETURN l = [true, 1] AS e",
+    ] {
+        let got = squash(&sql(q));
+        assert!(!got.contains("Dynamic"), "{q}: {got}");
+        assert!(got.contains("[true, 1]"), "{q}: {got}");
+    }
+    not_lowered(
+        "RETURN [true, 1] = [1, 1] AS e",
+        "a list of booleans compared with a list of other values",
+    );
+    // Two of them, where one holds a column, compare by key: the column's
+    // `Int64` is no `UInt8` in an array.
+    let schema = GraphSchemaConfig::from_yaml_str(
+        "name: flags\ngraph_schema:\n  nodes:\n    - label: F\n      database: db\n      \
+         table: f\n      node_id: id\n      property_mappings: {id: id, flag: flag, cnt: cnt}\n      \
+         column_types: {id: UInt64, flag: Bool, cnt: Int64}\n  edges: []\n",
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap();
+    for q in [
+        "MATCH (f:F) RETURN [f.flag, f.cnt] = [true, 1] AS e",
+        "MATCH (f:F) WITH [f.flag, f.cnt] AS l RETURN l = [true, 1] AS e",
+        "MATCH (f:F) RETURN [f.flag, f.cnt] IN [[true, 1], [false, 2]] AS e",
+    ] {
+        let got = squash(
+            &translate_bound_plan(q, &schema, &ReadOptions::default())
+                .unwrap()
+                .sql,
+        );
+        assert!(got.contains("dynamicType("), "{q}: {got}");
+    }
+    // A flag stored as `UInt8`: a boolean to the graph, a number to ClickHouse.
+    let schema = GraphSchemaConfig::from_yaml_str(
+        "name: flags\ngraph_schema:\n  nodes:\n    - label: F\n      database: db\n      \
+         table: f\n      node_id: id\n      property_mappings: {id: id, flag: flag, cnt: cnt}\n      \
+         column_types: {id: UInt64, flag: UInt8, cnt: UInt64}\n  edges: []\n",
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap();
+    let q = "MATCH (f:F) RETURN [f.flag, f.cnt] = [true, 1] AS e";
+    let got = squash(
+        &translate_bound_plan(q, &schema, &ReadOptions::default())
+            .unwrap()
+            .sql,
+    );
+    assert!(got.contains("[v0.flag, v0.cnt] = [true, 1]"), "{got}");
+}
+
+/// #1573 review: a filter equality/`IN` over an unwound bool-and-number
+/// element must not become a join on the `Dynamic` key (no rows on
+/// ClickHouse 25.8, Code 44 on 26.7): guarded `ifNull(…, false)` in
+/// filter position (the #1623 `join_key_guard` pattern), plain in
+/// projection.
+#[test]
+fn bool_number_join_key_guarded_1573() {
+    for q in [
+        "UNWIND [1, 2, false] AS x MATCH (u:User) WHERE u.user_id = x RETURN u.name",
+        "UNWIND [1, 2, false] AS x MATCH (u:User) WHERE u.user_id IN [x] RETURN u.name",
+    ] {
+        let got = squash(&sql(q));
+        assert!(got.contains("ifNull("), "{q}: {got}");
+    }
+    let got = squash(&sql("UNWIND [1, 2, false] AS x RETURN x = 1 AS e"));
+    assert!(!got.contains("ifNull("), "{got}");
+}
+
+/// #1573 review round 2: a `$list` parameter keeps main's spelling (it
+/// is not classified a bool-and-number list: no `Dynamic` cast-back, no
+/// `dynamicType` guard, which ClickHouse refuses on a non-`Dynamic`
+/// value, Code 43); a carried join (`WITH DISTINCT`, a renamed `WITH`)
+/// and an inline map pattern are guarded like a direct join; `count`
+/// of a possibly-NULL unwound bool-and-number element counts
+/// present-only (#1624 spellings).
+#[test]
+fn bool_number_round2_pins_1573() {
+    for q in [
+        "UNWIND $ids AS x MATCH (u:User) WHERE u.user_id = x RETURN u.name",
+        "MATCH (u:User) WHERE u.user_id = $ids[0] RETURN u.name",
+        "UNWIND $ids AS x OPTIONAL MATCH (u:User) WHERE u.user_id = x RETURN u.name",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WHERE a.user_id = $ids[0] RETURN b.name",
+        "WITH $ids AS l RETURN l[0] AS v",
+        "UNWIND $p AS l RETURN l[0] AS v",
+        "UNWIND $xs AS x MATCH (u:User) WHERE u.user_id = x RETURN u.name",
+        "UNWIND $bs AS x MATCH (u:User) WHERE u.user_id = x RETURN u.name",
+        "MATCH (u:User) WHERE u.user_id = $ns[0] RETURN u.name",
+    ] {
+        let got = squash(&sql(q));
+        assert!(!got.contains("dynamicType"), "{q}: {got}");
+        assert!(!got.contains("AS Dynamic"), "{q}: {got}");
+    }
+    for q in [
+        "UNWIND [true, 1] AS x WITH DISTINCT x MATCH (u:User) WHERE u.user_id = x RETURN u.name",
+        "UNWIND [true, 1] AS x WITH x AS y MATCH (u:User) WHERE u.user_id = y RETURN u.name",
+        "UNWIND [true, 1] AS x MATCH (u:User {user_id: x}) RETURN u.name",
+    ] {
+        let got = squash(&sql(q));
+        assert!(got.contains("ifNull("), "{q}: {got}");
+    }
+    let got = squash(&sql("UNWIND [true, null, 1] AS x RETURN count(x) AS c"));
+    assert!(got.contains("countIf(NOT isNull("), "{got}");
+    // With a proved-number partner (a typed column) the pre-fix
+    // classification emitted the `dynamicType` exclusion (Code 43
+    // live); on a typed schema no parameter shape may spell it.
+    let typed_users = GraphSchemaConfig::from_yaml_str(
+        "name: boolnum_param\n\
+         graph_schema:\n  \
+         nodes:\n    - label: User\n      database: db\n      table: u\n      \
+          node_id: user_id\n      property_mappings: {user_id: user_id, name: name}\n      \
+          column_types: {user_id: UInt64, name: String}\n  \
+         edges:\n    - type: FOLLOWS\n      database: db\n      table: f\n      \
+          from_id: from_id\n      to_id: to_id\n      from_node: User\n      to_node: User\n      \
+          property_mappings: {}\n",
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap();
+    for q in [
+        "UNWIND $ids AS x MATCH (u:User) WHERE u.user_id = x RETURN u.name",
+        "MATCH (u:User) WHERE u.user_id = $ids[0] RETURN u.name",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WHERE a.user_id = $ids[0] RETURN b.name",
+    ] {
+        let got = squash(
+            &translate_bound_plan(q, &typed_users, &ReadOptions::default())
+                .unwrap_or_else(|e| panic!("{q}: {e}"))
+                .sql,
+        );
+        assert!(!got.contains("dynamicType($"), "{q}: {got}");
+        assert!(!got.contains("dynamicType(w"), "{q}: {got}");
+    }
+    // The carried literal join on the typed schema does guard, with
+    // the cross-kind exclusion (the partner is a proved number).
+    let got = squash(
+        &translate_bound_plan(
+            "UNWIND [true, 1] AS x WITH x AS y MATCH (u:User) WHERE u.user_id = y RETURN u.name",
+            &typed_users,
+            &ReadOptions::default(),
+        )
+        .unwrap()
+        .sql,
+    );
+    assert!(got.contains("dynamicType("), "{got}");
+    assert!(got.contains("ifNull("), "{got}");
+}
+
+/// #1573 review: a subscript read off a bool-and-number list whose
+/// element type is known casts back to that type, so `sum`/`AND`/a
+/// filter consume a native value (`sum` of a `Dynamic` is Code 43);
+/// an unproved index keeps the `Dynamic` read.
+#[test]
+fn bool_number_subscript_cast_back_1573() {
+    let got = squash(&sql("WITH [true, 1] AS l RETURN sum(l[1]) AS s"));
+    assert!(got.contains("AS Nullable(Int64))"), "{got}");
+    let got = squash(&sql("WITH [true, 1] AS l RETURN l[0] AND true AS e"));
+    assert!(got.contains("AS Nullable(Bool))"), "{got}");
+    let got = squash(&sql("WITH [true, 1] AS l UNWIND [1] AS i RETURN l[i] AS c"));
+    assert!(!got.contains("AS Nullable(Int64))"), "{got}");
+    let schema = GraphSchemaConfig::from_yaml_str(
+        "name: boolnum\n\
+         graph_schema:\n  \
+         nodes:\n    - label: P\n      database: db\n      table: p\n      \
+         node_id: id\n      property_mappings: {id: id, flag: flag, cnt: cnt}\n      \
+         property_types: {flag: boolean, cnt: integer}\n      \
+         column_types: {flag: Bool, cnt: UInt64}\n  \
+         edges: []\n",
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap();
+    let lowered = |q: &str| {
+        squash(
+            &translate_bound_plan(q, &schema, &ReadOptions::default())
+                .unwrap_or_else(|e| panic!("{q}: {e}"))
+                .sql,
+        )
+    };
+    let got = lowered("MATCH (n:P) WITH [n.flag, n.cnt] AS l RETURN l[1] AS c");
+    assert!(got.contains("AS Nullable(Int64))"), "{got}");
+    let got = lowered("MATCH (n:P) WITH [n.flag, n.cnt] AS l RETURN l[0] AS f");
+    assert!(got.contains("AS Nullable(Bool))"), "{got}");
+}
+
+/// #1573 review: a `NULL` element and a nested bool list recurse the
+/// `Dynamic` spelling; `materialize` keeps two `Dynamic` columns of
+/// constants from sharing a type tag.
+#[test]
+fn bool_number_null_nested_materialize_1573() {
+    for (q, parts) in [
+        (
+            "RETURN [true, null, 1] AS l",
+            [
+                "CAST(materialize(true) AS Dynamic)",
+                "CAST(materialize(NULL) AS Dynamic)",
+                "CAST(materialize(1) AS Dynamic)",
+            ]
+            .as_slice(),
+        ),
+        (
+            "RETURN [[true], [1]] AS l",
+            [
+                "CAST(materialize([true]) AS Dynamic)",
+                "CAST(materialize([1]) AS Dynamic)",
+            ]
+            .as_slice(),
+        ),
+    ] {
+        let got = squash(&sql(q));
+        for p in parts {
+            assert!(got.contains(p), "{q}: missing `{p}` in {got}");
+        }
     }
 }
 

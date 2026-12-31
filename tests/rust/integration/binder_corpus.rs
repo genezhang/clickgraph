@@ -98,14 +98,14 @@ fn the_corpus_binds() {
 /// `LOWER_TRACE=<text>`, prints why each query containing `<text>` is not.
 #[test]
 fn the_corpus_lowers() {
-    locked(census(SqlDialect::ClickHouse));
+    locked(SqlDialect::ClickHouse, census(SqlDialect::ClickHouse));
 }
 
 /// P-4c S12: as `the_corpus_lowers`, on Databricks. Prints the count and
 /// the reasons (`LOWER_TRACE` / `LOWERED_LIST` as there).
 #[test]
 fn the_corpus_lowers_on_databricks() {
-    locked(census(SqlDialect::Databricks));
+    locked(SqlDialect::Databricks, census(SqlDialect::Databricks));
 }
 
 /// How many corpus queries lower, on each dialect (P-4c S14c0): the legacy
@@ -117,9 +117,8 @@ fn the_corpus_lowers_on_databricks() {
 /// `social_integration/correlated_call_union_all`.
 /// #1606: four negated band-float corpus rows. #1335: three
 /// `w6_distinct_*` corpus rows (`LIMIT 1 BY` path DISTINCTs).
-/// #1606: four negated band-float corpus rows. #1443: the two
-/// `wave3_1443_*` rows (lowered on both dialects; shapes only change).
-/// #1606: four negated band-float corpus rows.
+/// #1443: the two `wave3_1443_*` rows (lowered on both dialects;
+/// shapes only change).
 /// #1402: sixteen unified edge-constraint corpus rows (four Cypher-only
 /// constraint kinds in single-hop, `*1..1`, `*1..2` and union shapes).
 /// #504: the two coupled array-end count rows on `zeek_merged_test`
@@ -149,13 +148,27 @@ fn the_corpus_lowers_on_databricks() {
 /// #1068: three duration/datetime corpus rows (ISO values, fraction trim).
 /// #1419: three UNWIND facet rows (a null list element, unwound and
 /// returned; `size()` of an unwound string) (+3 → 1540).
-const LOWERED: usize = 1559;
+/// #1573: four bool-and-number list rows (return_bool_number_list,
+/// `return_number_bool_list`, `unwind_bool_number_list`,
+/// `bool_number_list_subscript`; +4 → 1541).
+/// #1487: seven temporal-constructor corpus rows lower on ClickHouse;
+/// on Databricks the `time()` row is refused (no TIME type), so that
+/// census is one less — the first dialect split of this count.
+/// #1605: ten operand-class corpus rows. Unproved operands keep today's
+/// SQL (VALUE_TYPES.md §1), so no row is refused for type unknowns.
+const LOWERED_CLICKHOUSE: usize = 1570;
+const LOWERED_DATABRICKS: usize = 1569;
 
-/// The census of the corpus (not of `CENSUS_CORPUS`) lowers [`LOWERED`].
-fn locked(lowered: usize) {
+/// The census of the corpus (not of `CENSUS_CORPUS`) lowers its dialect's
+/// count above.
+fn locked(dialect: SqlDialect, lowered: usize) {
     if std::env::var("CENSUS_CORPUS").is_err() {
+        let expected = match dialect {
+            SqlDialect::Databricks => LOWERED_DATABRICKS,
+            _ => LOWERED_CLICKHOUSE,
+        };
         assert_eq!(
-            lowered, LOWERED,
+            lowered, expected,
             "corpus queries lowered (raise LOWERED with a new slice)"
         );
     }
