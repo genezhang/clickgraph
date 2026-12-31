@@ -366,7 +366,7 @@ fn computed_set_values_are_type_checked() {
     let score = result.next().unwrap().get("v").unwrap().clone();
     let score = score
         .as_f64()
-        .or_else(|| score.as_i64().map(f64::from))
+        .or_else(|| score.as_i64().map(|v| v as f64))
         .expect("score is numeric");
     assert_eq!(score, 41.0);
 }
