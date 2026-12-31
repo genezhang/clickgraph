@@ -1,45 +1,28 @@
-WITH vlp_v1_path AS (
+WITH RECURSIVE vlp_v1_path AS (
     SELECT 
         start_node.user_id as start_id,
-        node_1.user_id as end_id,
+        end_node.user_id as end_id,
         1 as hop_count,
         CAST([] AS Array(String)) as path_relationships,
-        [start_node.user_id, node_1.user_id] as path_nodes,
+        [start_node.user_id, end_node.user_id] as path_nodes,
         [tuple(rel.follower_id, rel.followed_id)] as path_edges
     FROM test_integration.users AS start_node
     JOIN test_integration.follows AS rel ON start_node.user_id = rel.follower_id
-    JOIN test_integration.users AS node_1 ON rel.followed_id = node_1.user_id
+    JOIN test_integration.users AS end_node ON rel.followed_id = end_node.user_id
     WHERE (start_node.name = 'Alice')
     UNION ALL
-    SELECT 
-        start_node.user_id as start_id,
-        node_2.user_id as end_id,
-        2 as hop_count,
+    SELECT
+        vp.start_id,
+        end_node.user_id as end_id,
+        vp.hop_count + 1 as hop_count,
         CAST([] AS Array(String)) as path_relationships,
-        [start_node.user_id, node_1.user_id, node_2.user_id] as path_nodes,
-        [tuple(rel.follower_id, rel.followed_id), tuple(rel_2.follower_id, rel_2.followed_id)] as path_edges
-    FROM test_integration.users AS start_node
-    JOIN test_integration.follows AS rel ON start_node.user_id = rel.follower_id
-    JOIN test_integration.users AS node_1 ON rel.followed_id = node_1.user_id
-    JOIN test_integration.follows AS rel_2 ON node_1.user_id = rel_2.follower_id
-    JOIN test_integration.users AS node_2 ON rel_2.followed_id = node_2.user_id
-    WHERE (start_node.name = 'Alice') AND NOT (tuple(rel.follower_id, rel.followed_id) = tuple(rel_2.follower_id, rel_2.followed_id))
-    UNION ALL
-    SELECT 
-        start_node.user_id as start_id,
-        node_3.user_id as end_id,
-        3 as hop_count,
-        CAST([] AS Array(String)) as path_relationships,
-        [start_node.user_id, node_1.user_id, node_2.user_id, node_3.user_id] as path_nodes,
-        [tuple(rel.follower_id, rel.followed_id), tuple(rel_2.follower_id, rel_2.followed_id), tuple(rel_3.follower_id, rel_3.followed_id)] as path_edges
-    FROM test_integration.users AS start_node
-    JOIN test_integration.follows AS rel ON start_node.user_id = rel.follower_id
-    JOIN test_integration.users AS node_1 ON rel.followed_id = node_1.user_id
-    JOIN test_integration.follows AS rel_2 ON node_1.user_id = rel_2.follower_id
-    JOIN test_integration.users AS node_2 ON rel_2.followed_id = node_2.user_id
-    JOIN test_integration.follows AS rel_3 ON node_2.user_id = rel_3.follower_id
-    JOIN test_integration.users AS node_3 ON rel_3.followed_id = node_3.user_id
-    WHERE (start_node.name = 'Alice') AND NOT (tuple(rel.follower_id, rel.followed_id) = tuple(rel_2.follower_id, rel_2.followed_id)) AND NOT (tuple(rel.follower_id, rel.followed_id) = tuple(rel_3.follower_id, rel_3.followed_id)) AND NOT (tuple(rel_2.follower_id, rel_2.followed_id) = tuple(rel_3.follower_id, rel_3.followed_id))
+        arrayConcat(vp.path_nodes, [end_node.user_id]) as path_nodes,
+        arrayConcat(vp.path_edges, [tuple(rel.follower_id, rel.followed_id)]) as path_edges
+    FROM vlp_v1_path vp
+    JOIN test_integration.follows AS rel ON vp.end_id = rel.follower_id
+    JOIN test_integration.users AS end_node ON rel.followed_id = end_node.user_id
+    WHERE vp.hop_count < 3
+      AND NOT has(vp.path_edges, tuple(rel.follower_id, rel.followed_id))
 )
 SELECT 
       count(*) AS "path_count"

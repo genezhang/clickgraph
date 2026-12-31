@@ -153,7 +153,19 @@ async fn a_finite_range_expands_to_flat_chains_on_live_clickhouse() {
         .map(|r| (r["l"].as_i64().unwrap(), r["c"].as_i64().unwrap()))
         .collect();
     assert_eq!(by_len, [(0, 6), (1, 8), (2, 10)], "{got:?}");
-    // Exact *3 and the value arm *1..3 (29 trails in all).
+    // Exact *3 and *1..3 are beyond the two-hop flat bound (#1099, #1658
+    // review): they stay recursive and return the same trails (11 exact,
+    // 29 in the *1..3 value arm in all).
+    for cypher in [
+        "MATCH (a:User)-[:FOLLOWS*3]->(b:User) RETURN count(*) AS c",
+        "MATCH p=(a:User)-[:FOLLOWS*1..3]->(b:User) RETURN p",
+    ] {
+        assert!(
+            lowered(cypher, "a").contains("WITH RECURSIVE"),
+            "{cypher}: {}",
+            lowered(cypher, "a")
+        );
+    }
     let got = rows(
         "MATCH (a:User)-[:FOLLOWS*3]->(b:User) RETURN count(*) AS c",
         "a",

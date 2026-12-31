@@ -1,4 +1,4 @@
-WITH __cg_nodes_Airport__cg_rows AS (
+WITH RECURSIVE __cg_nodes_Airport__cg_rows AS (
 SELECT 
       e.Origin AS "code", 
       e.OriginCityName AS "city__cg0", 
@@ -28,47 +28,29 @@ GROUP BY e.code
 vlp_v1_path AS (
     SELECT 
         start_node.code as start_id,
-        node_1.code as end_id,
+        end_node.code as end_id,
         1 as hop_count,
         CAST([] AS Array(String)) as path_relationships,
-        [start_node.code, node_1.code] as path_nodes,
-        [map('elementId', CAST(concat('Airport:', toString(start_node.code), '-'), 'Dynamic'), 'labels', CAST(['Airport'], 'Dynamic'), 'properties', CAST(mapFilter((__k, __v) -> __v IS NOT NULL, map('city', CAST(start_node.city, 'Dynamic'), 'code', CAST(start_node.code, 'Dynamic'), 'state', CAST(start_node.state, 'Dynamic'))), 'Dynamic')), map('elementId', CAST(concat('Airport:', toString(node_1.code), '-'), 'Dynamic'), 'labels', CAST(['Airport'], 'Dynamic'), 'properties', CAST(mapFilter((__k, __v) -> __v IS NOT NULL, map('city', CAST(node_1.city, 'Dynamic'), 'code', CAST(node_1.code, 'Dynamic'), 'state', CAST(node_1.state, 'Dynamic'))), 'Dynamic'))] as path_node_values,
+        [start_node.code, end_node.code] as path_nodes,
+        [map('elementId', CAST(concat('Airport:', toString(start_node.code), '-'), 'Dynamic'), 'labels', CAST(['Airport'], 'Dynamic'), 'properties', CAST(mapFilter((__k, __v) -> __v IS NOT NULL, map('city', CAST(start_node.city, 'Dynamic'), 'code', CAST(start_node.code, 'Dynamic'), 'state', CAST(start_node.state, 'Dynamic'))), 'Dynamic')), map('elementId', CAST(concat('Airport:', toString(end_node.code), '-'), 'Dynamic'), 'labels', CAST(['Airport'], 'Dynamic'), 'properties', CAST(mapFilter((__k, __v) -> __v IS NOT NULL, map('city', CAST(end_node.city, 'Dynamic'), 'code', CAST(end_node.code, 'Dynamic'), 'state', CAST(end_node.state, 'Dynamic'))), 'Dynamic'))] as path_node_values,
         [tuple(rel.flight_id, rel.flight_number)] as path_edges
     FROM __cg_nodes_Airport AS start_node
     JOIN default.flights AS rel ON start_node.code = rel.Origin
-    JOIN __cg_nodes_Airport AS node_1 ON rel.Dest = node_1.code
+    JOIN __cg_nodes_Airport AS end_node ON rel.Dest = end_node.code
     UNION ALL
-    SELECT 
-        start_node.code as start_id,
-        node_2.code as end_id,
-        2 as hop_count,
+    SELECT
+        vp.start_id,
+        end_node.code as end_id,
+        vp.hop_count + 1 as hop_count,
         CAST([] AS Array(String)) as path_relationships,
-        [start_node.code, node_1.code, node_2.code] as path_nodes,
-        [map('elementId', CAST(concat('Airport:', toString(start_node.code), '-'), 'Dynamic'), 'labels', CAST(['Airport'], 'Dynamic'), 'properties', CAST(mapFilter((__k, __v) -> __v IS NOT NULL, map('city', CAST(start_node.city, 'Dynamic'), 'code', CAST(start_node.code, 'Dynamic'), 'state', CAST(start_node.state, 'Dynamic'))), 'Dynamic')), map('elementId', CAST(concat('Airport:', toString(node_1.code), '-'), 'Dynamic'), 'labels', CAST(['Airport'], 'Dynamic'), 'properties', CAST(mapFilter((__k, __v) -> __v IS NOT NULL, map('city', CAST(node_1.city, 'Dynamic'), 'code', CAST(node_1.code, 'Dynamic'), 'state', CAST(node_1.state, 'Dynamic'))), 'Dynamic')), map('elementId', CAST(concat('Airport:', toString(node_2.code), '-'), 'Dynamic'), 'labels', CAST(['Airport'], 'Dynamic'), 'properties', CAST(mapFilter((__k, __v) -> __v IS NOT NULL, map('city', CAST(node_2.city, 'Dynamic'), 'code', CAST(node_2.code, 'Dynamic'), 'state', CAST(node_2.state, 'Dynamic'))), 'Dynamic'))] as path_node_values,
-        [tuple(rel.flight_id, rel.flight_number), tuple(rel_2.flight_id, rel_2.flight_number)] as path_edges
-    FROM __cg_nodes_Airport AS start_node
-    JOIN default.flights AS rel ON start_node.code = rel.Origin
-    JOIN __cg_nodes_Airport AS node_1 ON rel.Dest = node_1.code
-    JOIN default.flights AS rel_2 ON node_1.code = rel_2.Origin
-    JOIN __cg_nodes_Airport AS node_2 ON rel_2.Dest = node_2.code
-    WHERE NOT (tuple(rel.flight_id, rel.flight_number) = tuple(rel_2.flight_id, rel_2.flight_number))
-    UNION ALL
-    SELECT 
-        start_node.code as start_id,
-        node_3.code as end_id,
-        3 as hop_count,
-        CAST([] AS Array(String)) as path_relationships,
-        [start_node.code, node_1.code, node_2.code, node_3.code] as path_nodes,
-        [map('elementId', CAST(concat('Airport:', toString(start_node.code), '-'), 'Dynamic'), 'labels', CAST(['Airport'], 'Dynamic'), 'properties', CAST(mapFilter((__k, __v) -> __v IS NOT NULL, map('city', CAST(start_node.city, 'Dynamic'), 'code', CAST(start_node.code, 'Dynamic'), 'state', CAST(start_node.state, 'Dynamic'))), 'Dynamic')), map('elementId', CAST(concat('Airport:', toString(node_1.code), '-'), 'Dynamic'), 'labels', CAST(['Airport'], 'Dynamic'), 'properties', CAST(mapFilter((__k, __v) -> __v IS NOT NULL, map('city', CAST(node_1.city, 'Dynamic'), 'code', CAST(node_1.code, 'Dynamic'), 'state', CAST(node_1.state, 'Dynamic'))), 'Dynamic')), map('elementId', CAST(concat('Airport:', toString(node_2.code), '-'), 'Dynamic'), 'labels', CAST(['Airport'], 'Dynamic'), 'properties', CAST(mapFilter((__k, __v) -> __v IS NOT NULL, map('city', CAST(node_2.city, 'Dynamic'), 'code', CAST(node_2.code, 'Dynamic'), 'state', CAST(node_2.state, 'Dynamic'))), 'Dynamic')), map('elementId', CAST(concat('Airport:', toString(node_3.code), '-'), 'Dynamic'), 'labels', CAST(['Airport'], 'Dynamic'), 'properties', CAST(mapFilter((__k, __v) -> __v IS NOT NULL, map('city', CAST(node_3.city, 'Dynamic'), 'code', CAST(node_3.code, 'Dynamic'), 'state', CAST(node_3.state, 'Dynamic'))), 'Dynamic'))] as path_node_values,
-        [tuple(rel.flight_id, rel.flight_number), tuple(rel_2.flight_id, rel_2.flight_number), tuple(rel_3.flight_id, rel_3.flight_number)] as path_edges
-    FROM __cg_nodes_Airport AS start_node
-    JOIN default.flights AS rel ON start_node.code = rel.Origin
-    JOIN __cg_nodes_Airport AS node_1 ON rel.Dest = node_1.code
-    JOIN default.flights AS rel_2 ON node_1.code = rel_2.Origin
-    JOIN __cg_nodes_Airport AS node_2 ON rel_2.Dest = node_2.code
-    JOIN default.flights AS rel_3 ON node_2.code = rel_3.Origin
-    JOIN __cg_nodes_Airport AS node_3 ON rel_3.Dest = node_3.code
-    WHERE NOT (tuple(rel.flight_id, rel.flight_number) = tuple(rel_2.flight_id, rel_2.flight_number)) AND NOT (tuple(rel.flight_id, rel.flight_number) = tuple(rel_3.flight_id, rel_3.flight_number)) AND NOT (tuple(rel_2.flight_id, rel_2.flight_number) = tuple(rel_3.flight_id, rel_3.flight_number))
+        arrayConcat(vp.path_nodes, [end_node.code]) as path_nodes,
+        arrayConcat(vp.path_node_values, [map('elementId', CAST(concat('Airport:', toString(end_node.code), '-'), 'Dynamic'), 'labels', CAST(['Airport'], 'Dynamic'), 'properties', CAST(mapFilter((__k, __v) -> __v IS NOT NULL, map('city', CAST(end_node.city, 'Dynamic'), 'code', CAST(end_node.code, 'Dynamic'), 'state', CAST(end_node.state, 'Dynamic'))), 'Dynamic'))]) as path_node_values,
+        arrayConcat(vp.path_edges, [tuple(rel.flight_id, rel.flight_number)]) as path_edges
+    FROM vlp_v1_path vp
+    JOIN default.flights AS rel ON vp.end_id = rel.Origin
+    JOIN __cg_nodes_Airport AS end_node ON rel.Dest = end_node.code
+    WHERE vp.hop_count < 3
+      AND NOT has(vp.path_edges, tuple(rel.flight_id, rel.flight_number))
 )
 SELECT 
       v1.hop_count AS "length(p)", 

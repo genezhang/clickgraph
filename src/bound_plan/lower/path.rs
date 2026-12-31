@@ -72,12 +72,16 @@ pub(super) const REL: &str = "rel";
 /// evaluates.
 const UNBOUNDED: u32 = i32::MAX as u32;
 
-/// The largest finite maximum that expands to flat chains (#1099). The
-/// pairwise trail-distinctness conjuncts cost `(max-1)·max·(max+1)/6` lines
-/// across the arms (O(max³) text): at `*1..1000` that measured 18 GB of SQL
-/// for one corpus row, so beyond this bound the walk stays recursive — the
-/// design's named revisit trigger (`PERFORMANCE_W6.md` §3).
-const FLAT_MAX_HOPS: u32 = 32;
+/// The largest finite maximum that expands to flat chains (#1099). Two
+/// hops measured faster than the recursive walk on both ClickHouse
+/// versions (25.8: 64 ms → 42 ms on 60K edges, 200 ms → 136 ms on 10M;
+/// #1658 review), while every arm re-joins the whole edge table, so from
+/// three hops the flat form loses (`*1..3` on 10M edges: 241 ms recursive
+/// vs 365 ms flat, 579 MB vs 115 MB) and by `*1..20` the SQL itself is
+/// slow (2 s) and past `*1..25` fails outright (Code 62, "Max query size
+/// exceeded", 350–690 KB of SQL). Beyond two hops the walk stays
+/// recursive, which continues from the rows it already has.
+const FLAT_MAX_HOPS: u32 = 2;
 
 /// The columns of a walk over several labels or types (`union_path_ctes`)
 /// holding the labels of its first and last nodes.

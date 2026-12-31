@@ -2520,7 +2520,7 @@ fn a_variable_length_relationship_is_a_relation_of_paths() {
 #[test]
 fn a_finite_range_expands_to_flat_chains() {
     let got = squash(&sql(
-        "MATCH (a:User)-[:FOLLOWS*1..3]->(b:User) RETURN count(*)",
+        "MATCH (a:User)-[:FOLLOWS*1..2]->(b:User) RETURN count(*)",
     ));
     assert!(!got.contains("WITH RECURSIVE"), "{got}");
     assert!(!got.contains("vlp_v1_path_inner"), "{got}");
@@ -2528,26 +2528,23 @@ fn a_finite_range_expands_to_flat_chains() {
     for part in [
         "1 as hop_count",
         "2 as hop_count",
-        "3 as hop_count",
         "NOT (rel.follow_id = rel_2.follow_id)",
-        "NOT (rel.follow_id = rel_3.follow_id)",
-        "NOT (rel_2.follow_id = rel_3.follow_id)",
     ] {
         assert!(got.contains(part), "missing `{part}` in\n{got}");
     }
-    assert_eq!(got.matches("UNION ALL").count(), 2, "{got}");
+    assert_eq!(got.matches("UNION ALL").count(), 1, "{got}");
 }
 
 #[test]
 fn an_exact_length_is_one_flat_chain() {
     let got = squash(&sql(
-        "MATCH (a:User)-[:FOLLOWS*3]->(b:User) RETURN count(*)",
+        "MATCH (a:User)-[:FOLLOWS*2]->(b:User) RETURN count(*)",
     ));
     assert!(!got.contains("WITH RECURSIVE"), "{got}");
     assert!(!got.contains("UNION ALL"), "{got}");
-    assert!(got.contains("3 as hop_count"), "{got}");
+    assert!(got.contains("2 as hop_count"), "{got}");
     assert!(
-        got.contains("NOT (rel.follow_id = rel_3.follow_id)"),
+        got.contains("NOT (rel.follow_id = rel_2.follow_id)"),
         "{got}"
     );
 }
@@ -2557,14 +2554,14 @@ fn a_range_beyond_the_flat_bound_stays_recursive() {
     // The pairwise-distinctness text is O(max³) (at `*1..1000`, 18 GB for
     // one corpus row): beyond the bound the walk stays recursive.
     let got = squash(&sql(
-        "MATCH (a:User)-[:FOLLOWS*1..33]->(b:User) RETURN count(*)",
+        "MATCH (a:User)-[:FOLLOWS*1..3]->(b:User) RETURN count(*)",
     ));
     assert!(got.contains("WITH RECURSIVE"), "{got}");
     let got = squash(&sql(
-        "MATCH (a:User)-[:FOLLOWS*1..32]->(b:User) RETURN count(*)",
+        "MATCH (a:User)-[:FOLLOWS*1..2]->(b:User) RETURN count(*)",
     ));
     assert!(!got.contains("WITH RECURSIVE"), "{got}");
-    assert!(got.contains("32 as hop_count"), "{got}");
+    assert!(got.contains("2 as hop_count"), "{got}");
 }
 
 #[test]
@@ -2636,12 +2633,12 @@ fn an_undirected_finite_range_expands_flat() {
 #[test]
 fn a_backward_finite_range_expands_flat() {
     let got = squash(&sql(
-        "MATCH (a:User {user_id: 1})<-[:FOLLOWS*1..3]-(b:User) RETURN count(*)",
+        "MATCH (a:User {user_id: 1})<-[:FOLLOWS*1..2]-(b:User) RETURN count(*)",
     ));
     assert!(!got.contains("WITH RECURSIVE"), "{got}");
     for part in [
         "ON start_node.user_id = rel.followed_id",
-        "3 as hop_count",
+        "2 as hop_count",
         "WHERE (start_node.user_id = 1)",
     ] {
         assert!(got.contains(part), "missing `{part}` in\n{got}");
@@ -7776,9 +7773,11 @@ fn databricks_shortest_path_then_vlp_deseeds_second_walk() {
         .split("vlp_v4_path AS (")
         .nth(1)
         .unwrap_or_else(|| panic!("no vlp_v4_path in\n{got}"))
-        .split("UNION ALL SELECT vp.start_id")
+        .split(") SELECT count(*)")
         .next()
         .unwrap();
+    // #1099: the *1..2 walk expands flat on this dialect too, so its
+    // first arm is the de-seeded anchor (no predecessor seeding at all).
     assert!(
         anchor.contains("FROM test_integration.users_test AS start_node"),
         "anchor not reading only the node table in\n{got}"
@@ -7806,7 +7805,7 @@ fn databricks_shortest_path_then_vlp_deseeds_second_walk() {
         .split("vlp_v4_path AS (")
         .nth(1)
         .unwrap_or_else(|| panic!("no vlp_v4_path in\n{got}"))
-        .split("UNION ALL SELECT vp.start_id")
+        .split(") SELECT count(*)")
         .next()
         .unwrap();
     assert!(
