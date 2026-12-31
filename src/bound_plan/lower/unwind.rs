@@ -861,7 +861,11 @@ impl<'s> Lowerer<'s> {
                         l @ Kind::List(_) => l,
                         _ => Kind::Unknown,
                     },
+                    // Of a list of lists of nodes or relationships: that
+                    // kind, held where it is NULL (as a subscript's,
+                    // #1378 residual); of one element list, the element.
                     "head" | "last" => match arg(0) {
+                        Kind::List(e) if matches!(&*e, Kind::List(_)) && element_list(&e) => *e,
                         Kind::List(e) => e.either(Kind::Null),
                         _ => Kind::Unknown,
                     },

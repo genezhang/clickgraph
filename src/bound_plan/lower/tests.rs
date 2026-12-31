@@ -1235,9 +1235,11 @@ fn what_is_not_lowered_yet() {
         "MATCH p = (a:User)-[:FOLLOWS|LIKED*1..2]->(b) RETURN [x IN nodes(p) | x.name] AS n",
         "nodes() of a path other than",
     );
+    // (`head`/`last`/`tail` of a walk's nodes lower since #1378 residual,
+    // `head_last_and_tail_of_lists_of_nodes_1378`; `reverse` does not.)
     not_lowered(
-        "MATCH p = (a:User)-[:FOLLOWS*1..2]->(b:User) RETURN head(nodes(p)) AS n",
-        "head() of nodes or relationships of a list",
+        "MATCH p = (a:User)-[:FOLLOWS*1..2]->(b:User) RETURN reverse(nodes(p)) AS n",
+        "reverse() of nodes or relationships of a list",
     );
     // `min`/`max` of a list of nodes stays loud (S15b, #1378): Neo4j orders
     // by elementId, ClickHouse tuples lexicographically by property slots.
@@ -8135,9 +8137,11 @@ fn what_a_list_of_nodes_does_not_lower_yet() {
         "MATCH (a:User) WITH collect(a) AS l UNWIND l AS x RETURN x.nope AS n",
         "an undeclared property of a list's node or relationship",
     );
+    // (`head`/`last`/`tail` of a list of nodes lower since the #1378
+    // residual, `head_last_and_tail_of_lists_of_nodes_1378`.)
     not_lowered(
-        "MATCH (a:User) WITH collect(a) AS l RETURN head(l) AS f",
-        "head() of nodes or relationships of a list",
+        "MATCH (a:User) WITH collect(a) AS l RETURN reverse(l) AS f",
+        "reverse() of nodes or relationships of a list",
     );
     not_lowered(
         "MATCH (a:User), (b:User) RETURN coalesce(a, b) AS n",
@@ -9406,10 +9410,135 @@ fn element_and_slice_of_a_list_of_nodes_1378() {
 
 #[test]
 fn min_of_a_list_of_nodes_is_refused_1378() {
-    // Also pinned in `what_is_not_lowered_yet`.
+    // Also pinned in `what_is_not_lowered_yet`. `min`/`max` of a node list
+    // stays refused (#1378 residual, S15b): Neo4j orders lists by their
+    // elements' elementIds, ClickHouse by the tuple slots, so a lowered
+    // `min` can silently pick a different list; the order-key spelling
+    // needs its own live oracle proof. A map holding a node list and
+    // `reverse()` of one stay refused alike (below / in
+    // `what_a_list_of_nodes_does_not_lower_yet`).
     not_lowered(
         "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN min(bs) AS m",
         "min() of lists of nodes or relationships",
+    );
+}
+
+/// #1378 residual (S15b): `head` / `last` / `tail` of a list of nodes or
+/// relationships, and of a list of such lists, lower as for a subscript /
+/// slice (S15b): an element out of range (or of a NULL list) is the NULL
+/// element, a list out of range is NULL held as `[]` (`list_null`), and
+/// `tail` is the slice from the second element. A map holding a node list
+/// stays refused: reading its key back would lose the element kind.
+#[test]
+fn head_last_and_tail_of_lists_of_nodes_1378() {
+    for q in [
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN head(bs) AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN last(bs) AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN tail(bs) AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN last(bs).name AS n, \
+         head(bs).age AS a2",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN count(head(bs)) AS c, \
+         count(tail(bs)) AS d, count(last(bs)) AS e",
+        "MATCH p = (a:User)-[:FOLLOWS]->(b:User) RETURN head(nodes(p)) AS x, tail(nodes(p)) AS y, \
+         last(relationships(p)) AS z",
+        // Of a list of node lists (and deeper): the element is a node list.
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN head(collect(bs)) AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN head([[a, b], [b]]) AS x, \
+         last([[a, b], [b]]) AS y, tail([[a, b], [b]]) AS z",
+        "MATCH p = (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(nodes(p)) AS nss \
+         RETURN head(nss) AS x, last(nss) AS y, tail(nss) AS z",
+        "MATCH p = (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(nodes(p)) AS nss \
+         RETURN head(nss)[0] AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs WITH head(collect(bs)) AS ns \
+         RETURN ns AS l",
+        "MATCH (a:User) WITH a, CASE WHEN a.age > 26 THEN [[a]] END AS nss RETURN head(nss) AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN head([[[a, b]]]) AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN size(head([[a, b]])) AS n, \
+         count(head([[a, b]])) AS c",
+    ] {
+        sql(q);
+    }
+    // Of one node list, `head` is bounds-checked like `bs[0]`: a NULL
+    // element outside the list, never a tuple of slot defaults.
+    has(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN head(bs) AS x",
+        &[
+            "CASE WHEN length(w1.v4) = 0 THEN tuple(NULL,",
+            "arrayElementOrNull(w1.v4, 1)",
+        ],
+    );
+    has(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN last(bs) AS x",
+        &["arrayElementOrNull(w1.v4, if((-1) >= 0, (-1)+1, (-1)))"],
+    );
+    // A property of the head reads its tuple slot (and the index is the
+    // first element's, not the second's).
+    has(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN head(bs).name AS n",
+        &[
+            "tupleElement(CASE WHEN length(w1.v4) = 0 THEN tuple(NULL,",
+            "arrayElementOrNull(w1.v4, 1)",
+        ],
+    );
+    // Of a list of node lists, `head` reads through `arrayElementOrNull`.
+    has(
+        "MATCH p = (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(nodes(p)) AS nss \
+         RETURN head(nss) AS x",
+        &["arrayElementOrNull("],
+    );
+    has(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN tail(bs) AS x",
+        &["arraySlice(w1.v4, 2)"],
+    );
+    // A map holding a node list, and grouping by a `head` that may be NULL
+    // (its held `[]` would merge with the empty list), stay loud.
+    not_lowered(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN {bs: [a, b]} AS m",
+        "a map of nodes or relationships of a list",
+    );
+    not_lowered(
+        "MATCH p = (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(nodes(p)) AS nss \
+         RETURN head(nss) AS x, count(*) AS c",
+        "grouping by a list of nodes or relationships that may be NULL",
+    );
+}
+
+/// #1378 residual (S15b): three levels of nesting — `count` (DISTINCT or
+/// not) and `collect` of a list of lists of node lists count/collect rows
+/// (a present list counts once, as at one and two levels), never the
+/// per-row sizes the legacy pipeline answered.
+#[test]
+fn count_and_collect_of_three_levels_of_node_lists_1378() {
+    for q in [
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN [[[a, b]]] AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN count([[[a]]]) AS c",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN count(DISTINCT [[[a]]]) AS c",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN count([[[a]]][0..1]) AS c",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
+         WITH collect(bs) AS x RETURN x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN collect(DISTINCT [[a, b]]) AS x",
+        "MATCH (a:User) WITH a, CASE WHEN a.age > 26 THEN [[[a]]] END AS l \
+         RETURN count(l) AS c",
+    ] {
+        sql(q);
+    }
+    // Nested aggregates in one pipe stage refuse loudly (they used to
+    // inline into aggregate-in-aggregate SQL, Code 184 live).
+    for q in [
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
+         RETURN collect(collect(bs)) AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
+         RETURN count(collect(bs)) AS c",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN collect(collect(b)) AS x",
+    ] {
+        not_lowered(q, "nested aggregate");
+    }
+    // A list of node lists that may be NULL is no `collect()` argument
+    // (its held `[]` would be collected as a list).
+    not_lowered(
+        "MATCH (a:User) WITH a, [x IN split(CASE WHEN a.age > 26 THEN 'x' END, ',') | [a]] AS l \
+         RETURN collect(l) AS ls",
+        "collect() of lists of nodes or relationships",
     );
 }
 

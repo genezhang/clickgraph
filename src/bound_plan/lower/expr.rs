@@ -3537,6 +3537,56 @@ impl Lowerer<'_> {
                 _ => unsupported(format!("{}() of a node or relationship", f.name)),
             };
         }
+        // `head` / `last` / `tail` of a list of nodes or relationships, at
+        // any depth (#1378 residual): the held list read as a subscript /
+        // slice of it is (S15b). Of one element, `bs[0]`'s bounds-checked
+        // tuple-or-NULLs (`arrayElementOrNull` of an empty tuple list reads
+        // slot defaults); of a list of them, the held list's element (NULL
+        // out of range held as `[]`, told by `list_null`); `tail` the slice
+        // from the second element. Both spellings are the emitter's
+        // (`head`/`last`/`tail` map to them in every dialect).
+        if let [arg] = f.args.as_slice() {
+            let lower = f.name.to_ascii_lowercase();
+            if matches!(lower.as_str(), "head" | "last" | "tail")
+                && matches!(self.kind(arg), Kind::List(_))
+                && self.holds_elements(arg)
+            {
+                let held = self.held_list(arg, items)?;
+                let element = matches!(
+                    self.kind(arg),
+                    Kind::List(inner) if matches!(*inner, Kind::Element(_))
+                );
+                if lower == "tail" || !element {
+                    return Ok(RenderExpr::ScalarFnCall(ScalarFnCall {
+                        name: f.name.clone(),
+                        args: vec![held],
+                    }));
+                }
+                let Kind::List(inner) = self.kind(arg) else {
+                    unreachable!("guarded by kind")
+                };
+                let Kind::Element(elem) = *inner else {
+                    unreachable!("guarded by kind")
+                };
+                let layout = self.layout(&elem)?;
+                let Some(spelling) = current_function_mapper().lists() else {
+                    return unsupported("a list of nodes or relationships in this SQL dialect");
+                };
+                let held_sql = render_expr_to_sql_plain(&held);
+                // Cypher indices: the emitter's subscript is 0-based
+                // (`bs[0]` reads element 1; `-1` already reads the last).
+                let index = if lower == "head" { 0 } else { -1 };
+                let elem_sql = render_expr_to_sql_plain(&RenderExpr::ArraySubscript {
+                    array: Box::new(held),
+                    index: Box::new(RenderExpr::Literal(Literal::Integer(index))),
+                });
+                let nulls = (spelling.tuple)(&vec!["NULL".to_string(); layout.count()]);
+                let len = current_function_mapper().list_size(&held_sql);
+                return Ok(RenderExpr::Raw(format!(
+                    "CASE WHEN {len} = 0 THEN {nulls} ELSE {elem_sql} END"
+                )));
+            }
+        }
         // (`length()` takes a path only: Neo4j refuses a list.)
         let size = f.name.eq_ignore_ascii_case("size");
         if !size && f.args.iter().any(|a| self.holds_elements(a)) {
@@ -3737,6 +3787,17 @@ impl Lowerer<'_> {
                 }
             }
         }
+        // A nested aggregate in one pipe stage (`collect(collect(bs))`):
+        // Cypher refuses it, and inlining the inner aggregate into the
+        // outer one's argument emits aggregate-in-aggregate SQL
+        // (Code 184). Aggregating over a WITH-carried aggregate result
+        // arrives here as a variable reference, not this shape.
+        if matches!(arg, Some(LogicalExpr::AggregateFnCall(_))) {
+            return unsupported(
+                "a nested aggregate (an aggregate function inside another \
+                 aggregate's argument in the same query part)",
+            );
+        }
         // count(p) / count(DISTINCT p) of a path or a path's list
         // (`value.rs`).
         if let (Some(g), "count") = (arg.and_then(|a| self.graph_ref(a)), name.as_str()) {
@@ -3848,8 +3909,10 @@ impl Lowerer<'_> {
             // whole tuples in order, as DISTINCT compares them (P-4c S11b).
             // (Identities alone would merge parallel relationships of a
             // type without `edge_id`, which Neo4j tells apart: review.)
-            if let (Kind::List(inner), "count") = (self.kind(arg), name.as_str()) {
-                if matches!(*inner, Kind::Element(_)) {
+            // (At any depth, #1378 residual: a list of lists of them is
+            // present or NULL exactly as a list of them is.)
+            if let (Kind::List(_), "count") = (self.kind(arg), name.as_str()) {
+                if one_shape(&self.kind(arg)) {
                     // Never NULL (a literal, `collect()`, a pattern
                     // comprehension, a CASE or slice of them): its rows.
                     // NULL where known (a CASE's or slice's NULL branch):
@@ -3886,15 +3949,17 @@ impl Lowerer<'_> {
                 }
             }
             // collect() of a list of nodes or relationships that is never
-            // NULL: a list of those lists (P-4c S11c), lowered as any
-            // collect() below.
+            // NULL: a list of those lists (P-4c S11c, at any depth #1378
+            // residual), lowered as any collect() below.
             let collected_list = name == "collect"
-                && matches!(self.kind(arg), Kind::List(inner) if matches!(*inner, Kind::Element(_)))
+                && matches!(self.kind(arg), Kind::List(_))
+                && one_shape(&self.kind(arg))
                 && self.never_null_element_list(arg);
-            // `collect()` of a CASE of element lists or NULL (S15b): the
-            // rows where it is a list, as `collect_list_case` below.
+            // `collect()` of a CASE of element lists or NULL (S15b, any
+            // depth): the rows where it is a list, as `collect_list_case`.
             let collected_case = name == "collect"
-                && matches!(self.kind(arg), Kind::List(inner) if matches!(*inner, Kind::Element(_)))
+                && matches!(self.kind(arg), Kind::List(_))
+                && one_shape(&self.kind(arg))
                 && list_or_null_case(self, arg).is_some();
             if self.holds_elements(arg) && !collected_list && !collected_case && !dialect_count {
                 return unsupported(format!("{}() of lists of nodes or relationships", f.name));
