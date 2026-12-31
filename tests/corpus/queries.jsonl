@@ -1628,3 +1628,6 @@
 {"cypher": "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN [a, b] AS l UNION ALL MATCH p = (a:User)-[:FOLLOWS]->(b:User) RETURN nodes(p) AS l", "name": "union_list_literal_nodes_p_all", "schema": "social_integration"}
 {"cypher": "MATCH (a:User)-[r:FOLLOWS]->(b:User) RETURN [r] AS l UNION MATCH p = (a:User)-[:FOLLOWS]->(b:User) RETURN relationships(p) AS l", "name": "union_list_literal_relationships_p", "schema": "social_integration"}
 {"cypher": "MATCH (a:User)-[r:FOLLOWS]->(b:User) RETURN [r] AS l UNION ALL MATCH p = (a:User)-[:FOLLOWS]->(b:User) RETURN relationships(p) AS l", "name": "union_list_literal_relationships_p_all", "schema": "social_integration"}
+{"cypher": "RETURN duration({days: 2, hours: 3}) AS d", "name": "duration_bare_iso_1068", "schema": "social_integration"}
+{"cypher": "RETURN datetime({year: 2024, month: 3, day: 15}) + duration({days: 1}) AS d", "name": "datetime_plus_duration_interval_1068", "schema": "social_integration"}
+{"cypher": "RETURN toString(datetime('2024-03-15T10:30:00')) AS s", "name": "tostring_datetime_flag_off_1068", "schema": "social_integration"}

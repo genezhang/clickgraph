@@ -8658,7 +8658,12 @@ impl<'s> Lowerer<'s> {
                     }
                     RenderExpr::Raw(value)
                 }
-                None => self.expr(&it.expr, &HashMap::new())?,
+                None => match cte {
+                    // #1068 round 2: the final RETURN is the ISO output
+                    // boundary for a duration; a WITH keeps the interval.
+                    None => self.return_expr(&it.expr, &HashMap::new())?,
+                    Some(_) => self.expr(&it.expr, &HashMap::new())?,
+                },
             };
             // A map or a list of maps (of `Dynamic` values) is grouped, and
             // made distinct, by its key (`CypherUnion::distinct_key`, as a
