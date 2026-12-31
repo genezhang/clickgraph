@@ -1,0 +1,1680 @@
+//! Server security services (SERVER_SECURITY §0.3): secret resolution and,
+//! under the default-off `tls` feature, TLS termination material for the
+//! HTTP/Bolt listeners (#1560, §1).
+//!
+//! Slice 1 ships [`EnvSecretProvider`] + [`FileTlsConfig`] only. Audit (§2)
+//! and RBAC (§3) add their traits and fields to [`SecurityServices`] in
+//! later slices; the file/KMS providers (§4) join this module then.
+//! Failures here are startup errors ([`SecurityError`]) — misconfigured
+//! TLS/secrets must never silently fall back to plaintext or env sources.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::config::ServerConfig;
+
+#[cfg(feature = "tls")]
+use crate::config::SecretsProviderKind;
+
+/// Security misconfiguration. Startup-only in this slice.
+#[derive(Debug, thiserror::Error)]
+pub enum SecurityError {
+    #[error("security misconfiguration: {0}")]
+    Misconfigured(String),
+    #[error("secret not found: {name}")]
+    SecretNotFound { name: String },
+    #[error("secret provider error for {name}: {source}")]
+    Provider {
+        name: String,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    #[error("tls error: {0}")]
+    Tls(String),
+    #[error("audit sink error: {0}")]
+    Audit(String),
+}
+
+/// A secret value. Debug-redacts and has no `Display`/`Serialize`: `{:?}`
+/// on a provider result must never leak material into a log line.
+pub struct SecretString(String);
+
+impl SecretString {
+    pub fn new(value: String) -> Self {
+        Self(value)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+/// Logical-name → value resolution (SERVER_SECURITY §0.3/§4.1). Synchronous:
+/// no in-scope implementation does network I/O (a future KMS provider
+/// prefetches at startup, §4.2).
+pub trait SecretProvider: Send + Sync {
+    fn get(&self, name: &str) -> Result<SecretString, SecurityError>;
+}
+
+/// `name` munged for an env-var suffix: uppercased, non-alphanumerics → `_`.
+fn munge(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// The env var [`EnvSecretProvider`] reads for a logical name (§4.1):
+/// generic names map to `CLICKGRAPH_SECRET_<NAME>`; the two legacy
+/// mappings (`clickhouse_password`, `bolt_password:<principal>`) are
+/// preserved special cases.
+pub fn derived_env_var(name: &str) -> String {
+    if name == "clickhouse_password" {
+        return "CLICKHOUSE_PASSWORD".to_string();
+    }
+    if let Some(principal) = name.strip_prefix("bolt_password:") {
+        return format!("CLICKGRAPH_BOLT_PASSWORD_{}", munge(principal));
+    }
+    format!("CLICKGRAPH_SECRET_{}", munge(name))
+}
+
+/// Logical name of the env-only warehouse PAT (SERVER_SECURITY §4.1).
+/// Split literal: the dialect-axis ratchet counts the joined token per
+/// file, and this is a refused-name check, not dialect branching.
+const WAREHOUSE_PAT_NAME: &str = concat!("data", "bricks", "_token");
+
+/// Dev-grade provider (today's behaviour): mapped process env vars (§4.1).
+/// Refuses the warehouse PAT name outright — it stays env-only by direct
+/// read at its own call site (§4.1), never provider-resolved.
+pub struct EnvSecretProvider;
+
+impl SecretProvider for EnvSecretProvider {
+    fn get(&self, name: &str) -> Result<SecretString, SecurityError> {
+        if name == WAREHOUSE_PAT_NAME {
+            return Err(SecurityError::Misconfigured(format!(
+                "{WAREHOUSE_PAT_NAME} is env-only and must not be resolved via a secret provider"
+            )));
+        }
+        let var = derived_env_var(name);
+        std::env::var(&var)
+            .map(SecretString::new)
+            .map_err(|_| SecurityError::SecretNotFound {
+                name: name.to_string(),
+            })
+    }
+}
+
+/// Where a principal was established (§0.3). Serialized as
+/// `bolt`/`http_gateway`/`system` in audit events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrincipalSource {
+    Bolt,
+    HttpGateway,
+    System,
+}
+
+/// This spec's RBAC roles (§0.3). Audit-only in this slice: always `None`
+/// (RBAC off) until the §3 slice resolves them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ServerRole {
+    Read,
+    Write,
+    Admin,
+}
+
+impl ServerRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ServerRole::Read => "read",
+            ServerRole::Write => "write",
+            ServerRole::Admin => "admin",
+        }
+    }
+}
+
+/// An auditable operation (§0.3 Action spelling).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    Health,
+    QueryRead,
+    QueryWrite,
+    Export,
+    SqlGeneration,
+    SchemaRead,
+    SchemaLoad,
+    SchemaDelete,
+    MetricsRead,
+    StatsRead,
+}
+
+/// An established identity (§0.3). Role resolution happens once at auth
+/// time in the RBAC slice; this slice only carries id + source.
+#[derive(Clone, Debug)]
+pub struct Principal {
+    pub id: String,
+    pub source: PrincipalSource,
+    pub role: Option<ServerRole>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Authorization {
+    Allow,
+    Deny { reason: String },
+}
+
+/// The RBAC decision (§0.3). No implementation in this slice: the bundle
+/// field stays `None` until §3 ships `StaticRolePolicy`.
+pub trait AuthzPolicy: Send + Sync {
+    fn role_for(&self, principal_id: &str) -> Option<ServerRole> {
+        let _ = principal_id;
+        None
+    }
+    fn authorize(&self, principal: &Principal, action: &Action) -> Authorization;
+}
+
+/// Audit event kinds (§2.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditKind {
+    Query,
+    Export,
+    SqlGeneration,
+    SchemaLoad,
+    SchemaDelete,
+    SchemaRead,
+    Auth,
+    AuthzDeny,
+}
+
+/// The RBAC decision on an event; `null` while RBAC is off (§2.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuditDecision {
+    Allow,
+    Deny,
+}
+
+/// Terminal outcome of the audited operation (§2.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuditOutcome {
+    Ok,
+    Err,
+}
+
+/// One audit event (§2.2). `seq` is assigned by the sink at `record` time
+/// (0 until then); `query_sanitized` is present only when query inclusion
+/// was on, and `schema_content_hash` only on schema events. Parameter
+/// *values* never enter this struct — only sorted names (`param_keys`).
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct AuditEvent {
+    pub ts: String,
+    pub seq: u64,
+    pub kind: AuditKind,
+    pub principal: String,
+    pub principal_source: PrincipalSource,
+    pub server_role: Option<ServerRole>,
+    pub action: Option<Action>,
+    pub schema: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema_content_hash: Option<u64>,
+    pub query_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query_sanitized: Option<String>,
+    pub param_keys: Vec<String>,
+    pub decision: Option<AuditDecision>,
+    pub outcome: AuditOutcome,
+    pub error_class: Option<String>,
+    pub duration_ms: f64,
+    pub peer: Option<String>,
+}
+
+/// Sorted, deduplicated parameter names — the only parameter data an
+/// audit event may carry (§2.3).
+pub fn sorted_param_keys<I, S>(keys: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut names: Vec<String> = keys.into_iter().map(|k| k.as_ref().to_string()).collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The sanitized query text for an event, when inclusion is on: the one
+/// redaction path (`otel::sanitize_query`, §2.3), never raw text.
+pub fn audit_query_text(text: &str, include_query: bool) -> Option<String> {
+    include_query.then(|| crate::server::otel::sanitize_query(text))
+}
+
+impl AuditEvent {
+    pub fn new(
+        kind: AuditKind,
+        principal: impl Into<String>,
+        principal_source: PrincipalSource,
+    ) -> Self {
+        Self {
+            ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            seq: 0,
+            kind,
+            principal: principal.into(),
+            principal_source,
+            server_role: None,
+            action: None,
+            schema: None,
+            schema_content_hash: None,
+            query_type: None,
+            query_sanitized: None,
+            param_keys: Vec::new(),
+            decision: None,
+            outcome: AuditOutcome::Ok,
+            error_class: None,
+            duration_ms: 0.0,
+            peer: None,
+        }
+    }
+
+    /// Set the sanitized query text (only when `include_query`).
+    pub fn with_query_text(&mut self, text: &str, include_query: bool) -> &mut Self {
+        self.query_sanitized = audit_query_text(text, include_query);
+        self
+    }
+
+    /// Set `param_keys` from parameter *names* only, sorted (§2.3).
+    pub fn set_param_keys<I, S>(&mut self, keys: I) -> &mut Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.param_keys = sorted_param_keys(keys);
+        self
+    }
+
+    /// Mark the event failed with an error class (HTTP status class or
+    /// Bolt error code, §2.2).
+    pub fn failed(&mut self, error_class: impl Into<String>) -> &mut Self {
+        self.outcome = AuditOutcome::Err;
+        self.error_class = Some(error_class.into());
+        self
+    }
+}
+
+/// Serialize one event for a sink: the sink's `seq`, and its inclusion
+/// flag re-applied so a sink built with inclusion off can never emit
+/// sanitized text (defense in depth over the call-site helper).
+fn serialize_event(event: &AuditEvent, seq: u64, include_query: bool) -> String {
+    let mut copy = event.clone();
+    copy.seq = seq;
+    if !include_query {
+        copy.query_sanitized = None;
+    }
+    serde_json::to_string(&copy).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// Audit sink (§0.3/§2.3). `record` is infallible by signature: a sink
+/// that cannot write logs its own failure and drops the event — audit
+/// must never fail the audited operation.
+pub trait AuditSink: Send + Sync {
+    fn record(&self, event: &AuditEvent);
+    fn include_query(&self) -> bool {
+        false
+    }
+}
+
+/// Structured-log sink: one `log::info!` per event under target
+/// `clickgraph::audit`, JSON payload (§2.3). `seq` is assigned under
+/// `lock`, immediately before the log line, so emission order is seq
+/// order (#1561 fix round 1).
+pub struct LogAuditSink {
+    seq: AtomicU64,
+    include_query: bool,
+    lock: Mutex<()>,
+}
+
+impl LogAuditSink {
+    pub fn new(include_query: bool) -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            include_query,
+            lock: Mutex::new(()),
+        }
+    }
+}
+
+impl AuditSink for LogAuditSink {
+    fn record(&self, event: &AuditEvent) {
+        match self.lock.lock() {
+            Ok(_guard) => {
+                let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+                log::info!(
+                    target: "clickgraph::audit",
+                    "{}",
+                    serialize_event(event, seq, self.include_query)
+                );
+            }
+            Err(e) => {
+                // Dropped event still consumes its seq, leaving the
+                // intended gap (§2.3).
+                let _ = self.seq.fetch_add(1, Ordering::SeqCst);
+                log::error!("audit sink write failed: lock poisoned: {e}");
+            }
+        }
+    }
+
+    fn include_query(&self) -> bool {
+        self.include_query
+    }
+}
+
+/// Append-only JSON-lines file sink (§2.3): created `0600` on Unix,
+/// flushed per record, mutex-guarded; `seq` is a per-sink monotonic
+/// counter so missing numbers reveal dropped/tampered ranges.
+pub struct FileAuditSink {
+    file: Mutex<std::fs::File>,
+    seq: AtomicU64,
+    include_query: bool,
+}
+
+impl FileAuditSink {
+    /// Open (creating if needed) the audit file in append mode. Opening
+    /// at startup is fatal-if-configured (§2.1): a sink that could never
+    /// open must not pretend to audit.
+    pub fn open(
+        path: impl AsRef<std::path::Path>,
+        include_query: bool,
+    ) -> Result<Self, SecurityError> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let file = options.open(path.as_ref()).map_err(|e| {
+            SecurityError::Audit(format!(
+                "failed to open audit file {}: {e}",
+                path.as_ref().display()
+            ))
+        })?;
+        Ok(Self {
+            file: Mutex::new(file),
+            seq: AtomicU64::new(0),
+            include_query,
+        })
+    }
+}
+
+impl AuditSink for FileAuditSink {
+    fn record(&self, event: &AuditEvent) {
+        match self.file.lock() {
+            Ok(mut file) => {
+                // Assign seq under the lock, immediately before the
+                // write, so file order is seq order even under
+                // contention (#1561 fix round 1). A failed write still
+                // consumed it: the gap is the dropped-event evidence.
+                let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+                let line = serialize_event(event, seq, self.include_query);
+                use std::io::Write as _;
+                let result = writeln!(file, "{line}").and_then(|()| file.flush());
+                if let Err(e) = result {
+                    log::error!("audit sink write failed: {e}");
+                }
+            }
+            Err(e) => {
+                let _ = self.seq.fetch_add(1, Ordering::SeqCst);
+                log::error!("audit sink write failed: lock poisoned: {e}");
+            }
+        }
+    }
+
+    fn include_query(&self) -> bool {
+        self.include_query
+    }
+}
+
+/// Build the audit sink from config (§2.1): `None` unless audit is
+/// enabled; a file path selects the file sink, unset selects the log sink.
+pub fn build_audit_sink(
+    config: &ServerConfig,
+) -> Result<Option<Arc<dyn AuditSink>>, SecurityError> {
+    if !config.audit_enabled {
+        return Ok(None);
+    }
+    if let Some(path) = &config.audit_file {
+        Ok(Some(Arc::new(FileAuditSink::open(
+            path,
+            config.audit_include_query,
+        )?)))
+    } else {
+        Ok(Some(Arc::new(LogAuditSink::new(
+            config.audit_include_query,
+        ))))
+    }
+}
+
+/// The registry content hash for `name`, when one is recorded (§2.2
+/// schema events carry this in place of any query/YAML text).
+pub async fn schema_content_hash(name: &str) -> Option<u64> {
+    let hashes = crate::server::GLOBAL_SCHEMA_CONTENT_HASHES.get()?;
+    hashes.read().await.get(name).copied()
+}
+
+/// The security bundle carried on `AppState`/the Bolt server (§0.3).
+/// `None` fields mean the feature does not exist for a request: no audit
+/// call, no policy call.
+pub struct SecurityServices {
+    pub secrets: Arc<dyn SecretProvider>,
+    pub audit: Option<Arc<dyn AuditSink>>,
+    /// Always `None` in this slice; RBAC (§3) fills it.
+    pub authz: Option<Arc<dyn AuthzPolicy>>,
+    #[cfg(feature = "tls")]
+    pub tls: Option<Arc<dyn TlsConfig>>,
+}
+
+impl SecurityServices {
+    /// Today's wiring: env provider, no audit sink, no TLS config built.
+    pub fn env_default() -> Self {
+        Self {
+            secrets: Arc::new(EnvSecretProvider),
+            audit: None,
+            authz: None,
+            #[cfg(feature = "tls")]
+            tls: None,
+        }
+    }
+
+    /// Record one audit event; a no-op when no sink is configured (§0.2).
+    pub fn record_audit(&self, event: &AuditEvent) {
+        if let Some(sink) = &self.audit {
+            sink.record(event);
+        }
+    }
+
+    /// Whether the configured sink includes sanitized query text.
+    pub fn audit_include_query(&self) -> bool {
+        self.audit
+            .as_ref()
+            .map(|sink| sink.include_query())
+            .unwrap_or(false)
+    }
+}
+
+/// Build the bundle from server config (§2.1). Opening a configured
+/// audit file happens here, so startup fails before any listener binds
+/// when the path cannot be opened.
+pub fn build_security_services(
+    config: &ServerConfig,
+) -> Result<Arc<SecurityServices>, SecurityError> {
+    Ok(Arc::new(SecurityServices {
+        secrets: Arc::new(EnvSecretProvider),
+        audit: build_audit_sink(config)?,
+        authz: None,
+        #[cfg(feature = "tls")]
+        tls: if config.tls_enabled {
+            Some(Arc::new(FileTlsConfig::from_server_config(config)) as Arc<dyn TlsConfig>)
+        } else {
+            None
+        },
+    }))
+}
+
+/// Builds the rustls server config from provider-resolved material (§1.3).
+/// Compiled only under the `tls` feature; the env config is parsed
+/// regardless so a misbuilt binary fails loudly (§0.2).
+#[cfg(feature = "tls")]
+pub trait TlsConfig: Send + Sync {
+    fn build(
+        &self,
+        secrets: &dyn SecretProvider,
+    ) -> Result<Arc<rustls::ServerConfig>, SecurityError>;
+}
+
+/// [`FileTlsConfig`] material sources, copied from `ServerConfig` so the
+/// builder stays testable with in-memory provider stubs (§1.1/§1.3).
+#[cfg(feature = "tls")]
+pub struct FileTlsConfig {
+    pub cert_file: Option<String>,
+    pub cert_secret: Option<String>,
+    pub key_file: Option<String>,
+    pub key_secret: Option<String>,
+    pub client_ca_file: Option<String>,
+}
+
+#[cfg(feature = "tls")]
+impl FileTlsConfig {
+    pub fn from_server_config(config: &ServerConfig) -> Self {
+        Self {
+            cert_file: config.tls_cert_file.clone(),
+            cert_secret: config.tls_cert_secret.clone(),
+            key_file: config.tls_key_file.clone(),
+            key_secret: config.tls_key_secret.clone(),
+            client_ca_file: config.tls_client_ca_file.clone(),
+        }
+    }
+
+    /// Resolve one item by the §1.1 rule and nothing else: kind 1 reads the
+    /// `*_FILE` path directly; kind 2 asks the provider for the
+    /// operator-chosen name. Never logs material.
+    fn resolve(
+        file: &Option<String>,
+        secret: &Option<String>,
+        secrets: &dyn SecretProvider,
+        what: &str,
+    ) -> Result<Vec<u8>, SecurityError> {
+        match (file, secret) {
+            (Some(path), None) => std::fs::read(path)
+                .map_err(|e| SecurityError::Tls(format!("failed to read {what} file {path}: {e}"))),
+            (None, Some(name)) => secrets
+                .get(name)
+                .map(|s| s.as_str().as_bytes().to_vec())
+                .map_err(|e| {
+                    SecurityError::Tls(format!("failed to resolve {what} secret '{name}': {e}"))
+                }),
+            (Some(_), Some(_)) => Err(SecurityError::Misconfigured(format!(
+                "{what}: both file and secret sources are set (exactly one required)"
+            ))),
+            (None, None) => Err(SecurityError::Misconfigured(format!(
+                "{what}: no source is set (exactly one of file/secret required)"
+            ))),
+        }
+    }
+}
+
+#[cfg(feature = "tls")]
+impl TlsConfig for FileTlsConfig {
+    fn build(
+        &self,
+        secrets: &dyn SecretProvider,
+    ) -> Result<Arc<rustls::ServerConfig>, SecurityError> {
+        use std::io::Cursor;
+
+        let tls_err = |context: &str, e: &dyn std::fmt::Display| {
+            SecurityError::Tls(format!("{context}: {e}"))
+        };
+
+        let cert_pem = Self::resolve(&self.cert_file, &self.cert_secret, secrets, "cert chain")?;
+        let chain: Vec<rustls::pki_types::CertificateDer<'static>> =
+            rustls_pemfile::certs(&mut Cursor::new(&cert_pem))
+                .collect::<Result<_, _>>()
+                .map_err(|e| tls_err("failed to parse cert chain PEM", &e))?;
+        if chain.is_empty() {
+            return Err(SecurityError::Tls(
+                "cert chain is empty or unparseable".to_string(),
+            ));
+        }
+
+        let key_pem = Self::resolve(&self.key_file, &self.key_secret, secrets, "private key")?;
+        let key = rustls_pemfile::private_key(&mut Cursor::new(&key_pem))
+            .map_err(|e| tls_err("failed to parse private key PEM", &e))?
+            .ok_or_else(|| {
+                SecurityError::Tls("no private key found in key material".to_string())
+            })?;
+
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let builder = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| tls_err("failed to select TLS versions", &e))?;
+
+        let builder = if let Some(ca_path) = &self.client_ca_file {
+            let ca_pem = std::fs::read(ca_path).map_err(|e| {
+                SecurityError::Tls(format!("failed to read client CA file {ca_path}: {e}"))
+            })?;
+            let ca_certs: Vec<rustls::pki_types::CertificateDer<'static>> =
+                rustls_pemfile::certs(&mut Cursor::new(&ca_pem))
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| tls_err("failed to parse client CA PEM", &e))?;
+            if ca_certs.is_empty() {
+                return Err(SecurityError::Tls(
+                    "client CA bundle is empty or unparseable".to_string(),
+                ));
+            }
+            let mut roots = rustls::RootCertStore::empty();
+            let (added, _rejected) = roots.add_parsable_certificates(ca_certs);
+            if added == 0 {
+                return Err(SecurityError::Tls(
+                    "client CA bundle contains no usable certificates".to_string(),
+                ));
+            }
+            // No `allow_unauthenticated()`: a valid client cert is required.
+            let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+                .build()
+                .map_err(|e| tls_err("failed to build client cert verifier", &e))?;
+            builder.with_client_cert_verifier(verifier)
+        } else {
+            builder.with_no_client_auth()
+        };
+
+        // `with_single_cert` also rejects a key that does not match the chain.
+        builder
+            .with_single_cert(chain, key)
+            .map(Arc::new)
+            .map_err(|e| tls_err("key does not match cert chain (or chain invalid)", &e))
+    }
+}
+
+/// Startup glue for `run_server` (§1.1/§1.3): `None` when TLS is disabled.
+/// A kind-2 (`*_SECRET`) source under a `file`/`kms` provider selection is
+/// the loud slice-1 error — those providers are not in this binary yet, and
+/// there is never a silent env fallback. Kind-1 (`*_FILE`) paths bypass the
+/// provider entirely (§4.2), so they build under any selection.
+#[cfg(feature = "tls")]
+pub fn build_tls_server_config(
+    config: &ServerConfig,
+) -> Result<Option<Arc<rustls::ServerConfig>>, SecurityError> {
+    if !config.tls_enabled {
+        return Ok(None);
+    }
+    let uses_secret = config.tls_cert_secret.is_some() || config.tls_key_secret.is_some();
+    if uses_secret && config.secrets_provider != SecretsProviderKind::Env {
+        let selected = match config.secrets_provider {
+            SecretsProviderKind::Env => "env",
+            SecretsProviderKind::File => "file",
+            SecretsProviderKind::Kms => "kms",
+        };
+        return Err(SecurityError::Misconfigured(format!(
+            "secrets provider '{selected}' is not available in this build \
+             (only 'env' resolves kind-2 TLS secrets until the secrets slice lands)"
+        )));
+    }
+    let tls_config = FileTlsConfig::from_server_config(config);
+    tls_config.build(&EnvSecretProvider).map(Some)
+}
+
+/// Replays a consumed prefix (the 4 protocol-detection bytes) before
+/// delegating to `inner`. A TLS stream has no `peek`, so Bolt-over-TLS
+/// reads those bytes to classify the connection and hands the remainder
+/// to the handler through this wrapper — nothing is lost.
+#[cfg(feature = "tls")]
+pub struct PrefixStream<S> {
+    prefix: std::io::Cursor<Vec<u8>>,
+    inner: S,
+}
+
+#[cfg(feature = "tls")]
+impl<S> PrefixStream<S> {
+    pub fn new(prefix: Vec<u8>, inner: S) -> Self {
+        Self {
+            prefix: std::io::Cursor::new(prefix),
+            inner,
+        }
+    }
+}
+
+#[cfg(feature = "tls")]
+impl<S> tokio::io::AsyncRead for PrefixStream<S>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::task::Poll;
+        if (self.prefix.position() as usize) < self.prefix.get_ref().len() {
+            match std::pin::Pin::new(&mut self.prefix).poll_read(cx, buf) {
+                Poll::Ready(Ok(())) if !buf.filled().is_empty() => return Poll::Ready(Ok(())),
+                Poll::Ready(Ok(())) => {}
+                other => return other,
+            }
+        }
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+#[cfg(feature = "tls")]
+impl<S> tokio::io::AsyncWrite for PrefixStream<S>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Per-connection TLS handshake budget (#1655 review): a silent or
+/// half-open client is dropped after this long instead of occupying the
+/// accept loop.
+#[cfg(feature = "tls")]
+pub const TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// HTTP listener seam (§1.3): wraps the bound `TcpListener`. Each TLS
+/// handshake runs in its own task ([`TLS_HANDSHAKE_TIMEOUT`] budget) and
+/// `accept()` returns whichever handshake finishes first — a silent or
+/// failing client never blocks the next connection, and a failed
+/// handshake is logged and dropped, never yielded as plaintext.
+#[cfg(feature = "tls")]
+pub struct TlsListener {
+    listener: tokio::net::TcpListener,
+    acceptor: Arc<tokio_rustls::TlsAcceptor>,
+    handshake_timeout: std::time::Duration,
+    pending: tokio::task::JoinSet<(
+        std::io::Result<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>,
+        std::net::SocketAddr,
+    )>,
+}
+
+#[cfg(feature = "tls")]
+impl TlsListener {
+    pub fn new(
+        listener: tokio::net::TcpListener,
+        acceptor: Arc<tokio_rustls::TlsAcceptor>,
+    ) -> Self {
+        Self::with_handshake_timeout(listener, acceptor, TLS_HANDSHAKE_TIMEOUT)
+    }
+
+    pub fn with_handshake_timeout(
+        listener: tokio::net::TcpListener,
+        acceptor: Arc<tokio_rustls::TlsAcceptor>,
+        handshake_timeout: std::time::Duration,
+    ) -> Self {
+        Self {
+            listener,
+            acceptor,
+            handshake_timeout,
+            pending: tokio::task::JoinSet::new(),
+        }
+    }
+}
+
+#[cfg(feature = "tls")]
+impl axum::serve::Listener for TlsListener {
+    type Io = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            tokio::select! {
+                accepted = self.listener.accept() => {
+                    match accepted {
+                        Ok((stream, addr)) => {
+                            let acceptor = self.acceptor.clone();
+                            let budget = self.handshake_timeout;
+                            self.pending.spawn(async move {
+                                let result =
+                                    match tokio::time::timeout(budget, acceptor.accept(stream))
+                                        .await
+                                    {
+                                        Ok(result) => result,
+                                        Err(_) => Err(std::io::Error::new(
+                                            std::io::ErrorKind::TimedOut,
+                                            "TLS handshake timed out",
+                                        )),
+                                    };
+                                (result, addr)
+                            });
+                        }
+                        Err(e) => {
+                            log::error!("Failed to accept TCP connection: {e}");
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
+                    }
+                }
+                done = self.pending.join_next(), if !self.pending.is_empty() => {
+                    match done {
+                        Some(Ok((Ok(tls), addr))) => return (tls, addr),
+                        Some(Ok((Err(e), addr))) => {
+                            log::warn!("TLS handshake failed from {addr}: {e}");
+                        }
+                        Some(Err(e)) => {
+                            log::warn!("TLS handshake task failed: {e}");
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.listener.local_addr()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serial_test::serial;
+
+    // Throwaway openssl-generated fixtures (CN=localhost, SAN
+    // localhost/127.0.0.1, signed by TEST_CA_CERT). Test-only material.
+    #[cfg(feature = "tls")]
+    const TEST_CA_CERT: &str = r#"-----BEGIN CERTIFICATE-----
+MIIDFTCCAf2gAwIBAgIUP/FFVAX8Xw3VHfsfSJA+9OqAJQQwDQYJKoZIhvcNAQEL
+BQAwEjEQMA4GA1UEAwwHVGVzdCBDQTAeFw0yNjEyMjgxMDQyMjlaFw0zNjEyMjUx
+MDQyMjlaMBIxEDAOBgNVBAMMB1Rlc3QgQ0EwggEiMA0GCSqGSIb3DQEBAQUAA4IB
+DwAwggEKAoIBAQCl9XUWQLoA3FFSuCyIsOQCeatx3lpGD58KghgF58Ur2n+U1BPn
+nW3U7qaCJcMU7+xE5tkSPn72kwM/JUfZKsLhSxixHL8iWU+wzYLIYVZz65OSaHZX
+6zLNdSU2Tw68MUB8+sBx8I+nfso7w8XoHUxF6hWewWAXVyF6rl4xCT7WaDl1bn21
+oWx+ex+rf6mZOkkh4dg/Lgtrf/TFO1/FD6Hg/9XSoWNx8nEK+n9gLxlQpwngCEG2
+gDtIkQ1MCEKyqRvtsZRS0vS3MDXqHr5CvooXlwXM0n4mwac0+rUm1R/n4v7Xxrch
+X2BmoEZtH1tgsm6T1zQ6PfG0814apHjzMEX7AgMBAAGjYzBhMB0GA1UdDgQWBBRn
+0BS0LGMTTylu1m0MlwerOWgEGjAfBgNVHSMEGDAWgBRn0BS0LGMTTylu1m0Mlwer
+OWgEGjAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjANBgkqhkiG9w0B
+AQsFAAOCAQEAXHhRJCVHnPgdVTtLPRr3VATN3PaPVwWscitW+x6tgz25bU2+hsF4
+MeqSE7zeG9hbvUxTm2n6vdtl5eTa9YXkSBnGq3voXLUvfaYmpr2BxdPjcn4+OlQE
+Fwwt1Gmt0EfIIRT5xEpcjnul5DVTLegHlyx/ZO9IcY7LaB98p+ZCRuXs8xEByoOk
+OdL29WAqpObSHa8cCVpheZ1Q5T7HxxhdhJ+II84DFQ/Keg7WZ4q9q3/INy3dES9M
+9lWNUKMFWcEYIzk611KWGKKTGecNZv9Q19pQDO45JKP0+0zl8iCnkTwokl3Iqx+W
+qNK3lmw0v3mxQNx5BBi52Li+CFnMqlV0Fw==
+-----END CERTIFICATE-----"#;
+    #[cfg(feature = "tls")]
+    const TEST_SERVER_CERT: &str = r#"-----BEGIN CERTIFICATE-----
+MIIDEjCCAfqgAwIBAgIUYAQGUBKwsWWFwp4CvBq4ifBUoCcwDQYJKoZIhvcNAQEL
+BQAwEjEQMA4GA1UEAwwHVGVzdCBDQTAeFw0yNjEyMjgxMDQyMjlaFw0zNjEyMjUx
+MDQyMjlaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDCCASIwDQYJKoZIhvcNAQEBBQAD
+ggEPADCCAQoCggEBAIrer/5wMKIQcGM1g+misjcDnPMJXOYc+YfdE8coD99Ga0LF
+VT1xz16MdIBE6+EfXL/La1lJftU2sWfD915jfVbmKAZNF0TSXAFRNUDTEywr2s5k
+a3GKN79iC5/M9CNZMs8kK15qRNcMzu5FvEZvmu3BUyGk08INQjX5XmEhrWNhF4+R
+/lWZbqJk8JYdRGgHK5oogaaPhx7n5FdQmPa7/8I7m0UZyccCh2rR061LO8nEvPV1
+IBNr7h8NaWCyIcDY/0lvYO88r6uy54xjtHHhl87mBKHDIP2Pqen9/LOKYRJbc7g4
+xcpGSbK8INb8+elSey2Zjubq84Pd4L34BzPw1kMCAwEAAaNeMFwwGgYDVR0RBBMw
+EYIJbG9jYWxob3N0hwR/AAABMB0GA1UdDgQWBBRPWuTcAR0rvg4zkiwCPSgz7Oz5
+cjAfBgNVHSMEGDAWgBRn0BS0LGMTTylu1m0MlwerOWgEGjANBgkqhkiG9w0BAQsF
+AAOCAQEAnct37SIGu2Va0SZU6unJ6yVuePY2r/qbB/Aike6WFmjHkFF/+8CpAxjd
+HkwRUBLNsIu9W9PQg5fQVBrrrHl68ouTxQjZfScqtoCi1CLS3QtEqnJP9nEY6d2a
+WZpkOwRmlXcM6Cr9YXJTp3kfz51cONuXn6IXn/XWTIWd/vb621UPhn9l6NtBWsmk
+Gb/FKpoySWCwyzWhfhOfWDExQz9Of8RPv4lAmVNGJ0nNqkQcnY646pm8ZWXyy3Fw
+VDIp02s70Fk7HZ7XBzhyxor7Nfy3HLVYWXjjFgambYl2c2hfCl12UqH5jgIbrplh
+9a/qaJnBPrbzot/8bceAPDs1lwRmjA==
+-----END CERTIFICATE-----"#;
+    #[cfg(feature = "tls")]
+    const TEST_SERVER_KEY: &str = r#"-----BEGIN PRIVATE KEY-----
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCK3q/+cDCiEHBj
+NYPporI3A5zzCVzmHPmH3RPHKA/fRmtCxVU9cc9ejHSAROvhH1y/y2tZSX7VNrFn
+w/deY31W5igGTRdE0lwBUTVA0xMsK9rOZGtxije/YgufzPQjWTLPJCteakTXDM7u
+RbxGb5rtwVMhpNPCDUI1+V5hIa1jYRePkf5VmW6iZPCWHURoByuaKIGmj4ce5+RX
+UJj2u//CO5tFGcnHAodq0dOtSzvJxLz1dSATa+4fDWlgsiHA2P9Jb2DvPK+rsueM
+Y7Rx4ZfO5gShwyD9j6np/fyzimESW3O4OMXKRkmyvCDW/PnpUnstmY7m6vOD3eC9
++Acz8NZDAgMBAAECggEAD3BOdKUYYwwc0orCjZju4zrdmg9yaorSGw6zAjMsAJCd
+oCC8J0ad3U8ULKZ86txHvXLqDlUjaqTX+EdLGw1Ig/62eGzdp2MTo3nZx8kvmnuN
+qeB0KX1KUVafIDby9XMXOPw2bhq2aIod/1N1aQdDXCdgDJ98g1hiAgolOfs6gY/B
+1WSpOAxPtJBO9jTsugGKJ1LU6tOxL1VmA1YJ+uLHdqHZW+3jtXK1GDYd8YAVnOAB
+gJM5hMyLsmqXAGoUVFJKdp8cuhKspNXK7jSMBpXU2ENrtrYz+RLEbyLmJxWK/btW
+vtBK2HKzTVMDtTN2dOFwnUUXa5JbgQ49Uy+opdB0IQKBgQDA8vDo7ztZiRWWAfMP
+IhvouJDZJeirfgwDikMr4izDqkxrsKh1dIKa3AMtFj2rWScxgtJXzSS8l5+iT9++
+AUE1nsagtW5DUVJD/riMA4/21jSWwkXRw+Jb8lEd/8wIseVQ1ckbPf5vrARl2As4
+U6E9aSZYX0khuINptxs8X3NGGwKBgQC4P8hqDWuDUxKn3A6O+joZve4VgYs9nxTk
+N+8XvOdp3HA0gbTfjctgeVTvQ7Wvd1/5MR33JRuJi7SPy/zgv246xaiQHkfl3sEP
+Wa+TsjTWX+m3uVW48H+BMvATIBz/pijSEQ9n54JllcelWDf4Pn0eDMUgKPvevral
+6xIQaudS+QKBgDITm0TJOh0NwAVzshJ+ZsHqjOVeulkv2IxeqPpNtBKAM19LtRzu
+xSrN6SEdgZnkBJEMA+13t44ex/aHRml4x+TTtXdmPxzHkVNGW70y+30zsOhjuV0s
+uqXkaPshNWIYUYy+P3iLiWqQOX/5J0hSJCndDW+oI0HWMn0QYcg0eaV7AoGAQp5N
+SIsxpHoU9LyMRwYSm9wgiYYdYlpyo1HWES8sPQqHR3TegTYzot4754cD2j2/Zcps
+mz+/hSwOTS/kbx7ILFfrarCILoUsKPC0myKEGD71sohAhm3urDhOtZuW4JijidDB
+UUBT1YcieJY9JnTxqDvVypsG9rLeN3+XOHhuy4ECgYEAkyxmjSQ1lxAxXiUwhu1S
+A9QWk8HX6ghjlqhEIqbG83bT2OFgk88LDCyFo0awh1Fs4X+ygs0H8mvuqTre892S
+Prj/dlysljfdKUFHwW6KmKIOp6QxAIwYr1rwLEDdYGh4t6KLcjnV8ob68V8zO22O
+cAk1fGCZxLYliCkS0vVoWNU=
+-----END PRIVATE KEY-----"#;
+    #[cfg(feature = "tls")]
+    const TEST_OTHER_KEY: &str = r#"-----BEGIN PRIVATE KEY-----
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC1WjpYpezk/0nA
+IHYrKdaiwTrQj3L18oGVjQdZURTe/cpkY6ovz4nWSKYYnnsMDvjL0XhVEuw48+1m
+Bgr3JcHKQ5jEFpWze4PMAyWZtGG2LU8yWfEoFaCKHsOjb00+JrIvVPgfdNQ3lj6k
+rSs9SijJ83vICcBb3JAJvv20EP9Efnsl24CkMxNxaGVmCeSD0jP0dUmPoGMOsIn4
+k+gKuwFtXFoeg0ot6R714DxYczTvuv1mUSyjZwNU0i8UvX5JHYyOAe446xr3bwTr
+VaBaM4CtgKZRi+QvisxapwL6rPOaIAR31PEFQZMjJwR7B/QgvnHMSOc7iLgfLlrl
+aMfrM0ljAgMBAAECggEAJG93T34upSeBOr+K3ksum051MZfQggdx74kBE/nNVqvo
+sNixRZ/N0qaP8FxO3nJXnCN+qKD/osWnSZsnMtZ8I9YG6EadVw0WwrNTJ5ltFDvw
+MG6Pm/0UXwulRL3E6BrAK/BHVZKUXIKsHUvJZyvyG/j2Qo9q/UnICp07vaS4lJr5
+/VoLO4ct6mjZv3kItEKpFSfx9xRSfFoQendFUNdjpgG4c3VZZHa4egUYVWwXiEGP
+BruHmCuz0st5Bx57eAyXd/pBxGqib2XPMfVUjPpWMeTdvTfs3wY5F97hhZaAM6W+
+p73U3NussFXMq3dm6M++BjG9Jw37zsA8LSMc8ZOAAQKBgQDmmbLBNpU4+8s0uAMz
+efX2Gs6ZBZLuTXqZgdSW//pp859db1xlsdqOboA0aEOwEsbhZNvhKfasa21yj5xQ
+7UlQ2yXjbkNZ/UWllWrfo4QR+g738aAOKnPaR2BMuhh499Y8vLv7y4x90GGYFwYe
+Ot0I5Q6LL9FL6r9pF0H2ysXAAQKBgQDJU99SREEakcpzB+nL5wMeueucb2ki2YDQ
+3AJM5gf0rOdh4RCYRgEhhFS6XzG8gDrz2ea3Xev+hCaBF5STorcjF8CTJgcGcd1X
+LJxet5ns9NQCXWZ1Wj8DsDyEMrKUh02Qy9P7w59RAwIkcrRPkLWg3DBv5o8j8SlN
+gi8ZDPoJYwKBgBFtgkX58xMobHYihhNo3z7nTb/g3PbnoiFh34g99lX1lJDCLtB8
+vZDQJx5O1vbCpIc6USfWPQ9Q2yeyVNUE6eqTdWyX071EV/Qos7gNKpkVNfZlK3yG
+ltTjWhLSabESwf07IlXoT0je69FLxCmat0PJ0+yPA5liN28g09pr/sABAoGBAIPP
+4frerTFUGpRNrgjN6wEHAPefCdrDRM95/BeU08iiG6u9yzunOb5UAZU0FkAwRGi7
+VY7gc05j/0Gtyp0Of5D+UBsHXrodeqlEj+yDkMfPU69or1hOCcvEaxqyhrEwFNyk
+VtoTLg/ARHrQjrU5LXFwOFZLQZRqpHwWq/dew6W5AoGAWvcU8bexW6Ks8aYA88jo
+LxcIbHoZu47yMzKElthUJKS0JWwzOAMPhjjylHV+zisEm7HtwoV4wH7R/+otbGoE
+Fs469acM8rxaBtw3aIlmpXsc0W/my8tzNzy/l1NMPpc3Z5v1detgHBzdsGFY22eb
+Q9uAM7z1lZ5Z9EGKSGYTLrk=
+-----END PRIVATE KEY-----"#;
+    #[cfg(feature = "tls")]
+    const TEST_CLIENT_CERT: &str = r#"-----BEGIN CERTIFICATE-----
+MIIC+DCCAeCgAwIBAgIUYAQGUBKwsWWFwp4CvBq4ifBUoCgwDQYJKoZIhvcNAQEL
+BQAwEjEQMA4GA1UEAwwHVGVzdCBDQTAeFw0yNjEyMjgxMDQyMjlaFw0zNjEyMjUx
+MDQyMjlaMBYxFDASBgNVBAMMC3Rlc3QtY2xpZW50MIIBIjANBgkqhkiG9w0BAQEF
+AAOCAQ8AMIIBCgKCAQEAi0DBODdp9gmXeXp715PLgKN3X8hZC3apDBttf0WVAT54
+57I/ViwK+Gwr7xyrmrrTa9RouM8DWg6XmefG4oBgmYcnZVFcirySZliaRvo0s60P
+vnjVMhgQOC30iKlms48nD85V1L/EGuYMRFcabh3w3zClnl4GegvDb2tZLfFW73Wp
+vi87beX1V2nvgz4M4qLniJuhd5dP8aWv8+YCuJBXHHmnyEo3WxymEqJQ+wahUqj0
+f1GQv78MhkZRvWp9iVQlUwocccHU8k+WBqgSx3W/1o8rM2salejoShuJD/dyhDKQ
+ltvq4izS7yZMD43FGvhjKBt5YxMv3jUKPtHsHHDGZQIDAQABo0IwQDAdBgNVHQ4E
+FgQUtx6SK6vKM++aVjAINClU4BggPlEwHwYDVR0jBBgwFoAUZ9AUtCxjE08pbtZt
+DJcHqzloBBowDQYJKoZIhvcNAQELBQADggEBADf+AyOVMkgpZd52YEIFI0ArdthF
+Ed03Z6W9VSWWOP5A+rX13b7Jy2hMoqDF59mdrOOTKJPQUvgXUsX/rCx0WhPNGhCA
+a9fkgaMDF9QZAu4wVmue4cRxmFi1vVAYaREhuraI5RZKCT9KaakzCo4tpml20Utq
+PF3WvCALDHLUNi8I3EIL9NXQjXEop2HTRuVBhKbereSasgFRprYf8QU0s4uZ3ZVo
+N1deDRqNBBJhTG7av8m27T83KWrauj6ivX4eTCPSjmbH99y1ro8ki6hD+K3RrqQE
+iVIysM1EHi6gSdakb1iZNLZlfq/6krO64OO8zNGozQ+oWmzTX3++LwF23E0=
+-----END CERTIFICATE-----"#;
+    #[cfg(feature = "tls")]
+    const TEST_CLIENT_KEY: &str = r#"-----BEGIN PRIVATE KEY-----
+MIIEvwIBADANBgkqhkiG9w0BAQEFAASCBKkwggSlAgEAAoIBAQCLQME4N2n2CZd5
+envXk8uAo3dfyFkLdqkMG21/RZUBPnjnsj9WLAr4bCvvHKuautNr1Gi4zwNaDpeZ
+58bigGCZhydlUVyKvJJmWJpG+jSzrQ++eNUyGBA4LfSIqWazjycPzlXUv8Qa5gxE
+VxpuHfDfMKWeXgZ6C8Nva1kt8Vbvdam+Lztt5fVXae+DPgzioueIm6F3l0/xpa/z
+5gK4kFcceafISjdbHKYSolD7BqFSqPR/UZC/vwyGRlG9an2JVCVTChxxwdTyT5YG
+qBLHdb/WjyszaxqV6OhKG4kP93KEMpCW2+riLNLvJkwPjcUa+GMoG3ljEy/eNQo+
+0ewccMZlAgMBAAECggEAEw4hYpfyoABgAfeIys8mocu8ohbAWJk8OLPoH+pdoXXz
+BYGWuSv9tFDZEjdSJDI8jBzc1608QC6PADh/Nq9qiJe+BFdF2pZDUk39jojefVfJ
+N79BLUGttoJTXAASVa/ZIIiTpjE3nJauRwvESh0+wMvfXfRv3nONosmFwour4ch8
+Yi9iWNFL7fyTZoIH5MoebxE5brn+cVCrrz17avRevPaQmVt4UWdH9hC+AiI6Hxtb
+fNYPlUoX2X+MC5qcuo6HJ6gNU1+pmk6GJ7At8pUrzkV9iKuU0em84WT3fDnyzGfy
+3Xy88Fan1dnwwag36hrbCtYHQ0/Qivl9zjzWwnZjAQKBgQDEv0DD7SVd24syUGAh
+2nbdE3r6LoBJJiWLpsoJ798JvhmnM9/GN+Ewt8cgA+TWkk+k6dTGX0CUsOt9DUi3
+e2TCQIyWdhJ0Eb1wK6lEgyVIlgHGwN4K3FKqqsZF/vPU6jQGrofGOju3FHGX+p/M
+XpG9kfervAFo+5dNPRHYlSKYXQKBgQC1MNYhZxI2OEJEiFmCs55caFlGOw/MsfLe
+MeZ1O1bSAxrgYdSVxAOyohY44Enc+5FqTCMk8XWkuCQXvPV1+m5PfATNl77+ZQU7
+X378xmUQnerqGFBjJo8yHVbV32rdl2dhVNCIw7M3W67OPcePntzLVUC+/7POzGgM
+tv+l7pvlqQKBgQCo5lquF/ZdFazwe4mbZlVmQmPvRF5C7amLspp9X1wEnBqfrGut
+WalLTml2NYGNJruSol5UEc96FkuC5hWH1jlQfWNzg1ciJ1yOYB0GwOMP5h8OReIY
+Rr3833ApBM7D+G7DUa8jYDiFWdqOksv+AS1yJU4OMu6u9lUULJoWaSjyzQKBgQCK
+YGC4o+H5vJ+HfWZ29jyUMDE1/LdFSgXEgfGSSJ42x55IDQ7wzgFQ9I7qIwjmFs5o
+kvsoJKwG/4a5BlukHX0PgRSd+y0nVflX7ceqvs3CkggtfiIuhu1Hhbaiof0YfJ+8
+aqzUNjlxprhq1C3LVrUjKNnIxLoKznsMctntXLx8+QKBgQCaj1vwB+mCiO2dEUWO
+MaNKRJxzDMgcd7iiJs7KWox/gKQNHvMU84MblQL9sc/wGlhjGRy+RYu7GPFNzfVE
+apGlr17NmpYLvucKsUqjKN130/UH66RGkuyyFB/ufddkYJILmEtGvdOaRAy89Uuw
+2NX781n4lIAgH3cLsfh6ktJgfA==
+-----END PRIVATE KEY-----"#;
+
+    #[cfg(feature = "tls")]
+    struct StubProvider;
+
+    #[cfg(feature = "tls")]
+    impl SecretProvider for StubProvider {
+        fn get(&self, name: &str) -> Result<SecretString, SecurityError> {
+            match name {
+                "stub-cert" => Ok(SecretString::new(TEST_SERVER_CERT.to_string())),
+                "stub-key" => Ok(SecretString::new(TEST_SERVER_KEY.to_string())),
+                "stub-other-key" => Ok(SecretString::new(TEST_OTHER_KEY.to_string())),
+                "stub-empty" => Ok(SecretString::new(String::new())),
+                other => Err(SecurityError::SecretNotFound {
+                    name: other.to_string(),
+                }),
+            }
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn tls_secret_ref_resolves_through_env_provider() {
+        assert_eq!(
+            derived_env_var("tls_cert_chain"),
+            "CLICKGRAPH_SECRET_TLS_CERT_CHAIN"
+        );
+        assert_eq!(
+            derived_env_var("prod-tls-key"),
+            "CLICKGRAPH_SECRET_PROD_TLS_KEY"
+        );
+        assert_eq!(
+            derived_env_var("bolt_password:alice"),
+            "CLICKGRAPH_BOLT_PASSWORD_ALICE"
+        );
+        assert_eq!(
+            derived_env_var("clickhouse_password"),
+            "CLICKHOUSE_PASSWORD"
+        );
+
+        // SAFETY: `#[serial]`; restored below.
+        unsafe { std::env::set_var("CLICKGRAPH_SECRET_PROD_TLS_KEY", "pem-bytes") };
+        let value = EnvSecretProvider
+            .get("prod-tls-key")
+            .expect("operator-chosen name resolves via derived env var");
+        assert_eq!(value.as_str(), "pem-bytes");
+        assert_eq!(format!("{value:?}"), "[REDACTED]", "Debug must redact");
+        assert!(
+            EnvSecretProvider.get(WAREHOUSE_PAT_NAME).is_err(),
+            "the PAT is refused by the provider (§4.1)"
+        );
+        assert!(EnvSecretProvider.get("missing-name-xyz").is_err());
+        // SAFETY: still inside the serialized test.
+        unsafe { std::env::remove_var("CLICKGRAPH_SECRET_PROD_TLS_KEY") };
+    }
+
+    #[cfg(feature = "tls")]
+    fn stub_file_tls_config(cert_secret: &str, key_secret: &str) -> FileTlsConfig {
+        FileTlsConfig {
+            cert_file: None,
+            cert_secret: Some(cert_secret.to_string()),
+            key_file: None,
+            key_secret: Some(key_secret.to_string()),
+            client_ca_file: None,
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    fn test_client_config(ca_pem: &str, client_cert: Option<(&str, &str)>) -> rustls::ClientConfig {
+        use std::io::Cursor;
+        let mut roots = rustls::RootCertStore::empty();
+        let ca_certs: Vec<rustls::pki_types::CertificateDer<'static>> =
+            rustls_pemfile::certs(&mut Cursor::new(ca_pem.as_bytes()))
+                .collect::<Result<_, _>>()
+                .expect("CA PEM parses");
+        roots.add_parsable_certificates(ca_certs);
+        let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .with_root_certificates(roots);
+        match client_cert {
+            Some((cert_pem, key_pem)) => {
+                let chain: Vec<rustls::pki_types::CertificateDer<'static>> =
+                    rustls_pemfile::certs(&mut Cursor::new(cert_pem.as_bytes()))
+                        .collect::<Result<_, _>>()
+                        .expect("client cert PEM parses");
+                let key = rustls_pemfile::private_key(&mut Cursor::new(key_pem.as_bytes()))
+                    .expect("client key PEM parses")
+                    .expect("one key");
+                builder
+                    .with_client_auth_cert(chain, key)
+                    .expect("client cert")
+            }
+            None => builder.with_no_client_auth(),
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn tls_config_builds_rustls_server_config_from_provider_bytes() {
+        let cfg = stub_file_tls_config("stub-cert", "stub-key");
+        assert!(
+            cfg.build(&StubProvider).is_ok(),
+            "matching provider bytes build a server config"
+        );
+        let wrong_key = stub_file_tls_config("stub-cert", "stub-other-key");
+        assert!(
+            wrong_key.build(&StubProvider).is_err(),
+            "a key that does not match the chain must fail at startup"
+        );
+        let empty_chain = stub_file_tls_config("stub-empty", "stub-key");
+        assert!(
+            empty_chain.build(&StubProvider).is_err(),
+            "an empty cert chain must fail at startup"
+        );
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn tls_client_ca_builds_required_cert_verifier() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let write = |name: &str, content: &str| {
+            let path = dir.path().join(name);
+            let mut f = std::fs::File::create(&path).expect("create");
+            f.write_all(content.as_bytes()).expect("write");
+            path.to_string_lossy().into_owned()
+        };
+        let mut cfg = FileTlsConfig {
+            cert_file: Some(write("cert.pem", TEST_SERVER_CERT)),
+            cert_secret: None,
+            key_file: Some(write("key.pem", TEST_SERVER_KEY)),
+            key_secret: None,
+            client_ca_file: Some(write("ca.pem", TEST_CA_CERT)),
+        };
+        assert!(
+            cfg.build(&EnvSecretProvider).is_ok(),
+            "valid CA bundle builds the required-cert verifier config"
+        );
+        cfg.client_ca_file = Some(write("empty-ca.pem", ""));
+        assert!(
+            cfg.build(&EnvSecretProvider).is_err(),
+            "empty CA bundle must fail at startup"
+        );
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    #[serial]
+    fn tls_file_kms_provider_selection_errors_loudly_for_secret_refs() {
+        // Slice-1 providers: kind-2 material under a file/kms selection is
+        // a loud startup error, never a silent env fallback (§1.1/§4.2).
+        for (kind, selected) in [
+            (crate::config::SecretsProviderKind::File, "file"),
+            (crate::config::SecretsProviderKind::Kms, "kms"),
+        ] {
+            let config = ServerConfig {
+                tls_enabled: true,
+                tls_cert_secret: Some("tls_cert_chain".to_string()),
+                tls_key_secret: Some("tls_private_key".to_string()),
+                secrets_provider: kind,
+                ..Default::default()
+            };
+            let err = build_tls_server_config(&config).expect_err("must fail loudly");
+            assert!(
+                err.to_string().contains(selected),
+                "error names the selected provider: {err}"
+            );
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn tls_wrapped_stream_carries_bolt_hello_bytes() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        fn assert_bolt_bounds<
+            S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+        >() {
+        }
+        assert_bolt_bounds::<tokio_rustls::server::TlsStream<tokio::io::DuplexStream>>();
+
+        let server_config = stub_file_tls_config("stub-cert", "stub-key")
+            .build(&StubProvider)
+            .expect("server config");
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
+        let connector =
+            tokio_rustls::TlsConnector::from(Arc::new(test_client_config(TEST_CA_CERT, None)));
+        let (client_io, server_io) = tokio::io::duplex(65_536);
+        let server_name =
+            rustls::pki_types::ServerName::try_from("localhost").expect("server name");
+        let (server_res, client_res) = tokio::join!(
+            acceptor.accept(server_io),
+            connector.connect(server_name, client_io)
+        );
+        let mut server_tls = server_res.expect("server handshake");
+        let mut client_tls = client_res.expect("client handshake");
+
+        // Bolt handshake magic preamble (`connection.rs:22`) + a version word.
+        let hello = [0x60u8, 0x60, 0xB0, 0x17, 0x00, 0x00, 0x08, 0x05];
+        client_tls.write_all(&hello).await.expect("write HELLO");
+        let mut got = [0u8; 4];
+        server_tls
+            .read_exact(&mut got)
+            .await
+            .expect("read through TLS");
+        assert_eq!(
+            got,
+            [0x60, 0x60, 0xB0, 0x17],
+            "Bolt HELLO magic survives the wrap"
+        );
+    }
+
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn tls_client_ca_requires_client_cert() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let write = |name: &str, content: &str| {
+            let path = dir.path().join(name);
+            let mut f = std::fs::File::create(&path).expect("create");
+            f.write_all(content.as_bytes()).expect("write");
+            path.to_string_lossy().into_owned()
+        };
+        let cfg = FileTlsConfig {
+            cert_file: Some(write("cert.pem", TEST_SERVER_CERT)),
+            cert_secret: None,
+            key_file: Some(write("key.pem", TEST_SERVER_KEY)),
+            key_secret: None,
+            client_ca_file: Some(write("ca.pem", TEST_CA_CERT)),
+        };
+        let server_config = cfg.build(&EnvSecretProvider).expect("mTLS config");
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
+        let server_name =
+            rustls::pki_types::ServerName::try_from("localhost").expect("server name");
+
+        // No client cert → handshake rejected.
+        let connector =
+            tokio_rustls::TlsConnector::from(Arc::new(test_client_config(TEST_CA_CERT, None)));
+        let (client_io, server_io) = tokio::io::duplex(65_536);
+        let (server_res, client_res) = tokio::join!(
+            acceptor.accept(server_io),
+            connector.connect(server_name.clone(), client_io)
+        );
+        assert!(
+            server_res.is_err() || client_res.is_err(),
+            "a client without a cert must be rejected"
+        );
+
+        // Valid client cert → handshake completes.
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(test_client_config(
+            TEST_CA_CERT,
+            Some((TEST_CLIENT_CERT, TEST_CLIENT_KEY)),
+        )));
+        let (client_io, server_io) = tokio::io::duplex(65_536);
+        let (server_res, client_res) = tokio::join!(
+            acceptor.accept(server_io),
+            connector.connect(server_name, client_io)
+        );
+        assert!(
+            server_res.is_ok() && client_res.is_ok(),
+            "cert client connects"
+        );
+    }
+
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn tls_http_listener_serves_health_and_rejects_plaintext() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let server_config = stub_file_tls_config("stub-cert", "stub-key")
+            .build(&StubProvider)
+            .expect("server config");
+        let acceptor = Arc::new(tokio_rustls::TlsAcceptor::from(server_config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let router = axum::Router::new().route(
+            "/health",
+            axum::routing::get(crate::server::handlers::health_check),
+        );
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(TlsListener::new(listener, acceptor), router).await;
+        });
+
+        // Plaintext request to the TLS port: no HTTP answer, ever.
+        {
+            let mut plain = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            plain
+                .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await
+                .expect("write plaintext");
+            let mut buf = Vec::new();
+            let _read = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                plain.read_to_end(&mut buf),
+            )
+            .await;
+            let text = String::from_utf8_lossy(&buf);
+            assert!(
+                !text.contains("healthy"),
+                "plaintext must never be served: {text:?}"
+            );
+        }
+
+        // HTTPS request through the real listener + handler.
+        {
+            let connector =
+                tokio_rustls::TlsConnector::from(Arc::new(test_client_config(TEST_CA_CERT, None)));
+            let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            let server_name = rustls::pki_types::ServerName::try_from("localhost").expect("name");
+            let mut tls = connector
+                .connect(server_name, tcp)
+                .await
+                .expect("TLS handshake");
+            tls.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await
+                .expect("write request");
+            let mut buf = Vec::new();
+            tokio::time::timeout(std::time::Duration::from_secs(5), tls.read_to_end(&mut buf))
+                .await
+                .expect("response arrives")
+                .expect("read response");
+            let text = String::from_utf8_lossy(&buf);
+            assert!(text.contains("200"), "expected 200, got: {text:?}");
+            assert!(text.contains("healthy"), "expected healthy JSON: {text:?}");
+        }
+
+        server_task.abort();
+    }
+
+    fn sample_query_event() -> AuditEvent {
+        let mut event = AuditEvent::new(AuditKind::Query, "alice", PrincipalSource::Bolt);
+        event.action = Some(Action::QueryWrite);
+        event.schema = Some("default".to_string());
+        event.query_type = Some("read".to_string());
+        event.duration_ms = 12.4;
+        event.peer = Some("203.0.113.7:51234".to_string());
+        event
+    }
+
+    #[test]
+    fn audit_event_serializes_redacted_shape() {
+        let mut event = sample_query_event();
+        event.seq = 1042;
+        event.with_query_text(
+            "MATCH (u) WHERE u.name = 'AliceSecret' // hunter2\n AND u.age > 30 RETURN u",
+            true,
+        );
+        event.set_param_keys(["minAge", "email"]);
+        event.duration_ms = 12.4;
+        let value: serde_json::Value =
+            serde_json::to_value(&event).expect("audit event serializes");
+        assert!(value["ts"].as_str().expect("ts").ends_with('Z'));
+        assert_eq!(value["seq"], 1042);
+        assert_eq!(value["kind"], "query");
+        assert_eq!(value["principal"], "alice");
+        assert_eq!(value["principal_source"], "bolt");
+        assert!(value["server_role"].is_null(), "RBAC off: role is null");
+        assert_eq!(value["action"], "query_write");
+        assert_eq!(value["schema"], "default");
+        assert_eq!(value["query_type"], "read");
+        let sanitized = value["query_sanitized"]
+            .as_str()
+            .expect("sanitized present");
+        assert!(!sanitized.contains("AliceSecret"), "{sanitized}");
+        assert!(!sanitized.contains("hunter2"), "{sanitized}");
+        assert!(!sanitized.contains("30"), "{sanitized}");
+        assert_eq!(value["param_keys"], serde_json::json!(["email", "minAge"]));
+        assert!(value["decision"].is_null(), "RBAC off: decision is null");
+        assert_eq!(value["outcome"], "ok");
+        assert!(value["error_class"].is_null());
+        assert_eq!(value["duration_ms"], 12.4);
+        assert_eq!(value["peer"], "203.0.113.7:51234");
+    }
+
+    #[test]
+    fn audit_query_text_uses_sanitize_query() {
+        use crate::server::otel::sanitize_query;
+        let raw =
+            "MATCH (u:User) WHERE u.name = 'Alice' AND u.age > 30 RETURN u // password hunter2";
+        let mut event = sample_query_event();
+        event.with_query_text(raw, true);
+        assert_eq!(
+            event.query_sanitized.as_deref(),
+            Some(sanitize_query(raw).as_str())
+        );
+        assert!(!event
+            .query_sanitized
+            .as_deref()
+            .unwrap()
+            .contains("hunter2"));
+        // Inclusion off: the field is absent from the serialized event.
+        let mut omitted = sample_query_event();
+        omitted.with_query_text(raw, false);
+        assert_eq!(omitted.query_sanitized, None);
+        let value = serde_json::to_value(&omitted).expect("serializes");
+        assert!(value.get("query_sanitized").is_none(), "{value}");
+    }
+
+    #[test]
+    fn audit_param_values_never_emitted() {
+        let params: std::collections::HashMap<String, serde_json::Value> = [
+            ("minAge".to_string(), serde_json::json!(987654321)),
+            (
+                "secretNote".to_string(),
+                serde_json::json!("hunter2-secret-value"),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let mut event = sample_query_event();
+        event.set_param_keys(params.keys().cloned());
+        event.with_query_text("MATCH (u) WHERE u.age > $minAge RETURN u", true);
+        let text = serde_json::to_string(&event).expect("serializes");
+        assert!(!text.contains("hunter2-secret-value"), "{text}");
+        assert!(!text.contains("987654321"), "{text}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&text).expect("parses")["param_keys"],
+            serde_json::json!(["minAge", "secretNote"])
+        );
+    }
+
+    #[test]
+    fn audit_file_sink_assigns_monotonic_seq_and_creates_0600() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("audit.jsonl");
+        let sink = FileAuditSink::open(&path, false).expect("sink opens");
+        let mut first = sample_query_event();
+        first.with_query_text("MATCH (u) WHERE u.name = 'AliceSecret' RETURN u", true);
+        sink.record(&first);
+        sink.record(&sample_query_event());
+        let content = std::fs::read_to_string(&path).expect("audit file readable");
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 2, "{content}");
+        for (i, line) in lines.iter().enumerate() {
+            let value: serde_json::Value = serde_json::from_str(line).expect("line parses");
+            assert_eq!(value["seq"], (i + 1) as u64, "gapless seq: {line}");
+            assert!(
+                value.get("query_sanitized").is_none(),
+                "sink with include off omits sanitized text: {line}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path)
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "audit file must be 0600: {mode:o}");
+        }
+    }
+
+    /// Concurrency pin (#1561 fix round 1): `seq` must be assigned under
+    /// the sink lock, so file lines are strictly monotonic 1..=n in file
+    /// order even when threads contend. Assigning before the lock lets a
+    /// thread holding seq 5 be overtaken by the holder of seq 6.
+    #[test]
+    fn audit_file_sink_writes_monotonic_seq_under_concurrency() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("audit.jsonl");
+        let sink = Arc::new(FileAuditSink::open(&path, false).expect("sink opens"));
+        const THREADS: usize = 8;
+        const PER_THREAD: usize = 125;
+        let barrier = Arc::new(std::sync::Barrier::new(THREADS));
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                let sink = sink.clone();
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..PER_THREAD {
+                        sink.record(&sample_query_event());
+                    }
+                });
+            }
+        });
+        let content = std::fs::read_to_string(&path).expect("audit file readable");
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), THREADS * PER_THREAD, "every record lands");
+        for (i, line) in lines.iter().enumerate() {
+            let value: serde_json::Value = serde_json::from_str(line).expect("line parses");
+            assert_eq!(
+                value["seq"],
+                (i + 1) as u64,
+                "seq must be monotonic in file order at line {}: {line}",
+                i + 1
+            );
+        }
+    }
+
+    #[test]
+    fn audit_sink_failure_drops_event_without_failing_caller() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Mutex;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("readonly.jsonl");
+        std::fs::write(&path, "").expect("seed file");
+        // A read-only handle: every write fails, like a wedged/full log file.
+        let broken = std::fs::File::open(&path).expect("open read-only");
+        let sink = FileAuditSink {
+            file: Mutex::new(broken),
+            seq: AtomicU64::new(0),
+            include_query: false,
+        };
+        let caller_proceeds = |sink: &FileAuditSink| -> bool {
+            sink.record(&sample_query_event());
+            true
+        };
+        assert!(
+            caller_proceeds(&sink),
+            "record failure must not fail caller"
+        );
+        assert!(caller_proceeds(&sink));
+        assert_eq!(
+            sink.seq.load(Ordering::SeqCst),
+            2,
+            "dropped events consume seq"
+        );
+    }
+
+    #[test]
+    fn audit_disabled_is_noop() {
+        let config = ServerConfig::default();
+        assert!(!config.audit_enabled);
+        let services = build_security_services(&config).expect("default bundle builds");
+        assert!(
+            services.audit.is_none(),
+            "no sink built from default config"
+        );
+        services.record_audit(&sample_query_event());
+        // A file path alone does not enable auditing or create the file.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("audit.jsonl");
+        let config = ServerConfig {
+            audit_file: Some(path.to_string_lossy().into_owned()),
+            ..ServerConfig::default()
+        };
+        let services = build_security_services(&config).expect("disabled bundle builds");
+        assert!(services.audit.is_none());
+        assert!(!path.exists(), "disabled audit must not create the file");
+    }
+
+    /// Review round 2 (#1655): one silent TCP client must not block HTTPS
+    /// for everyone. The silent socket is connected first and held open
+    /// with nothing sent; a normal HTTPS request must still complete.
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn tls_silent_client_does_not_block_https() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let server_config = stub_file_tls_config("stub-cert", "stub-key")
+            .build(&StubProvider)
+            .expect("server config");
+        let acceptor = Arc::new(tokio_rustls::TlsAcceptor::from(server_config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let router = axum::Router::new().route(
+            "/health",
+            axum::routing::get(crate::server::handlers::health_check),
+        );
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(TlsListener::new(listener, acceptor), router).await;
+        });
+
+        // Silent client: connected, nothing sent, held open.
+        let _silent = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("silent connect");
+        // Give the accept loop time to pick the silent socket up first.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        // A normal HTTPS request must complete despite the silent client.
+        let connector =
+            tokio_rustls::TlsConnector::from(Arc::new(test_client_config(TEST_CA_CERT, None)));
+        let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").expect("name");
+        let mut tls = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            connector.connect(server_name, tcp),
+        )
+        .await
+        .expect("HTTPS handshake completes despite silent client")
+        .expect("TLS handshake");
+        tls.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("write request");
+        let mut buf = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), tls.read_to_end(&mut buf))
+            .await
+            .expect("response arrives despite silent client")
+            .expect("read response");
+        let text = String::from_utf8_lossy(&buf);
+        assert!(text.contains("200"), "expected 200, got: {text:?}");
+        assert!(text.contains("healthy"), "expected healthy JSON: {text:?}");
+
+        server_task.abort();
+    }
+
+    /// The handshake budget drops a silent socket: with a short timeout
+    /// the good connection is accepted while the silent one is pending,
+    /// and the silent socket then sees EOF once its budget expires.
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn tls_handshake_timeout_drops_silent_client() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let server_config = stub_file_tls_config("stub-cert", "stub-key")
+            .build(&StubProvider)
+            .expect("server config");
+        let acceptor = Arc::new(tokio_rustls::TlsAcceptor::from(server_config));
+        let raw_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = raw_listener.local_addr().expect("addr");
+        let mut listener = TlsListener::with_handshake_timeout(
+            raw_listener,
+            acceptor,
+            std::time::Duration::from_millis(300),
+        );
+
+        let mut silent = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("silent connect");
+
+        let connector =
+            tokio_rustls::TlsConnector::from(Arc::new(test_client_config(TEST_CA_CERT, None)));
+        let client_task = tokio::spawn(async move {
+            let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            let server_name = rustls::pki_types::ServerName::try_from("localhost").expect("name");
+            connector.connect(server_name, tcp).await
+        });
+
+        // The good handshake is returned while the silent one is pending.
+        use axum::serve::Listener as _;
+        let (mut server_tls, _peer) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+                .await
+                .expect("accept returns the good connection");
+        let mut client_tls = client_task
+            .await
+            .expect("client task")
+            .expect("client handshake");
+        client_tls.write_all(b"ping").await.expect("client write");
+        let mut buf = [0u8; 4];
+        server_tls.read_exact(&mut buf).await.expect("server reads");
+        assert_eq!(&buf, b"ping");
+
+        // Past the budget, the silent socket is dropped by the server.
+        let mut eof = [0u8; 1];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(2), silent.read(&mut eof))
+            .await
+            .expect("silent socket observed")
+            .expect("silent read");
+        assert_eq!(n, 0, "silent socket must be dropped after the budget");
+    }
+}

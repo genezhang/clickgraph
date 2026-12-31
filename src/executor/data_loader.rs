@@ -97,6 +97,14 @@ pub fn load_schema_sources(
 /// These are "writable" tables that support INSERT for graph write operations.
 /// Uses `CREATE TABLE IF NOT EXISTS` so it is idempotent.
 ///
+/// Each table's property columns are also seeded into the first-value
+/// type registry (`property_types.rs`, #1436): a table this call
+/// creates starts declared columns set and the rest unset (their
+/// `Nullable(String)` placeholder in the DDL); a table that already
+/// existed keeps its columns, recorded set to their current types.
+/// Columns the registry already knows keep their recorded state, so
+/// reopening a `session_dir` never re-seeds.
+///
 /// Returns the number of tables created.
 pub fn create_writable_tables(
     executor: &ChdbExecutor,
@@ -107,6 +115,11 @@ pub fn create_writable_tables(
     // Process node schemas without source
     for node_schema in schema.all_node_schemas().values() {
         if node_schema.source.is_none() {
+            let existed_before =
+                table_exists(executor, &node_schema.database, &node_schema.table_name)?;
+            executor.execute_blocking_ddl(&super::property_types::registry_ddl(
+                &node_schema.database,
+            ))?;
             let ddl = build_node_ddl(node_schema);
             log::info!(
                 "Creating writable table for node '{}' -> `{}`.`{}`",
@@ -116,6 +129,15 @@ pub fn create_writable_tables(
             );
             log::debug!("DDL: {}", ddl);
             executor.execute_blocking_ddl(&ddl)?;
+            let skip: HashSet<&str> = node_schema.node_id.id.columns().into_iter().collect();
+            seed_property_types(
+                executor,
+                &node_schema.database,
+                &node_schema.table_name,
+                existed_before,
+                &property_columns(&node_schema.property_mappings, &skip),
+                &declared_columns(&node_schema.property_mappings, &node_schema.property_types),
+            )?;
             count += 1;
         }
     }
@@ -123,6 +145,10 @@ pub fn create_writable_tables(
     // Process relationship schemas without source
     for rel_schema in schema.get_relationships_schemas().values() {
         if rel_schema.source.is_none() {
+            let existed_before =
+                table_exists(executor, &rel_schema.database, &rel_schema.table_name)?;
+            executor
+                .execute_blocking_ddl(&super::property_types::registry_ddl(&rel_schema.database))?;
             let ddl = build_edge_ddl(rel_schema);
             log::info!(
                 "Creating writable table for relationship '{}' -> `{}`.`{}`",
@@ -132,6 +158,17 @@ pub fn create_writable_tables(
             );
             log::debug!("DDL: {}", ddl);
             executor.execute_blocking_ddl(&ddl)?;
+            let mut skip: HashSet<&str> = HashSet::new();
+            skip.extend(rel_schema.from_id.columns());
+            skip.extend(rel_schema.to_id.columns());
+            seed_property_types(
+                executor,
+                &rel_schema.database,
+                &rel_schema.table_name,
+                existed_before,
+                &property_columns(&rel_schema.property_mappings, &skip),
+                &declared_columns(&rel_schema.property_mappings, &rel_schema.property_types),
+            )?;
             count += 1;
         }
     }
@@ -141,6 +178,113 @@ pub fn create_writable_tables(
     }
 
     Ok(count)
+}
+
+/// Whether `database.table` already exists in this session (checked
+/// before its `CREATE TABLE IF NOT EXISTS`, to tell a table this
+/// code creates now from one that was already there).
+fn table_exists(
+    executor: &ChdbExecutor,
+    database: &str,
+    table: &str,
+) -> Result<bool, ExecutorError> {
+    let rows = executor.execute_blocking_json(&format!(
+        "SELECT 1 FROM system.tables WHERE database = '{}' AND name = '{}' LIMIT 1",
+        super::source_resolver::escape_sql_string(database),
+        super::source_resolver::escape_sql_string(table),
+    ))?;
+    Ok(!rows.is_empty())
+}
+
+/// The (name, type) of every column of an existing table.
+fn actual_columns(
+    executor: &ChdbExecutor,
+    database: &str,
+    table: &str,
+) -> Result<Vec<(String, String)>, ExecutorError> {
+    let rows = executor.execute_blocking_json(&format!(
+        "SELECT name, type FROM system.columns WHERE database = '{}' AND table = '{}'",
+        super::source_resolver::escape_sql_string(database),
+        super::source_resolver::escape_sql_string(table),
+    ))?;
+    Ok(rows
+        .iter()
+        .filter_map(|row| {
+            Some((
+                row.get("name")?.as_str()?.to_string(),
+                row.get("type")?.as_str()?.to_string(),
+            ))
+        })
+        .collect())
+}
+
+/// A table's writable property columns (mapped columns other than
+/// its ID/FK columns), sorted for a deterministic seeding order.
+fn property_columns(
+    mappings: &HashMap<String, PropertyValue>,
+    skip: &HashSet<&str>,
+) -> Vec<String> {
+    let mut cols: Vec<String> = mappings
+        .values()
+        .filter_map(|v| match v {
+            PropertyValue::Column(col) if !skip.contains(col.as_str()) => Some(col.clone()),
+            _ => None,
+        })
+        .collect();
+    cols.sort();
+    cols.dedup();
+    cols
+}
+
+/// The declared (column, type) pairs of a table's properties.
+fn declared_columns(
+    mappings: &HashMap<String, PropertyValue>,
+    types: &HashMap<String, crate::graph_catalog::schema_types::SchemaType>,
+) -> Vec<(String, crate::graph_catalog::schema_types::SchemaType)> {
+    mappings
+        .iter()
+        .filter_map(|(cypher_name, prop_val)| {
+            let PropertyValue::Column(col) = prop_val else {
+                return None;
+            };
+            types.get(cypher_name).map(|t| (col.clone(), *t))
+        })
+        .collect()
+}
+
+/// Insert the registry rows `seed_property_types` is missing (see
+/// `create_writable_tables`). Rows already recorded are left alone.
+fn seed_property_types(
+    executor: &ChdbExecutor,
+    database: &str,
+    table: &str,
+    existed_before: bool,
+    property_cols: &[String],
+    declared: &[(String, crate::graph_catalog::schema_types::SchemaType)],
+) -> Result<(), ExecutorError> {
+    let rows = executor.execute_blocking_json(&super::property_types::registry_select_sql(
+        database,
+        &[table.to_string()],
+    ))?;
+    let registered = super::property_types::rows_to_registry(database, &rows);
+    let already: HashSet<String> = registered
+        .keys()
+        .filter(|(db, tbl, _)| db == database && tbl == table)
+        .map(|(_, _, col)| col.clone())
+        .collect();
+    let actual = if existed_before {
+        actual_columns(executor, database, table)?
+    } else {
+        Vec::new()
+    };
+    for (column, state) in
+        super::property_types::seed_plan(existed_before, property_cols, declared, &actual, &already)
+    {
+        executor.execute_blocking_ddl(&super::property_types::registry_insert_sql(
+            database, table, &column, &state,
+        ))?;
+    }
+    Ok(())
 }
 
 /// Build a reverse mapping from column name to Cypher property name.
@@ -212,7 +356,7 @@ pub fn build_node_ddl(node_schema: &NodeSchema) -> String {
     // Use Nullable(T) so that nodes without a given property return NULL
     // rather than a default value (e.g., 0 or ""). This matches Cypher
     // semantics where accessing a missing property returns null.
-    for (_, prop_val) in &node_schema.property_mappings {
+    for prop_val in node_schema.property_mappings.values() {
         if let PropertyValue::Column(col) = prop_val {
             if !id_col_set.contains(col.as_str()) {
                 let base_type = resolve_column_type(col, &col_to_prop, &node_schema.property_types);
@@ -282,7 +426,7 @@ pub fn build_edge_ddl(rel_schema: &RelationshipSchema) -> String {
     }
 
     // Property columns (skip from_id/to_id). Use Nullable for Cypher null semantics.
-    for (_, prop_val) in &rel_schema.property_mappings {
+    for prop_val in rel_schema.property_mappings.values() {
         if let PropertyValue::Column(col) = prop_val {
             if !id_col_set.contains(col.as_str()) {
                 let base_type = resolve_column_type(col, &col_to_prop, &rel_schema.property_types);

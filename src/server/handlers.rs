@@ -24,7 +24,7 @@ use super::{
     models::{GraphQueryResponse, OutputFormat, QueryRequest, QueryStats, SqlOnlyResponse},
     parameter_substitution, query_cache,
     query_context::{with_query_context, QueryContext},
-    schema_registry, AppState, GLOBAL_QUERY_CACHE, GLOBAL_SERVER_METRICS,
+    schema_registry, security, AppState, GLOBAL_QUERY_CACHE, GLOBAL_SERVER_METRICS,
 };
 
 /// Record a completed query into the global registry (no-op if metrics are off
@@ -42,7 +42,15 @@ fn record_query_with(
     has_phase_breakdown: bool,
 ) {
     // `query_handler` records the requests no site recorded (#1500).
-    let _ = REQUEST_RECORD.try_with(|r| r.borrow_mut().recorded = true);
+    // The audit terminal event reads the type/schema stashed here (#1561).
+    let _ = REQUEST_RECORD.try_with(|r| {
+        let mut record = r.borrow_mut();
+        record.recorded = true;
+        record.audit_query_type = Some(metrics.query_type.clone());
+        if let Some(schema) = schema {
+            record.schema = Some(schema.to_string());
+        }
+    });
     if let Some(reg) = GLOBAL_SERVER_METRICS.get() {
         reg.record_query(&QuerySample {
             metrics,
@@ -372,14 +380,32 @@ pub async fn query_handler(
     // raw text the client sent even when the failure happens before it is
     // parsed. Cloned only when the metrics registry is up — the only reader —
     // so a server with metrics off does not copy every request body.
-    let raw_query = if GLOBAL_SERVER_METRICS.get().is_some() {
+    let audit_on = app_state.security.audit.is_some();
+    let raw_query = if GLOBAL_SERVER_METRICS.get().is_some()
+        || (audit_on && app_state.security.audit_include_query())
+    {
         payload.query.clone()
     } else {
         String::new()
     };
-    let Some(reg) = GLOBAL_SERVER_METRICS.get() else {
-        return query_handler_body(app_state, payload, start_time).await;
+    // Parameter NAMES only, captured before the payload is consumed (#1561).
+    let audit_param_keys = if audit_on {
+        let mut keys: Vec<String> = Vec::new();
+        if let Some(params) = &payload.parameters {
+            keys.extend(params.keys().cloned());
+        }
+        if let Some(params) = &payload.view_parameters {
+            keys.extend(params.keys().cloned());
+        }
+        security::sorted_param_keys(keys)
+    } else {
+        Vec::new()
     };
+    let reg = GLOBAL_SERVER_METRICS.get();
+    if reg.is_none() && !audit_on {
+        return query_handler_body(app_state, payload, start_time).await;
+    }
+    let audit_state = app_state.clone();
     // The request's one record (#1500). Queries that run the pipeline are
     // recorded at the inner finalization sites, with their phase breakdown;
     // every other answer — a procedure, SHOW DATABASES, COPY TO, an export,
@@ -398,41 +424,81 @@ pub async fn query_handler(
         )
         .await;
     if !record.recorded {
+        if let Some(reg) = reg {
+            let status = match &result {
+                Ok(response) => response.status(),
+                Err((status, _)) => *status,
+            };
+            let outcome = if status.is_success() {
+                Outcome::Ok
+            } else {
+                Outcome::Err(ErrorClass::from_status(status.as_u16()))
+            };
+            // A schema label (only spans read it) for a success, on a schema
+            // that is loaded: the request can name one that does not exist.
+            let schema = match (&record.schema, outcome) {
+                (Some(name), Outcome::Ok)
+                    if reg.tracing_enabled() && graph_catalog::schema_exists(name).await =>
+                {
+                    Some(name.as_str())
+                }
+                _ => None,
+            };
+            let m = QueryPerformanceMetrics {
+                total_time: start_time.elapsed().as_secs_f64(),
+                query_type: record.query_type.unwrap_or("other").to_string(),
+                ..QueryPerformanceMetrics::default()
+            };
+            reg.record_query(&QuerySample {
+                metrics: &m,
+                outcome,
+                has_phase_breakdown: false,
+                query_text: Some(&raw_query),
+                // A failure can come before or after the schema is resolved (and
+                // can name one that does not exist): no schema attribute for it
+                // (an omitted attribute, not an "unknown" value).
+                schema,
+                ch,
+            });
+        }
+    }
+    // Audit terminal event, exactly once (#1561, §2.4): from this same
+    // wrapper, whether an inner site recorded the metrics or not, so COPY
+    // TO, exports, procedures, sql_only and errors are all covered.
+    if audit_on {
         let status = match &result {
             Ok(response) => response.status(),
             Err((status, _)) => *status,
         };
-        let outcome = if status.is_success() {
-            Outcome::Ok
+        let query_type = record
+            .audit_query_type
+            .clone()
+            .or_else(|| record.query_type.map(str::to_string));
+        let mut event = security::AuditEvent::new(
+            if record.audit_export {
+                security::AuditKind::Export
+            } else {
+                security::AuditKind::Query
+            },
+            "anonymous",
+            security::PrincipalSource::HttpGateway,
+        );
+        event.action = Some(if record.audit_export {
+            security::Action::Export
+        } else if matches!(query_type.as_deref(), Some("ddl" | "update" | "delete")) {
+            security::Action::QueryWrite
         } else {
-            Outcome::Err(ErrorClass::from_status(status.as_u16()))
-        };
-        // A schema label (only spans read it) for a success, on a schema
-        // that is loaded: the request can name one that does not exist.
-        let schema = match (&record.schema, outcome) {
-            (Some(name), Outcome::Ok)
-                if reg.tracing_enabled() && graph_catalog::schema_exists(name).await =>
-            {
-                Some(name.as_str())
-            }
-            _ => None,
-        };
-        let m = QueryPerformanceMetrics {
-            total_time: start_time.elapsed().as_secs_f64(),
-            query_type: record.query_type.unwrap_or("other").to_string(),
-            ..QueryPerformanceMetrics::default()
-        };
-        reg.record_query(&QuerySample {
-            metrics: &m,
-            outcome,
-            has_phase_breakdown: false,
-            query_text: Some(&raw_query),
-            // A failure can come before or after the schema is resolved (and
-            // can name one that does not exist): no schema attribute for it
-            // (an omitted attribute, not an "unknown" value).
-            schema,
-            ch,
+            security::Action::QueryRead
         });
+        event.schema = record.schema.clone();
+        event.query_type = query_type;
+        event.with_query_text(&raw_query, audit_state.security.audit_include_query());
+        event.param_keys = audit_param_keys;
+        if !status.is_success() {
+            event.failed(audit_error_class(status));
+        }
+        event.duration_ms = start_time.elapsed().as_secs_f64() * 1000.0;
+        audit_state.security.record_audit(&event);
     }
     result
 }
@@ -445,6 +511,12 @@ struct RequestRecord {
     recorded: bool,
     query_type: Option<&'static str>,
     schema: Option<String>,
+    /// Query type stashed by `record_query_with` (the inner finalization
+    /// sites), for the audit terminal event (#1561).
+    audit_query_type: Option<String>,
+    /// The request hit a COPY TO / export-procedure branch (#1561): its
+    /// audit kind is `export`, not `query`.
+    audit_export: bool,
 }
 
 tokio::task_local! {
@@ -460,6 +532,45 @@ fn note_request_type(query_type: &'static str) {
 /// Note the schema the request runs on.
 fn note_request_schema(schema: &str) {
     let _ = REQUEST_RECORD.try_with(|r| r.borrow_mut().schema = Some(schema.to_string()));
+}
+
+/// Note that the request is a COPY TO / export (audit kind `export`).
+fn note_audit_export() {
+    let _ = REQUEST_RECORD.try_with(|r| r.borrow_mut().audit_export = true);
+}
+
+/// Emit one schema-handler audit event (#1561, §2.4): schema name and
+/// registry content hash only — never YAML content. No-op without a sink.
+#[allow(clippy::too_many_arguments)]
+async fn audit_schema(
+    app_state: &AppState,
+    kind: security::AuditKind,
+    action: security::Action,
+    schema: Option<&str>,
+    schema_content_hash: Option<u64>,
+    start: Instant,
+    ok: bool,
+    error_class: Option<String>,
+) {
+    if app_state.security.audit.is_none() {
+        return;
+    }
+    let mut event =
+        security::AuditEvent::new(kind, "anonymous", security::PrincipalSource::HttpGateway);
+    event.action = Some(action);
+    event.schema = schema.map(str::to_string);
+    event.schema_content_hash = schema_content_hash;
+    if !ok {
+        event.failed(error_class.unwrap_or_else(|| "internal".to_string()));
+    }
+    event.duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+    app_state.security.record_audit(&event);
+}
+
+fn audit_error_class(status: StatusCode) -> String {
+    ErrorClass::from_status(status.as_u16())
+        .as_str()
+        .to_string()
 }
 
 async fn query_handler_body(
@@ -631,6 +742,7 @@ async fn query_handler_body(
 
     if let Some((inner_query, destination, ch_format, config)) = copy_to_params {
         note_request_type("read");
+        note_audit_export();
         log::info!("Detected COPY TO: destination={}", destination);
         let export_start = Instant::now();
 
@@ -817,6 +929,7 @@ async fn query_handler_body(
         if crate::procedures::apoc_export::is_export_procedure(&proc_name) {
             // An export runs a read, as COPY TO does.
             note_request_type("read");
+            note_audit_export();
             log::info!("Detected export procedure: {}", proc_name);
 
             let export_start = Instant::now();
@@ -1279,12 +1392,21 @@ async fn query_handler_inner(
                 })
                 .collect()
         });
-    let cache_key = query_cache::QueryCacheKey::with_view_scope(
+    // The bound parameters' kinds (#1664): computed from the merged map
+    // substitution below reads, so translation spells a list comparison
+    // NULL-aware exactly for the values this request substitutes.
+    let parameter_kinds = merge_parameters(&payload.parameters, &payload.view_parameters)
+        .map(|params| crate::bound_plan::lower::param_kinds_of(&params))
+        .unwrap_or_default();
+    let mut cache_key = query_cache::QueryCacheKey::with_view_scope(
         &clean_query,
         &schema_name,
         payload.tenant_id.as_deref(),
         vp_strings.as_ref(),
     );
+    // #1664: the kinds change the template's spelling; the scope carries
+    // them so one kind's template never serves another.
+    cache_key.with_param_kinds(&parameter_kinds);
     let mut cache_status = "MISS";
 
     // Try cache lookup (unless replan=force or Graph format, which needs the result shape)
@@ -1642,6 +1764,7 @@ async fn query_handler_inner(
             let read_options = crate::translate::ReadOptions {
                 tenant_id: payload.tenant_id.clone(),
                 view_parameter_values,
+                parameter_kinds: parameter_kinds.clone(),
                 cypher: clean_query.clone(),
                 id_mapper: Some(id_mapper.clone()),
                 neo4j_compat: None,
@@ -2256,7 +2379,25 @@ pub struct SchemaInfo {
 }
 
 pub async fn list_schemas_handler(
-    State(_app_state): State<Arc<AppState>>,
+    State(app_state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let start = Instant::now();
+    let result = list_schemas_handler_inner().await;
+    audit_schema(
+        &app_state,
+        security::AuditKind::SchemaRead,
+        security::Action::SchemaRead,
+        None,
+        None,
+        start,
+        result.is_ok(),
+        None,
+    )
+    .await;
+    result
+}
+
+async fn list_schemas_handler_inner(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let schema_names = graph_catalog::list_available_schemas().await;
     log::debug!("Found {} schemas: {:?}", schema_names.len(), schema_names);
@@ -2321,6 +2462,36 @@ where
 }
 
 pub async fn load_schema_handler(
+    State(app_state): State<Arc<AppState>>,
+    Json(payload): Json<LoadSchemaRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let start = Instant::now();
+    let schema_name = payload.schema_name.clone();
+    let result = load_schema_handler_inner(State(app_state.clone()), Json(payload)).await;
+    let (ok, error_class) = match &result {
+        Ok(_) => (true, None),
+        Err((status, _)) => (false, Some(audit_error_class(*status))),
+    };
+    let schema_hash = if app_state.security.audit.is_some() {
+        security::schema_content_hash(&schema_name).await
+    } else {
+        None
+    };
+    audit_schema(
+        &app_state,
+        security::AuditKind::SchemaLoad,
+        security::Action::SchemaLoad,
+        Some(&schema_name),
+        schema_hash,
+        start,
+        ok,
+        error_class,
+    )
+    .await;
+    result
+}
+
+async fn load_schema_handler_inner(
     State(app_state): State<Arc<AppState>>,
     Json(payload): Json<LoadSchemaRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
@@ -2463,9 +2634,12 @@ pub async fn load_schema_handler(
 }
 
 pub async fn get_schema_handler(
+    State(app_state): State<Arc<AppState>>,
     axum::extract::Path(schema_name): axum::extract::Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    match graph_catalog::get_graph_schema_by_name(&schema_name).await {
+    let start = Instant::now();
+    let audit_name = schema_name.clone();
+    let result = match graph_catalog::get_graph_schema_by_name(&schema_name).await {
         Ok(schema) => {
             let node_count = schema.all_node_schemas().len();
             let relationship_count = schema.get_relationships_schemas().len();
@@ -2484,7 +2658,28 @@ pub async fn get_schema_handler(
                 "error": e
             })),
         )),
-    }
+    };
+    let (ok, error_class) = match &result {
+        Ok(_) => (true, None),
+        Err((status, _)) => (false, Some(audit_error_class(*status))),
+    };
+    let schema_hash = if app_state.security.audit.is_some() {
+        security::schema_content_hash(&audit_name).await
+    } else {
+        None
+    };
+    audit_schema(
+        &app_state,
+        security::AuditKind::SchemaRead,
+        security::Action::SchemaRead,
+        Some(&audit_name),
+        schema_hash,
+        start,
+        ok,
+        error_class,
+    )
+    .await;
+    result
 }
 
 /// The id mapper of a request on graph `schema_name`: scoped as a Bolt
@@ -2554,6 +2749,43 @@ fn request_id_mapper(
 /// answers before the delete: a probe that says "no row" ends the request
 /// (the pre-feature 404) without a DELETE statement.
 pub async fn delete_schema_handler(
+    State(app_state): State<Arc<AppState>>,
+    axum::extract::Path(schema_name): axum::extract::Path<String>,
+    axum::extract::Query(params): axum::extract::Query<DeleteSchemaParams>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let start = Instant::now();
+    let audit_name = schema_name.clone();
+    // Snapshot the hash before the delete drops the registry entry.
+    let schema_hash = if app_state.security.audit.is_some() {
+        security::schema_content_hash(&audit_name).await
+    } else {
+        None
+    };
+    let result = delete_schema_handler_inner(
+        State(app_state.clone()),
+        axum::extract::Path(schema_name),
+        axum::extract::Query(params),
+    )
+    .await;
+    let (ok, error_class) = match &result {
+        Ok(_) => (true, None),
+        Err((status, _)) => (false, Some(audit_error_class(*status))),
+    };
+    audit_schema(
+        &app_state,
+        security::AuditKind::SchemaDelete,
+        security::Action::SchemaDelete,
+        Some(&audit_name),
+        schema_hash,
+        start,
+        ok,
+        error_class,
+    )
+    .await;
+    result
+}
+
+async fn delete_schema_handler_inner(
     State(app_state): State<Arc<AppState>>,
     axum::extract::Path(schema_name): axum::extract::Path<String>,
     axum::extract::Query(params): axum::extract::Query<DeleteSchemaParams>,
@@ -2861,6 +3093,30 @@ async fn databricks_introspect(
 }
 
 pub async fn introspect_handler(
+    State(app_state): State<Arc<AppState>>,
+    Json(payload): Json<IntrospectRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let start = Instant::now();
+    let result = introspect_handler_inner(State(app_state.clone()), Json(payload)).await;
+    let (ok, error_class) = match &result {
+        Ok(_) => (true, None),
+        Err((status, _)) => (false, Some(audit_error_class(*status))),
+    };
+    audit_schema(
+        &app_state,
+        security::AuditKind::SchemaRead,
+        security::Action::SchemaRead,
+        None,
+        None,
+        start,
+        ok,
+        error_class,
+    )
+    .await;
+    result
+}
+
+async fn introspect_handler_inner(
     State(app_state): State<Arc<AppState>>,
     Json(payload): Json<IntrospectRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {

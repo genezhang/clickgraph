@@ -43,6 +43,14 @@ jobs:
     - name: Run unit tests
       run: cargo test --verbose
 
+    # TLS (#1560): the default build compiles no TLS crates, so without
+    # this step the `tls`-feature code and its tests never build in CI.
+    - name: Build and test with TLS feature
+      run: |
+        cargo clippy --features tls --all-targets -- -D warnings
+        cargo test --features tls --lib --verbose
+        cargo test --features tls --test integration -- tls
+
     # Doctests are left out: their examples call `Database::new`, which
     # exists only with the `embedded` (chdb) feature.
     - name: Run workspace crate tests

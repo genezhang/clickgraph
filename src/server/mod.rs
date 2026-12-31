@@ -40,6 +40,7 @@ mod parameter_substitution;
 mod query_cache;
 pub mod query_context;
 pub mod schema_registry;
+pub mod security;
 mod sql_generation_handler;
 
 #[derive(Clone)]
@@ -72,6 +73,11 @@ pub struct AppState {
     /// replay takes no turn (it runs before the listener binds). `Arc`-ed
     /// only because `AppState` derives `Clone` (tokio's mutex does not).
     pub schema_registry_gate: Arc<tokio::sync::Mutex<()>>,
+    /// Security services bundle (§0.3): audit sink when configured, env
+    /// secret provider, placeholders for RBAC/TLS. Built in `run_server`
+    /// from config (the file sink opens there, before listeners bind);
+    /// `SecurityServices::env_default()` (no sink) everywhere else.
+    pub security: Arc<security::SecurityServices>,
 }
 
 // ==================================================================================
@@ -207,6 +213,7 @@ pub async fn run_with_config(config: ServerConfig) {
             // to store into: the store is `Off` however the flag is set.
             schema_store: Arc::new(schema_registry::SchemaStore::Off),
             schema_registry_gate: Arc::new(tokio::sync::Mutex::new(())),
+            security: std::sync::Arc::new(crate::server::security::SecurityServices::env_default()),
         };
 
         // Initialize query cache
@@ -302,6 +309,7 @@ pub async fn run_with_config(config: ServerConfig) {
             // however the flag is set (same as the embedded branch).
             schema_store: Arc::new(schema_registry::SchemaStore::Off),
             schema_registry_gate: Arc::new(tokio::sync::Mutex::new(())),
+            security: std::sync::Arc::new(crate::server::security::SecurityServices::env_default()),
         };
 
         let cache_config = query_cache::QueryCacheConfig::from_env();
@@ -368,6 +376,7 @@ pub async fn run_with_config(config: ServerConfig) {
             pool: Some(connection_pool.clone()),
             schema_store: schema_store.clone(),
             schema_registry_gate: Arc::new(tokio::sync::Mutex::new(())),
+            security: std::sync::Arc::new(crate::server::security::SecurityServices::env_default()),
         }
     } else {
         // For YAML-only mode, we need a placeholder client
@@ -392,6 +401,7 @@ pub async fn run_with_config(config: ServerConfig) {
             pool: Some(connection_pool.clone()),
             schema_store,
             schema_registry_gate: Arc::new(tokio::sync::Mutex::new(())),
+            security: std::sync::Arc::new(crate::server::security::SecurityServices::env_default()),
         }
     };
 
@@ -499,12 +509,46 @@ pub fn build_router(app_state: AppState, config: &ServerConfig) -> Router {
 }
 
 /// Bind and serve HTTP (and optionally Bolt) using the given `app_state`.
-async fn run_server(app_state: AppState, config: ServerConfig) {
+async fn run_server(mut app_state: AppState, config: ServerConfig) {
+    // Audit (#1561, SERVER_SECURITY §2): build the security bundle before
+    // boot replay and before any listener binds. Opening a configured
+    // audit file is fatal-if-configured — a sink that could never open
+    // must not pretend to audit. Disabled (the default) builds no sink
+    // and changes nothing.
+    app_state.security = match security::build_security_services(&config) {
+        Ok(services) => services,
+        Err(e) => {
+            log::error!("✗ FATAL: audit configuration error: {e}");
+            std::process::exit(1);
+        }
+    };
+
     // Restore runtime registrations BEFORE anything serves traffic — the
     // server must answer queries against persisted schemas from the first
     // request after boot. No-ops when persistence is off or this mode has
     // no ClickHouse client.
     schema_registry::replay(&app_state, &config).await;
+
+    // TLS (#1560, SERVER_SECURITY §1): build the one server config before
+    // any listener binds. Enabled-but-misconfigured (or requested from a
+    // binary built without the `tls` feature) is a loud startup error —
+    // never a plaintext fallback.
+    #[cfg(feature = "tls")]
+    let tls_server_config = match security::build_tls_server_config(&config) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            log::error!("✗ FATAL: TLS configuration error: {e}");
+            std::process::exit(1);
+        }
+    };
+    #[cfg(not(feature = "tls"))]
+    if config.tls_enabled {
+        log::error!(
+            "✗ FATAL: CLICKGRAPH_TLS_ENABLED=true but this binary was built without the `tls` feature. \
+             Recompile with: cargo build --features tls"
+        );
+        std::process::exit(1);
+    }
 
     let http_bind_address = format!("{}:{}", config.http_host, config.http_port);
     log::info!("Starting HTTP server on {}", http_bind_address);
@@ -562,6 +606,25 @@ async fn run_server(app_state: AppState, config: ServerConfig) {
         }
     };
 
+    // TLS on: same Router through the `serve::Listener` seam, handshakes
+    // inside `accept()` (failed handshake never reaches the router). The
+    // plain branch stays byte-identical.
+    #[cfg(feature = "tls")]
+    let http_server: std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>,
+    > = {
+        let acceptor = tls_server_config
+            .clone()
+            .map(|c| Arc::new(tokio_rustls::TlsAcceptor::from(c)));
+        Box::pin(async move {
+            if let Some(acceptor) = acceptor {
+                axum::serve(security::TlsListener::new(http_listener, acceptor), app).await
+            } else {
+                axum::serve(http_listener, app).await
+            }
+        })
+    };
+    #[cfg(not(feature = "tls"))]
     let http_server = axum::serve(http_listener, app);
 
     // Start Bolt server if enabled
@@ -585,7 +648,11 @@ async fn run_server(app_state: AppState, config: ServerConfig) {
 
         // Clone the executor from app_state for Bolt server
         let bolt_executor = app_state.executor.clone();
-        let bolt_server = Arc::new(BoltServer::new(bolt_config, bolt_executor));
+        let bolt_server = Arc::new(BoltServer::new(
+            bolt_config,
+            bolt_executor,
+            app_state.security.clone(),
+        ));
         let bolt_listener = match TcpListener::bind(&bolt_bind_address).await {
             Ok(listener) => {
                 println!("Successfully bound Bolt listener to {}", bolt_bind_address);
@@ -601,6 +668,11 @@ async fn run_server(app_state: AppState, config: ServerConfig) {
             }
         };
 
+        #[cfg(feature = "tls")]
+        let bolt_tls_acceptor = tls_server_config
+            .clone()
+            .map(|c| Arc::new(tokio_rustls::TlsAcceptor::from(c)));
+
         // Spawn Bolt server task
         tokio::spawn(async move {
             println!("Bolt server loop starting, listening for connections...");
@@ -610,9 +682,21 @@ async fn run_server(app_state: AppState, config: ServerConfig) {
                         println!("Accepted connection from: {}", addr);
                         let addr_str = addr.to_string();
                         let server = bolt_server.clone();
+                        #[cfg(feature = "tls")]
+                        let tls_acceptor = bolt_tls_acceptor.clone();
 
                         // Spawn individual connection handler
                         tokio::spawn(async move {
+                            // TLS on: wrap the stream BEFORE protocol
+                            // detection — a ClientHello must never reach the
+                            // peek logic, and a failed handshake never falls
+                            // back to plaintext handling of that socket.
+                            #[cfg(feature = "tls")]
+                            if let Some(acceptor) = tls_acceptor.clone() {
+                                handle_tls_bolt_connection(stream, addr_str, server, acceptor)
+                                    .await;
+                                return;
+                            }
                             // Peek at first 4 bytes to detect protocol type
                             let mut peek_buf = [0u8; 4];
                             match stream.peek(&mut peek_buf).await {
@@ -722,11 +806,21 @@ async fn run_server(app_state: AppState, config: ServerConfig) {
     }
 
     println!("ClickGraph server is running");
-    println!("  HTTP API: http://{}", http_bind_address);
+    println!(
+        "  HTTP API: {}://{}",
+        if config.tls_enabled { "https" } else { "http" },
+        http_bind_address
+    );
     if config.bolt_enabled {
         println!(
-            "  Bolt Protocol: bolt://{}:{}",
-            config.bolt_host, config.bolt_port
+            "  Bolt Protocol: {}://{}:{}",
+            if config.tls_enabled {
+                "bolt+tls"
+            } else {
+                "bolt"
+            },
+            config.bolt_host,
+            config.bolt_port
         );
     }
 
@@ -794,6 +888,81 @@ async fn run_server(app_state: AppState, config: ServerConfig) {
         if let Err(e) = http_server.await {
             log::error!("HTTP server fatal error: {:?}", e);
             std::process::exit(1);
+        }
+    }
+}
+
+/// Bolt-over-TLS connection handling (#1560, SERVER_SECURITY §1.3): the
+/// handshake wraps the accepted stream before any protocol detection;
+/// failure drops the socket (bounded log, no fallback). Inside the TLS
+/// stream the existing HTTP/WebSocket-vs-raw-Bolt split is unchanged — the
+/// 4 detection bytes are read (TLS has no `peek`) and replayed through
+/// [`security::PrefixStream`] so handlers see the original byte stream.
+#[cfg(feature = "tls")]
+async fn handle_tls_bolt_connection(
+    stream: tokio::net::TcpStream,
+    addr_str: String,
+    server: Arc<BoltServer>,
+    acceptor: Arc<tokio_rustls::TlsAcceptor>,
+) {
+    use tokio::io::AsyncReadExt as _;
+
+    // Same budget as the HTTP listener (#1655 review): a silent client
+    // holds only this per-connection task, and only for this long.
+    let handshake =
+        tokio::time::timeout(security::TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await;
+    let mut tls_stream = match handshake {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            log::warn!("Bolt TLS handshake failed from {addr_str}: {e}");
+            return;
+        }
+        Err(_) => {
+            log::warn!("Bolt TLS handshake timed out from {addr_str}");
+            return;
+        }
+    };
+
+    let mut peek_buf = [0u8; 4];
+    if tls_stream.read_exact(&mut peek_buf).await.is_err() {
+        log::warn!("TLS connection from {addr_str} closed before protocol detection");
+        return;
+    }
+    let is_http = peek_buf.starts_with(b"GET ")
+        || peek_buf.starts_with(b"POST")
+        || peek_buf.starts_with(b"OPTI")
+        || peek_buf.starts_with(b"HEAD")
+        || peek_buf.starts_with(b"PUT ")
+        || peek_buf.starts_with(b"DELE");
+    let prefixed = security::PrefixStream::new(peek_buf.to_vec(), tls_stream);
+
+    if is_http {
+        if peek_buf.starts_with(b"GET ") || peek_buf.starts_with(b"POST") {
+            log::debug!("Detected HTTP/WebSocket probe from {addr_str}");
+            match bolt_protocol::websocket::WebSocketBoltAdapter::new(prefixed).await {
+                Ok(ws_adapter) => {
+                    match server.handle_connection(ws_adapter, addr_str.clone()).await {
+                        Ok(_) => log::debug!("WebSocket Bolt connection closed successfully"),
+                        Err(e) => {
+                            log::debug!("WebSocket Bolt connection closed from {addr_str}: {e:?}")
+                        }
+                    }
+                }
+                Err(_) => {
+                    log::debug!("HTTP probe (no WS upgrade) from {addr_str} — ignored");
+                }
+            }
+        } else {
+            log::debug!(
+                "HTTP {} probe on Bolt port from {addr_str} — ignored",
+                std::str::from_utf8(&peek_buf).unwrap_or("?")
+            );
+        }
+    } else {
+        log::info!("Detected TCP Bolt connection from {addr_str}");
+        match server.handle_connection(prefixed, addr_str.clone()).await {
+            Ok(_) => log::debug!("TCP Bolt connection closed successfully"),
+            Err(e) => log::error!("TCP Bolt connection error from {addr_str}: {e:?}"),
         }
     }
 }
