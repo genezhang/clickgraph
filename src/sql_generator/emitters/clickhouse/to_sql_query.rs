@@ -353,14 +353,59 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
-fn with_unwind_list_float_elements<R>(render: impl FnOnce() -> R) -> R {
+/// The list an `ARRAY JOIN` spreads, as SQL (#1660 review): float elements only
+/// where every value in it is a float. Beside an integer a float keeps the plain
+/// spelling: `[1, 1.0]` is one value twice to `DISTINCT` and `IN`, and an integer
+/// above 2^53 has no common type with a float (Code 386).
+fn unwound_list_sql(list: &RenderExpr) -> String {
+    let floats = matches!(list, RenderExpr::List(items)
+        if holds_only_floats(items) && holds_float_that_may_wrap(items));
     UNWIND_LIST_FLOAT_ELEMENTS.with(|c| {
-        let prev = c.get();
-        c.set(true);
-        let rendered = render();
+        let prev = c.replace(floats);
+        let rendered = list.to_sql();
         c.set(prev);
         rendered
     })
+}
+
+/// Whether the list holds, at any depth, a float arithmetic on which may wrap
+/// ([`crate::render_plan::render_expr::whole_float_may_wrap`]).
+fn holds_float_that_may_wrap(items: &[RenderExpr]) -> bool {
+    items.iter().any(|e| match e {
+        RenderExpr::Literal(Literal::Float(f)) => {
+            crate::render_plan::render_expr::whole_float_may_wrap(*f)
+        }
+        RenderExpr::List(inner) => holds_float_that_may_wrap(inner),
+        RenderExpr::OperatorApplicationExp(op) => holds_float_that_may_wrap(&op.operands),
+        _ => false,
+    })
+}
+
+/// Whether every value of the list, at any depth, is a float literal or NULL.
+fn holds_only_floats(items: &[RenderExpr]) -> bool {
+    items.iter().all(|e| match e {
+        RenderExpr::Literal(Literal::Float(_) | Literal::Null) => true,
+        RenderExpr::List(inner) => holds_only_floats(inner),
+        // `-1e18` is `0 - 1e18`.
+        RenderExpr::OperatorApplicationExp(op) => {
+            op.operator == Operator::Subtraction
+                && matches!(
+                    op.operands.as_slice(),
+                    [
+                        RenderExpr::Literal(Literal::Integer(0)),
+                        RenderExpr::Literal(Literal::Float(_))
+                    ]
+                )
+        }
+        _ => false,
+    })
+}
+
+// Set while the body of a `reduce()` whose accumulator is not a float renders:
+// `arrayFold` requires the body's type to be the accumulator's (Code 53), so
+// `reduce(s = 0, x IN [1, 2] | s + x * 2.0)` keeps the plain spelling of `2.0`.
+thread_local! {
+    static PLAIN_WHOLE_FLOATS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// An operand `sql` of `outer`, parenthesized when it is a comparison, `IN`,
@@ -459,7 +504,9 @@ fn operand_sql(outer: Operator, operand: &RenderExpr, sql: String) -> String {
     // never match `is_integer_constant`, so float division never
     // becomes `intDiv` (#847 arms classify on the `RenderExpr` literal
     // kind, not the spelled text).
-    if matches!(outer, O::Addition | O::Subtraction | O::Multiplication) {
+    if matches!(outer, O::Addition | O::Subtraction | O::Multiplication)
+        && !PLAIN_WHOLE_FLOATS.with(|c| c.get())
+    {
         if let RenderExpr::Literal(Literal::Float(f)) = operand {
             return crate::render_plan::render_expr::float_literal_sql_operand(*f);
         }
@@ -1729,7 +1776,7 @@ fn plain_select_sql(mut plan: RenderPlan) -> String {
     // (cartesian), as `ArrayJoinItem::to_sql` spells them.
     for a in &plan.array_join.0 {
         let lists = vec![(
-            with_unwind_list_float_elements(|| a.expression.to_sql()),
+            unwound_list_sql(&a.expression),
             a.alias.clone(),
             a.position.clone(),
         )];
@@ -1869,8 +1916,13 @@ impl SelectItems {
             // column then stays float arithmetic. Only literal items:
             // general expressions keep their spelling (their own
             // float operands are covered by `operand_sql`).
+            // A small one stays an integer (`WITH 2.0 AS n … range(0, n)`).
             let rendered_expr = if let RenderExpr::Literal(Literal::Float(f)) = &item.expression {
-                crate::render_plan::render_expr::float_literal_sql_operand(*f)
+                match f.fract() == 0.0 && !crate::render_plan::render_expr::whole_float_may_wrap(*f)
+                {
+                    true => item.expression.to_sql(),
+                    false => crate::render_plan::render_expr::float_literal_sql_operand(*f),
+                }
             } else if let RenderExpr::ColumnAlias(_) = &item.expression {
                 // ColumnAlias is always rendered as-is (scalar reference)
                 // No wildcard expansion: group_key stays group_key, not group_key.*
@@ -2035,13 +2087,13 @@ impl ToSql for ArrayJoinItem {
                 // Spark has no ARRAY JOIN; UNWIND maps to LATERAL VIEW explode.
                 sql.push_str(&format!(
                     "LATERAL VIEW explode({}) AS {}\n",
-                    with_unwind_list_float_elements(|| array_join.expression.to_sql()),
+                    unwound_list_sql(&array_join.expression),
                     array_join.alias
                 ));
             } else {
                 sql.push_str(&format!(
                     "ARRAY JOIN {} AS {}\n",
-                    with_unwind_list_float_elements(|| array_join.expression.to_sql()),
+                    unwound_list_sql(&array_join.expression),
                     array_join.alias
                 ));
             }
@@ -3317,7 +3369,13 @@ impl RenderExpr {
                 );
                 let prev_binders =
                     crate::server::query_context::push_reduce_binder_types(binder_types);
+                let float_init = matches!(
+                    *reduce.initial_value,
+                    RenderExpr::Literal(Literal::Float(_))
+                );
+                let prev_plain = PLAIN_WHOLE_FLOATS.with(|c| c.replace(!float_init));
                 let expr_sql = reduce.expression.to_sql();
+                PLAIN_WHOLE_FLOATS.with(|c| c.set(prev_plain));
                 crate::server::query_context::restore_reduce_binder_types(prev_binders);
 
                 // Wrap a numeric init literal in the matching 64-bit cast to

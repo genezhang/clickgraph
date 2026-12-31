@@ -17056,7 +17056,9 @@ fn whole_number_float_arithmetic_1625() {
             "SELECT 1e18 AS",
             "SELECT 1000000000000000000 AS",
         ),
-        ("RETURN 2.0", "SELECT 2e0 AS", "SELECT 2 AS"),
+        ("RETURN 3e9", "SELECT 3e9 AS", "SELECT 3000000000 AS"),
+        // A small one stays an integer: `range(0, n)` takes no float.
+        ("RETURN 2.0", "SELECT 2 AS", "SELECT 2e0 AS"),
     ] {
         let got = squash(&sql(q));
         assert!(got.contains(part), "{q}\nmissing `{part}` in\n{got}");
@@ -17136,7 +17138,14 @@ fn whole_number_float_arithmetic_1625() {
         "distinct key not canonical in\n{got}"
     );
     assert!(
-        got.contains("ARRAY JOIN array(1, 1e0, 'a') AS __cg_element"),
-        "unwound mixed list not float-form in\n{got}"
+        got.contains("ARRAY JOIN array(1, 1, 'a') AS __cg_element"),
+        "a float beside an integer not in the plain spelling in\n{got}"
     );
+    // A `reduce()` body keeps the type of its integer accumulator (Code 53).
+    let got = squash(&sql("RETURN reduce(s = 0, x IN [1, 2] | s + x * 2.0) AS v"));
+    assert!(!got.contains("2e0"), "{got}");
+    let got = squash(&sql(
+        "RETURN reduce(s = 0.0, x IN [1, 2] | s + x * 1e18) AS v",
+    ));
+    assert!(got.contains("1e18"), "{got}");
 }

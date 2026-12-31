@@ -120,6 +120,12 @@ fn format_parameter_mode(
                     FloatSpelling::Integer if f.fract() == 0.0 => {
                         crate::render_plan::render_expr::whole_float_int_sql(f)
                     }
+                    FloatSpelling::Operand
+                        if f.fract() == 0.0
+                            && !crate::render_plan::render_expr::whole_float_may_wrap(f) =>
+                    {
+                        crate::render_plan::render_expr::whole_float_int_sql(f)
+                    }
                     _ => crate::render_plan::render_expr::float_literal_sql_operand(f),
                 })
             } else {
@@ -142,7 +148,14 @@ fn format_parameter_mode(
             // or concatenated lists must keep the element type the
             // column holds), except in a list an UNWIND spreads.
             let elem_mode = match mode {
-                FloatSpelling::UnwindList => FloatSpelling::UnwindList,
+                // Beside an integer a float keeps the integer form: `[1, 1.0]`
+                // is one value twice to `DISTINCT` and `IN`, and an integer
+                // above 2^53 has no common type with a float (Code 386).
+                FloatSpelling::UnwindList
+                    if holds_only_floats(arr) && holds_float_that_may_wrap(arr) =>
+                {
+                    FloatSpelling::UnwindList
+                }
                 _ => FloatSpelling::Integer,
             };
             let items: Result<Vec<String>, _> = arr
@@ -283,6 +296,28 @@ pub fn find_unsubstituted_parameter(sql: &str) -> Option<String> {
 /// let result = substitute_parameters(sql, &params).unwrap();
 /// // Result: "SELECT * FROM users WHERE email = 'alice@example.com' AND age > 25"
 /// ```
+/// Whether every value of the list, at any depth, is a float or NULL.
+fn holds_only_floats(items: &[Value]) -> bool {
+    items.iter().all(|item| match item {
+        Value::Null => true,
+        Value::Number(n) => n.is_f64(),
+        Value::Array(inner) => holds_only_floats(inner),
+        _ => false,
+    })
+}
+
+/// Whether the list holds, at any depth, a number arithmetic on which may wrap
+/// ([`whole_float_may_wrap`](crate::render_plan::render_expr::whole_float_may_wrap)).
+fn holds_float_that_may_wrap(items: &[Value]) -> bool {
+    items.iter().any(|item| match item {
+        Value::Number(n) => n
+            .as_f64()
+            .is_some_and(crate::render_plan::render_expr::whole_float_may_wrap),
+        Value::Array(inner) => holds_float_that_may_wrap(inner),
+        _ => false,
+    })
+}
+
 /// Where in the generated SQL a placeholder stands, for the spelling
 /// of a whole-number float value (#1660 review): inside a `range(…)`
 /// or `arraySlice(…)` call an integer is required (Code 43 for a
@@ -367,8 +402,11 @@ impl PlaceholderContext {
     /// The spelling for a placeholder at the current position.
     fn spelling(&self) -> FloatSpelling {
         if self.parens.iter().any(|f| {
-            f.as_deref()
-                .is_some_and(|n| n.eq_ignore_ascii_case("range") || n == "arraySlice")
+            f.as_deref().is_some_and(|n| {
+                // `arrayFold` (`reduce()`): its body must be of the
+                // accumulator's type, which an integer start makes Int64.
+                n.eq_ignore_ascii_case("range") || n == "arraySlice" || n == "arrayFold"
+            })
         }) {
             FloatSpelling::Integer
         } else if self.in_array_join {
@@ -484,7 +522,10 @@ mod tests {
     #[test]
     fn test_format_parameter_whole_float_1625() {
         assert_eq!(format_parameter(&json!(1e18)).unwrap(), "1e18");
-        assert_eq!(format_parameter(&json!(2.0)).unwrap(), "2e0");
+        assert_eq!(format_parameter(&json!(3e9)).unwrap(), "3e9");
+        // A small one stays an integer: a JavaScript client sends every number
+        // as a float, and `range(0, n)` takes only integers.
+        assert_eq!(format_parameter(&json!(2.0)).unwrap(), "2");
         assert_eq!(format_parameter(&json!(2.72)).unwrap(), "2.72");
         // A JSON integer is not an f64: unchanged integer token.
         assert_eq!(
@@ -511,6 +552,7 @@ mod tests {
         params.insert("x".to_string(), json!(1e18));
         params.insert("l".to_string(), json!([1e18]));
         params.insert("small".to_string(), json!([1.0, 2.0]));
+        params.insert("mixed".to_string(), json!([9007199254740993i64, 1.0]));
         for (sql, want) in [
             ("SELECT range(1, ($n) + 1)", "SELECT range(1, (2) + 1)"),
             (
@@ -526,6 +568,21 @@ mod tests {
             (
                 "ARRAY JOIN arrayConcat($l) AS __cg_element",
                 "ARRAY JOIN arrayConcat([1e18]) AS __cg_element",
+            ),
+            // Beside an integer, a spread float keeps the integer form.
+            (
+                "ARRAY JOIN arrayConcat($mixed) AS __cg_element",
+                "ARRAY JOIN arrayConcat([9007199254740993, 1]) AS __cg_element",
+            ),
+            // A `reduce()` body keeps the accumulator's integer type.
+            (
+                "SELECT arrayFold((s, x) -> s + x * $n, [1, 2], toInt64(0))",
+                "SELECT arrayFold((s, x) -> s + x * 2, [1, 2], toInt64(0))",
+            ),
+            // Small whole floats an UNWIND spreads stay integers.
+            (
+                "ARRAY JOIN arrayConcat($small) AS __cg_element",
+                "ARRAY JOIN arrayConcat([1, 2]) AS __cg_element",
             ),
             // After the join's `AS`, an ordinary list parameter again.
             (

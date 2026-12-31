@@ -381,6 +381,15 @@ pub(crate) fn float_literal_sql_operand(f: f64) -> String {
     }
 }
 
+/// Whether whole-number float `f` is spelled as a float where nothing says it
+/// takes part in arithmetic: a projected value, a parameter, an unwound list's
+/// element. Below 2^31 it stays an integer: `range(0, n)`, a slice or an index
+/// takes only integers (Code 43), clients send `2` as `2.0` (a JavaScript
+/// number), and no product of two such values wraps at 64 bits.
+pub(crate) fn whole_float_may_wrap(f: f64) -> bool {
+    f.abs() >= 2_147_483_648.0
+}
+
 /// SQL spelling of a whole-number float where an integer is required
 /// (#1660 review): `range()`/slice bounds and list elements that are
 /// returned, compared or concatenated. Integer form (never the band
