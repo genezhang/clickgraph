@@ -496,7 +496,22 @@ impl FunctionMapper for ClickhouseFunctionMapper {
     }
 
     fn count_distinct_non_null(&self, expr: &str) -> String {
-        format!("uniqExactIf({expr}, NOT isNull({expr}))")
+        // #1660 review: a `Variant`'s integer and float spellings of one
+        // number are distinct values to `uniqExact` (`UNWIND [1, 1.0, 'a']`
+        // counted 3), but Cypher numbers compare across spellings (`1 = 1.0`).
+        // Count a canonical key instead: every numeric type folds to one
+        // category keyed by its Float64 text, every other type keeps its
+        // own type name and text (so `'1'` and `true` stay apart from `1`).
+        let dynamic_type = format!("dynamicType(CAST({expr} AS Dynamic))");
+        let numeric = format!(
+            "{dynamic_type} IN ('UInt8', 'UInt16', 'UInt32', 'UInt64', \
+             'Int8', 'Int16', 'Int32', 'Int64', 'Float32', 'Float64')"
+        );
+        format!(
+            "uniqExactIf(tuple(if({numeric}, 'n', {dynamic_type}), \
+             if({numeric}, toString(accurateCastOrNull({expr}, 'Float64')), \
+             CAST({expr} AS String))), NOT isNull({expr}))"
+        )
     }
 
     fn to_string_or_null(&self, expr: &str) -> String {

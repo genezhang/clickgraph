@@ -53,6 +53,22 @@ fn json_literal_type(value: &Value) -> Option<Option<literal_list::LiteralType>>
     }))
 }
 
+/// How a substituted whole-number float spells (#1625, #1660 review):
+/// float form where arithmetic needs it (a scalar operand, an unwound
+/// list's elements), integer form where an integer is required or the
+/// list is only returned, compared or concatenated.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FloatSpelling {
+    /// Scalar arithmetic: `1e18 * 100` must stay float arithmetic.
+    Operand,
+    /// Integer-required or ordinary list elements: `range(1, $n)`,
+    /// `t.nums = $l`, `t.nums + $l`.
+    Integer,
+    /// A parameter list an UNWIND spreads (`ARRAY JOIN $l`): float
+    /// elements, so `x * 100` over the unwound values cannot wrap.
+    UnwindList,
+}
+
 /// Format a parameter value as SQL literal
 ///
 /// # Arguments
@@ -60,7 +76,15 @@ fn json_literal_type(value: &Value) -> Option<Option<literal_list::LiteralType>>
 ///
 /// # Returns
 /// String representation suitable for direct SQL insertion
+#[cfg(test)]
 fn format_parameter(value: &Value) -> Result<String, ParameterSubstitutionError> {
+    format_parameter_mode(value, FloatSpelling::Operand)
+}
+
+fn format_parameter_mode(
+    value: &Value,
+    mode: FloatSpelling,
+) -> Result<String, ParameterSubstitutionError> {
     match value {
         Value::String(s) => Ok(format!("'{}'", escape_string(s))),
 
@@ -86,7 +110,24 @@ fn format_parameter(value: &Value) -> Result<String, ParameterSubstitutionError>
                 ))
             })?;
             if f.is_finite() {
-                Ok(f.to_string())
+                // #1625: a whole-number f64 spells in float form, so the
+                // substituted token reads as a Float (not a wrapping
+                // 64-bit integer) in arithmetic; non-whole values are
+                // byte-identical to `Display`. #1660 review: where an
+                // integer is required (`range()`/slice bounds, ordinary
+                // list elements) it spells as an integer instead.
+                Ok(match mode {
+                    FloatSpelling::Integer if f.fract() == 0.0 => {
+                        crate::render_plan::render_expr::whole_float_int_sql(f)
+                    }
+                    FloatSpelling::Operand
+                        if f.fract() == 0.0
+                            && !crate::render_plan::render_expr::whole_float_may_wrap(f) =>
+                    {
+                        crate::render_plan::render_expr::whole_float_int_sql(f)
+                    }
+                    _ => crate::render_plan::render_expr::float_literal_sql_operand(f),
+                })
             } else {
                 Err(ParameterSubstitutionError::UnsupportedType(format!(
                     "Non-finite float: {}",
@@ -103,11 +144,25 @@ fn format_parameter(value: &Value) -> Result<String, ParameterSubstitutionError>
             // is a `Bool`: `true`, where among numbers (`1`, as ever) it
             // would read as one.
             let mixed = literal_list::of_no_common_type(arr, &json_literal_type);
+            // Array elements spell integer-form (#1660 review: compared
+            // or concatenated lists must keep the element type the
+            // column holds), except in a list an UNWIND spreads.
+            let elem_mode = match mode {
+                // Beside an integer a float keeps the integer form: `[1, 1.0]`
+                // is one value twice to `DISTINCT` and `IN`, and an integer
+                // above 2^53 has no common type with a float (Code 386).
+                FloatSpelling::UnwindList
+                    if holds_only_floats(arr) && holds_float_that_may_wrap(arr) =>
+                {
+                    FloatSpelling::UnwindList
+                }
+                _ => FloatSpelling::Integer,
+            };
             let items: Result<Vec<String>, _> = arr
                 .iter()
                 .map(|item| match item {
                     Value::Bool(b) if mixed => Ok(b.to_string()),
-                    _ => format_parameter(item),
+                    _ => format_parameter_mode(item, elem_mode),
                 })
                 .collect();
             let items = items?.join(", ");
@@ -241,22 +296,149 @@ pub fn find_unsubstituted_parameter(sql: &str) -> Option<String> {
 /// let result = substitute_parameters(sql, &params).unwrap();
 /// // Result: "SELECT * FROM users WHERE email = 'alice@example.com' AND age > 25"
 /// ```
+/// Whether every value of the list, at any depth, is a float or NULL.
+fn holds_only_floats(items: &[Value]) -> bool {
+    items.iter().all(|item| match item {
+        Value::Null => true,
+        Value::Number(n) => n.is_f64(),
+        Value::Array(inner) => holds_only_floats(inner),
+        _ => false,
+    })
+}
+
+/// Whether the list holds, at any depth, a number arithmetic on which may wrap
+/// ([`whole_float_may_wrap`](crate::render_plan::render_expr::whole_float_may_wrap)).
+fn holds_float_that_may_wrap(items: &[Value]) -> bool {
+    items.iter().any(|item| match item {
+        Value::Number(n) => n
+            .as_f64()
+            .is_some_and(crate::render_plan::render_expr::whole_float_may_wrap),
+        Value::Array(inner) => holds_float_that_may_wrap(inner),
+        _ => false,
+    })
+}
+
+/// Where in the generated SQL a placeholder stands, for the spelling
+/// of a whole-number float value (#1660 review): inside a `range(…)`
+/// or `arraySlice(…)` call an integer is required (Code 43 for a
+/// float token); in the expression an `ARRAY JOIN` spreads, a list
+/// parameter's elements stay float so arithmetic over the unwound
+/// values does not wrap. Scanned quote-aware over the text pieces
+/// (a `range(` inside a string literal opens no frame).
+#[derive(Default)]
+struct PlaceholderContext {
+    /// Function name of each open paren (`None` for a plain paren).
+    parens: Vec<Option<String>>,
+    /// The identifier being read (letters, digits, `_`).
+    ident: String,
+    /// The previous completed word (for the two-word `ARRAY JOIN`).
+    prev_word: String,
+    /// Inside a quoted literal/identifier (`'`, `"` or `` ` ``).
+    quote: Option<char>,
+    escaped: bool,
+    /// Between `ARRAY JOIN` and the `AS` that ends its expression.
+    in_array_join: bool,
+    /// Paren depth at that `ARRAY JOIN` (an `AS` deeper in, e.g. a
+    /// `CAST(… AS …)` of the joined expression, does not end it).
+    join_depth: usize,
+}
+
+impl PlaceholderContext {
+    fn complete_word(&mut self) {
+        if self.ident.is_empty() {
+            return;
+        }
+        let word = std::mem::take(&mut self.ident);
+        if word == "JOIN" && self.prev_word == "ARRAY" {
+            self.in_array_join = true;
+            self.join_depth = self.parens.len();
+        } else if word == "AS" && self.parens.len() == self.join_depth {
+            self.in_array_join = false;
+        }
+        self.prev_word = word;
+    }
+
+    fn feed(&mut self, text: &str) {
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            if let Some(q) = self.quote {
+                if self.escaped {
+                    self.escaped = false;
+                } else if c == '\\' && q != '`' {
+                    self.escaped = true;
+                } else if c == q {
+                    self.quote = None;
+                    if chars.peek() == Some(&q) {
+                        chars.next(); // a doubled quote stays quoted
+                        self.quote = Some(q);
+                    }
+                }
+                continue;
+            }
+            match c {
+                '\'' | '"' | '`' => {
+                    self.complete_word();
+                    self.quote = Some(c);
+                }
+                '(' => {
+                    self.complete_word();
+                    let name = if self.prev_word.is_empty() {
+                        None
+                    } else {
+                        Some(std::mem::take(&mut self.prev_word))
+                    };
+                    self.parens.push(name);
+                }
+                ')' => {
+                    self.complete_word();
+                    self.parens.pop();
+                }
+                c if c.is_alphanumeric() || c == '_' => self.ident.push(c),
+                _ => self.complete_word(),
+            }
+        }
+    }
+
+    /// The spelling for a placeholder at the current position.
+    fn spelling(&self) -> FloatSpelling {
+        if self.parens.iter().any(|f| {
+            f.as_deref().is_some_and(|n| {
+                // `arrayFold` (`reduce()`): its body must be of the
+                // accumulator's type, which an integer start makes Int64.
+                n.eq_ignore_ascii_case("range") || n == "arraySlice" || n == "arrayFold"
+            })
+        }) {
+            FloatSpelling::Integer
+        } else if self.in_array_join {
+            FloatSpelling::UnwindList
+        } else {
+            FloatSpelling::Operand
+        }
+    }
+}
+
 pub fn substitute_parameters(
     sql: &str,
     parameters: &HashMap<String, Value>,
 ) -> Result<String, ParameterSubstitutionError> {
     let mut result = String::with_capacity(sql.len() * 2); // Pre-allocate
+    let mut context = PlaceholderContext::default();
     for piece in sql_pieces(sql) {
         match piece {
-            SqlPiece::Text(t) => result.push_str(t),
+            SqlPiece::Text(t) => {
+                context.feed(t);
+                result.push_str(t);
+            }
             SqlPiece::Placeholder(name) => {
+                context.complete_word();
                 if !is_valid_parameter_name(name) {
                     return Err(ParameterSubstitutionError::InvalidParameterName(
                         name.to_string(),
                     ));
                 }
+                let mode = context.spelling();
                 match parameters.get(name) {
-                    Some(value) => result.push_str(&format_parameter(value)?),
+                    Some(value) => result.push_str(&format_parameter_mode(value, mode)?),
                     None => {
                         return Err(ParameterSubstitutionError::MissingParameter(
                             name.to_string(),
@@ -326,12 +508,95 @@ mod tests {
     }
 
     /// #1606 non-goal: a JSON parameter prints as one signed token
-    /// (never the literal path's `0 - …` form), so the band spelling
-    /// rule must not merge into this path.
+    /// (never the literal path's `0 - …` form).
+    /// #1625: a whole-number f64 parameter spells in float form, so the
+    /// parser reads a Float token and arithmetic on it does not wrap
+    /// as a 64-bit integer; a non-whole f64 and a JSON integer (which
+    /// is not an f64 here) are unchanged.
     #[test]
     fn test_format_parameter_band_float_1606() {
         let value = json!(-1e19);
-        assert_eq!(format_parameter(&value).unwrap(), "-10000000000000000000");
+        assert_eq!(format_parameter(&value).unwrap(), "-1e19");
+    }
+
+    #[test]
+    fn test_format_parameter_whole_float_1625() {
+        assert_eq!(format_parameter(&json!(1e18)).unwrap(), "1e18");
+        assert_eq!(format_parameter(&json!(3e9)).unwrap(), "3e9");
+        // A small one stays an integer: a JavaScript client sends every number
+        // as a float, and `range(0, n)` takes only integers.
+        assert_eq!(format_parameter(&json!(2.0)).unwrap(), "2");
+        assert_eq!(format_parameter(&json!(2.72)).unwrap(), "2.72");
+        // A JSON integer is not an f64: unchanged integer token.
+        assert_eq!(
+            format_parameter(&json!(1000000000000000000i64)).unwrap(),
+            "1000000000000000000"
+        );
+        // Array elements spell integer-form (#1660 review): a compared
+        // or concatenated list keeps the column's element type.
+        assert_eq!(
+            format_parameter(&json!([1e18, 2.5])).unwrap(),
+            "[1000000000000000000, 2.5]"
+        );
+        assert_eq!(format_parameter(&json!([1.0, 2.0])).unwrap(), "[1, 2]");
+    }
+
+    /// #1660 review: a placeholder inside `range(…)`/`arraySlice(…)`
+    /// spells integer-form (a float token is Code 43 there); a scalar
+    /// in arithmetic keeps float form; a list an UNWIND spreads keeps
+    /// float elements; an ordinary list parameter is integer-form.
+    #[test]
+    fn bound_and_unwind_contexts_1660() {
+        let mut params = HashMap::new();
+        params.insert("n".to_string(), json!(2.0));
+        params.insert("x".to_string(), json!(1e18));
+        params.insert("l".to_string(), json!([1e18]));
+        params.insert("small".to_string(), json!([1.0, 2.0]));
+        params.insert("mixed".to_string(), json!([9007199254740993i64, 1.0]));
+        for (sql, want) in [
+            ("SELECT range(1, ($n) + 1)", "SELECT range(1, (2) + 1)"),
+            (
+                "SELECT range(1, ($n) + if(($n) < 0, -1, 1), $n)",
+                "SELECT range(1, (2) + if((2) < 0, -1, 1), 2)",
+            ),
+            (
+                "SELECT arraySlice(a, greatest($n - 1, 0))",
+                "SELECT arraySlice(a, greatest(2 - 1, 0))",
+            ),
+            ("SELECT $x * 100", "SELECT 1e18 * 100"),
+            ("SELECT t.nums = $small", "SELECT t.nums = [1, 2]"),
+            (
+                "ARRAY JOIN arrayConcat($l) AS __cg_element",
+                "ARRAY JOIN arrayConcat([1e18]) AS __cg_element",
+            ),
+            // Beside an integer, a spread float keeps the integer form.
+            (
+                "ARRAY JOIN arrayConcat($mixed) AS __cg_element",
+                "ARRAY JOIN arrayConcat([9007199254740993, 1]) AS __cg_element",
+            ),
+            // A `reduce()` body keeps the accumulator's integer type.
+            (
+                "SELECT arrayFold((s, x) -> s + x * $n, [1, 2], toInt64(0))",
+                "SELECT arrayFold((s, x) -> s + x * 2, [1, 2], toInt64(0))",
+            ),
+            // Small whole floats an UNWIND spreads stay integers.
+            (
+                "ARRAY JOIN arrayConcat($small) AS __cg_element",
+                "ARRAY JOIN arrayConcat([1, 2]) AS __cg_element",
+            ),
+            // After the join's `AS`, an ordinary list parameter again.
+            (
+                "ARRAY JOIN arr AS x WHERE y = $small",
+                "ARRAY JOIN arr AS x WHERE y = [1, 2]",
+            ),
+            // A `range(` inside a string opens no frame.
+            (
+                "SELECT 'range(' AS s, $x * 100",
+                "SELECT 'range(' AS s, 1e18 * 100",
+            ),
+        ] {
+            assert_eq!(substitute_parameters(sql, &params).unwrap(), want, "{sql}");
+        }
     }
 
     #[test]

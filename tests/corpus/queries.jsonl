@@ -1655,6 +1655,16 @@
 {"cypher": "UNWIND [1] AS x RETURN x IN ['1'] AS v", "name": "operand_class_1605_unwound_int_in_string", "schema": "social_integration"}
 {"cypher": "UNWIND ['1'] AS s RETURN s = 1 AS v", "name": "operand_class_1605_unwound_string_eq_int", "schema": "social_integration"}
 {"cypher": "UNWIND [1.5] AS x RETURN x = '1.5' AS v", "name": "operand_class_1605_unwound_float_eq_string", "schema": "social_integration"}
+{"cypher": "RETURN 1e18 * 100", "name": "whole_float_mul_1e18", "schema": "social_integration"}
+{"cypher": "RETURN 3e9 * 3e9 * 3", "name": "whole_float_mul_3e9_chain", "schema": "social_integration"}
+{"cypher": "RETURN -5e18 - 5e18", "name": "whole_float_neg_sub", "schema": "social_integration"}
+{"cypher": "RETURN 1e18 * 100 > 1e19", "name": "whole_float_mul_gt", "schema": "social_integration"}
+{"cypher": "WITH 1e18 AS x RETURN x * 100", "name": "whole_float_with_carried_mul", "schema": "social_integration"}
+{"cypher": "RETURN 1.0 * 9007199254740993", "name": "whole_float_mul_rounding", "schema": "social_integration"}
+{"cypher": "MATCH (u:User) WHERE u.user_id * 1e10 * 1e10 > 5e19 RETURN u.user_id", "name": "whole_float_property_filter", "schema": "social_integration"}
+{"cypher": "RETURN 1e18 / 2", "name": "whole_float_division", "schema": "social_integration"}
+{"cypher": "UNWIND [1e18] AS x RETURN x * 100 AS v", "name": "whole_float_unwind_list_mul", "schema": "social_integration"}
+{"cypher": "RETURN [1e18, 1.0, 100.5] AS v", "name": "whole_float_list_literal", "schema": "social_integration"}
 {"cypher": "MATCH (a:User)-[:FOLLOWS*1..3]->(b:User) RETURN count(*)", "name": "w6_vlp_range_flat", "schema": "social_integration"}
 {"cypher": "MATCH (a:User)-[:FOLLOWS*2]->(b:User) RETURN count(*)", "name": "w6_vlp_exact_flat", "schema": "social_integration"}
 {"cypher": "MATCH (a:User)-[:FOLLOWS*0..2]->(b:User) RETURN count(*)", "name": "w6_vlp_zero_range_flat", "schema": "social_integration"}

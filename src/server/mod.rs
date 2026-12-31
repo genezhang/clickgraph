@@ -38,7 +38,7 @@ pub mod handlers;
 pub mod metrics;
 pub mod models;
 pub mod otel;
-mod parameter_substitution;
+pub mod parameter_substitution;
 mod query_cache;
 pub mod query_context;
 pub mod schema_registry;
