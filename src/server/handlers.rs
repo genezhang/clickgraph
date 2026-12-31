@@ -1618,12 +1618,21 @@ async fn query_handler_inner(
                 })
                 .collect()
         });
-    let cache_key = query_cache::QueryCacheKey::with_view_scope(
+    // The bound parameters' kinds (#1664): computed from the merged map
+    // substitution below reads, so translation spells a list comparison
+    // NULL-aware exactly for the values this request substitutes.
+    let parameter_kinds = merge_parameters(&payload.parameters, &payload.view_parameters)
+        .map(|params| crate::bound_plan::lower::param_kinds_of(&params))
+        .unwrap_or_default();
+    let mut cache_key = query_cache::QueryCacheKey::with_view_scope(
         &clean_query,
         &schema_name,
         payload.tenant_id.as_deref(),
         vp_strings.as_ref(),
     );
+    // #1664: the kinds change the template's spelling; the scope carries
+    // them so one kind's template never serves another.
+    cache_key.with_param_kinds(&parameter_kinds);
     let mut cache_status = "MISS";
 
     // Try cache lookup (unless replan=force or Graph format, which needs the result shape)
@@ -1981,6 +1990,7 @@ async fn query_handler_inner(
             let read_options = crate::translate::ReadOptions {
                 tenant_id: payload.tenant_id.clone(),
                 view_parameter_values,
+                parameter_kinds: parameter_kinds.clone(),
                 cypher: clean_query.clone(),
                 id_mapper: Some(id_mapper.clone()),
                 neo4j_compat: None,

@@ -2,10 +2,50 @@
 
 use std::collections::HashMap;
 
+use clickgraph::executor::property_types::{text_category, PropertyCategory};
 use clickgraph::graph_catalog::expression_parser::PropertyValue;
 
 use super::error::EmbeddedError;
 use super::value::Value;
+
+/// The first-value type category and column type of an embedded
+/// [`Value`] (#1436): `None` for NULL and for list/map values (which
+/// no scalar column holds, so they set nothing — `to_sql_literal`
+/// still refuses them). The category table is in
+/// `clickgraph::executor::property_types`.
+pub fn value_category(value: &Value) -> Option<(PropertyCategory, &'static str)> {
+    match value {
+        Value::Null | Value::List(_) | Value::Map(_) => None,
+        Value::Bool(_) => Some((PropertyCategory::Boolean, "UInt8")),
+        Value::Int64(_) => Some((PropertyCategory::Integer, "Int64")),
+        Value::Float64(_) => Some((PropertyCategory::Float, "Float64")),
+        // UUID values arrive as text; they share the string category.
+        Value::String(s) => Some((text_category(s), "String")),
+        Value::UUID(_) => Some((PropertyCategory::String, "String")),
+        Value::Date(_) => Some((PropertyCategory::Temporal, "Date32")),
+        Value::Timestamp(_) => Some((PropertyCategory::Temporal, "DateTime64(3)")),
+    }
+}
+
+/// The category of a JSON value from an `import_json` line: as
+/// [`value_category`] for serde_json values (arrays/objects set
+/// nothing).
+pub fn json_value_category(value: &serde_json::Value) -> Option<(PropertyCategory, &'static str)> {
+    match value {
+        serde_json::Value::Null | serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+            None
+        }
+        serde_json::Value::Bool(_) => Some((PropertyCategory::Boolean, "UInt8")),
+        serde_json::Value::Number(n) => {
+            if n.as_i64().is_some() {
+                Some((PropertyCategory::Integer, "Int64"))
+            } else {
+                Some((PropertyCategory::Float, "Float64"))
+            }
+        }
+        serde_json::Value::String(s) => Some((text_category(s), "String")),
+    }
+}
 
 /// Validate that all property keys in `properties` are known to the schema.
 ///

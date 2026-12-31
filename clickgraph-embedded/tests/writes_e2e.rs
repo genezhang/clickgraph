@@ -47,6 +47,7 @@ graph_schema:
         person_id: person_id
         name: full_name
         age: age
+        score: score
   edges:
     - type: KNOWS
       database: default
@@ -251,23 +252,123 @@ fn detach_delete_of_two_matched_nodes() {
     );
 }
 
-/// A SET clause reads what the clause before it wrote.
+/// A SET clause reads what the clause before it wrote. (Before
+/// #1436's first-value types this set `a.age` from `a.name`'s string;
+/// `age` is now an integer column once an integer sets it, so the
+/// second SET reads the first's integer instead.)
 #[test]
 fn set_clauses_apply_in_order() {
     let Some(conn) = conn() else { return };
     person(&conn, "sd1", 30);
-    conn.query(
-        "MATCH (a:Person) WHERE a.person_id = 'sd1' SET a.name = 'renamed' SET a.age = a.name",
-    )
-    .expect("two SET clauses");
+    conn.query("MATCH (a:Person) WHERE a.person_id = 'sd1' SET a.age = 31 SET a.age = a.age + 1")
+        .expect("two SET clauses");
     let mut result = conn
         .query("MATCH (a:Person) WHERE a.person_id = 'sd1' RETURN a.age AS v")
         .expect("read back");
-    // The column is a string (this schema declares no property types).
-    assert_eq!(
-        result.next().unwrap().get("v").unwrap().as_str(),
-        Some("renamed")
+    assert_eq!(result.next().unwrap().get("v").unwrap().as_i64(), Some(32));
+}
+
+/// #1436: an integer first value makes `age` an integer column, so
+/// a later string write to it — by Cypher or by `create_node` — is
+/// an error and writes nothing; the integer value is still there.
+#[test]
+fn mismatched_property_type_writes_nothing() {
+    let Some(conn) = conn() else { return };
+    person(&conn, "tv1", 30);
+    let err = conn
+        .query("MATCH (a:Person) WHERE a.person_id = 'tv1' SET a.age = 'old'")
+        .expect_err("a string into the integer age column");
+    assert!(err.to_string().contains("property type mismatch"), "{err}");
+    // The direct API goes through the same check.
+    let mut props = std::collections::HashMap::new();
+    props.insert(
+        "person_id".to_string(),
+        clickgraph_embedded::Value::String("tv2".to_string()),
     );
+    props.insert(
+        "age".to_string(),
+        clickgraph_embedded::Value::String("old".to_string()),
+    );
+    let err = conn
+        .create_node("Person", props)
+        .expect_err("create_node mismatch");
+    assert!(err.to_string().contains("property type mismatch"), "{err}");
+    assert_eq!(
+        count(
+            &conn,
+            "MATCH (a:Person) WHERE a.person_id IN ['tv1', 'tv2'] RETURN count(a) AS c"
+        ),
+        1,
+        "tv1 kept, tv2 never written"
+    );
+    let mut result = conn
+        .query("MATCH (a:Person) WHERE a.person_id = 'tv1' RETURN a.age")
+        .expect("read back");
+    assert_eq!(
+        result.next().unwrap().get("a.age").unwrap().as_i64(),
+        Some(30)
+    );
+}
+
+/// #1665: a computed SET value is typed before writing — a string
+/// column into the integer `age`, or the float `score` into it, is
+/// an error and writes nothing; a computed integer into `age` is
+/// fine, and into the float `score` it widens. (`score`'s first
+/// value, in-thread below, is the float 1.5 that sets its type;
+/// no other test writes `score`.)
+#[test]
+fn computed_set_values_are_type_checked() {
+    let Some(conn) = conn() else { return };
+    person(&conn, "ct1", 30);
+    conn.query("CREATE (a:Person {person_id: 'ct2', name: 'ct2', age: 40, score: 1.5})")
+        .expect("CREATE with a float score");
+
+    let err = conn
+        .query("MATCH (a:Person) WHERE a.person_id = 'ct1' SET a.age = a.name")
+        .expect_err("a computed string into the integer age column");
+    assert!(err.to_string().contains("property type mismatch"), "{err}");
+    assert!(err.to_string().contains("has string"), "{err}");
+
+    let err = conn
+        .query("MATCH (a:Person) WHERE a.person_id = 'ct2' SET a.age = a.score")
+        .expect_err("a computed float into the integer age column");
+    assert!(err.to_string().contains("property type mismatch"), "{err}");
+    assert!(err.to_string().contains("has float"), "{err}");
+
+    // The refused computed writes changed nothing.
+    assert_eq!(
+        count(
+            &conn,
+            "MATCH (a:Person) WHERE a.person_id = 'ct1' AND a.age = 30 RETURN count(a) AS c"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &conn,
+            "MATCH (a:Person) WHERE a.person_id = 'ct2' AND a.age = 40 RETURN count(a) AS c"
+        ),
+        1
+    );
+
+    conn.query("MATCH (a:Person) WHERE a.person_id = 'ct1' SET a.age = a.age + 1")
+        .expect("a computed integer into the integer age column");
+    conn.query("MATCH (a:Person) WHERE a.person_id = 'ct2' SET a.score = a.age + 1")
+        .expect("a computed integer widens into the float score column");
+
+    let mut result = conn
+        .query("MATCH (a:Person) WHERE a.person_id = 'ct1' RETURN a.age AS v")
+        .expect("read back age");
+    assert_eq!(result.next().unwrap().get("v").unwrap().as_i64(), Some(31));
+    let mut result = conn
+        .query("MATCH (a:Person) WHERE a.person_id = 'ct2' RETURN a.score AS v")
+        .expect("read back score");
+    let score = result.next().unwrap().get("v").unwrap().clone();
+    let score = score
+        .as_f64()
+        .or_else(|| score.as_i64().map(|v| v as f64))
+        .expect("score is numeric");
+    assert_eq!(score, 41.0);
 }
 
 /// A node with relationships is not deleted without DETACH (Neo4j's rule):
