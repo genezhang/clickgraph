@@ -326,8 +326,20 @@ pub async fn run_with_config(config: ServerConfig) {
     }
 
     // ── Remote ClickHouse mode (default) ────────────────────────────────────────
+    // Secrets (#1563, §4): build the provider selected in config once for
+    // the client probe and the pool below. `kms` (or `file` without its
+    // dir) is a loud startup error here — never a silent env fallback.
+    // `run_server` rebuilds the same provider into the security bundle
+    // (boot-time material; rotation = restart).
+    let secret_provider = match security::build_secret_provider(&config) {
+        Ok(provider) => provider,
+        Err(e) => {
+            log::error!("✗ FATAL: secrets configuration error: {e}");
+            std::process::exit(1);
+        }
+    };
     // Try to create ClickHouse client (optional for YAML-only mode)
-    let client_opt = clickhouse_client::try_get_client();
+    let client_opt = clickhouse_client::try_get_client_with_provider(secret_provider.as_ref());
 
     if client_opt.is_some() {
         log::info!("✓ ClickHouse client created successfully");
@@ -337,13 +349,17 @@ pub async fn run_with_config(config: ServerConfig) {
 
     // Create connection pool (uses same env vars as client)
     // If CLICKHOUSE_CLUSTER is set, this discovers cluster nodes for load balancing
-    let connection_pool = match connection_pool::RoleConnectionPool::new(config.max_cte_depth).await
+    let connection_pool = match connection_pool::RoleConnectionPool::new(
+        config.max_cte_depth,
+        secret_provider.as_ref(),
+    )
+    .await
     {
         Ok(pool) => Arc::new(pool),
         Err(e) => {
             log::error!("✗ FATAL: Failed to create connection pool: {}", e);
             log::error!(
-                "  Resolution: Ensure ClickHouse environment variables are set (CLICKHOUSE_URL, CLICKHOUSE_USER, CLICKHOUSE_PASSWORD)"
+                "  Resolution: Ensure ClickHouse settings are set (CLICKHOUSE_URL, CLICKHOUSE_USER, and the clickhouse_password secret via the selected provider)"
             );
             std::process::exit(1);
         }

@@ -15,6 +15,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
 
+use crate::server::security::{SecretProvider, SecurityError};
+
 /// Manages multiple connection pools, one per role + default.
 /// When cluster mode is active, round-robins across discovered nodes.
 pub struct RoleConnectionPool {
@@ -40,8 +42,8 @@ const CLUSTER_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 impl RoleConnectionPool {
     /// Create a new role-based connection pool.
     /// If `CLICKHOUSE_CLUSTER` is set, queries the seed node to discover cluster members.
-    pub async fn new(max_cte_depth: u32) -> Result<Self, String> {
-        let mut config = ConnectionConfig::from_env(max_cte_depth)?;
+    pub async fn new(max_cte_depth: u32, secrets: &dyn SecretProvider) -> Result<Self, String> {
+        let mut config = ConnectionConfig::from_env(max_cte_depth, secrets)?;
 
         // If cluster mode, discover nodes from the seed URL
         if config.cluster_name.is_some() {
@@ -218,16 +220,30 @@ pub struct ChHttpEndpoint {
 }
 
 impl ConnectionConfig {
-    fn from_env(max_cte_depth: u32) -> Result<Self, String> {
+    fn from_env(max_cte_depth: u32, secrets: &dyn SecretProvider) -> Result<Self, String> {
         let url = env::var("CLICKHOUSE_URL").map_err(|_| "CLICKHOUSE_URL not set".to_string())?;
         let cluster_name = env::var("CLICKHOUSE_CLUSTER").ok();
+        // The pool password resolves through the selected secret provider
+        // (§4.2, logical name `clickhouse_password`); URL/user/database
+        // are not secrets and stay direct env reads. Under the env
+        // provider an unset password keeps today's empty-password local
+        // allowance; under any other provider a missing secret is a
+        // startup error naming the logical secret — never an env fallback.
+        let password = match secrets.get("clickhouse_password") {
+            Ok(secret) => secret.as_str().to_string(),
+            Err(SecurityError::SecretNotFound { .. })
+                if secrets.allows_missing_clickhouse_password() =>
+            {
+                String::new()
+            }
+            Err(e) => return Err(e.to_string()),
+        };
 
         Ok(Self {
             urls: vec![url],
             cluster_name,
             user: env::var("CLICKHOUSE_USER").map_err(|_| "CLICKHOUSE_USER not set".to_string())?,
-            // Allow empty password for local development
-            password: env::var("CLICKHOUSE_PASSWORD").unwrap_or_default(),
+            password,
             // Database is optional - defaults to "default". All queries use fully-qualified table names anyway.
             database: env::var("CLICKHOUSE_DATABASE").unwrap_or_else(|_| "default".to_string()),
             max_cte_depth,
@@ -400,6 +416,7 @@ fn build_cluster_urls(seed_url: &str, hosts: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::security::{EnvSecretProvider, FileSecretProvider};
     use serial_test::serial;
 
     #[tokio::test]
@@ -416,7 +433,9 @@ mod tests {
             env::set_var("CLICKHOUSE_DATABASE", "test_db");
         }
 
-        let pool = RoleConnectionPool::new(100).await.unwrap();
+        let pool = RoleConnectionPool::new(100, &EnvSecretProvider)
+            .await
+            .unwrap();
 
         // Get clients for different roles
         let _default = pool.get_client(None).await;
@@ -445,7 +464,7 @@ mod tests {
             env::remove_var("CLICKHOUSE_CLUSTER");
         }
 
-        let config = ConnectionConfig::from_env(100).unwrap();
+        let config = ConnectionConfig::from_env(100, &EnvSecretProvider).unwrap();
         assert_eq!(config.urls.len(), 1);
         assert_eq!(config.urls[0], "http://localhost:8123");
         assert!(config.cluster_name.is_none());
@@ -463,7 +482,7 @@ mod tests {
             env::set_var("CLICKHOUSE_CLUSTER", "my_cluster");
         }
 
-        let config = ConnectionConfig::from_env(100).unwrap();
+        let config = ConnectionConfig::from_env(100, &EnvSecretProvider).unwrap();
         assert_eq!(config.cluster_name, Some("my_cluster".to_string()));
         // URLs still just seed before discovery
         assert_eq!(config.urls.len(), 1);
@@ -474,6 +493,45 @@ mod tests {
         unsafe {
             env::remove_var("CLICKHOUSE_CLUSTER");
         }
+    }
+
+    #[test]
+    #[serial]
+    fn test_from_env_resolves_clickhouse_password_via_provider() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("clickhouse_password"), "file-pw\n")
+            .expect("write secret file");
+        // SAFETY: `#[serial]`; restored below.
+        unsafe {
+            env::set_var("CLICKHOUSE_URL", "http://localhost:8123");
+            env::set_var("CLICKHOUSE_USER", "test_user");
+            env::set_var("CLICKHOUSE_PASSWORD", "env-pw");
+            env::remove_var("CLICKHOUSE_CLUSTER");
+        }
+        // File provider present: file value wins, env var untouched/read.
+        let config = ConnectionConfig::from_env(100, &FileSecretProvider::new(dir.path()))
+            .expect("file provider resolves");
+        assert_eq!(config.password, "file-pw");
+
+        // File provider missing file: startup error naming the logical
+        // secret, even though the env var is set (no cross-provider fallback).
+        let empty = tempfile::tempdir().expect("tempdir");
+        let err = ConnectionConfig::from_env(100, &FileSecretProvider::new(empty.path()))
+            .err()
+            .expect("missing file must fail");
+        assert!(err.contains("clickhouse_password"), "{err}");
+
+        // Env provider legacy allowance: unset CLICKHOUSE_PASSWORD is an
+        // empty password (local dev), exactly as before this slice.
+        // SAFETY: still inside the serialized test.
+        unsafe { env::remove_var("CLICKHOUSE_PASSWORD") };
+        let config = ConnectionConfig::from_env(100, &EnvSecretProvider)
+            .expect("env empty password allowance");
+        assert_eq!(config.password, "");
+        // SAFETY: still inside the serialized test.
+        unsafe { env::set_var("CLICKHOUSE_PASSWORD", "env-pw") };
+        let config = ConnectionConfig::from_env(100, &EnvSecretProvider).expect("env resolves");
+        assert_eq!(config.password, "env-pw");
     }
 
     #[tokio::test]
@@ -523,7 +581,7 @@ mod tests {
             env::remove_var("CLICKHOUSE_CLUSTER");
         }
 
-        let mut config = ConnectionConfig::from_env(100).unwrap();
+        let mut config = ConnectionConfig::from_env(100, &EnvSecretProvider).unwrap();
         // Simulate multi-node by adding URLs manually
         config.urls = vec![
             "http://node1:8123".to_string(),
