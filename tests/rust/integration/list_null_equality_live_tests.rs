@@ -6,6 +6,8 @@
 //!
 //! Skipped without `CLICKHOUSE_URL`, like the distinct-key live tier.
 
+use std::collections::HashMap;
+
 use serde_json::Value;
 
 use clickgraph::graph_catalog::config::GraphSchemaConfig;
@@ -365,4 +367,154 @@ async fn list_shapes_main_answered_on_live_clickhouse() {
         let got = rows(q).await;
         assert_eq!(&got[0]["e"], want, "{q}");
     }
+}
+
+/// #1664: one bound value as the server's substitution spells it, for the
+/// shapes these rows use (numbers, strings, NULL, lists thereof).
+fn bind_value(value: &Value) -> String {
+    match value {
+        Value::Null => "NULL".to_string(),
+        Value::Bool(b) => if *b { "1" } else { "0" }.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'")),
+        Value::Array(items) => format!(
+            "[{}]",
+            items.iter().map(bind_value).collect::<Vec<_>>().join(", ")
+        ),
+        other => panic!("unsupported live-test parameter: {other}"),
+    }
+}
+
+/// The rows of `cypher` translated with `params` bound (#1664: the kinds
+/// travel with the translation, the values substitute into the SQL, as
+/// HTTP `/query` and Bolt do), run on the live ClickHouse.
+async fn rows_with_params(
+    cypher: &str,
+    schema: &clickgraph::graph_catalog::graph_schema::GraphSchema,
+    params: &[(&str, Value)],
+) -> Vec<Value> {
+    let params: HashMap<String, Value> = params
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.clone()))
+        .collect();
+    let (_, stmt) = clickgraph::open_cypher_parser::parse_cypher_statement(cypher).unwrap();
+    let sql = clickgraph::translate::translate_read(
+        stmt,
+        schema,
+        clickgraph::translate::ReadOptions {
+            cypher: cypher.to_string(),
+            parameter_kinds: clickgraph::bound_plan::lower::param_kinds_of(&params),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .sql;
+    // Longest names first, so `$l` never eats the head of `$long`.
+    let mut names: Vec<&String> = params.keys().collect();
+    names.sort_by_key(|k| std::cmp::Reverse(k.len()));
+    let mut sql = sql;
+    for name in names {
+        sql = sql.replace(&format!("${name}"), &bind_value(&params[name]));
+    }
+    let text = run(sql, cypher).await;
+    let json: Value = serde_json::from_str(&text).unwrap();
+    json["data"].as_array().unwrap().clone()
+}
+
+/// #1664: the issue's table on a live ClickHouse: a NULL inside a list
+/// parameter answers NULL (not false) under `=`, `<>` and `NOT`, and a
+/// null-valued parameter element inside a literal list does the same;
+/// an empty list parameter keeps the plain comparison (no Code 48).
+#[tokio::test]
+async fn list_parameter_null_elements_on_live_clickhouse() {
+    if std::env::var("CLICKHOUSE_URL").is_err() {
+        println!("skipping: CLICKHOUSE_URL not set (offline suite)");
+        return;
+    }
+    for ddl in [
+        "CREATE DATABASE IF NOT EXISTS ln1664",
+        "DROP TABLE IF EXISTS ln1664.tags",
+        "CREATE TABLE ln1664.tags (id UInt64, nums Array(Int64)) \
+         ENGINE = MergeTree ORDER BY id",
+        "INSERT INTO ln1664.tags VALUES (1, [1, 2])",
+        "DROP TABLE IF EXISTS ln1664.users",
+        "CREATE TABLE ln1664.users (user_id Int64) ENGINE = MergeTree ORDER BY user_id",
+        "INSERT INTO ln1664.users VALUES (7)",
+    ] {
+        run(ddl.to_string(), ddl).await;
+    }
+    let schema = GraphSchemaConfig::from_yaml_str(
+        "graph_schema:\n  nodes:\n    \
+         - label: Tag\n      database: ln1664\n      table: tags\n      node_id: id\n      \
+         column_types: {id: UInt64, nums: 'Array(Int64)'}\n      \
+         property_mappings: {id: id, nums: nums}\n    \
+         - label: User\n      database: ln1664\n      table: users\n      node_id: user_id\n      \
+         column_types: {user_id: Int64}\n      property_mappings: {user_id: user_id}\n  \
+         edges: []\n",
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap();
+    let (t, f, null) = (Value::Bool(true), Value::Bool(false), Value::Null);
+    // `t.nums = $l`, `l = [1, null]` against `[1, 2]`: NULL, and under
+    // `<>` / `NOT` alike. In `[$l]` (`IN` of a list) the same.
+    let q = "MATCH (t:Tag) RETURN t.nums = $l AS e, t.nums <> $l AS ne, \
+             NOT (t.nums = $l) AS no, t.nums IN [$l] AS i";
+    let got = rows_with_params(q, &schema, &[("l", serde_json::json!([1, null]))]).await;
+    assert_eq!(got.len(), 1, "{q}: {got:?}");
+    for col in ["e", "ne", "no", "i"] {
+        assert_eq!(got[0][col], null, "{q} {col}: {:?}", got[0]);
+    }
+    // `$l = $m`: a NULL pair answers NULL; a differing pair answers first.
+    let q = "RETURN $l = $m AS e, $l <> $m AS ne";
+    let got = rows_with_params(
+        q,
+        &schema,
+        &[
+            ("l", serde_json::json!([1, null])),
+            ("m", serde_json::json!([1, 2])),
+        ],
+    )
+    .await;
+    assert_eq!(got[0]["e"], null, "{q}: {:?}", got[0]);
+    assert_eq!(got[0]["ne"], null, "{q}: {:?}", got[0]);
+    let got = rows_with_params(
+        q,
+        &schema,
+        &[
+            ("l", serde_json::json!([1, null])),
+            ("m", serde_json::json!([9, 2])),
+        ],
+    )
+    .await;
+    assert_eq!(got[0]["e"], f, "{q}: {:?}", got[0]);
+    assert_eq!(got[0]["ne"], t, "{q}: {:?}", got[0]);
+    // Strings pair the same way.
+    let got = rows_with_params(
+        q,
+        &schema,
+        &[
+            ("l", serde_json::json!(["a", null])),
+            ("m", serde_json::json!(["a", "b"])),
+        ],
+    )
+    .await;
+    assert_eq!(got[0]["e"], null, "{q}: {:?}", got[0]);
+    // `[u.user_id] = [$i]`: NULL for a null `i`, the plain answer else.
+    let q = "MATCH (u:User) RETURN [u.user_id] = [$i] AS e";
+    for (i, want) in [
+        (serde_json::json!(null), &null),
+        (serde_json::json!(7), &t),
+        (serde_json::json!(8), &f),
+    ] {
+        let got = rows_with_params(q, &schema, &[("i", i)]).await;
+        assert_eq!(&got[0]["e"], want, "{q}: {:?}", got[0]);
+    }
+    // An empty list parameter is unproved: the plain comparison answers
+    // false (the zip would be Code 48 on 25.8).
+    let q = "MATCH (t:Tag) RETURN t.nums = $l AS e";
+    let got = rows_with_params(q, &schema, &[("l", serde_json::json!([]))]).await;
+    assert_eq!(got[0]["e"], f, "{q}: {:?}", got[0]);
+    run("DROP TABLE IF EXISTS ln1664.tags".to_string(), "cleanup").await;
+    run("DROP TABLE IF EXISTS ln1664.users".to_string(), "cleanup").await;
 }

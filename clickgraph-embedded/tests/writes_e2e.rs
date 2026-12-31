@@ -251,22 +251,61 @@ fn detach_delete_of_two_matched_nodes() {
     );
 }
 
-/// A SET clause reads what the clause before it wrote.
+/// A SET clause reads what the clause before it wrote. (Before
+/// #1436's first-value types this set `a.age` from `a.name`'s string;
+/// `age` is now an integer column once an integer sets it, so the
+/// second SET reads the first's integer instead.)
 #[test]
 fn set_clauses_apply_in_order() {
     let Some(conn) = conn() else { return };
     person(&conn, "sd1", 30);
-    conn.query(
-        "MATCH (a:Person) WHERE a.person_id = 'sd1' SET a.name = 'renamed' SET a.age = a.name",
-    )
-    .expect("two SET clauses");
+    conn.query("MATCH (a:Person) WHERE a.person_id = 'sd1' SET a.age = 31 SET a.age = a.age + 1")
+        .expect("two SET clauses");
     let mut result = conn
         .query("MATCH (a:Person) WHERE a.person_id = 'sd1' RETURN a.age AS v")
         .expect("read back");
-    // The column is a string (this schema declares no property types).
+    assert_eq!(result.next().unwrap().get("v").unwrap().as_i64(), Some(32));
+}
+
+/// #1436: an integer first value makes `age` an integer column, so
+/// a later string write to it — by Cypher or by `create_node` — is
+/// an error and writes nothing; the integer value is still there.
+#[test]
+fn mismatched_property_type_writes_nothing() {
+    let Some(conn) = conn() else { return };
+    person(&conn, "tv1", 30);
+    let err = conn
+        .query("MATCH (a:Person) WHERE a.person_id = 'tv1' SET a.age = 'old'")
+        .expect_err("a string into the integer age column");
+    assert!(err.to_string().contains("property type mismatch"), "{err}");
+    // The direct API goes through the same check.
+    let mut props = std::collections::HashMap::new();
+    props.insert(
+        "person_id".to_string(),
+        clickgraph_embedded::Value::String("tv2".to_string()),
+    );
+    props.insert(
+        "age".to_string(),
+        clickgraph_embedded::Value::String("old".to_string()),
+    );
+    let err = conn
+        .create_node("Person", props)
+        .expect_err("create_node mismatch");
+    assert!(err.to_string().contains("property type mismatch"), "{err}");
     assert_eq!(
-        result.next().unwrap().get("v").unwrap().as_str(),
-        Some("renamed")
+        count(
+            &conn,
+            "MATCH (a:Person) WHERE a.person_id IN ['tv1', 'tv2'] RETURN count(a) AS c"
+        ),
+        1,
+        "tv1 kept, tv2 never written"
+    );
+    let mut result = conn
+        .query("MATCH (a:Person) WHERE a.person_id = 'tv1' RETURN a.age")
+        .expect("read back");
+    assert_eq!(
+        result.next().unwrap().get("a.age").unwrap().as_i64(),
+        Some(30)
     );
 }
 

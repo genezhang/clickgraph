@@ -31,6 +31,12 @@ use crate::server::bolt_protocol::result_transformer::{ReturnItemMetadata, Retur
 pub struct ReadOptions {
     pub tenant_id: Option<String>,
     pub view_parameter_values: Option<HashMap<String, String>>,
+    /// The bound query parameters' kinds (#1664,
+    /// `bound_plan::lower::param_kinds_of`): computed by the caller from
+    /// the values it substitutes after translation (HTTP `parameters`,
+    /// Bolt RUN parameters). Empty (the library, SQL-only output, an
+    /// unbound parameter): a list comparison keeps its plain spelling.
+    pub parameter_kinds: HashMap<String, crate::bound_plan::lower::ParamKind>,
     /// The query text `statement` was parsed from (comments stripped): the
     /// bound plan (P-4c) parses it with the clause-list parser.
     pub cypher: String,
@@ -669,6 +675,7 @@ fn bound_plan_or_reason(
                 options.tenant_id.as_deref(),
                 options.view_parameter_values.as_ref(),
             ),
+            parameter_kinds: options.parameter_kinds.clone(),
             neo4j_compat: options
                 .neo4j_compat
                 .unwrap_or_else(crate::server::query_context::server_neo4j_compat),

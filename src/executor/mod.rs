@@ -19,6 +19,7 @@ pub use errors::ExecutorError;
 pub mod chdb_embedded;
 #[cfg(feature = "embedded")]
 pub mod data_loader;
+pub mod property_types;
 pub mod source_resolver;
 
 #[cfg(feature = "databricks")]

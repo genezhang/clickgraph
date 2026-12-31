@@ -5,7 +5,8 @@
 use std::collections::HashMap;
 
 use crate::bound_plan::lower::{
-    lower_statement, GraphType, IdLookup, LowerOptions, ResultColumn, ResultKind,
+    lower_statement, param_kind, param_kinds_of, GraphType, IdLookup, LowerOptions, ParamKind,
+    ResultColumn, ResultKind,
 };
 use crate::graph_catalog::config::GraphSchemaConfig;
 use crate::graph_catalog::graph_schema::GraphSchema;
@@ -1235,9 +1236,11 @@ fn what_is_not_lowered_yet() {
         "MATCH p = (a:User)-[:FOLLOWS|LIKED*1..2]->(b) RETURN [x IN nodes(p) | x.name] AS n",
         "nodes() of a path other than",
     );
+    // (`head`/`last`/`tail` of a walk's nodes lower since #1378 residual,
+    // `head_last_and_tail_of_lists_of_nodes_1378`; `reverse` does not.)
     not_lowered(
-        "MATCH p = (a:User)-[:FOLLOWS*1..2]->(b:User) RETURN head(nodes(p)) AS n",
-        "head() of nodes or relationships of a list",
+        "MATCH p = (a:User)-[:FOLLOWS*1..2]->(b:User) RETURN reverse(nodes(p)) AS n",
+        "reverse() of nodes or relationships of a list",
     );
     // `min`/`max` of a list of nodes stays loud (S15b, #1378): Neo4j orders
     // by elementId, ClickHouse tuples lexicographically by property slots.
@@ -8135,9 +8138,11 @@ fn what_a_list_of_nodes_does_not_lower_yet() {
         "MATCH (a:User) WITH collect(a) AS l UNWIND l AS x RETURN x.nope AS n",
         "an undeclared property of a list's node or relationship",
     );
+    // (`head`/`last`/`tail` of a list of nodes lower since the #1378
+    // residual, `head_last_and_tail_of_lists_of_nodes_1378`.)
     not_lowered(
-        "MATCH (a:User) WITH collect(a) AS l RETURN head(l) AS f",
-        "head() of nodes or relationships of a list",
+        "MATCH (a:User) WITH collect(a) AS l RETURN reverse(l) AS f",
+        "reverse() of nodes or relationships of a list",
     );
     not_lowered(
         "MATCH (a:User), (b:User) RETURN coalesce(a, b) AS n",
@@ -9406,10 +9411,135 @@ fn element_and_slice_of_a_list_of_nodes_1378() {
 
 #[test]
 fn min_of_a_list_of_nodes_is_refused_1378() {
-    // Also pinned in `what_is_not_lowered_yet`.
+    // Also pinned in `what_is_not_lowered_yet`. `min`/`max` of a node list
+    // stays refused (#1378 residual, S15b): Neo4j orders lists by their
+    // elements' elementIds, ClickHouse by the tuple slots, so a lowered
+    // `min` can silently pick a different list; the order-key spelling
+    // needs its own live oracle proof. A map holding a node list and
+    // `reverse()` of one stay refused alike (below / in
+    // `what_a_list_of_nodes_does_not_lower_yet`).
     not_lowered(
         "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN min(bs) AS m",
         "min() of lists of nodes or relationships",
+    );
+}
+
+/// #1378 residual (S15b): `head` / `last` / `tail` of a list of nodes or
+/// relationships, and of a list of such lists, lower as for a subscript /
+/// slice (S15b): an element out of range (or of a NULL list) is the NULL
+/// element, a list out of range is NULL held as `[]` (`list_null`), and
+/// `tail` is the slice from the second element. A map holding a node list
+/// stays refused: reading its key back would lose the element kind.
+#[test]
+fn head_last_and_tail_of_lists_of_nodes_1378() {
+    for q in [
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN head(bs) AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN last(bs) AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN tail(bs) AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN last(bs).name AS n, \
+         head(bs).age AS a2",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN count(head(bs)) AS c, \
+         count(tail(bs)) AS d, count(last(bs)) AS e",
+        "MATCH p = (a:User)-[:FOLLOWS]->(b:User) RETURN head(nodes(p)) AS x, tail(nodes(p)) AS y, \
+         last(relationships(p)) AS z",
+        // Of a list of node lists (and deeper): the element is a node list.
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN head(collect(bs)) AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN head([[a, b], [b]]) AS x, \
+         last([[a, b], [b]]) AS y, tail([[a, b], [b]]) AS z",
+        "MATCH p = (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(nodes(p)) AS nss \
+         RETURN head(nss) AS x, last(nss) AS y, tail(nss) AS z",
+        "MATCH p = (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(nodes(p)) AS nss \
+         RETURN head(nss)[0] AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs WITH head(collect(bs)) AS ns \
+         RETURN ns AS l",
+        "MATCH (a:User) WITH a, CASE WHEN a.age > 26 THEN [[a]] END AS nss RETURN head(nss) AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN head([[[a, b]]]) AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN size(head([[a, b]])) AS n, \
+         count(head([[a, b]])) AS c",
+    ] {
+        sql(q);
+    }
+    // Of one node list, `head` is bounds-checked like `bs[0]`: a NULL
+    // element outside the list, never a tuple of slot defaults.
+    has(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN head(bs) AS x",
+        &[
+            "CASE WHEN length(w1.v4) = 0 THEN tuple(NULL,",
+            "arrayElementOrNull(w1.v4, 1)",
+        ],
+    );
+    has(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN last(bs) AS x",
+        &["arrayElementOrNull(w1.v4, if((-1) >= 0, (-1)+1, (-1)))"],
+    );
+    // A property of the head reads its tuple slot (and the index is the
+    // first element's, not the second's).
+    has(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN head(bs).name AS n",
+        &[
+            "tupleElement(CASE WHEN length(w1.v4) = 0 THEN tuple(NULL,",
+            "arrayElementOrNull(w1.v4, 1)",
+        ],
+    );
+    // Of a list of node lists, `head` reads through `arrayElementOrNull`.
+    has(
+        "MATCH p = (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(nodes(p)) AS nss \
+         RETURN head(nss) AS x",
+        &["arrayElementOrNull("],
+    );
+    has(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN tail(bs) AS x",
+        &["arraySlice(w1.v4, 2)"],
+    );
+    // A map holding a node list, and grouping by a `head` that may be NULL
+    // (its held `[]` would merge with the empty list), stay loud.
+    not_lowered(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN {bs: [a, b]} AS m",
+        "a map of nodes or relationships of a list",
+    );
+    not_lowered(
+        "MATCH p = (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(nodes(p)) AS nss \
+         RETURN head(nss) AS x, count(*) AS c",
+        "grouping by a list of nodes or relationships that may be NULL",
+    );
+}
+
+/// #1378 residual (S15b): three levels of nesting — `count` (DISTINCT or
+/// not) and `collect` of a list of lists of node lists count/collect rows
+/// (a present list counts once, as at one and two levels), never the
+/// per-row sizes the legacy pipeline answered.
+#[test]
+fn count_and_collect_of_three_levels_of_node_lists_1378() {
+    for q in [
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN [[[a, b]]] AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN count([[[a]]]) AS c",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN count(DISTINCT [[[a]]]) AS c",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN count([[[a]]][0..1]) AS c",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
+         WITH collect(bs) AS x RETURN x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN collect(DISTINCT [[a, b]]) AS x",
+        "MATCH (a:User) WITH a, CASE WHEN a.age > 26 THEN [[[a]]] END AS l \
+         RETURN count(l) AS c",
+    ] {
+        sql(q);
+    }
+    // Nested aggregates in one pipe stage refuse loudly (they used to
+    // inline into aggregate-in-aggregate SQL, Code 184 live).
+    for q in [
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
+         RETURN collect(collect(bs)) AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
+         RETURN count(collect(bs)) AS c",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN collect(collect(b)) AS x",
+    ] {
+        not_lowered(q, "nested aggregate");
+    }
+    // A list of node lists that may be NULL is no `collect()` argument
+    // (its held `[]` would be collected as a list).
+    not_lowered(
+        "MATCH (a:User) WITH a, [x IN split(CASE WHEN a.age > 26 THEN 'x' END, ',') | [a]] AS l \
+         RETURN collect(l) AS ls",
+        "collect() of lists of nodes or relationships",
     );
 }
 
@@ -11452,6 +11582,274 @@ fn list_equality_depth_cap_1478() {
         depth5.contains("w1.v0 = [[[[[1, 2]]]]]") && !depth5.contains("arrayZip"),
         "not the plain `=` in\n{depth5}"
     );
+}
+
+/// #1664: the kind of a bound parameter's JSON value: all numbers (an
+/// integer and a float together: numbers compare across their types) or
+/// all strings, NULLs among them, prove a list; a scalar number, string
+/// or NULL proves its element kind inside a literal list; booleans, an
+/// empty or all-NULL list, mixed or nested values and objects prove
+/// nothing (the zip refuses some of those, Code 48/43).
+#[test]
+fn param_kind_from_json_value_1664() {
+    use serde_json::json;
+    for (value, want) in [
+        (json!(1), Some(ParamKind::Num)),
+        (json!(1.5), Some(ParamKind::Num)),
+        (json!("a"), Some(ParamKind::Str)),
+        (json!(null), Some(ParamKind::Null)),
+        (json!(true), None),
+        (json!([1, null]), Some(ParamKind::ListNum)),
+        (json!([1, 2.5]), Some(ParamKind::ListNum)),
+        (json!(["a", null]), Some(ParamKind::ListStr)),
+        (json!([null, 1]), Some(ParamKind::ListNum)),
+        (json!([]), None),
+        (json!([null, null]), None),
+        (json!([1, "a"]), None),
+        (json!([[1], null]), None),
+        (json!([true, false]), None),
+        (json!({"a": 1}), None),
+        (json!([{"a": 1}]), None),
+    ] {
+        assert_eq!(param_kind(&value), want, "{value}");
+    }
+    let kinds = param_kinds_of(&HashMap::from([
+        ("l".to_string(), json!([1, null])),
+        ("b".to_string(), json!(true)),
+        ("i".to_string(), json!(null)),
+    ]));
+    assert_eq!(
+        kinds,
+        HashMap::from([
+            ("l".to_string(), ParamKind::ListNum),
+            ("i".to_string(), ParamKind::Null),
+        ])
+    );
+}
+
+/// The issue's schema (#1664), with its column types declared: `Tag.nums`
+/// an `Array(Int64)`, `User.user_id` an `Int64`.
+fn schema_1664() -> GraphSchema {
+    GraphSchemaConfig::from_yaml_str(
+        r#"
+name: lower_param_list_null
+graph_schema:
+  nodes:
+    - label: Tag
+      database: db
+      table: tags
+      node_id: id
+      column_types: {id: UInt64, nums: 'Array(Int64)'}
+      property_mappings: {id: id, nums: nums}
+    - label: User
+      database: db
+      table: users
+      node_id: user_id
+      column_types: {user_id: Int64}
+      property_mappings: {user_id: user_id}
+  edges: []
+"#,
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap()
+}
+
+/// Lower `q` over [`schema_1664`] with `params` bound (#1664).
+fn lowered_typed_with_params(q: &str, params: &[(&str, serde_json::Value)]) -> String {
+    lowered(
+        q,
+        &schema_1664(),
+        &LowerOptions {
+            parameter_kinds: param_kinds_of(
+                &params
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.clone()))
+                    .collect(),
+            ),
+            ..LowerOptions::default()
+        },
+    )
+}
+
+/// Lower `q` with `params` bound (#1664), as HTTP / Bolt bind them.
+fn lowered_with_params(q: &str, params: &[(&str, serde_json::Value)]) -> String {
+    let kinds = param_kinds_of(
+        &params
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect(),
+    );
+    lowered(
+        q,
+        &social(),
+        &LowerOptions {
+            parameter_kinds: kinds,
+            ..LowerOptions::default()
+        },
+    )
+}
+
+/// #1664: a list parameter of all numbers or all strings compares
+/// NULL-aware (#1478's CASE), in `=`, `<>`, `NOT` and `IN`, returned or
+/// in a WHERE; the issue's rows (`t.nums = $l` with `l = [1, null]`,
+/// `$l = $m`) spell the zip over the `$` placeholders substitution fills.
+#[test]
+fn list_parameter_equality_is_null_aware_1664() {
+    use serde_json::json;
+    // `$l = $m`, `l = [1, null]`, `m = [1, 2]`.
+    let got = lowered_with_params(
+        "RETURN $l = $m AS e",
+        &[("l", json!([1, null])), ("m", json!([1, 2]))],
+    );
+    assert!(
+        got.contains("arrayZip($l, arrayResize($m, length($l)))"),
+        "no zip in\n{got}"
+    );
+    assert!(
+        got.contains("p.1 IS NULL OR p.2 IS NULL"),
+        "no NULL-pair predicate in\n{got}"
+    );
+    // The issue's first row itself: `t.nums = $l`, `t.nums` an
+    // `Array(Int64)` column, `l = [1, null]`.
+    let got = lowered_typed_with_params(
+        "MATCH (t:Tag) RETURN t.nums = $l AS e, t.nums <> $l AS f",
+        &[("l", json!([1, null]))],
+    );
+    assert!(
+        got.contains("arrayZip(v0.nums, arrayResize($l, length(v0.nums)))"),
+        "no zip in\n{got}"
+    );
+    assert!(!got.contains("= $l AS"), "plain `=` in\n{got}");
+    // A proved list against `$l` (`t.nums = $l`'s shape), `<>` differs-first.
+    let got = lowered_with_params(
+        "UNWIND [[1, 2]] AS a RETURN a = $l AS e, a <> $l AS f, NOT (a = $l) AS g",
+        &[("l", json!([1, null]))],
+    );
+    assert!(
+        got.contains("arrayResize($l, length(w1.v0))"),
+        "no zip in\n{got}"
+    );
+    assert!(
+        got.contains("length(w1.v0) <> length($l) THEN true"),
+        "no differs-first arm in\n{got}"
+    );
+    assert!(!got.contains("= $l AS"), "plain `=` in\n{got}");
+    // Strings, and an integer/float mix (one number kind).
+    for (q, params) in [
+        (
+            "UNWIND [['a', 'b']] AS a RETURN a = $l AS e",
+            vec![("l", json!(["b", null]))],
+        ),
+        (
+            "RETURN $l = $m AS e",
+            vec![("l", json!([1, 2.5])), ("m", json!([1.5, 2]))],
+        ),
+    ] {
+        let got = lowered_with_params(q, &params);
+        assert!(got.contains("arrayZip("), "{q}: no zip in\n{got}");
+    }
+    // In a WHERE (masked there, spelled alike) and in `IN` of a list.
+    let got = lowered_with_params(
+        "UNWIND [[1, 2], [1, null]] AS a WITH a WHERE a = $l RETURN count(*) AS n",
+        &[("l", json!([1, null]))],
+    );
+    assert!(got.contains("arrayZip("), "no zip in WHERE in\n{got}");
+    let got = lowered_with_params(
+        "UNWIND [[1, 2]] AS a RETURN a IN [$l] AS e",
+        &[("l", json!([1, null]))],
+    );
+    assert!(
+        got.contains("arrayZip(__cg_in,"),
+        "no per-element zip in\n{got}"
+    );
+    // A scalar `IN` keeps its `has()` spelling (#1478): already NULL-aware
+    // through `in_values`, whatever the list's kind.
+    let got = lowered_with_params(
+        "UNWIND [2] AS x RETURN x IN $l AS e",
+        &[("l", json!([1, null]))],
+    );
+    assert!(
+        got.contains("has(") && !got.contains("arrayZip"),
+        "scalar IN changed:\n{got}"
+    );
+}
+
+/// #1664 exclusions: an unbound parameter (SQL-only output), an empty,
+/// mixed, nested, boolean or all-NULL list parameter, an object, and a
+/// NULL whole operand keep today's plain spelling (no zip).
+#[test]
+fn list_parameter_equality_unproved_is_as_before_1664() {
+    use serde_json::json;
+    let q = "UNWIND [[1, 2]] AS a RETURN a = $l AS e, a <> $l AS f, a IN [$l] AS g";
+    for params in [
+        vec![],
+        vec![("l", json!([]))],
+        vec![("l", json!([1, "a"]))],
+        vec![("l", json!([[1], null]))],
+        vec![("l", json!([true, false]))],
+        vec![("l", json!([null, null]))],
+        vec![("l", json!({"a": 1}))],
+        vec![("l", json!(null))],
+    ] {
+        let got = lowered_with_params(q, &params);
+        assert!(!got.contains("arrayZip"), "{params:?}: a zip in\n{got}");
+    }
+    // The same query through the read seam with no kinds bound (the
+    // library / SQL-only path) is the plain spelling too.
+    let got = squash(&sql("UNWIND [[1, 2]] AS a RETURN a = $l AS e"));
+    assert!(!got.contains("arrayZip"), "a zip in\n{got}");
+}
+
+/// #1664: a null-valued scalar parameter inside a literal list proves
+/// that list's elements NULL: its pair is NULL whatever the other side
+/// holds (lengths still differ first), so `[$i]` (`i = null`) pairs with
+/// a proved list of numbers or strings at depth 1, and a NULL parameter
+/// among proved elements is skipped as a NULL literal is. A pure `[null]`
+/// keeps #1478's plain spelling.
+#[test]
+fn null_parameter_element_in_literal_list_1664() {
+    use serde_json::json;
+    // The issue's row: `[u.user_id] = [$i]`, `i = null`.
+    let got = lowered_typed_with_params(
+        "MATCH (u:User) RETURN [u.user_id] = [$i] AS e",
+        &[("i", json!(null))],
+    );
+    assert!(
+        got.contains("arrayZip(") && got.contains("p.1 IS NULL OR p.2 IS NULL"),
+        "no zip in\n{got}"
+    );
+    assert!(!got.contains("= [$i]"), "plain `=` in\n{got}");
+    // The same seam over an unwound number, a numbered scalar parameter,
+    // proved elements beside the NULL one, and a string.
+    for (q, params) in [
+        (
+            "UNWIND [1] AS u RETURN [u] = [$i] AS e",
+            vec![("i", json!(null))],
+        ),
+        (
+            "UNWIND [1] AS u RETURN [u] = [$i] AS e",
+            vec![("i", json!(5))],
+        ),
+        (
+            "UNWIND [1] AS u RETURN [u, $i] = [1, 2] AS e",
+            vec![("i", json!(null))],
+        ),
+        (
+            "UNWIND [['a']] AS a RETURN a = [$i] AS e",
+            vec![("i", json!("b"))],
+        ),
+        (
+            "UNWIND [1] AS u RETURN [$i] IN [[1, 2]] AS e",
+            vec![("i", json!(null))],
+        ),
+    ] {
+        let got = lowered_with_params(q, &params);
+        assert!(got.contains("arrayZip("), "{q}: no zip in\n{got}");
+    }
+    // A pure `[null]` (no parameter) is #1478's as before.
+    let got = squash(&sql("UNWIND [1] AS u RETURN [u] = [null] AS e"));
+    assert!(!got.contains("arrayZip"), "a zip in\n{got}");
 }
 
 /// #1412: a simple CASE compares with `=`, three-valued: a NULL input or
