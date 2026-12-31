@@ -191,3 +191,77 @@ Defer if Phase 1–4 burns more than estimated. CREATE/SET/DELETE covers the com
 | 4 | TCK + hardening | 0.5w | 4.9w |
 | Buffer | unknowns, polish | 0.5w | **5.4w MVP** |
 | 5 | MERGE | 1w | **6.4w with MERGE** |
+
+---
+
+## Wave 4 embedded fidelity (2026-12-28)
+
+### #1436 — undeclared property types are created as String (rewritten 2026-12-29)
+
+**Problem.** On a writable schema with no declared property type, a value
+written by a Cypher write reads back as text: `SET a.age = 26` then
+`RETURN a.age` yields `String("26")`, and counts come back quoted the same
+way. `clickgraph-embedded/tests/writes_e2e.rs`
+(`create_node_then_match_back`, `set_property_changes_value`) fails its
+read-backs on a Linux chdb host.
+
+**Cause (corrected).** The writable table's column is created as `String`
+when no type is declared (`data_loader.rs`, the `"String"` fallback), so
+the database itself holds the text `26` — there is no quoted integer to
+unquote. The chdb session setting
+`output_format_json_quote_64bit_integers = 0` therefore has no effect
+(verified on Linux: the tests fail identically with and without it, and
+with `property_types: {age: integer}` the value reads back as
+`Int64(9007199254740993)` without it). An earlier version of this section
+blamed the setting; that was wrong.
+
+**Rejected: `Dynamic` columns.** ClickHouse's `Dynamic` type keeps each
+value's type, which is the shape wanted, but `sum`, `max` and `IN` fail
+on it, and so do `ORDER BY` and grouping without extra settings.
+
+**Decision: the first value written sets an undeclared property's type.**
+After `CREATE (:Person {age: 26})`, `age` is an integer column.
+
+- NULL doesn't set a type; the next real value does. Until then the
+  property reads as NULL.
+- A later value of another type is an error, and nothing is written.
+  ClickHouse raises no such error, so the check is ours — one check
+  serves both this rule and declared-type mismatches (the strict-types
+  Decision 0.5 gap tracked in #1665; it is not enforced today even for
+  declared types).
+- The type must survive reopening a `session_dir`. A column that is text
+  only because no value has set its type yet must be distinguishable
+  from one that really is text.
+- Tables that already exist keep their columns.
+- It applies to edges, and to `create_node` / `create_nodes` and the
+  other write methods as well as Cypher writes.
+
+**Acceptance.** `writes_e2e` (`create_node_then_match_back`,
+`set_property_changes_value`) passes on a host where chdb links; the
+`COUNT { }` in `SET` test stays. The chdb session setting is dropped.
+
+### #1447 — write dispatch over every UNION arm (already fixed; live proof pending)
+
+**Evidence it is already fixed upstream.** The dispatcher no longer reads
+only the first arm's legacy parse: `Connection::query_async`
+(`clickgraph-embedded/src/connection.rs`) parses the shared prepared
+statement and decides writes with `prepared.targets.is_write()` over every
+arm (comment cites #1447), then enters `bound_plan::write::plan_write`. The
+fix landed in `3bf3f30f` (#1504). Existing pins: `write_in_any_arm`
+(`src/translate/prepared.rs`), `a_write_in_a_later_union_arm_routes_to_the_write_path`
+(connection unit test, capturing executor), and the live
+`a_write_in_a_later_union_arm_is_refused_by_the_write_planner` in
+`writes_e2e.rs` (plus its `CYPHER` prelude check). This wave adds the missing
+unit pin that a `COUNT { … }` subquery inside a `SET` reaches the write
+pipeline (a write-planner answer, never the legacy parse / read-path
+fall-through).
+
+**Live-proof acceptance.** With `CLICKGRAPH_CHDB_TESTS=1`,
+`cargo test -p clickgraph-embedded --features embedded --test writes_e2e`
+passes, including the later-arm `SET` shape above and the `COUNT { … }` in
+`SET` / `RETURN` shapes. On the development Mac used for this wave the
+embedded test binaries do not link
+(`ld: mis-aligned LINKEDIT string pool … libchdb.so`, chdb-rust 1.3.1), so
+the live proof is recorded as blocked there rather than claimed; the unit
+pins above are the local evidence, and a linking host (CI/Linux) must run
+the gated suite.

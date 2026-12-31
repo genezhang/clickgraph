@@ -5,7 +5,8 @@
 use std::collections::HashMap;
 
 use crate::bound_plan::lower::{
-    lower_statement, GraphType, IdLookup, LowerOptions, ResultColumn, ResultKind,
+    lower_statement, param_kind, param_kinds_of, GraphType, IdLookup, LowerOptions, ParamKind,
+    ResultColumn, ResultKind,
 };
 use crate::graph_catalog::config::GraphSchemaConfig;
 use crate::graph_catalog::graph_schema::GraphSchema;
@@ -1235,9 +1236,11 @@ fn what_is_not_lowered_yet() {
         "MATCH p = (a:User)-[:FOLLOWS|LIKED*1..2]->(b) RETURN [x IN nodes(p) | x.name] AS n",
         "nodes() of a path other than",
     );
+    // (`head`/`last`/`tail` of a walk's nodes lower since #1378 residual,
+    // `head_last_and_tail_of_lists_of_nodes_1378`; `reverse` does not.)
     not_lowered(
-        "MATCH p = (a:User)-[:FOLLOWS*1..2]->(b:User) RETURN head(nodes(p)) AS n",
-        "head() of nodes or relationships of a list",
+        "MATCH p = (a:User)-[:FOLLOWS*1..2]->(b:User) RETURN reverse(nodes(p)) AS n",
+        "reverse() of nodes or relationships of a list",
     );
     // `min`/`max` of a list of nodes stays loud (S15b, #1378): Neo4j orders
     // by elementId, ClickHouse tuples lexicographically by property slots.
@@ -6311,7 +6314,6 @@ graph_schema:
     // A column that can hold a list, not known to be a value: as before.
     for ty in [
         "SimpleAggregateFunction(anyLast, Array(Int64))",
-        "Dynamic",
         "Variant(Array(Int64), String)",
         "Map(String, Int64)",
     ] {
@@ -6319,6 +6321,44 @@ graph_schema:
         assert!(got.contains("arrayConcat(v0.v)"), "{ty}: {got}");
         assert!(!got.contains("[v0.v])"), "{ty}: {got}");
     }
+    // A proven Dynamic column (#1419 review): cast to Array(Dynamic) so
+    // ARRAY JOIN spreads the lists it holds. `arrayConcat` alone is a
+    // Dynamic, which ARRAY JOIN refuses (Code 53, live on 25.8 and 26.7);
+    // the cast keeps arrayConcat's refusal of scalars and maps.
+    let got = unwind_of("Dynamic");
+    assert!(
+        got.contains("ARRAY JOIN CAST(arrayConcat(v0.v) AS Array(Dynamic)) AS __cg_element"),
+        "Dynamic: {got}"
+    );
+    // An unknown-type column is never cast: it stays on arrayConcat,
+    // loud on a scalar column at ClickHouse.
+    let schema = GraphSchemaConfig::from_yaml_str(
+        r#"
+name: t
+graph_schema:
+  nodes:
+    - label: T
+      database: db
+      table: t
+      node_id: id
+      property_mappings: { id: id, v: v }
+  edges: []
+"#,
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap();
+    let got = squash(
+        &translate_bound_plan(
+            "MATCH (t:T) UNWIND t.v AS x RETURN x",
+            &schema,
+            &ReadOptions::default(),
+        )
+        .unwrap()
+        .sql,
+    );
+    assert!(got.contains("arrayConcat(v0.v)"), "unknown: {got}");
+    assert!(!got.contains("Array(Dynamic)"), "unknown: {got}");
 }
 
 /// #1419: a property held as a list by one label and as a value by another
@@ -6359,6 +6399,107 @@ graph_schema:
     );
     assert!(got.contains("arrayConcat("), "{got}");
     assert!(!got.contains("if(isNull("), "{got}");
+}
+
+/// #1419(a): a list literal whose elements are lists and NULL meets in one
+/// type per element (list_meeting_type, recursively). ClickHouse refuses
+/// both `CAST(NULL AS Array(...))` (Code 70) and `Nullable(Array(...))`
+/// (Code 43) on 25.8 and 26.7 alike (live oracle), and a typed empty array
+/// in the NULL slot would read back as `[]`, not NULL, wherever no row
+/// condition carries it: so where `UNWIND` spreads it, the elements are
+/// spelled as `Dynamic`, which holds a NULL list beside lists on both
+/// versions (review round 2 scopes the spelling to the spread list).
+#[test]
+fn unwind_a_list_literal_with_a_null_list_element_1419() {
+    has(
+        "UNWIND [[1, 2], [3], null] AS l RETURN l",
+        &["[CAST([1, 2] AS Dynamic), CAST([3] AS Dynamic), CAST(NULL AS Dynamic)]"],
+    );
+}
+
+/// #1419(a) sibling, review round 2: the same literal in RETURN keeps
+/// main's plain spelling — the `Dynamic` meeting is only for the list
+/// `UNWIND` spreads (above). Spelling it here too is what broke the
+/// `#1478` comparisons main answers (the printer folds plain literal
+/// lists; it cannot fold `CAST`s).
+#[test]
+fn a_list_literal_with_a_null_list_element_1419() {
+    has("RETURN [[1, 2], [3], null] AS l", &["[[1, 2], [3], NULL]"]);
+    let got = sql("RETURN [[1, 2], [3], null] AS l");
+    assert!(!got.contains("AS Dynamic"), "{got}");
+}
+
+/// #1419 review round 2: the `Dynamic` spelling is only for the list
+/// `UNWIND` spreads. A list that is returned, compared or carried by
+/// `WITH` keeps main's spelling (plain literal lists fold at print time
+/// and compare as main's do); `count(l)` of the unwound element skips
+/// its NULL element present-only, as a variant-unwound scalar's does
+/// (#1624).
+#[test]
+fn dynamic_list_spelling_is_scoped_to_unwind_spread_lists_1419() {
+    for q in [
+        "RETURN [[1, 2], [3], null] AS l",
+        "WITH [[1], null] AS a RETURN a = [[1], [2]] AS e",
+        "WITH [[1], null] AS a RETURN a = [[1], null] AS e",
+        "WITH [[1, 2], [3], null] AS a RETURN a AS l",
+    ] {
+        let got = sql(q);
+        assert!(
+            !got.contains("AS Dynamic"),
+            "{q}: no Dynamic spelling outside UNWIND spread:\n{got}"
+        );
+    }
+    // The spread list keeps it, and the element counts present-only.
+    has(
+        "UNWIND [[1, 2], [3], null] AS l RETURN count(l) AS c",
+        &["countIf(NOT isNull("],
+    );
+}
+
+/// #1419(b): `size()` of a proven string counts codepoints, not bytes:
+/// an UNWIND element (or WITH-carried one) whose source list's elements
+/// are strings, or a declared-String property. A CTE column's type is not
+/// guessed at render time; the proof is at lowering (`Lowerer::shape`).
+#[test]
+fn size_of_an_unwound_string_element_1419() {
+    has(
+        "UNWIND ['héllo'] AS s RETURN size(s) AS n",
+        &["lengthUTF8("],
+    );
+    has(
+        "UNWIND ['héllo'] AS s WITH s RETURN size(s) AS n",
+        &["lengthUTF8("],
+    );
+    // An array's size is unchanged: no guessing CTE columns.
+    let got = sql("UNWIND [[1, 2]] AS s RETURN size(s) AS n");
+    assert!(!got.contains("lengthUTF8("), "{got}");
+    // A declared-String property.
+    let schema = GraphSchemaConfig::from_yaml_str(
+        r#"
+name: t
+graph_schema:
+  nodes:
+    - label: User
+      database: db
+      table: users
+      node_id: user_id
+      property_mappings: { user_id: user_id, name: full_name }
+      property_types: { name: string }
+      column_types: { user_id: UInt64, full_name: String }
+  edges: []
+"#,
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap();
+    let got = translate_bound_plan(
+        "MATCH (u:User) RETURN size(u.name) AS n",
+        &schema,
+        &ReadOptions::default(),
+    )
+    .unwrap()
+    .sql;
+    assert!(got.contains("lengthUTF8("), "{got}");
 }
 
 /// S7c: rows in an order keep it, each row's elements after it in list
@@ -7664,6 +7805,7 @@ fn a_union_keeps_elements_apart_by_identity() {
         &shapes_schema(),
     );
     assert!(
+        // Not a text column (#1362 round 2): main's raw identity key.
         sql.contains(r#"'-') AS "__cg_w1_c3", 1 AS "__cg_w1_c4", v1.kid AS "__cg_w1_k0" FROM"#)
             && sql.contains(r#"w2.__cg_w2_k0 AS "__cg_k0" FROM with_w2 AS w2"#)
             // Grouped by every column's key and the identity.
@@ -7692,6 +7834,238 @@ fn a_union_keeps_elements_apart_by_identity() {
         &shapes_schema(),
     );
     assert!(!sql.contains("__cg_k0"), "{sql}");
+}
+
+/// #1362 (S15c): plain `UNION` of `[a, b]` and `nodes(p)` (and `[r]` /
+/// `relationships(p)`) — both arms' `__cg_k0` spell the canonical identity
+/// texts (`walk_key_sql` / `rel_key`, as `path_key` spells them), each
+/// wrapped in the distinct key, so the shared list dedups to one row.
+#[test]
+fn plain_union_of_a_list_literal_and_nodes_p_1362() {
+    let got = squash(&sql(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN [a, b] AS l \
+         UNION MATCH p = (a:User)-[:FOLLOWS]->(b:User) RETURN nodes(p) AS l",
+    ));
+    // The `[a, b]` arm: its tuples mapped to `walk_key_sql` texts, keyed.
+    assert!(
+        got.contains(
+            "dynamicType(CAST(arrayMap(__cg_e -> concat('User', ':', \
+             toString(tupleElement(__cg_e, 1))),"
+        ),
+        "{got}"
+    );
+    // The `nodes(p)` arm: `path_key`'s texts, keyed alike.
+    assert!(
+        got.contains("dynamicType(CAST([concat('User', ':', toString("),
+        "{got}"
+    );
+    assert_eq!(got.matches(r#"AS "__cg_w1_k0""#).count(), 1, "{got}");
+    assert_eq!(got.matches(r#"AS "__cg_w2_k0""#).count(), 1, "{got}");
+    assert!(got.ends_with("w3.__cg_k0"), "{got}");
+    // The `relationships(p)` sibling: `rel_key` texts from the tuples.
+    let got = squash(&sql(
+        "MATCH (a:User)-[r:FOLLOWS]->(b:User) RETURN [r] AS l \
+         UNION MATCH p = (a:User)-[:FOLLOWS]->(b:User) RETURN relationships(p) AS l",
+    ));
+    assert!(
+        got.contains(
+            "dynamicType(CAST(arrayMap(__cg_e -> concat('FOLLOWS:User:User:', \
+             toString(tupleElement(__cg_e, 3))),"
+        ),
+        "{got}"
+    );
+    assert!(
+        got.contains("dynamicType(CAST([concat('FOLLOWS:User:User:', toString("),
+        "{got}"
+    );
+    // Carried by a WITH, the list still registers the canonical texts.
+    let got = squash(&sql(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH [a, b] AS l RETURN l \
+         UNION MATCH p = (a:User)-[:FOLLOWS]->(b:User) RETURN nodes(p) AS l",
+    ));
+    assert!(
+        got.contains(
+            "dynamicType(CAST(arrayMap(__cg_e -> concat('User', ':', \
+             toString(tupleElement(__cg_e, 1))),"
+        ),
+        "{got}"
+    );
+    // UNION ALL exports no identity: its shape is unchanged.
+    let got = squash(&sql(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN [a, b] AS l \
+         UNION ALL MATCH p = (a:User)-[:FOLLOWS]->(b:User) RETURN nodes(p) AS l",
+    ));
+    assert!(!got.contains("__cg_k0"), "{got}");
+    assert!(got.contains(r#"AS "__cg_c0""#), "{got}");
+}
+
+/// #1360's Day schema (`Date` nodes; `E1` ends `DateTime`, `E2` ends `Date`,
+/// types fed by discovery): a walk over `E1|E2` casts both sides' key texts
+/// to `DateTime64(3)`, where a tuple arm spells its raw `Date` text.
+fn day_walk_schema(datetime_edge: bool) -> GraphSchema {
+    let edges = match datetime_edge {
+        true => {
+            "    - type: E1\n      database: db\n      table: e1\n      from_id: d1\n      \
+             to_id: d2\n      from_node: Day\n      to_node: Day\n      \
+             auto_discover_columns: true\n      property_mappings: {}\n"
+        }
+        false => "",
+    };
+    let config = GraphSchemaConfig::from_yaml_str(&format!(
+        "name: lower_day_walk\ngraph_schema:\n  nodes:\n    - label: Day\n      \
+         database: db\n      table: days\n      node_id: d\n      \
+         auto_discover_columns: true\n      property_mappings: {{}}\n  edges:\n{edges}    \
+         - type: E2\n      database: db\n      table: e2\n      from_id: d1\n      \
+         to_id: d2\n      from_node: Day\n      to_node: Day\n      \
+         auto_discover_columns: true\n      property_mappings: {{}}\n"
+    ))
+    .unwrap();
+    let mut columns = crate::graph_catalog::column_info::DiscoveredColumns::default();
+    columns.insert(
+        "db",
+        "days",
+        vec![
+            crate::graph_catalog::column_info::ColumnInfo::new("d".to_string(), "Date".to_string()),
+            crate::graph_catalog::column_info::ColumnInfo::new(
+                "nm".to_string(),
+                "String".to_string(),
+            ),
+        ],
+    );
+    let ends = |t: &str| {
+        vec![
+            crate::graph_catalog::column_info::ColumnInfo::new("d1".to_string(), t.to_string()),
+            crate::graph_catalog::column_info::ColumnInfo::new("d2".to_string(), t.to_string()),
+        ]
+    };
+    if datetime_edge {
+        columns.insert("db", "e1", ends("DateTime"));
+    }
+    columns.insert("db", "e2", ends("Date"));
+    config.to_graph_schema_with_columns(&columns).unwrap()
+}
+
+/// #1362 review: on a `Date` id met by `DateTime` ends, a variable-length
+/// arm's walk-key texts are cast (`value.rs` walk columns) where a tuple
+/// arm's are raw, so a plain UNION would key the shared list apart and
+/// silently return two rows. It is refused loud instead — in a plain UNION
+/// arm only: UNION ALL and a standalone RETURN still lower, and a
+/// homogeneous `Date` schema (no cast target) still lowers plain.
+#[test]
+fn plain_union_list_identity_refuses_walk_cast_targets_1362() {
+    let schema = day_walk_schema(true);
+    let refuse = |q: &str| match translate_bound_plan(q, &schema, &ReadOptions::default()) {
+        Err(e) => e,
+        Ok(t) => panic!("{q}: expected loud refusal, got:\n{}", t.sql),
+    };
+    let e = refuse(
+        "MATCH (a:Day)-[:E1]->(b:Day) RETURN [a, b] AS l \
+         UNION MATCH p = (a:Day)-[:E1|E2*1..2]->(b:Day) RETURN nodes(p) AS l",
+    );
+    assert!(e.contains("plain UNION"), "{e}");
+    let e = refuse(
+        "MATCH (a:Day)-[r:E1]->(b:Day) RETURN [r] AS l \
+         UNION MATCH p = (a:Day)-[:E1|E2*1..2]->(b:Day) RETURN relationships(p) AS l",
+    );
+    assert!(e.contains("plain UNION"), "{e}");
+    // UNION ALL exports no identity: unchanged, still lowered.
+    let got = squash(
+        &translate_bound_plan(
+            "MATCH (a:Day)-[:E1]->(b:Day) RETURN [a, b] AS l \
+             UNION ALL MATCH p = (a:Day)-[:E1|E2*1..2]->(b:Day) RETURN nodes(p) AS l",
+            &schema,
+            &ReadOptions::default(),
+        )
+        .unwrap()
+        .sql,
+    );
+    assert!(!got.contains("__cg_k0"), "{got}");
+    // A standalone list RETURN registers no exported identity: still lowered.
+    translate_bound_plan(
+        "MATCH (a:Day)-[:E1]->(b:Day) RETURN [a, b] AS l",
+        &schema,
+        &ReadOptions::default(),
+    )
+    .unwrap();
+    // No mixed end types (node and edge both `Date`): no cast target, plain
+    // UNION still lowers with the canonical raw texts keyed.
+    let got = squash(
+        &translate_bound_plan(
+            "MATCH (a:Day)-[:E2]->(b:Day) RETURN [a, b] AS l \
+             UNION MATCH p = (a:Day)-[:E2]->(b:Day) RETURN nodes(p) AS l",
+            &day_walk_schema(false),
+            &ReadOptions::default(),
+        )
+        .unwrap()
+        .sql,
+    );
+    assert!(
+        got.contains(
+            "dynamicType(CAST(arrayMap(__cg_e -> concat('Day', ':', \
+             toString(tupleElement(__cg_e, 1))),"
+        ),
+        "{got}"
+    );
+}
+
+/// #1362 round 2: the canonical text identity (and its walk-cast refusal)
+/// applies only where a plain UNION mixes a built list with a
+/// `nodes(p)` / `relationships(p)` arm. When every arm builds its list,
+/// the UNION keeps main's keys (the named tuple-list column, raw), so a
+/// `Date` id met by `DateTime` ends no longer refuses UNIONs main
+/// answers. A mixed arm against a FIXED path (no walk keys to cast)
+/// still keys by the canonical texts and lowers.
+#[test]
+fn plain_union_all_built_lists_keep_main_keys_on_mismatched_ids_1362() {
+    let schema = day_walk_schema(true);
+    let lower = |q: &str| {
+        squash(
+            &translate_bound_plan(q, &schema, &ReadOptions::default())
+                .unwrap()
+                .sql,
+        )
+    };
+    // Every arm built: main's raw tuple-list identity, no text mapping,
+    // no refusal — node lists and relationship lists alike.
+    let got = lower(
+        "MATCH (a:Day)-[:E1]->(b:Day) RETURN [a, b] AS l \
+         UNION MATCH (a:Day)-[:E1]->(b:Day) RETURN [a, b] AS l",
+    );
+    assert!(got.contains(r#"AS "__cg_w1_k0""#), "{got}");
+    // The identity is the raw tuple list, not the canonical texts.
+    assert!(
+        !got.contains("concat('Day', ':', toString(tupleElement(__cg_e, 1)))"),
+        "{got}"
+    );
+    let got = lower(
+        "MATCH (a:Day)-[r:E1]->(b:Day) RETURN [r] AS l \
+         UNION MATCH (a:Day)-[r:E1]->(b:Day) RETURN [r] AS l",
+    );
+    assert!(got.contains(r#"AS "__cg_w1_k0""#), "{got}");
+    assert!(
+        !got.contains("concat('E1:Day:Day:', toString(tupleElement(__cg_e, 3)))"),
+        "{got}"
+    );
+    // Mixed against a fixed path: the canonical texts, keyed alike.
+    let got = lower(
+        "MATCH (a:Day)-[:E1]->(b:Day) RETURN [a, b] AS l \
+         UNION MATCH p = (a:Day)-[:E1]->(b:Day) RETURN nodes(p) AS l",
+    );
+    assert!(
+        got.contains(
+            "dynamicType(CAST(arrayMap(__cg_e -> concat('Day', ':', \
+             toString(tupleElement(__cg_e, 1))),"
+        ),
+        "{got}"
+    );
+    let got = lower(
+        "MATCH (a:Day)-[r:E1]->(b:Day) RETURN [r] AS l \
+         UNION MATCH p = (a:Day)-[:E1]->(b:Day) RETURN relationships(p) AS l",
+    );
+    assert!(
+        got.contains("dynamicType(CAST(arrayMap(__cg_e -> concat('E1:Day:Day:',"),
+        "{got}"
+    );
 }
 
 /// S12d: on Spark a UNION's column of values is a VARIANT, grouped by a
@@ -8135,9 +8509,11 @@ fn what_a_list_of_nodes_does_not_lower_yet() {
         "MATCH (a:User) WITH collect(a) AS l UNWIND l AS x RETURN x.nope AS n",
         "an undeclared property of a list's node or relationship",
     );
+    // (`head`/`last`/`tail` of a list of nodes lower since the #1378
+    // residual, `head_last_and_tail_of_lists_of_nodes_1378`.)
     not_lowered(
-        "MATCH (a:User) WITH collect(a) AS l RETURN head(l) AS f",
-        "head() of nodes or relationships of a list",
+        "MATCH (a:User) WITH collect(a) AS l RETURN reverse(l) AS f",
+        "reverse() of nodes or relationships of a list",
     );
     not_lowered(
         "MATCH (a:User), (b:User) RETURN coalesce(a, b) AS n",
@@ -9406,10 +9782,135 @@ fn element_and_slice_of_a_list_of_nodes_1378() {
 
 #[test]
 fn min_of_a_list_of_nodes_is_refused_1378() {
-    // Also pinned in `what_is_not_lowered_yet`.
+    // Also pinned in `what_is_not_lowered_yet`. `min`/`max` of a node list
+    // stays refused (#1378 residual, S15b): Neo4j orders lists by their
+    // elements' elementIds, ClickHouse by the tuple slots, so a lowered
+    // `min` can silently pick a different list; the order-key spelling
+    // needs its own live oracle proof. A map holding a node list and
+    // `reverse()` of one stay refused alike (below / in
+    // `what_a_list_of_nodes_does_not_lower_yet`).
     not_lowered(
         "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN min(bs) AS m",
         "min() of lists of nodes or relationships",
+    );
+}
+
+/// #1378 residual (S15b): `head` / `last` / `tail` of a list of nodes or
+/// relationships, and of a list of such lists, lower as for a subscript /
+/// slice (S15b): an element out of range (or of a NULL list) is the NULL
+/// element, a list out of range is NULL held as `[]` (`list_null`), and
+/// `tail` is the slice from the second element. A map holding a node list
+/// stays refused: reading its key back would lose the element kind.
+#[test]
+fn head_last_and_tail_of_lists_of_nodes_1378() {
+    for q in [
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN head(bs) AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN last(bs) AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN tail(bs) AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN last(bs).name AS n, \
+         head(bs).age AS a2",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN count(head(bs)) AS c, \
+         count(tail(bs)) AS d, count(last(bs)) AS e",
+        "MATCH p = (a:User)-[:FOLLOWS]->(b:User) RETURN head(nodes(p)) AS x, tail(nodes(p)) AS y, \
+         last(relationships(p)) AS z",
+        // Of a list of node lists (and deeper): the element is a node list.
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN head(collect(bs)) AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN head([[a, b], [b]]) AS x, \
+         last([[a, b], [b]]) AS y, tail([[a, b], [b]]) AS z",
+        "MATCH p = (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(nodes(p)) AS nss \
+         RETURN head(nss) AS x, last(nss) AS y, tail(nss) AS z",
+        "MATCH p = (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(nodes(p)) AS nss \
+         RETURN head(nss)[0] AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs WITH head(collect(bs)) AS ns \
+         RETURN ns AS l",
+        "MATCH (a:User) WITH a, CASE WHEN a.age > 26 THEN [[a]] END AS nss RETURN head(nss) AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN head([[[a, b]]]) AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN size(head([[a, b]])) AS n, \
+         count(head([[a, b]])) AS c",
+    ] {
+        sql(q);
+    }
+    // Of one node list, `head` is bounds-checked like `bs[0]`: a NULL
+    // element outside the list, never a tuple of slot defaults.
+    has(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN head(bs) AS x",
+        &[
+            "CASE WHEN length(w1.v4) = 0 THEN tuple(NULL,",
+            "arrayElementOrNull(w1.v4, 1)",
+        ],
+    );
+    has(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN last(bs) AS x",
+        &["arrayElementOrNull(w1.v4, if((-1) >= 0, (-1)+1, (-1)))"],
+    );
+    // A property of the head reads its tuple slot (and the index is the
+    // first element's, not the second's).
+    has(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN head(bs).name AS n",
+        &[
+            "tupleElement(CASE WHEN length(w1.v4) = 0 THEN tuple(NULL,",
+            "arrayElementOrNull(w1.v4, 1)",
+        ],
+    );
+    // Of a list of node lists, `head` reads through `arrayElementOrNull`.
+    has(
+        "MATCH p = (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(nodes(p)) AS nss \
+         RETURN head(nss) AS x",
+        &["arrayElementOrNull("],
+    );
+    has(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN tail(bs) AS x",
+        &["arraySlice(w1.v4, 2)"],
+    );
+    // A map holding a node list, and grouping by a `head` that may be NULL
+    // (its held `[]` would merge with the empty list), stay loud.
+    not_lowered(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN {bs: [a, b]} AS m",
+        "a map of nodes or relationships of a list",
+    );
+    not_lowered(
+        "MATCH p = (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(nodes(p)) AS nss \
+         RETURN head(nss) AS x, count(*) AS c",
+        "grouping by a list of nodes or relationships that may be NULL",
+    );
+}
+
+/// #1378 residual (S15b): three levels of nesting — `count` (DISTINCT or
+/// not) and `collect` of a list of lists of node lists count/collect rows
+/// (a present list counts once, as at one and two levels), never the
+/// per-row sizes the legacy pipeline answered.
+#[test]
+fn count_and_collect_of_three_levels_of_node_lists_1378() {
+    for q in [
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN [[[a, b]]] AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN count([[[a]]]) AS c",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN count(DISTINCT [[[a]]]) AS c",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN count([[[a]]][0..1]) AS c",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
+         WITH collect(bs) AS x RETURN x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN collect(DISTINCT [[a, b]]) AS x",
+        "MATCH (a:User) WITH a, CASE WHEN a.age > 26 THEN [[[a]]] END AS l \
+         RETURN count(l) AS c",
+    ] {
+        sql(q);
+    }
+    // Nested aggregates in one pipe stage refuse loudly (they used to
+    // inline into aggregate-in-aggregate SQL, Code 184 live).
+    for q in [
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
+         RETURN collect(collect(bs)) AS x",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
+         RETURN count(collect(bs)) AS c",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN collect(collect(b)) AS x",
+    ] {
+        not_lowered(q, "nested aggregate");
+    }
+    // A list of node lists that may be NULL is no `collect()` argument
+    // (its held `[]` would be collected as a list).
+    not_lowered(
+        "MATCH (a:User) WITH a, [x IN split(CASE WHEN a.age > 26 THEN 'x' END, ',') | [a]] AS l \
+         RETURN collect(l) AS ls",
+        "collect() of lists of nodes or relationships",
     );
 }
 
@@ -11453,6 +11954,274 @@ fn list_equality_depth_cap_1478() {
     );
 }
 
+/// #1664: the kind of a bound parameter's JSON value: all numbers (an
+/// integer and a float together: numbers compare across their types) or
+/// all strings, NULLs among them, prove a list; a scalar number, string
+/// or NULL proves its element kind inside a literal list; booleans, an
+/// empty or all-NULL list, mixed or nested values and objects prove
+/// nothing (the zip refuses some of those, Code 48/43).
+#[test]
+fn param_kind_from_json_value_1664() {
+    use serde_json::json;
+    for (value, want) in [
+        (json!(1), Some(ParamKind::Num)),
+        (json!(1.5), Some(ParamKind::Num)),
+        (json!("a"), Some(ParamKind::Str)),
+        (json!(null), Some(ParamKind::Null)),
+        (json!(true), None),
+        (json!([1, null]), Some(ParamKind::ListNum)),
+        (json!([1, 2.5]), Some(ParamKind::ListNum)),
+        (json!(["a", null]), Some(ParamKind::ListStr)),
+        (json!([null, 1]), Some(ParamKind::ListNum)),
+        (json!([]), None),
+        (json!([null, null]), None),
+        (json!([1, "a"]), None),
+        (json!([[1], null]), None),
+        (json!([true, false]), None),
+        (json!({"a": 1}), None),
+        (json!([{"a": 1}]), None),
+    ] {
+        assert_eq!(param_kind(&value), want, "{value}");
+    }
+    let kinds = param_kinds_of(&HashMap::from([
+        ("l".to_string(), json!([1, null])),
+        ("b".to_string(), json!(true)),
+        ("i".to_string(), json!(null)),
+    ]));
+    assert_eq!(
+        kinds,
+        HashMap::from([
+            ("l".to_string(), ParamKind::ListNum),
+            ("i".to_string(), ParamKind::Null),
+        ])
+    );
+}
+
+/// The issue's schema (#1664), with its column types declared: `Tag.nums`
+/// an `Array(Int64)`, `User.user_id` an `Int64`.
+fn schema_1664() -> GraphSchema {
+    GraphSchemaConfig::from_yaml_str(
+        r#"
+name: lower_param_list_null
+graph_schema:
+  nodes:
+    - label: Tag
+      database: db
+      table: tags
+      node_id: id
+      column_types: {id: UInt64, nums: 'Array(Int64)'}
+      property_mappings: {id: id, nums: nums}
+    - label: User
+      database: db
+      table: users
+      node_id: user_id
+      column_types: {user_id: Int64}
+      property_mappings: {user_id: user_id}
+  edges: []
+"#,
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap()
+}
+
+/// Lower `q` over [`schema_1664`] with `params` bound (#1664).
+fn lowered_typed_with_params(q: &str, params: &[(&str, serde_json::Value)]) -> String {
+    lowered(
+        q,
+        &schema_1664(),
+        &LowerOptions {
+            parameter_kinds: param_kinds_of(
+                &params
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.clone()))
+                    .collect(),
+            ),
+            ..LowerOptions::default()
+        },
+    )
+}
+
+/// Lower `q` with `params` bound (#1664), as HTTP / Bolt bind them.
+fn lowered_with_params(q: &str, params: &[(&str, serde_json::Value)]) -> String {
+    let kinds = param_kinds_of(
+        &params
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect(),
+    );
+    lowered(
+        q,
+        &social(),
+        &LowerOptions {
+            parameter_kinds: kinds,
+            ..LowerOptions::default()
+        },
+    )
+}
+
+/// #1664: a list parameter of all numbers or all strings compares
+/// NULL-aware (#1478's CASE), in `=`, `<>`, `NOT` and `IN`, returned or
+/// in a WHERE; the issue's rows (`t.nums = $l` with `l = [1, null]`,
+/// `$l = $m`) spell the zip over the `$` placeholders substitution fills.
+#[test]
+fn list_parameter_equality_is_null_aware_1664() {
+    use serde_json::json;
+    // `$l = $m`, `l = [1, null]`, `m = [1, 2]`.
+    let got = lowered_with_params(
+        "RETURN $l = $m AS e",
+        &[("l", json!([1, null])), ("m", json!([1, 2]))],
+    );
+    assert!(
+        got.contains("arrayZip($l, arrayResize($m, length($l)))"),
+        "no zip in\n{got}"
+    );
+    assert!(
+        got.contains("p.1 IS NULL OR p.2 IS NULL"),
+        "no NULL-pair predicate in\n{got}"
+    );
+    // The issue's first row itself: `t.nums = $l`, `t.nums` an
+    // `Array(Int64)` column, `l = [1, null]`.
+    let got = lowered_typed_with_params(
+        "MATCH (t:Tag) RETURN t.nums = $l AS e, t.nums <> $l AS f",
+        &[("l", json!([1, null]))],
+    );
+    assert!(
+        got.contains("arrayZip(v0.nums, arrayResize($l, length(v0.nums)))"),
+        "no zip in\n{got}"
+    );
+    assert!(!got.contains("= $l AS"), "plain `=` in\n{got}");
+    // A proved list against `$l` (`t.nums = $l`'s shape), `<>` differs-first.
+    let got = lowered_with_params(
+        "UNWIND [[1, 2]] AS a RETURN a = $l AS e, a <> $l AS f, NOT (a = $l) AS g",
+        &[("l", json!([1, null]))],
+    );
+    assert!(
+        got.contains("arrayResize($l, length(w1.v0))"),
+        "no zip in\n{got}"
+    );
+    assert!(
+        got.contains("length(w1.v0) <> length($l) THEN true"),
+        "no differs-first arm in\n{got}"
+    );
+    assert!(!got.contains("= $l AS"), "plain `=` in\n{got}");
+    // Strings, and an integer/float mix (one number kind).
+    for (q, params) in [
+        (
+            "UNWIND [['a', 'b']] AS a RETURN a = $l AS e",
+            vec![("l", json!(["b", null]))],
+        ),
+        (
+            "RETURN $l = $m AS e",
+            vec![("l", json!([1, 2.5])), ("m", json!([1.5, 2]))],
+        ),
+    ] {
+        let got = lowered_with_params(q, &params);
+        assert!(got.contains("arrayZip("), "{q}: no zip in\n{got}");
+    }
+    // In a WHERE (masked there, spelled alike) and in `IN` of a list.
+    let got = lowered_with_params(
+        "UNWIND [[1, 2], [1, null]] AS a WITH a WHERE a = $l RETURN count(*) AS n",
+        &[("l", json!([1, null]))],
+    );
+    assert!(got.contains("arrayZip("), "no zip in WHERE in\n{got}");
+    let got = lowered_with_params(
+        "UNWIND [[1, 2]] AS a RETURN a IN [$l] AS e",
+        &[("l", json!([1, null]))],
+    );
+    assert!(
+        got.contains("arrayZip(__cg_in,"),
+        "no per-element zip in\n{got}"
+    );
+    // A scalar `IN` keeps its `has()` spelling (#1478): already NULL-aware
+    // through `in_values`, whatever the list's kind.
+    let got = lowered_with_params(
+        "UNWIND [2] AS x RETURN x IN $l AS e",
+        &[("l", json!([1, null]))],
+    );
+    assert!(
+        got.contains("has(") && !got.contains("arrayZip"),
+        "scalar IN changed:\n{got}"
+    );
+}
+
+/// #1664 exclusions: an unbound parameter (SQL-only output), an empty,
+/// mixed, nested, boolean or all-NULL list parameter, an object, and a
+/// NULL whole operand keep today's plain spelling (no zip).
+#[test]
+fn list_parameter_equality_unproved_is_as_before_1664() {
+    use serde_json::json;
+    let q = "UNWIND [[1, 2]] AS a RETURN a = $l AS e, a <> $l AS f, a IN [$l] AS g";
+    for params in [
+        vec![],
+        vec![("l", json!([]))],
+        vec![("l", json!([1, "a"]))],
+        vec![("l", json!([[1], null]))],
+        vec![("l", json!([true, false]))],
+        vec![("l", json!([null, null]))],
+        vec![("l", json!({"a": 1}))],
+        vec![("l", json!(null))],
+    ] {
+        let got = lowered_with_params(q, &params);
+        assert!(!got.contains("arrayZip"), "{params:?}: a zip in\n{got}");
+    }
+    // The same query through the read seam with no kinds bound (the
+    // library / SQL-only path) is the plain spelling too.
+    let got = squash(&sql("UNWIND [[1, 2]] AS a RETURN a = $l AS e"));
+    assert!(!got.contains("arrayZip"), "a zip in\n{got}");
+}
+
+/// #1664: a null-valued scalar parameter inside a literal list proves
+/// that list's elements NULL: its pair is NULL whatever the other side
+/// holds (lengths still differ first), so `[$i]` (`i = null`) pairs with
+/// a proved list of numbers or strings at depth 1, and a NULL parameter
+/// among proved elements is skipped as a NULL literal is. A pure `[null]`
+/// keeps #1478's plain spelling.
+#[test]
+fn null_parameter_element_in_literal_list_1664() {
+    use serde_json::json;
+    // The issue's row: `[u.user_id] = [$i]`, `i = null`.
+    let got = lowered_typed_with_params(
+        "MATCH (u:User) RETURN [u.user_id] = [$i] AS e",
+        &[("i", json!(null))],
+    );
+    assert!(
+        got.contains("arrayZip(") && got.contains("p.1 IS NULL OR p.2 IS NULL"),
+        "no zip in\n{got}"
+    );
+    assert!(!got.contains("= [$i]"), "plain `=` in\n{got}");
+    // The same seam over an unwound number, a numbered scalar parameter,
+    // proved elements beside the NULL one, and a string.
+    for (q, params) in [
+        (
+            "UNWIND [1] AS u RETURN [u] = [$i] AS e",
+            vec![("i", json!(null))],
+        ),
+        (
+            "UNWIND [1] AS u RETURN [u] = [$i] AS e",
+            vec![("i", json!(5))],
+        ),
+        (
+            "UNWIND [1] AS u RETURN [u, $i] = [1, 2] AS e",
+            vec![("i", json!(null))],
+        ),
+        (
+            "UNWIND [['a']] AS a RETURN a = [$i] AS e",
+            vec![("i", json!("b"))],
+        ),
+        (
+            "UNWIND [1] AS u RETURN [$i] IN [[1, 2]] AS e",
+            vec![("i", json!(null))],
+        ),
+    ] {
+        let got = lowered_with_params(q, &params);
+        assert!(got.contains("arrayZip("), "{q}: no zip in\n{got}");
+    }
+    // A pure `[null]` (no parameter) is #1478's as before.
+    let got = squash(&sql("UNWIND [1] AS u RETURN [u] = [null] AS e"));
+    assert!(!got.contains("arrayZip"), "a zip in\n{got}");
+}
+
 /// #1412: a simple CASE compares with `=`, three-valued: a NULL input or
 /// `WHEN` value never matches (ClickHouse's `caseWithExpression` takes NULL
 /// for equal to NULL).
@@ -12105,6 +12874,33 @@ fn escaped_names_are_quoted_in_the_sql_1489() {
         "MATCH (a:User) WHERE a.`q x` = 1 RETURN a.`é` AS e, a.`x;y` AS s",
         &[r#"v0."é" AS "e""#, r#"v0."x;y" AS "s""#, r#"v0."q x" = 1"#],
     );
+}
+
+/// Security: reduce/lambda binder names written with SQL syntax in
+/// backticks must never reach the SQL text: the binder renames them
+/// to generated names (`v0`, `v1`), and the lowering additionally
+/// refuses any non-plain name a future path might feed it unrenamed.
+#[test]
+fn exotic_binder_names_are_renamed_never_emitted() {
+    let reduce = translate_bound_plan(
+        "RETURN reduce(`a + (SELECT 1) --` = 0, x IN [1, 2] | `a + (SELECT 1) --` + x) AS v",
+        &social(),
+        &ReadOptions::default(),
+    )
+    .expect("renamed reduce lowers");
+    let flat = squash(&reduce.sql);
+    assert!(flat.contains("arrayFold(v0, v1 -> v0 + v1"), "{flat}");
+    assert!(!flat.contains("SELECT 1"), "payload text emitted: {flat}");
+
+    let lambda = translate_bound_plan(
+        "RETURN ch.arrayMap(`x y` -> `x y` + 1, [1, 2]) AS v",
+        &social(),
+        &ReadOptions::default(),
+    )
+    .expect("renamed lambda lowers");
+    let flat = squash(&lambda.sql);
+    assert!(flat.contains("arrayMap(v0 -> v0 + 1"), "{flat}");
+    assert!(!flat.contains("x y"), "written name emitted: {flat}");
 }
 
 /// What an escaped name can name that ClickGraph cannot carry is refused,
@@ -12760,6 +13556,46 @@ graph_schema:
     )
     .unwrap();
     assert!(!spark.contains("CAST("), "{spark}");
+}
+
+/// #1419 review: a float beside a UInt64/signed gap must never fold the
+/// gap away into `Float64` — in either order, a `UInt64` above 2^53 would
+/// silently lose precision (`9007199254740993` cast to Float64 is
+/// `...992`, live). The list is left uncast as before (loud, or the
+/// backend's exact common type), never quietly rounded.
+#[test]
+fn a_float_beside_an_integer_gap_is_not_cast_over_the_gap_1419() {
+    let schema = crate::graph_catalog::config::GraphSchemaConfig::from_yaml_str(
+        r#"
+name: lower_float_gap_list
+graph_schema:
+  nodes:
+    - label: Item
+      database: db
+      table: item
+      node_id: id
+      column_types: {id: UInt64, k: Int64}
+      property_mappings: {id: id, k: k}
+  edges: []
+"#,
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap();
+    let options = crate::bound_plan::lower::LowerOptions::default();
+    for q in [
+        "MATCH (n:Item) RETURN [1.5, n.id, -1] AS l",
+        "MATCH (n:Item) RETURN [n.id, -1, 1.5] AS l",
+        "MATCH (n:Item) RETURN [[1.5], [n.id], [-1]] AS l",
+        "MATCH (n:Item) RETURN [[n.id], [-1], [1.5]] AS l",
+    ] {
+        let got = lowered(q, &schema, &options);
+        assert!(!got.contains("Float64"), "{q}:\n{got}");
+        assert!(!got.contains("CAST(v0.id"), "{q}:\n{got}");
+    }
+    // Without the float, the gap still meets in Int128 as before.
+    let got = lowered("MATCH (n:Item) RETURN [n.id, -1] AS l", &schema, &options);
+    assert!(got.contains("CAST(v0.id AS Nullable(Int128))"), "{got}");
 }
 
 /// ELEMENT_IDENTITY.md I1 (#1358): where a `UInt64` node id meets `Int64`
@@ -15113,4 +15949,360 @@ fn an_indexed_list_of_node_lists_is_nodes_1378() {
         &format!("MATCH (a:User) WITH a, {nullable} AS c RETURN [[a], c] AS l"),
         "a list of nodes or relationships that may be NULL in a list",
     );
+}
+
+// ---- #1068 remainder: duration ISO values ----
+
+#[test]
+fn duration_literal_renders_iso8601_1068() {
+    has(
+        "RETURN duration({days: 2, hours: 3}) AS d",
+        &["'P2DT3H' AS \"d\""],
+    );
+    has(
+        "RETURN duration({months: 3, days: 5, hours: 2}) AS d",
+        &["'P3M5DT2H'"],
+    );
+    has("RETURN duration({weeks: 2}) AS d", &["'P14D'"]);
+    has("RETURN duration({}) AS d", &["'PT0S'"]);
+    has(
+        "RETURN duration({seconds: 1, milliseconds: 500}) AS d",
+        &["'PT1.5S'"],
+    );
+    has(
+        "RETURN duration({years: 1, months: 2, days: 3, hours: 4, minutes: 5, seconds: 6}) AS d",
+        &["'P1Y2M3DT4H5M6S'"],
+    );
+}
+
+/// Point-5 decision (#1068 review Minor): the all-literal fold NORMALIZES
+/// overflow (seconds>=60, minutes>=60, hours>=24 roll upward), so literal
+/// durations that denote the same span fold to the same string and equality
+/// is exact.
+#[test]
+fn duration_literal_overflow_normalizes_1068() {
+    has("RETURN duration({minutes: 60}) AS d", &["'PT1H'"]);
+    has("RETURN duration({hours: 1}) AS d", &["'PT1H'"]);
+    has("RETURN duration({seconds: 90}) AS d", &["'PT1M30S'"]);
+    has("RETURN duration({hours: 26}) AS d", &["'P1DT2H'"]);
+    // Both fold to the same literal, so the equality constant-folds to true.
+    has(
+        "RETURN duration({minutes: 60}) = duration({hours: 1}) AS e",
+        &["CAST(true AS Nullable(Bool))"],
+    );
+}
+
+/// Point-5 decision, expression side (#1068): the `duration_iso8601` builder
+/// does NOT normalize expression components (`duration({minutes: x})` at
+/// x=60 spells `PT60M`, not `PT1H`). Pinned residual for the bare ISO
+/// spelling; equality compares group totals instead (round 2, see
+/// `duration_equality_compares_group_totals_1068`).
+#[test]
+fn duration_expression_components_are_not_normalized_1068() {
+    let got = squash(&sql(
+        "MATCH (a:User) RETURN duration({minutes: a.user_id}) AS d",
+    ));
+    assert!(got.contains("concat('P'"), "missing builder in\n{got}");
+    assert!(got.contains("'M'"), "missing minutes part in\n{got}");
+    assert!(
+        !got.contains("intDiv") && !got.contains(" % "),
+        "expression components unexpectedly normalized in\n{got}"
+    );
+}
+
+#[test]
+fn duration_expression_components_iso8601_1068() {
+    // Expression components spell the dialect `concat` builder (#1068).
+    has(
+        "MATCH (a:User) RETURN duration({days: a.user_id, hours: 3}) AS d",
+        &["concat('P'", "'D'", "'T'"],
+    );
+    // A literal sub-second component folds into the seconds fragment.
+    has(
+        "MATCH (a:User) RETURN duration({seconds: a.user_id, milliseconds: 500}) AS d",
+        &["+ 0.5"],
+    );
+    has(
+        "MATCH (a:User) RETURN duration({hours: a.user_id, milliseconds: 500}) AS d",
+        &["toString(0.5)"],
+    );
+    // A non-literal sub-second component is loud (named cut).
+    not_lowered(
+        "MATCH (a:User) RETURN duration({seconds: a.user_id, nanoseconds: a.user_id}) AS d",
+        "non-literal sub-second",
+    );
+    // duration() of a carried map stays refused.
+    not_lowered(
+        "WITH {days: 5} AS m RETURN duration(m) AS d",
+        "duration() of a map",
+    );
+}
+
+#[test]
+fn datetime_plus_duration_stays_interval_1068() {
+    // Arithmetic keeps the interval spelling (byte-identical goldens).
+    let got = squash(&sql(
+        "RETURN datetime('2024-03-15T10:30:00') + duration({days: 1}) AS d",
+    ));
+    assert!(
+        got.contains("toIntervalDay(1)"),
+        "missing interval in\n{got}"
+    );
+    assert!(!got.contains("'P1D'"), "duration spelled ISO in\n{got}");
+    has(
+        "RETURN datetime('2024-03-15T10:30:00') - duration({days: 1}) AS d",
+        &["toIntervalDay(1)"],
+    );
+}
+
+#[test]
+fn duration_component_access_folds_1068() {
+    has(
+        "RETURN duration({days: 2, hours: 3}).days AS d",
+        &["2 AS \"d\""],
+    );
+    has(
+        "RETURN duration({days: 2, hours: 3}).hours AS d",
+        &["3 AS \"d\""],
+    );
+    // A missing component folds to 0.
+    has("RETURN duration({days: 2}).minutes AS d", &["0 AS \"d\""]);
+    // Sub-second components combine into nanoseconds.
+    has(
+        "RETURN duration({milliseconds: 500}).nanoseconds AS d",
+        &["500000000 AS \"d\""],
+    );
+    // Component access on a carried variable stays loud (named residual).
+    not_lowered(
+        "WITH duration({days: 2}) AS d RETURN d.days AS x",
+        "a property of a value",
+    );
+    // F3 (#1068 round 1): weeks fold into days (the bare value spells `P14D`
+    // and the interval is 14 days, so `.days` must agree); expression-aware.
+    has("RETURN duration({weeks: 2}).days AS d", &["14 AS \"d\""]);
+    has(
+        "RETURN duration({weeks: 2, days: 1}).days AS d",
+        &["15 AS \"d\""],
+    );
+    has(
+        "MATCH (a:User) RETURN duration({weeks: a.user_id}).days AS d",
+        &["(v0.user_id * 7)"],
+    );
+    // Round 2 (#1068 review): components convert within their group by
+    // totals — months_total = years*12+months, days_total = weeks*7+days,
+    // nanos_total over hours..nanoseconds; an accessor is the total
+    // truncated toward zero by its unit (`.months`/`.days`/`.nanoseconds`
+    // are the totals themselves). Neo4j examples from the review:
+    has("RETURN duration({minutes: 90}).hours AS d", &["1 AS \"d\""]);
+    has(
+        "RETURN duration({hours: 2}).minutes AS d",
+        &["120 AS \"d\""],
+    );
+    has("RETURN duration({years: 2}).months AS d", &["24 AS \"d\""]);
+    has("RETURN duration({months: 14}).years AS d", &["1 AS \"d\""]);
+    has(
+        "RETURN duration({hours: 1}).seconds AS d",
+        &["3600 AS \"d\""],
+    );
+    has(
+        "RETURN duration({seconds: 1, milliseconds: 500}).nanoseconds AS d",
+        &["1500000000 AS \"d\""],
+    );
+    has(
+        "RETURN duration({seconds: 1, milliseconds: 500}).milliseconds AS d",
+        &["1500 AS \"d\""],
+    );
+    has("RETURN duration({weeks: 2}).weeks AS d", &["2 AS \"d\""]);
+    has(
+        "RETURN duration({minutes: 60}).minutes AS d",
+        &["60 AS \"d\""],
+    );
+}
+
+/// Round 2 (#1068 review): a duration not written in place stays an
+/// interval inside the query — carried by WITH / UNWIND / a list index /
+/// CASE / coalesce, it still adds to a date (never ISO text mid-query).
+#[test]
+fn duration_carried_arithmetic_stays_interval_1068() {
+    for (q, interval) in [
+        (
+            "WITH duration({days: 2}) AS x RETURN date('2024-01-01') + x AS d",
+            "toIntervalDay(2)",
+        ),
+        (
+            "UNWIND [duration({days: 1})] AS x RETURN date('2024-01-01') + x AS d",
+            "toIntervalDay(1)",
+        ),
+        (
+            "WITH [duration({days: 1})] AS l RETURN date('2024-01-01') + l[0] AS d",
+            "toIntervalDay(1)",
+        ),
+        (
+            "RETURN date('2024-01-01') + CASE WHEN true THEN duration({days: 1}) \
+             ELSE duration({days: 2}) END AS d",
+            "toIntervalDay(1)",
+        ),
+        (
+            "RETURN date('2024-01-01') + coalesce(null, duration({days: 1})) AS d",
+            "toIntervalDay(1)",
+        ),
+    ] {
+        let got = squash(&sql(q));
+        assert!(
+            got.contains(interval),
+            "{q}\nmissing `{interval}` in\n{got}"
+        );
+        assert!(
+            !got.contains("'P1D'") && !got.contains("'P2D'"),
+            "{q}\nduration spelled ISO mid-query in\n{got}"
+        );
+    }
+}
+
+/// Round 2 (#1068 review): ISO text only at output boundaries — a bare
+/// syntactic `duration({...})` RETURN item (also inside CASE / coalesce /
+/// a list) and `toString(duration({...}))`. A carried duration at those
+/// boundaries is refused loudly, never returned as an interval number.
+#[test]
+fn duration_iso_only_at_output_boundaries_1068() {
+    has(
+        "RETURN toString(duration({days: 2, hours: 3})) AS s",
+        &["'P2DT3H'"],
+    );
+    has(
+        "RETURN CASE WHEN true THEN duration({days: 1}) ELSE duration({days: 2}) END AS d",
+        &["'P1D'", "'P2D'"],
+    );
+    has(
+        "RETURN coalesce(null, duration({days: 1})) AS d",
+        &["'P1D'"],
+    );
+    has("RETURN [duration({days: 1})] AS l", &["'P1D'"]);
+    not_lowered(
+        "WITH duration({days: 2}) AS x RETURN x AS d",
+        "duration returned other than",
+    );
+    not_lowered(
+        "UNWIND [duration({days: 1})] AS x RETURN x AS d",
+        "duration returned other than",
+    );
+    not_lowered(
+        "WITH duration({days: 2}) AS x RETURN toString(x) AS s",
+        "toString() of a duration other than",
+    );
+}
+
+/// Round 2 (#1068 review): duration equality compares the normalized
+/// group totals (months / days / nanoseconds), so `{years: 1}` equals
+/// `{months: 12}`.
+#[test]
+fn duration_equality_compares_group_totals_1068() {
+    has(
+        "RETURN duration({years: 1}) = duration({months: 12}) AS e",
+        &["true"],
+    );
+    has(
+        "RETURN duration({years: 1}) <> duration({months: 12}) AS e",
+        &["false"],
+    );
+    has(
+        "RETURN duration({minutes: 60}) = duration({hours: 1}) AS e",
+        &["true"],
+    );
+    // `IN` of syntactic durations rides the engine's interval equality
+    // (CH normalizes year = 12 months; verified live on 25.8 and 26.7).
+    has(
+        "RETURN duration({years: 1}) IN [duration({months: 12})] AS e",
+        &["toIntervalYear(1)", "toIntervalMonth(12)"],
+    );
+    // Expression components compare by totals too (years fold to months).
+    has(
+        "MATCH (a:User) RETURN duration({years: a.user_id}) = duration({months: a.user_id * 12}) AS e",
+        &["* 12"],
+    );
+    // One syntactic side against a carried duration: loud, not a guess.
+    not_lowered(
+        "WITH duration({months: 12}) AS x RETURN duration({years: 1}) = x AS e",
+        "equality of a duration",
+    );
+}
+
+#[test]
+fn duration_plus_duration_refused_1068() {
+    // Bare at RETURN, the output boundary refuses first (round 2);
+    // nested in temporal arithmetic, the operator refuses.
+    not_lowered(
+        "RETURN duration({days: 1}) + duration({days: 2}) AS d",
+        "duration returned other than",
+    );
+    not_lowered(
+        "RETURN date('2024-01-01') + (duration({days: 1}) + duration({days: 2})) AS d",
+        "adding or subtracting two durations",
+    );
+    not_lowered(
+        "RETURN date('2024-01-01') + (duration({days: 1}) - duration({days: 2})) AS d",
+        "adding or subtracting two durations",
+    );
+    // Ordering comparisons over durations are loud (ISO strings do not
+    // order like durations).
+    not_lowered(
+        "RETURN duration({days: 1}) < duration({days: 2}) AS e",
+        "ordering comparison over durations",
+    );
+    // Equality compares the normalized ISO strings (folds to true here).
+    has(
+        "RETURN duration({days: 1}) = duration({days: 1}) AS e",
+        &["CAST(true AS Nullable(Bool))"],
+    );
+}
+
+/// F1 (#1068 round 1): `*`/`/`/unary-minus of one syntactic `duration()`
+/// keep the interval form (main's spelling composed), so
+/// `datetime + duration * 2` stays interval arithmetic; two durations are
+/// loud.
+#[test]
+fn duration_product_and_negation_stay_interval_1068() {
+    let got = squash(&sql(
+        "RETURN datetime('2024-03-15T10:30:00') + duration({days: 1}) * 2 AS d",
+    ));
+    assert!(
+        got.contains("toIntervalDay(1)"),
+        "missing interval in\n{got}"
+    );
+    assert!(!got.contains("'P1D'"), "duration spelled ISO in\n{got}");
+    has("RETURN duration({days: 1}) * 2 AS d", &["toIntervalDay(1)"]);
+    has("RETURN duration({days: 2}) / 2 AS d", &["toIntervalDay(2)"]);
+    has("RETURN 2 * duration({days: 1}) AS d", &["toIntervalDay(1)"]);
+    // Unary minus is `0 - duration` at the parser: interval form as well.
+    let got = squash(&sql("RETURN -duration({days: 1}) AS d"));
+    assert!(
+        got.contains("toIntervalDay(1)"),
+        "missing interval in\n{got}"
+    );
+    assert!(!got.contains("'P1D'"), "duration spelled ISO in\n{got}");
+    not_lowered(
+        "RETURN duration({days: 1}) * duration({days: 2}) AS d",
+        "multiplying or dividing two durations",
+    );
+    not_lowered(
+        "RETURN duration({days: 1}) / duration({days: 2}) AS d",
+        "multiplying or dividing two durations",
+    );
+}
+
+/// #1419: an element read off a list `UNWIND` spreads as `Dynamic` is no plain
+/// join key (25.8 joins on it and matches nothing): the equality is guarded.
+#[test]
+fn an_element_of_a_spread_dynamic_list_is_a_guarded_join_key_1419() {
+    for q in [
+        "UNWIND [[1, 2], [3], null] AS l MATCH (u:User) WHERE u.user_id = l[0] RETURN u.name",
+        "UNWIND [[1, 2], [3], null] AS l MATCH (u:User {user_id: l[0]}) RETURN u.name",
+        "UNWIND [[1, 2], [3], null] AS l WITH l AS m MATCH (u:User) WHERE u.user_id = m[0] RETURN u.name",
+    ] {
+        let got = squash(&sql(q));
+        assert!(got.contains("ifNull("), "{q}: {got}");
+    }
+    let q = "UNWIND [[1, 2], [3]] AS l MATCH (u:User) WHERE u.user_id = l[0] RETURN u.name";
+    let got = squash(&sql(q));
+    assert!(!got.contains("ifNull("), "{q}: {got}");
 }

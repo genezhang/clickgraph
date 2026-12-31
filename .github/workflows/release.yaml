@@ -1,8 +1,7 @@
 name: Release Pipeline
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 on:
   push:
@@ -13,6 +12,8 @@ jobs:
   create_release:
     name: Create GitHub Release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout tag
         uses: actions/checkout@v4
@@ -20,7 +21,7 @@ jobs:
           fetch-depth: 0
 
       - name: Generate changelog for release body
-        uses: orhun/git-cliff-action@v4
+        uses: orhun/git-cliff-action@a9a95522b26fe6403f7bb24031f21fb573d0f5ff # v4
         id: git_cliff
         with:
           config: cliff.toml
@@ -30,7 +31,7 @@ jobs:
 
       - id: create
         name: Create Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ github.ref_name }}
           name: Release ${{ github.ref_name }}
@@ -41,6 +42,8 @@ jobs:
   build_and_upload:
     name: Build, Package & Upload Assets
     needs: create_release
+    permissions:
+      contents: write
     runs-on: ${{ matrix.runner }}
     strategy:
       # Don't let one platform's failure cancel the others — each produces
@@ -89,7 +92,7 @@ jobs:
       # `--features databricks` (chdb-free — cross-compiles to all four targets;
       # see docs/deltagraph/PACKAGING.md).
       - name: Build & cross-compile clickgraph + client (ClickHouse)
-        uses: houseabsolute/actions-rust-cross@v1
+        uses: houseabsolute/actions-rust-cross@85826e468eac832e251ac58f6191ba784db237c8 # v1
         with:
           command: build
           target: ${{ matrix.target }}
@@ -97,7 +100,7 @@ jobs:
           strip: true
 
       - name: Build & cross-compile deltagraph (Databricks)
-        uses: houseabsolute/actions-rust-cross@v1
+        uses: houseabsolute/actions-rust-cross@85826e468eac832e251ac58f6191ba784db237c8 # v1
         with:
           command: build
           target: ${{ matrix.target }}
@@ -131,7 +134,7 @@ jobs:
           Compress-Archive -Path target/${{ matrix.target }}/release/deltagraph.exe -DestinationPath dist/${{ matrix.name }}/deltagraph-${{ matrix.name }}.zip -Force
 
       - name: Upload clickgraph binary
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           # upload_url: ${{ needs.create_release.outputs.upload_url }}
           files: dist/${{ matrix.name }}/clickgraph-${{ matrix.name }}.*
@@ -139,7 +142,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Upload clickgraph-client binary
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           # upload_url: ${{ needs.create_release.outputs.upload_url }}
           files: dist/${{ matrix.name }}/clickgraph-client-${{ matrix.name }}.*
@@ -147,14 +150,14 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Upload cg binary
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: dist/${{ matrix.name }}/cg-${{ matrix.name }}.*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Upload deltagraph binary
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: dist/${{ matrix.name }}/deltagraph-${{ matrix.name }}.*
         env:

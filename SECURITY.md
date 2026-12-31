@@ -47,6 +47,6 @@ If third-party dependencies are added to these packages in the future, the corre
 
 ### Architecture Security Notes
 
-- **Read-only engine**: ClickGraph translates Cypher to SQL `SELECT` queries only. Write operations (`CREATE`, `SET`, `DELETE`, `MERGE`) are not supported, limiting the attack surface.
+- **Read-only engine**: ClickGraph translates Cypher to SQL `SELECT` queries only. Write operations (`CREATE`, `SET`, `DELETE`, `MERGE`) are not supported, limiting the attack surface. One deliberate exception: `COPY ... TO` / `apoc.export.*` execute the translated read as an `INSERT INTO FUNCTION` export under the ClickHouse service user, to a `file()`/`url()`/`s3()`/`gs()`/`azureBlobStorage()` destination — restrict those table functions in the ClickHouse user's grants if export must be read-only.
 - **No credential storage**: Database credentials are passed via environment variables at runtime, never persisted in configuration files.
 - **SQL injection mitigation**: Query parameters are handled through the Cypher parser AST, not string interpolation. String literals in Cypher are escaped before embedding in generated SQL.

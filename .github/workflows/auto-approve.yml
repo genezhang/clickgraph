@@ -46,7 +46,7 @@ jobs:
 
     - name: Label documentation/config changes (NO auto-merge)
       if: steps.changed-files.outputs.only_changed == 'true'
-      uses: juliangruber/approve-pull-request-action@v2
+      uses: juliangruber/approve-pull-request-action@68fcc9a5a73b5641cadf757cf99d73720dcb05d0 # v2
       with:
         github-token: ${{ secrets.GITHUB_TOKEN }}
         number: ${{ github.event.pull_request.number }}

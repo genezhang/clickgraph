@@ -215,6 +215,28 @@ impl ChdbExecutor {
         Self::execute_blocking(&self.session, sql, OutputFormat::TabSeparated)?;
         Ok(())
     }
+
+    /// Execute a query synchronously and return its rows as JSON values
+    /// (startup reads: table existence, column types, registry rows).
+    pub fn execute_blocking_json(&self, sql: &str) -> Result<Vec<Value>, ExecutorError> {
+        let text = Self::execute_blocking(&self.session, sql, OutputFormat::JSONEachRow)?;
+        parse_json_each_row(&text)
+    }
+}
+
+/// Parse JSONEachRow output: one JSON object per line.
+fn parse_json_each_row(text: &str) -> Result<Vec<Value>, ExecutorError> {
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let v: Value = serde_json::from_str(trimmed)
+            .map_err(|e| ExecutorError::Parse(format!("invalid JSON row '{}': {}", trimmed, e)))?;
+        rows.push(v);
+    }
+    Ok(rows)
 }
 
 #[async_trait]
@@ -233,20 +255,7 @@ impl QueryExecutor for ChdbExecutor {
         .await
         .map_err(|e| ExecutorError::QueryFailed(format!("spawn_blocking panicked: {}", e)))??;
 
-        // Parse JSONEachRow: one JSON object per line
-        let mut rows = Vec::new();
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let v: Value = serde_json::from_str(trimmed).map_err(|e| {
-                ExecutorError::Parse(format!("invalid JSON row '{}': {}", trimmed, e))
-            })?;
-            rows.push(v);
-        }
-
-        Ok(rows)
+        parse_json_each_row(&text)
     }
 
     async fn execute_text(

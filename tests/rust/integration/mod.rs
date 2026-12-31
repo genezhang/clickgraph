@@ -3,6 +3,7 @@
 //! These tests verify that components work together correctly with real dependencies.
 
 mod aggregate_order_live_tests;
+mod audit_config_tests;
 mod binder_corpus;
 mod bolt_statement_front_end_tests;
 mod bool_number_list_live_tests;
@@ -16,6 +17,7 @@ mod databricks_introspect_tests;
 mod deseeded_walk_live_tests;
 mod distinct_key_live_tests;
 mod distinct_limit_by_live_tests;
+mod duration_iso_live_tests;
 mod edge_constraint_live_tests;
 mod id_number_endpoint_tests;
 mod list_null_equality_live_tests;
@@ -23,12 +25,17 @@ mod metrics_endpoint_tests;
 mod negated_float_live_tests;
 mod node_list_live_tests;
 mod order_key_live_tests;
+mod plain_union_live_tests;
+mod rbac_endpoint_tests;
 mod reduce_accumulator_live_tests;
 mod schema_registry_tests;
+mod secrets_provider_tests;
 mod shortest_union_live_tests;
 mod sql_generation_handler_comment_tests;
 mod subscript_map_key_live_tests;
+mod tls_config_tests;
 mod translate_seam_endpoint_tests;
+mod unwind_facets_live_tests;
 mod variant_null_unwind_live_tests;
 mod walk_key_fold_live_tests;
 mod with_cte_column_refs;

@@ -81,10 +81,18 @@ async fn logged_on(
     let context = Arc::new(Mutex::new(BoltContext::new()));
     context.lock().unwrap().set_version(BOLT_VERSION_5_1);
     let captured = Arc::new(Mutex::new(Vec::new()));
+    let config = Arc::new(BoltConfig::default());
+    let authenticator = Arc::new(clickgraph::server::bolt_protocol::auth::Authenticator::new(
+        config.enable_auth,
+        config.default_user.clone(),
+    ));
     let mut handler = BoltHandler::new(
         context.clone(),
-        Arc::new(BoltConfig::default()),
+        config,
         Arc::new(Capturing(captured.clone())),
+        Arc::new(clickgraph::server::security::SecurityServices::env_default()),
+        authenticator,
+        "127.0.0.1:0".to_string(),
     );
     let mut hello = HashMap::from([(
         "user_agent".to_string(),

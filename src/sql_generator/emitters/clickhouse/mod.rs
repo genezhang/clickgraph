@@ -22,8 +22,10 @@ pub use common::{
     reduce_fold_sql, regex_match_predicate, round_half_up_sql, starts_with_predicate,
 };
 pub use errors::ClickhouseQueryGeneratorError;
+pub(crate) use function_translator::interval_expr_for_unit;
 pub use function_translator::{
-    get_supported_functions, is_ch_aggregate_function, is_function_supported, CH_AGG_PREFIX,
+    duration_iso8601_literal, duration_iso_parts, duration_unit, get_supported_functions,
+    is_ch_aggregate_function, is_function_supported, DurationIsoParts, DurationUnit, CH_AGG_PREFIX,
     CH_PASSTHROUGH_PREFIX,
 };
 pub use variable_length_cte::{NodeProperty, VariableLengthCteGenerator};
