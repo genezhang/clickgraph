@@ -487,6 +487,35 @@ impl Lowerer<'_> {
         }
     }
 
+    /// Whether `e` is such a list or, written out, holds one at any depth.
+    pub(super) fn holds_dynamic_bool_number_list(&self, e: &LogicalExpr) -> bool {
+        self.is_dynamic_bool_number_list(e)
+            || matches!(e, LogicalExpr::List(xs)
+                if xs.iter().any(|x| self.holds_dynamic_bool_number_list(x)))
+    }
+
+    /// Whether written-out list `e` (or one a `WITH` projected) holds an
+    /// element, at any depth, whose type nothing here proves.
+    pub(super) fn holds_unproved_element(&self, e: &LogicalExpr) -> bool {
+        self.resolve_list_elements(e, 8).is_some_and(|xs| {
+            xs.iter().any(|x| match x {
+                LogicalExpr::Literal(_) => false,
+                // A list of its own holding a column is spelled in the column's type.
+                LogicalExpr::List(ys) => {
+                    ys.iter().any(|y| !matches!(y, LogicalExpr::Literal(_)))
+                        || self.holds_unproved_element(x)
+                }
+                // A `UInt8` column proves neither: booleans are stored so.
+                _ if matches!(self.shape(x, 8), Shape::Typed(ref t)
+                    if matches!(t.as_str(), "uint8" | "nullable(uint8)")) =>
+                {
+                    true
+                }
+                _ => self.kind(x) != Kind::Null && self.element_bool_or_number(x).is_none(),
+            })
+        })
+    }
+
     /// The elements of list expression `e`, following a `WITH` item to
     /// its source list; `None` where `e` is no written-out list.
     fn resolve_list_elements(&self, e: &LogicalExpr, depth: usize) -> Option<Vec<LogicalExpr>> {

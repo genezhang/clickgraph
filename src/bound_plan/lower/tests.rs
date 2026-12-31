@@ -11267,11 +11267,10 @@ fn list_equality_with_null_elements_1478() {
         scalar_in.contains("has(arrayMap(") && !scalar_in.contains("arrayZip"),
         "scalar IN spelling changed:\n{scalar_in}"
     );
-    // Bool/number element lists stay loudly refused, reversed included.
-    not_lowered(
-        "RETURN [true, 1] = [1, true] AS e",
-        "a list of booleans compared with a list of other values",
-    );
+    // Two bool-and-number lists compare by key (#1573); a bool-only list
+    // beside a number list stays loudly refused.
+    let got = squash(&sql("RETURN [true, 1] = [1, true] AS e"));
+    assert!(got.contains("dynamicType("), "{got}");
     not_lowered(
         "WITH 1 < 2 AS b RETURN [true, b] = [1, true] AS e",
         "a list of booleans compared with a list of other values",
@@ -14346,6 +14345,64 @@ fn bool_number_property_list_spells_dynamic_1573() {
     );
     assert!(got.contains("AS VARIANT"), "{got}");
     assert!(!got.contains("AS Dynamic"), "{got}");
+}
+
+/// Beside a list whose element types are not known, a bool-and-number literal
+/// keeps the plain spelling: the other side is not `Dynamic`, and a `Dynamic`
+/// equals only a value of its own type.
+#[test]
+fn bool_number_literal_beside_an_unproved_list_stays_plain_1573() {
+    for q in [
+        "MATCH (u:User) RETURN [u.is_active, u.user_id] = [true, 1] AS e",
+        "MATCH (u:User) RETURN [true, 1] <> [u.is_active, u.user_id] AS e",
+        "MATCH (u:User) WITH u, [u.is_active, u.user_id] AS l RETURN l = [true, 1] AS e",
+    ] {
+        let got = squash(&sql(q));
+        assert!(!got.contains("Dynamic"), "{q}: {got}");
+        assert!(got.contains("[true, 1]"), "{q}: {got}");
+    }
+    not_lowered(
+        "RETURN [true, 1] = [1, 1] AS e",
+        "a list of booleans compared with a list of other values",
+    );
+    // Two of them, where one holds a column, compare by key: the column's
+    // `Int64` is no `UInt8` in an array.
+    let schema = GraphSchemaConfig::from_yaml_str(
+        "name: flags\ngraph_schema:\n  nodes:\n    - label: F\n      database: db\n      \
+         table: f\n      node_id: id\n      property_mappings: {id: id, flag: flag, cnt: cnt}\n      \
+         column_types: {id: UInt64, flag: Bool, cnt: Int64}\n  edges: []\n",
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap();
+    for q in [
+        "MATCH (f:F) RETURN [f.flag, f.cnt] = [true, 1] AS e",
+        "MATCH (f:F) WITH [f.flag, f.cnt] AS l RETURN l = [true, 1] AS e",
+        "MATCH (f:F) RETURN [f.flag, f.cnt] IN [[true, 1], [false, 2]] AS e",
+    ] {
+        let got = squash(
+            &translate_bound_plan(q, &schema, &ReadOptions::default())
+                .unwrap()
+                .sql,
+        );
+        assert!(got.contains("dynamicType("), "{q}: {got}");
+    }
+    // A flag stored as `UInt8`: a boolean to the graph, a number to ClickHouse.
+    let schema = GraphSchemaConfig::from_yaml_str(
+        "name: flags\ngraph_schema:\n  nodes:\n    - label: F\n      database: db\n      \
+         table: f\n      node_id: id\n      property_mappings: {id: id, flag: flag, cnt: cnt}\n      \
+         column_types: {id: UInt64, flag: UInt8, cnt: UInt64}\n  edges: []\n",
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap();
+    let q = "MATCH (f:F) RETURN [f.flag, f.cnt] = [true, 1] AS e";
+    let got = squash(
+        &translate_bound_plan(q, &schema, &ReadOptions::default())
+            .unwrap()
+            .sql,
+    );
+    assert!(got.contains("[v0.flag, v0.cnt] = [true, 1]"), "{got}");
 }
 
 /// #1573 review: a filter equality/`IN` over an unwound bool-and-number

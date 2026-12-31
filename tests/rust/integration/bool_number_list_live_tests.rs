@@ -97,21 +97,24 @@ async fn raw_rows(sql: &str) -> Vec<Value> {
     json["data"].as_array().unwrap().clone()
 }
 
-fn live() -> bool {
+/// The tests share tables: one at a time.
+static TABLES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn live() -> Option<tokio::sync::MutexGuard<'static, ()>> {
     if std::env::var("CLICKHOUSE_URL").is_err() {
         println!("skipping: CLICKHOUSE_URL not set (offline suite)");
-        return false;
+        return None;
     }
-    true
+    Some(TABLES.lock().await)
 }
 
 /// The issue repros (elementwise) and the `Array(Dynamic)` consumer
 /// checks of spec §#1573.
 #[tokio::test]
 async fn bool_number_lists_keep_element_types_on_live_clickhouse() {
-    if !live() {
+    let Some(_tables) = live().await else {
         return;
-    }
+    };
     let got = rows("RETURN [true, 1] AS l").await;
     assert_eq!(got[0]["l"], serde_json::json!([true, 1]), "{got:?}");
     let got = rows("RETURN [1, true] AS l").await;
@@ -189,9 +192,9 @@ async fn bool_number_lists_keep_element_types_on_live_clickhouse() {
 /// apart (two rows).
 #[tokio::test]
 async fn bool_number_lists_stay_apart_in_order_and_distinct_on_live_clickhouse() {
-    if !live() {
+    let Some(_tables) = live().await else {
         return;
-    }
+    };
     for q in [
         "UNWIND [[true, 1], [1, true]] AS l RETURN DISTINCT l",
         "UNWIND [[true, 1], [1, true]] AS l RETURN l ORDER BY l",
@@ -215,9 +218,9 @@ async fn bool_number_lists_stay_apart_in_order_and_distinct_on_live_clickhouse()
 /// numeric properties in one list keep their types.
 #[tokio::test]
 async fn bool_number_property_lists_keep_element_types_on_live_clickhouse() {
-    if !live() {
+    let Some(_tables) = live().await else {
         return;
-    }
+    };
     for sql in [
         "CREATE DATABASE IF NOT EXISTS live_boolnum",
         "DROP TABLE IF EXISTS live_boolnum.bn_props",
@@ -257,9 +260,9 @@ async fn bool_number_property_lists_keep_element_types_on_live_clickhouse() {
 /// type works in `sum`/`AND`/a filter (not Codes 43/59).
 #[tokio::test]
 async fn bool_number_join_and_reads_on_live_clickhouse() {
-    if !live() {
+    let Some(_tables) = live().await else {
         return;
-    }
+    };
     for sql in [
         "CREATE DATABASE IF NOT EXISTS live_boolnum",
         "DROP TABLE IF EXISTS live_boolnum.bn_users",
@@ -371,9 +374,9 @@ fn names_of(got: &[Value]) -> Vec<String> {
 /// `dynamicType` on a non-`Dynamic` value (Code 43).
 #[tokio::test]
 async fn bool_number_list_parameters_on_live_clickhouse() {
-    if !live() {
+    let Some(_tables) = live().await else {
         return;
-    }
+    };
     make_users().await;
     let users = user_schema();
     let alice_bob = vec!["Alice Smith".to_string(), "Bob Johnson".to_string()];
@@ -448,9 +451,9 @@ async fn bool_number_list_parameters_on_live_clickhouse() {
 /// `true` element never equals the number `1`.
 #[tokio::test]
 async fn bool_number_carried_and_inline_joins_on_live_clickhouse() {
-    if !live() {
+    let Some(_tables) = live().await else {
         return;
-    }
+    };
     make_users().await;
     let users = user_schema();
     for q in [
@@ -470,9 +473,9 @@ async fn bool_number_carried_and_inline_joins_on_live_clickhouse() {
 /// `toString(x)` of the `NULL` element is `NULL`.
 #[tokio::test]
 async fn bool_number_unwind_null_count_and_tostring_on_live_clickhouse() {
-    if !live() {
+    let Some(_tables) = live().await else {
         return;
-    }
+    };
     let got = rows("UNWIND [true, null, 1] AS x RETURN count(x) AS c, count(*) AS t").await;
     assert_eq!(got[0], serde_json::json!({"c": 2, "t": 3}), "{got:?}");
     let got = rows("UNWIND [true, null, 1] AS x RETURN count(DISTINCT x) AS c").await;
