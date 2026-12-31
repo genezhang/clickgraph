@@ -5,29 +5,17 @@
 # Check for security vulnerabilities from the RustSec advisory database
 db-urls = ["https://github.com/rustsec/advisory-db"]
 # Deny crates with known vulnerabilities
-# RUSTSEC-2025-0134: rustls-pemfile is unmaintained, but this is a transitive
-# dependency of reqwest v0.11 which we cannot upgrade without a larger refactor.
-# Not a security vulnerability — the crate still functions correctly.
-# The same advisory covers rustls-pemfile 2.x, now also a direct dependency
-# under the default-off `tls` feature (#1560): it is the server TLS startup
-# parser only — PEM decoding of the operator-supplied cert chain / private
-# key / client-CA bundle once at startup, never network-facing parsing —
-# so the suppression is extended to that role explicitly, not blanket-added.
 # (rand's RUSTSEC-2026-0097 is fixed rather than suppressed: the lockfile pin
 # moved to 0.8.6, the patched release.)
+# RUSTSEC-2025-0134 (rustls-pemfile) and RUSTSEC-2026-0258 (h2 0.3) are gone
+# rather than suppressed: both entered only via chdb-rust's reqwest 0.11
+# build dependency, which the vendored third_party/chdb-rust replaces with
+# ureq (#1098).
 # RUSTSEC-2026-0173: proc-macro-error2 is unmaintained. Compile-time-only
 # transitive dependency pulled in via validator → validator_derive (a
 # proc-macro crate); it never ships in any runtime artifact and is not a
 # security vulnerability. Removing it requires validator_derive to migrate
 # off it upstream — ignore until a validator release drops the dependency.
-# RUSTSEC-2026-0258: h2 unbounded empty DATA frames. The server path
-# (axum/hyper 1.x) is patched — h2 upgraded to 0.4.16. The only residual
-# copy is h2 0.3.27, pulled in via the optional `embedded` feature's
-# chdb-rust → reqwest 0.11 outbound HTTP/2 client. No patch exists for the
-# 0.3.x series (fixed only in >=0.4.16) and reqwest 0.11 is pinned by
-# chdb-rust, so it cannot be upgraded without dropping chdb. Low severity,
-# outbound-client-only, and off the default (server) build — ignore until
-# chdb-rust migrates to reqwest 0.12.
 # RUSTSEC-2024-0449: unsafe-libyaml is unmaintained (archived upstream). Pulled
 # in only by serde_yaml 0.9 (itself deprecated), which parses the graph schema
 # YAML. Not a security vulnerability; the schema file is operator-supplied.
@@ -45,9 +33,7 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 # checked against every temporal path).
 ignore = [
     "RUSTSEC-2024-0449",
-    "RUSTSEC-2025-0134",
     "RUSTSEC-2026-0173",
-    "RUSTSEC-2026-0258",
     "RUSTSEC-2026-0441",
     "RUSTSEC-2026-0543",
 ]
