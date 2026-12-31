@@ -475,29 +475,28 @@ CTE for ranges (the plan shape this issue exists to remove);
 exact-only expansion (`*N` flat, ranges recursive — the range is
 the common case and the same code).
 
-**Amendment (2026-12-28, controller ruling after implementation
-review).** Two recorded deviations from the paragraph above, both
-evidence-driven and both coverage-safe (gate-false is always today's
-recursive `path_cte`):
-1. **A bound exists: `FLAT_MAX_HOPS = 32`.** The design's own revisit
-   trigger fired during implementation: the corpus `*1..1000` row's
-   flat golden measured **18 GB** of SQL (pairwise distinctness text
-   is O(max³)) and stalled the corpus sweep (killed twice at that
-   entry). Finite ranges wider than 32 hops stay recursive.
-   Raising the bound needs the linear-text uniqueness spelling
-   (`length(arrayDistinct(path_edges)) = k`, O(max²) text) as a
-   follow-up — do not reintroduce a static bound beyond it without
-   that spelling.
-2. **The restricted-start timing criterion is waived, recorded as
-   missed.** At restricted-start rows on single-node ClickHouse the
-   flat shape measured slower with higher peaks (25.8: 50→123 ms,
-   peaks 2.7–5× at 131k paths; 26.7: 65→86 ms; ~even time at 1.9M
-   paths, 164→150 ms on 25.8). Row identity (hash-equal pre/post on
-   both versions) is met and is the acceptance core; the issue's
-   scale-out rationale (parallelisable plan on distributed engines)
-   is retained as the reason to keep unconditional expansion.
-   Follow-ups named: a cost model / first-hop probing from the
-   restricted start set (the recursive frontier's advantage).
+**Amendment (2026-12-28 controller ruling; superseded 2026-12-29 by
+maintainer measurement).** The 2026-12-28 ruling set
+`FLAT_MAX_HOPS = 32` (the corpus `*1..1000` flat golden measured
+18 GB during implementation — pairwise-distinctness text is O(max³))
+and waived the restricted-start timing criterion. Maintainer
+measurements on the implementation (26.7, single start node) showed
+the flat shape winning only at two hops and losing beyond it — each
+arm re-joins the whole edge table per hop while the recursive form
+continues from its frontier: `*1..2` 42 ms vs 64 ms recursive
+(60K edges) and 136 ms vs 200 ms (10M edges), but `*1..3`/`*1..4`
+slower with several× the memory at 10M edges (365 ms/579 MB and
+563 ms/1,253 MB vs 241 ms/115 MB and 320 ms/118 MB), and from about
+25 hops the generated SQL (350–690 KB) exceeds ClickHouse's query
+size limit entirely (Code 62) where `main` answers. **Current
+ruling: `FLAT_MAX_HOPS = 2`** — finite ranges wider than 2 hops stay
+recursive (today's correct rows, coverage-safe fallback). Raising
+the bound needs a measurement on a real cluster (scaling out was
+the issue's rationale) and the linear-text uniqueness spelling
+(`length(arrayDistinct(path_edges)) = k`, O(max²) text) — do not
+raise it without both. The timing waiver is dropped: at bound 2 the
+restricted-start criterion below stands as written (the bound-2
+shape measured faster than recursive on both scales above).
 
 **Gate (named function + call site at HEAD).** New
 `expansion_eligible` + `expanded_path_cte` in
@@ -522,7 +521,7 @@ path" (coverage invariant, §0.5) — including when
 Eligibility (all must hold; the booleans are computed at the
 `build_path` call site, which has `left`/`right`/`r`):
 
-1. `call.max.is_some()` (finite) and `max <= FLAT_MAX_HOPS` (32, per
+1. `call.max.is_some()` (finite) and `max <= FLAT_MAX_HOPS` (2, per
    the amendment above). `max == Some(0)` (`*0..0`, and the
    label-mismatch zero-only range forced at `mod.rs:4719`) stays
    `path_cte` — already non-recursive, zero churn.
@@ -642,19 +641,20 @@ text only — listed line-by-line in the PR, results identical (§0.3).
 Live rows (scale 100, §0 conventions; baseline recorded first —
 anchors from `EXPLICIT_SCOPE.md` §4.11: restricted `*1..2`/`*1..3`
 65–131 ms new-path; unrestricted `a.user_id < 3` `length(p)`
-0.16 s / 0.3 GiB from #1335): `*3`, `*1..3`, `*0..2` (hop_count /
-length(p) rows), `*1..3 RETURN p` (value arm), `*1..` (recursive
-control row). **Criterion:** plan shape as specified (no
-`WITH RECURSIVE` in eligible rows; present in `*1..`) on CH 25.8 +
-26.7; row sets identical pre/post on the benchmark graph and against
-Neo4j goldens on a small **cyclic** fixture (trail uniqueness on a
-cycle is the edge-uniqueness proof the issue requires); median time
-not worse than the same-host baseline on the restricted-start rows,
+0.16 s / 0.3 GiB from #1335): `*2`, `*1..2`, `*0..2` (hop_count /
+length(p) rows), `*1..2 RETURN p` (value arm), `*1..3` and `*1..`
+(recursive control rows — beyond the bound of 2). **Criterion:**
+plan shape as specified (no `WITH RECURSIVE` in eligible rows;
+present in `*1..3`/`*1..`) on CH 25.8 + 26.7; row sets identical
+pre/post on the benchmark graph and against Neo4j goldens on a
+small **cyclic** fixture (trail uniqueness on a cycle is the
+edge-uniqueness proof the issue requires); median time not worse
+than the same-host baseline on the restricted-start rows,
 unrestricted rows reported.
 
 Spark row: one finite-range query's Databricks golden regenerated
 (plan text only) plus the `tests/spark_smoke` pattern run for
-`*1..3` — the flat shape must not rely on recursive-step grouping
+`*1..2` — the flat shape must not rely on recursive-step grouping
 Spark cannot do (`path.rs:753` note).
 
 ## Non-goals (all sections)
