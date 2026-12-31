@@ -584,6 +584,14 @@ async fn run_server(mut app_state: AppState, config: ServerConfig) {
     // no ClickHouse client.
     schema_registry::replay(&app_state, &config).await;
 
+    // Multi-instance convergence (`CLICKGRAPH_SCHEMA_REFRESH_SECS`, default
+    // off): after the initial boot replay above, periodically re-read the
+    // shared registry store so registrations/deletions made on other
+    // replicas converge here without a restart. No-ops unless the interval
+    // is > 0 and this mode has a persistent store; independent of any
+    // boot-replay timing mode (the first replay has already applied).
+    schema_registry::spawn_refresh_loop(&app_state, &config);
+
     // TLS (#1560, SERVER_SECURITY §1): build the one server config before
     // any listener binds. Enabled-but-misconfigured (or requested from a
     // binary built without the `tls` feature) is a loud startup error —

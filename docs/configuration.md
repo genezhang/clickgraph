@@ -246,6 +246,50 @@ naming the principal (never the value). Two principals that munge to
 the same variable (`bob`/`BOB`, `a-b`/`a_b`) would share a password, so
 that combination is a startup error naming the collision.
 
+### Schema Persistence Across Replicas (Load Balancer Pattern)
+
+Runtime schema registrations (`POST /schemas/load`) can persist in a shared
+ClickHouse registry table (`CLICKGRAPH_SCHEMA_PERSISTENCE=clickhouse`,
+replayed at boot). Behind a load balancer with N stateless replicas sharing
+that one store, boot replay alone is not enough: a schema loaded through
+replica A would be invisible on replica B until B restarts. Enable periodic
+refresh on **every** replica:
+
+```bash
+export CLICKGRAPH_SCHEMA_PERSISTENCE=clickhouse
+export CLICKGRAPH_SCHEMA_REFRESH_SECS=60   # 0 (default) = off
+```
+
+Each interval, a replica re-reads the registry (bounded by the existing
+replay budgets: 500 rows / 64 MiB — that full re-read is the cost of this
+mode, roughly one bounded read per replica per interval) and converges:
+
+- a stored row whose `registered_at_ms` stamp is newer than the stamp this
+  replica has applied for that name is loaded (last-writer-wins by stamp);
+- a name this replica applied that a **complete** re-read no longer
+  contains was deleted on another replica and is removed locally (a
+  truncated fetch never deletes anything — absence only counts when the
+  fetch saw the whole table);
+- a live registration made on *this* replica wins over older or equal
+  stored stamps and is never clobbered by a refresh.
+
+Boot replay still runs first (inline before the listener binds, or in
+background mode where that is enabled); refresh is independent of how boot
+replay is timed and never touches boot-replay progress/readiness state.
+Config-file schemas (`GRAPH_CONFIG_PATH`) always win: refresh neither
+overwrites nor removes them.
+
+Residuals to know: stamps are wall-clock-derived (`registered_at_ms` from
+the writing replica's clock), so keep replica clocks NTP-synced — under
+clock skew, last-writer-wins follows the stamps, not true event order, and
+a same-millisecond rewrite on another replica can lose to the copy already
+applied. Deletions propagate by absence in a complete re-read, so there are
+no tombstone rows to clean up in the store; the only retained markers are
+tiny per-process entries for names deleted locally (one per distinct name,
+dropped when the name is later re-applied). Schemas registered locally with
+persistence off or with a failed store write are not tracked and are not
+removed by another replica's delete.
+
 ## Schema Configuration
 
 ### Single Schema (Traditional)

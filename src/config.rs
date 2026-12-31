@@ -188,6 +188,19 @@ pub struct ServerConfig {
     /// cutoff, exact WARN about the remainder). Default: 64 MiB.
     pub schema_replay_max_bytes: u64,
 
+    /// Multi-instance schema refresh interval in seconds
+    /// (`CLICKGRAPH_SCHEMA_REFRESH_SECS`): when > 0 (and persistence is
+    /// `clickhouse` with a client), a background loop periodically re-reads
+    /// the shared registry store and converges this replica's in-memory
+    /// schemas with registrations/deletions made on other replicas —
+    /// last-writer-wins by the rows' `registered_at_ms` stamp. Default 0 =
+    /// off: behavior is byte-identical to the single-instance boot-replay
+    /// server, like every other opt-in persistence knob. Behind a load
+    /// balancer with N stateless replicas sharing one store, set this on
+    /// every replica (e.g. 60); single-instance deployments leave it off.
+    #[serde(default)]
+    pub schema_refresh_secs: u64,
+
     /// OTLP/HTTP base URL for opt-in per-query tracing
     /// (`CLICKGRAPH_OTLP_ENDPOINT`, traces go to `{endpoint}/v1/traces`).
     /// Unset = tracing off (default): no traffic, no per-query cost.
@@ -330,6 +343,7 @@ impl Default for ServerConfig {
             schema_persistence: SchemaPersistenceMode::Off,
             schema_replay_max_rows: 500,
             schema_replay_max_bytes: 67_108_864, // 64 MiB
+            schema_refresh_secs: 0,
             otlp_endpoint: None,
             otlp_include_query: false,
             otlp_headers: String::new(),
@@ -386,6 +400,9 @@ impl ServerConfig {
                 "CLICKGRAPH_SCHEMA_REPLAY_MAX_BYTES",
                 "67108864",
             )?,
+            // Refresh interval is operational and env-only, like the replay
+            // budgets (default 0 = off in both parse paths).
+            schema_refresh_secs: parse_env_var("CLICKGRAPH_SCHEMA_REFRESH_SECS", "0")?,
             otlp_endpoint: env::var("CLICKGRAPH_OTLP_ENDPOINT")
                 .ok()
                 .map(|s| s.trim().to_string())
@@ -459,6 +476,9 @@ impl ServerConfig {
                 "CLICKGRAPH_SCHEMA_REPLAY_MAX_BYTES",
                 "67108864",
             )?,
+            // Refresh interval is operational and env-only, like the replay
+            // budgets (default 0 = off in both parse paths).
+            schema_refresh_secs: parse_env_var("CLICKGRAPH_SCHEMA_REFRESH_SECS", "0")?,
             // Tracing knobs are operational and env-only, like the metrics knobs.
             otlp_endpoint: env::var("CLICKGRAPH_OTLP_ENDPOINT")
                 .ok()
@@ -542,6 +562,7 @@ impl ServerConfig {
         self.schema_persistence = other.schema_persistence;
         self.schema_replay_max_rows = other.schema_replay_max_rows;
         self.schema_replay_max_bytes = other.schema_replay_max_bytes;
+        self.schema_refresh_secs = other.schema_refresh_secs;
         self.tls_enabled = other.tls_enabled;
         self.tls_cert_file = other.tls_cert_file;
         self.tls_key_file = other.tls_key_file;
@@ -943,6 +964,51 @@ mod tests {
         let config = ServerConfig::default();
         assert_eq!(config.schema_replay_max_rows, 500);
         assert_eq!(config.schema_replay_max_bytes, 67_108_864);
+    }
+
+    #[test]
+    #[serial]
+    fn schema_refresh_secs_defaults_off_parses_and_merges() {
+        // Default 0 = off (byte-identical default behavior, like the other
+        // opt-in persistence knobs); env value parses on both config paths
+        // (from_env here; from_cli reads the same env var); merge carries
+        // it; legacy YAML without the key parses as 0.
+        // SAFETY: `#[serial]` keeps this test from overlapping another
+        // test that mutates the process environment.
+        unsafe { env::remove_var("CLICKGRAPH_SCHEMA_REFRESH_SECS") };
+        assert_eq!(ServerConfig::default().schema_refresh_secs, 0);
+        assert_eq!(
+            ServerConfig::from_env()
+                .expect("from_env parses")
+                .schema_refresh_secs,
+            0,
+            "unset means off"
+        );
+        // SAFETY: still inside the serialized test.
+        unsafe { env::set_var("CLICKGRAPH_SCHEMA_REFRESH_SECS", "2") };
+        assert_eq!(
+            ServerConfig::from_env()
+                .expect("from_env parses")
+                .schema_refresh_secs,
+            2
+        );
+        // SAFETY: still inside the serialized test.
+        unsafe { env::remove_var("CLICKGRAPH_SCHEMA_REFRESH_SECS") };
+
+        let mut merged = ServerConfig::default();
+        merged.merge(ServerConfig {
+            schema_refresh_secs: 7,
+            ..ServerConfig::default()
+        });
+        assert_eq!(merged.schema_refresh_secs, 7, "merge carries the knob");
+
+        let mut v = serde_yaml::to_value(ServerConfig::default()).expect("serializes");
+        v.as_mapping_mut()
+            .expect("mapping")
+            .remove(serde_yaml::Value::String("schema_refresh_secs".to_string()));
+        let legacy: ServerConfig =
+            serde_yaml::from_value(v).expect("legacy YAML without the setting parses");
+        assert_eq!(legacy.schema_refresh_secs, 0);
     }
 
     #[test]
