@@ -6370,6 +6370,12 @@ fn time_constructor_maps_to_time_1487() {
         "RETURN duration({hours: 1}) + localtime('10:30:15') AS v",
         &["formatDateTime(toIntervalHour(1) + parseDateTime64BestEffortOrNull(toString('10:30:15'), 3), '%H:%i:%S')"],
     );
+    // A second duration applies inside the format too: the sum of a time and a
+    // duration is still a time, not text to add an interval to.
+    has(
+        "RETURN localtime('10:30:15') + duration({hours: 1}) - duration({minutes: 5}) AS v",
+        &["formatDateTime(parseDateTime64BestEffortOrNull(toString('10:30:15'), 3) + toIntervalHour(1) - toIntervalMinute(5), '%H:%i:%S')"],
+    );
     not_lowered("RETURN time('10:30:00+01:00') AS t", "time()");
     not_lowered("RETURN time('10:30:00Z') AS t", "time()");
     not_lowered("RETURN time({hour: 10, minute: 30}) AS t", "temporal map");

@@ -582,6 +582,27 @@ fn duration_interval_render(
     })
 }
 
+/// What `sql` formats as a time of day, where it is one `time()`/`localtime()`
+/// spelling and nothing else (#1629): `formatDateTime({inner}, '%H:%i:%S')`.
+fn formatted_time_of_day(sql: &str) -> Option<&str> {
+    let inner = sql
+        .strip_prefix("formatDateTime(")?
+        .strip_suffix(", '%H:%i:%S')")?;
+    // One call, not two joined by an operator.
+    let mut depth = 0i32;
+    for c in inner.chars() {
+        depth += match c {
+            '(' => 1,
+            ')' => -1,
+            _ => 0,
+        };
+        if depth < 0 {
+            return None;
+        }
+    }
+    Some(inner)
+}
+
 /// Interval arithmetic on epoch-millis: wrap non-interval operands as a
 /// timestamp, do the `+`/`-`, and convert the result back to epoch-millis.
 /// Dialect-aware via the function mapper — ClickHouse:
@@ -641,6 +662,37 @@ fn render_interval_arithmetic(op: &OperatorApplication, rendered: &[String]) -> 
         && rendered.len() == 2
         && rendered.iter().any(|r| is_interval(r))
     {
+        // #1629: a `time()`/`localtime()` operand spells as a formatted String,
+        // so `{time} +/- {interval}` verbatim adds the interval to the text and
+        // answers a date (`2026-01-01 11:30:15.000`). Splice the arithmetic
+        // inside the format instead: the interval applies to the parsed
+        // time-of-day (wrapping past midnight) and the formatted result stays a
+        // time. Read off the spelling, not the operand's inferred type, so that
+        // the sum of a time and a duration is a time to the next duration
+        // (`localtime(…) + d1 + d2`). ClickHouse only: the spelling never occurs
+        // on Databricks (refused there).
+        if !matches!(dialect, SqlDialect::Databricks) {
+            let sql_op = match op.operator {
+                Operator::Addition => "+",
+                _ => "-",
+            };
+            for (time, interval) in [(0, 1), (1, 0)] {
+                let Some(inner) = formatted_time_of_day(&rendered[time]) else {
+                    continue;
+                };
+                if !is_interval(&rendered[interval])
+                    || formatted_time_of_day(&rendered[interval]).is_some()
+                {
+                    continue;
+                }
+                let spliced = match time {
+                    0 => format!("{inner} {sql_op} {}", rendered[interval]),
+                    _ => format!("{} {sql_op} {inner}", rendered[interval]),
+                };
+                return Some(format!("formatDateTime({spliced}, '%H:%i:%S')"));
+            }
+        }
+
         // #854: when the non-interval operand is a native Date/DateTime (a
         // `date(…)`/`datetime(…)` constructor or a declared Date/DateTime column),
         // there is no epoch-millis round-trip to do — CH/Spark add an interval to
@@ -664,29 +716,6 @@ fn render_interval_arithmetic(op: &OperatorApplication, rendered: &[String]) -> 
                 } else {
                     "-"
                 };
-                // #1629 round 2: a `time()`/`localtime()` operand spells as
-                // a formatted String, so `{time} +/- {interval}` verbatim
-                // adds the interval to the text and answers a date
-                // (`2026-01-01 11:30:15.000`). Splice the arithmetic
-                // inside the format instead: the interval applies to the
-                // parsed time-of-day (wrapping past midnight) and the
-                // formatted result stays a time. ClickHouse only — the
-                // spelling never occurs on Databricks (refused there).
-                if !matches!(dialect, SqlDialect::Databricks) {
-                    let time_sql = &rendered[idx];
-                    if let Some(inner) = time_sql
-                        .strip_prefix("formatDateTime(")
-                        .and_then(|s| s.strip_suffix(", '%H:%i:%S')"))
-                    {
-                        let interval_sql = &rendered[1 - idx];
-                        let spliced = if idx == 0 {
-                            format!("{inner} {sql_op} {interval_sql}")
-                        } else {
-                            format!("{interval_sql} {sql_op} {inner}")
-                        };
-                        return Some(format!("formatDateTime({spliced}, '%H:%i:%S')"));
-                    }
-                }
                 let (lhs, rhs) = (&rendered[0], &rendered[1]);
                 return Some(format!("{} {} {}", lhs, sql_op, rhs));
             }
