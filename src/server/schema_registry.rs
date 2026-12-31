@@ -46,7 +46,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clickhouse::{Client, Row};
@@ -60,6 +60,84 @@ use crate::config::{SchemaPersistenceMode, ServerConfig};
 /// database the legacy `graph_catalog` table uses, so operators see both
 /// durability layers in one place and no second database is ever provisioned.
 pub const REGISTRY_TABLE: &str = "clickgraph_schema_registry";
+
+/// Background boot-replay progress (`CLICKGRAPH_SCHEMA_REPLAY_BACKGROUND`):
+/// one instance per process rides on `AppState`, written only by the replay
+/// task and read by `/health` (`schema_restore`) and `/ready`. The phase is
+/// `off` until a background replay actually starts (flag off, or replay
+/// unnecessary), then `in_progress` until the replay ends — degraded
+/// endings (fetch failure, failed or skipped rows) still end `complete`.
+#[derive(Debug)]
+pub struct SchemaRestoreProgress {
+    phase: AtomicU8,
+    restored: AtomicU64,
+    total: AtomicU64,
+}
+
+const RESTORE_PHASE_OFF: u8 = 0;
+const RESTORE_PHASE_IN_PROGRESS: u8 = 1;
+const RESTORE_PHASE_COMPLETE: u8 = 2;
+
+impl Default for SchemaRestoreProgress {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SchemaRestoreProgress {
+    pub fn new() -> Self {
+        Self {
+            phase: AtomicU8::new(RESTORE_PHASE_OFF),
+            restored: AtomicU64::new(0),
+            total: AtomicU64::new(0),
+        }
+    }
+
+    /// The `/health` wire value: `off` | `in_progress` | `complete`.
+    pub fn phase_str(&self) -> &'static str {
+        match self.phase.load(Ordering::Relaxed) {
+            RESTORE_PHASE_IN_PROGRESS => "in_progress",
+            RESTORE_PHASE_COMPLETE => "complete",
+            _ => "off",
+        }
+    }
+
+    pub fn is_in_progress(&self) -> bool {
+        self.phase.load(Ordering::Relaxed) == RESTORE_PHASE_IN_PROGRESS
+    }
+
+    /// Enter `in_progress` with zeroed counters (replay start).
+    pub fn begin(&self) {
+        self.restored.store(0, Ordering::Relaxed);
+        self.total.store(0, Ordering::Relaxed);
+        self.phase
+            .store(RESTORE_PHASE_IN_PROGRESS, Ordering::Relaxed);
+    }
+
+    /// Publish how many rows this replay will process (post-fetch total).
+    pub fn set_total(&self, total: u64) {
+        self.total.store(total, Ordering::Relaxed);
+    }
+
+    /// One more row reached its end state (restored, or skipped because a
+    /// live load/delete since boot already decided the name).
+    pub fn note_restored(&self) {
+        self.restored.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Enter `complete` (every replay ending, degraded ones included).
+    pub fn finish(&self) {
+        self.phase.store(RESTORE_PHASE_COMPLETE, Ordering::Relaxed);
+    }
+
+    pub fn restored(&self) -> u64 {
+        self.restored.load(Ordering::Relaxed)
+    }
+
+    pub fn total(&self) -> u64 {
+        self.total.load(Ordering::Relaxed)
+    }
+}
 
 /// Readers refuse rows written by a newer registry format instead of guessing
 /// at their shape. Bumping this number is the upgrade contract: old servers
@@ -1239,11 +1317,98 @@ pub async fn persist_yaml_after_load(
 
 // --------------------------------------------------------------- boot replay
 
+/// One replay row's end state.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReplayRowOutcome {
+    Restored,
+    Failed(String),
+    /// Background mode only: the name was live-registered since boot, so
+    /// the live registration wins and the fetched payload is dropped.
+    SkippedAlreadyRegistered,
+    /// Background mode only: the stored row was deleted since boot (live
+    /// `DELETE` won), so restoring the fetched payload would resurrect it.
+    SkippedDeletedFromStore,
+}
+
+/// Restore one fetched row.
+///
+/// Background mode (`background`): take `schema_registry_gate` once for
+/// the row — the same lock the live load/delete handlers hold across
+/// their memory + store changes — then decide under it: already
+/// live-registered ⇒ skip (the live load wins); stored row gone ⇒ skip
+/// (the live delete wins). Inline mode takes no gate and decides nothing:
+/// nothing can be live yet before the listener binds.
+pub(crate) async fn replay_one_row(
+    app_state: &super::AppState,
+    row: &Registration,
+    background: bool,
+) -> ReplayRowOutcome {
+    let _gate = if background {
+        Some(app_state.schema_registry_gate.clone().lock_owned().await)
+    } else {
+        None
+    };
+    if background {
+        if graph_catalog::schema_exists(&row.name).await {
+            log::info!(
+                "background replay: schema '{}' was already registered live \
+                 since boot — keeping the live registration and skipping \
+                 the persisted row",
+                log_safe(&row.name)
+            );
+            return ReplayRowOutcome::SkippedAlreadyRegistered;
+        }
+        if matches!(*app_state.schema_store, SchemaStore::Clickhouse(_)) {
+            match app_state.schema_store.exists(&row.name).await {
+                Ok(false) => {
+                    log::info!(
+                        "background replay: schema '{}' was deleted live \
+                         since boot — skipping the persisted row instead \
+                         of resurrecting it",
+                        log_safe(&row.name)
+                    );
+                    return ReplayRowOutcome::SkippedDeletedFromStore;
+                }
+                Ok(true) => {}
+                Err(e) => {
+                    log::warn!(
+                        "background replay: could not re-check stored row \
+                         for schema '{}' ({e}); restoring the fetched row",
+                        log_safe(&row.name)
+                    );
+                }
+            }
+        }
+    }
+    match row.format.as_str() {
+        FORMAT_YAML => {
+            match graph_catalog::load_schema_from_content(
+                &row.name,
+                &row.payload,
+                app_state.clickhouse_client.clone(),
+                false,
+            )
+            .await
+            {
+                Ok(()) => ReplayRowOutcome::Restored,
+                Err(e) => ReplayRowOutcome::Failed(e),
+            }
+        }
+        other => ReplayRowOutcome::Failed(format!(
+            "unknown registry format '{other}'; \
+             skipping it — rows written by another source/format \
+             are never guessed at"
+        )),
+    }
+}
+
 /// Restore runtime registrations after `initialize_global_schema`.
 ///
-/// Call exactly once, before the listener binds (single site: `run_server`).
-/// No-op when the flag is unset, or when the server mode has no ClickHouse
-/// client — the guaranteed behavior there is today's behavior.
+/// Call exactly once per boot (single site: `run_server`): inline before
+/// the listener binds, or — with `CLICKGRAPH_SCHEMA_REPLAY_BACKGROUND` —
+/// from one background task spawned after the listeners bind. No-op when
+/// the flag is unset, or when the server mode has no ClickHouse client —
+/// the guaranteed behavior there is today's behavior.
 ///
 /// Bounded: restores at most `CLICKGRAPH_SCHEMA_REPLAY_MAX_ROWS` rows whose
 /// cumulative payload stays under `CLICKGRAPH_SCHEMA_REPLAY_MAX_BYTES`, in
@@ -1270,6 +1435,14 @@ pub async fn replay(app_state: &super::AppState, config: &ServerConfig) {
     if matches!(**store, SchemaStore::Off) {
         return;
     }
+    // Background mode: the flag is on and a real store exists (the early
+    // return above is the "replay unnecessary" case, phase stays `off`).
+    // Every exit past this point finishes the phase — degraded endings
+    // (fetch failure, failed/skipped rows) end `complete`, never stuck.
+    let background = config.schema_replay_background;
+    if background {
+        app_state.schema_restore.begin();
+    }
     let mut fetch = match store
         .load_replay_rows(
             config.schema_replay_max_rows,
@@ -1290,6 +1463,9 @@ pub async fn replay(app_state: &super::AppState, config: &ServerConfig) {
                 "schema persistence: 0 restored / 0 config-shadowed / 0 failed \
                  (store unreachable at boot)"
             );
+            if background {
+                app_state.schema_restore.finish();
+            }
             return;
         }
     };
@@ -1328,6 +1504,12 @@ pub async fn replay(app_state: &super::AppState, config: &ServerConfig) {
         );
     }
 
+    if background {
+        // `/ready`'s total: the rows this replay will process (config-
+        // shadowed rows never enter the loop, so they are not counted).
+        app_state.schema_restore.set_total(to_restore.len() as u64);
+    }
+
     let mut restored = 0usize;
     let mut byte_skipped = 0usize;
     let mut used_bytes = 0u64;
@@ -1359,26 +1541,26 @@ pub async fn replay(app_state: &super::AppState, config: &ServerConfig) {
         used_bytes += row_bytes;
 
         let row_start = std::time::Instant::now();
-        let outcome = match row.format.as_str() {
-            FORMAT_YAML => {
-                graph_catalog::load_schema_from_content(
-                    &row.name,
-                    &row.payload,
-                    app_state.clickhouse_client.clone(),
-                    false,
-                )
-                .await
-            }
-            other => Err(format!(
-                "unknown registry format '{other}'; \
-                    skipping it — rows written by another source/format \
-                    are never guessed at"
-            )),
-        };
-        let restored_ok = outcome.is_ok();
+        let outcome = replay_one_row(app_state, row, background).await;
+        let restored_ok = matches!(outcome, ReplayRowOutcome::Restored);
+        // Skipped rows count in the `restored` bucket: each reached its
+        // live-intent end state (registered live, or deleted live), so the
+        // summary buckets still account for every fetched row with the
+        // unchanged one-line shape.
+        let skipped_live = matches!(
+            outcome,
+            ReplayRowOutcome::SkippedAlreadyRegistered | ReplayRowOutcome::SkippedDeletedFromStore
+        );
         match outcome {
-            Ok(()) => restored += 1,
-            Err(e) => {
+            ReplayRowOutcome::Restored
+            | ReplayRowOutcome::SkippedAlreadyRegistered
+            | ReplayRowOutcome::SkippedDeletedFromStore => {
+                restored += 1;
+                if background {
+                    app_state.schema_restore.note_restored();
+                }
+            }
+            ReplayRowOutcome::Failed(e) => {
                 failed_names.push(row.name.clone());
                 // `e` can embed the stored name ("Failed to load schema
                 // '<name>': …"), so it is scrubbed like the name itself.
@@ -1392,7 +1574,9 @@ pub async fn replay(app_state: &super::AppState, config: &ServerConfig) {
             }
         }
         // Boot-replay audit event (#1561, §2.4): principal `system`.
-        if app_state.security.audit.is_some() {
+        // Skipped-live rows get none: replay loaded nothing (the live
+        // load/delete already recorded its own event).
+        if app_state.security.audit.is_some() && !skipped_live {
             let mut event = super::security::AuditEvent::new(
                 super::security::AuditKind::SchemaLoad,
                 "system",
@@ -1441,6 +1625,9 @@ pub async fn replay(app_state: &super::AppState, config: &ServerConfig) {
             failed_names: &failed_names,
         }
     );
+    if background {
+        app_state.schema_restore.finish();
+    }
 }
 
 /// The boot replay's one INFO line: a count per bucket, in a fixed order,
@@ -1952,6 +2139,73 @@ mod mutation_tests {
 
     // ------------------------------------------------------------- plumbing
 
+    fn yaml_with_label(name: &str, label: &str) -> String {
+        format!(
+            "name: {name}\n\
+             graph_schema:\n\
+             \x20 nodes:\n\
+             \x20   - label: {label}\n\
+             \x20     database: mutation_tests\n\
+             \x20     table: it_dummy_table\n\
+             \x20     node_id: id\n\
+             \x20     property_mappings:\n\
+             \x20 id: id\n\
+             \x20 edges: []",
+        )
+    }
+
+    #[tokio::test]
+    async fn replay_row_skips_name_already_live_registered() {
+        // Background replay: a live load since boot wins over the stale
+        // persisted payload fetched at boot — the row is skipped under the
+        // gate and the live registration is left untouched. A name with no
+        // live registration restores normally (control).
+        ensure_globals().await;
+        let app = app_state_persistence_off();
+
+        let live_name = unique_name("live-wins");
+        graph_catalog::load_schema_from_content(
+            &live_name,
+            &yaml_with_label(&live_name, "Doc"),
+            None,
+            false,
+        )
+        .await
+        .expect("live registration");
+        let stale = Registration {
+            payload: yaml_with_label(&live_name, "StaleDoc"),
+            ..stored_row(&live_name, 1)
+        };
+        let outcome = replay_one_row(&app, &stale, true).await;
+        assert_eq!(outcome, ReplayRowOutcome::SkippedAlreadyRegistered);
+        let live = graph_catalog::get_graph_schema_by_name(&live_name)
+            .await
+            .expect("live schema still registered");
+        assert!(
+            live.all_node_schemas().contains_key("Doc"),
+            "the live registration wins: {:?}",
+            live.all_node_schemas().keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !live.all_node_schemas().contains_key("StaleDoc"),
+            "the stale persisted payload must not overwrite the live load"
+        );
+
+        let fresh_name = unique_name("fresh-restores");
+        let fresh = Registration {
+            payload: yaml_with_label(&fresh_name, "Doc"),
+            ..stored_row(&fresh_name, 2)
+        };
+        let outcome = replay_one_row(&app, &fresh, true).await;
+        assert_eq!(outcome, ReplayRowOutcome::Restored);
+        assert!(
+            graph_catalog::get_graph_schema_by_name(&fresh_name)
+                .await
+                .is_ok(),
+            "an unregistered name still restores"
+        );
+    }
+
     /// The schema-lifecycle endpoints never invoke the executor.
     struct StubExecutor;
 
@@ -2046,6 +2300,7 @@ mod mutation_tests {
             pool: role_pool,
             schema_store: Arc::new(store),
             schema_registry_gate: Arc::new(tokio::sync::Mutex::new(())),
+            schema_restore: Arc::new(SchemaRestoreProgress::new()),
             security: std::sync::Arc::new(crate::server::security::SecurityServices::env_default()),
         })
     }
@@ -2061,6 +2316,7 @@ mod mutation_tests {
             pool: None,
             schema_store: Arc::new(SchemaStore::Off),
             schema_registry_gate: Arc::new(tokio::sync::Mutex::new(())),
+            schema_restore: Arc::new(SchemaRestoreProgress::new()),
             security: std::sync::Arc::new(crate::server::security::SecurityServices::env_default()),
         })
     }
@@ -2815,6 +3071,25 @@ mod mutation_tests {
         }
     }
 
+    /// `body_json` for handlers whose error is a full `Response` (delete —
+    /// its 503-while-restoring needs a `Retry-After` header a tuple cannot
+    /// carry): same `(status, json)` outcome, body read off the response.
+    async fn body_json_resp(
+        result: Result<Json<serde_json::Value>, axum::response::Response>,
+    ) -> Result<serde_json::Value, (StatusCode, serde_json::Value)> {
+        match result {
+            Ok(Json(value)) => Ok(value),
+            Err(resp) => {
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .expect("read error body");
+                let value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+                Err((status, value))
+            }
+        }
+    }
+
     #[tokio::test]
     async fn racing_load_and_delete_of_one_name_cannot_leave_memory_and_store_disagreeing() {
         ensure_globals().await;
@@ -2843,7 +3118,7 @@ mod mutation_tests {
         let app_delete = app.clone();
         let name_delete = name.clone();
         let delete = tokio::spawn(async move {
-            body_json(
+            body_json_resp(
                 delete_schema_handler(
                     State(app_delete),
                     Path(name_delete),
@@ -3007,7 +3282,7 @@ mod mutation_tests {
 
         // A memory-path delete rides the same cached preparation.
         let delete_name = fake.rows_snapshot()[0].name.clone();
-        let delete_body = body_json(
+        let delete_body = body_json_resp(
             delete_schema_handler(
                 State(app.clone()),
                 Path(delete_name.clone()),
@@ -3361,7 +3636,7 @@ mod mutation_tests {
         });
         let app = app_state(fake.client(), None, persisted_config());
 
-        let attempted = body_json(
+        let attempted = body_json_resp(
             delete_schema_handler(
                 State(app),
                 Path("store-only-faulty".to_string()),
@@ -3575,7 +3850,7 @@ mod mutation_tests {
         let request = tokio::spawn({
             let app = app.clone();
             async move {
-                body_json(
+                body_json_resp(
                     delete_schema_handler(
                         State(app),
                         Path("store-only-probe".to_string()),
@@ -3631,7 +3906,7 @@ mod mutation_tests {
         )
         .await
         .expect("a delete with persistence off must not queue behind the gate");
-        body_json(deleted).await.expect("delete 200");
+        body_json_resp(deleted).await.expect("delete 200");
     }
 
     #[tokio::test]
@@ -3684,7 +3959,7 @@ mod mutation_tests {
             };
             assert_eq!(status, StatusCode::BAD_REQUEST, "POST name {bad:?}");
 
-            let deleted = body_json(
+            let deleted = body_json_resp(
                 delete_schema_handler(
                     State(app.clone()),
                     Path(bad.to_string()),
@@ -3714,7 +3989,7 @@ mod mutation_tests {
             };
             assert_eq!(status, StatusCode::BAD_REQUEST, "POST role {bad_role:?}");
 
-            let deleted = body_json(
+            let deleted = body_json_resp(
                 delete_schema_handler(
                     State(app.clone()),
                     Path("fine-name".to_string()),
@@ -3759,7 +4034,7 @@ mod mutation_tests {
             .await
             .expect("load 200");
         }
-        body_json(
+        body_json_resp(
             delete_schema_handler(
                 State(app.clone()),
                 Path(with_role.clone()),
@@ -3771,7 +4046,7 @@ mod mutation_tests {
         )
         .await
         .expect("delete 200");
-        body_json(
+        body_json_resp(
             delete_schema_handler(
                 State(app.clone()),
                 Path(without_role.clone()),
@@ -3785,7 +4060,7 @@ mod mutation_tests {
         // Store-only path: a row with no memory entry.
         let store_only = unique_name("del-store-only");
         fake.push_row(stored_row(&store_only, 42));
-        body_json(
+        body_json_resp(
             delete_schema_handler(
                 State(app.clone()),
                 Path(store_only.clone()),
@@ -3964,7 +4239,7 @@ mod mutation_tests {
             .expect("load 200");
 
         fake.set_delete_fails(true);
-        let body = body_json(
+        let body = body_json_resp(
             delete_schema_handler(
                 State(app),
                 Path(name.clone()),
@@ -3995,7 +4270,7 @@ mod mutation_tests {
         fake.set_fail_on("FINAL WHERE name =");
         let app = app_state(fake.client(), None, persisted_config());
 
-        let attempted = body_json(
+        let attempted = body_json_resp(
             delete_schema_handler(
                 State(app),
                 Path("probe-unreadable".to_string()),

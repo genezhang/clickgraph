@@ -74,6 +74,9 @@ fn test_state(security: Arc<SecurityServices>, executor: RecordingExecutor) -> A
         pool: None,
         schema_store: Arc::new(clickgraph::server::schema_registry::SchemaStore::Off),
         schema_registry_gate: Arc::new(tokio::sync::Mutex::new(())),
+        schema_restore: std::sync::Arc::new(
+            clickgraph::server::schema_registry::SchemaRestoreProgress::new(),
+        ),
         security,
     }
 }

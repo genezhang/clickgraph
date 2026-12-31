@@ -7,6 +7,7 @@ mod audit_config_tests;
 mod binder_corpus;
 mod bolt_statement_front_end_tests;
 mod bool_number_list_live_tests;
+mod boot_replay_background_tests;
 mod clause_list_parity;
 mod collect_grouped_node_live_tests;
 mod collect_per_row_live_tests;

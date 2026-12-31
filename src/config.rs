@@ -188,6 +188,14 @@ pub struct ServerConfig {
     /// cutoff, exact WARN about the remainder). Default: 64 MiB.
     pub schema_replay_max_bytes: u64,
 
+    /// Background boot replay (`CLICKGRAPH_SCHEMA_REPLAY_BACKGROUND`):
+    /// bind the listeners first and restore persisted schemas from one
+    /// background task, reporting progress on `/health` (`schema_restore`)
+    /// and `/ready`. Default off: replay runs inline before the listener
+    /// binds, exactly as before.
+    #[serde(default)]
+    pub schema_replay_background: bool,
+
     /// OTLP/HTTP base URL for opt-in per-query tracing
     /// (`CLICKGRAPH_OTLP_ENDPOINT`, traces go to `{endpoint}/v1/traces`).
     /// Unset = tracing off (default): no traffic, no per-query cost.
@@ -330,6 +338,7 @@ impl Default for ServerConfig {
             schema_persistence: SchemaPersistenceMode::Off,
             schema_replay_max_rows: 500,
             schema_replay_max_bytes: 67_108_864, // 64 MiB
+            schema_replay_background: false,
             otlp_endpoint: None,
             otlp_include_query: false,
             otlp_headers: String::new(),
@@ -386,6 +395,7 @@ impl ServerConfig {
                 "CLICKGRAPH_SCHEMA_REPLAY_MAX_BYTES",
                 "67108864",
             )?,
+            schema_replay_background: parse_env_flag("CLICKGRAPH_SCHEMA_REPLAY_BACKGROUND", false)?,
             otlp_endpoint: env::var("CLICKGRAPH_OTLP_ENDPOINT")
                 .ok()
                 .map(|s| s.trim().to_string())
@@ -459,6 +469,7 @@ impl ServerConfig {
                 "CLICKGRAPH_SCHEMA_REPLAY_MAX_BYTES",
                 "67108864",
             )?,
+            schema_replay_background: parse_env_flag("CLICKGRAPH_SCHEMA_REPLAY_BACKGROUND", false)?,
             // Tracing knobs are operational and env-only, like the metrics knobs.
             otlp_endpoint: env::var("CLICKGRAPH_OTLP_ENDPOINT")
                 .ok()
@@ -542,6 +553,7 @@ impl ServerConfig {
         self.schema_persistence = other.schema_persistence;
         self.schema_replay_max_rows = other.schema_replay_max_rows;
         self.schema_replay_max_bytes = other.schema_replay_max_bytes;
+        self.schema_replay_background = other.schema_replay_background;
         self.tls_enabled = other.tls_enabled;
         self.tls_cert_file = other.tls_cert_file;
         self.tls_key_file = other.tls_key_file;
@@ -932,6 +944,52 @@ mod tests {
         assert!("ON".parse::<SchemaPersistenceMode>().is_err());
         assert!("".parse::<SchemaPersistenceMode>().is_err());
         assert_eq!(SchemaPersistenceMode::default(), SchemaPersistenceMode::Off);
+    }
+
+    #[test]
+    #[serial]
+    fn schema_replay_background_flag_defaults_off_parses_and_merges() {
+        // Default off (byte-identical boot), env `true` on, `merge` carries
+        // it — the `rbac_http_header_trust` pattern. (`from_cli` parses the
+        // same env knob; asserted in the integration suite so this file's
+        // dialect-token count stays put for the ratchet.)
+        // SAFETY: `#[serial]` keeps this test from overlapping another
+        // test that mutates the process environment.
+        unsafe { env::remove_var("CLICKGRAPH_SCHEMA_REPLAY_BACKGROUND") };
+        assert!(!ServerConfig::default().schema_replay_background);
+        assert!(
+            !ServerConfig::from_env()
+                .expect("from_env parses")
+                .schema_replay_background,
+            "unset means off"
+        );
+        // SAFETY: still inside the serialized test.
+        unsafe { env::set_var("CLICKGRAPH_SCHEMA_REPLAY_BACKGROUND", "true") };
+        assert!(
+            ServerConfig::from_env()
+                .expect("from_env parses")
+                .schema_replay_background
+        );
+        // SAFETY: still serialized; the test restores the variable.
+        unsafe { env::remove_var("CLICKGRAPH_SCHEMA_REPLAY_BACKGROUND") };
+
+        let mut merged = ServerConfig::default();
+        merged.merge(ServerConfig {
+            schema_replay_background: true,
+            ..ServerConfig::default()
+        });
+        assert!(merged.schema_replay_background, "merge carries the flag");
+
+        // YAML configs predating the setting deserialize with the default.
+        let mut v = serde_yaml::to_value(ServerConfig::default()).expect("serializes");
+        v.as_mapping_mut()
+            .expect("mapping")
+            .remove(serde_yaml::Value::String(
+                "schema_replay_background".to_string(),
+            ));
+        let legacy: ServerConfig =
+            serde_yaml::from_value(v).expect("legacy YAML without the setting parses");
+        assert!(!legacy.schema_replay_background);
     }
 
     #[test]
