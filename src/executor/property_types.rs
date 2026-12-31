@@ -516,17 +516,16 @@ mod tests {
     use super::*;
     use crate::graph_catalog::config::GraphSchemaConfig;
 
-    fn write(db: &str, col: &str, cat: (PropertyCategory, &'static str)) -> ColumnWrite {
+    fn write(db: &str, col: &str, cat: (PropertyCategory, &str)) -> ColumnWrite {
         ColumnWrite::typed(db, "persons", col, cat.0, cat.1)
     }
 
-    const INT: (PropertyCategory, &'static str) = (PropertyCategory::Integer, "Int64");
-    const FLOAT: (PropertyCategory, &'static str) = (PropertyCategory::Float, "Float64");
-    const BOOL: (PropertyCategory, &'static str) = (PropertyCategory::Boolean, "UInt8");
-    const STR: (PropertyCategory, &'static str) = (PropertyCategory::String, "String");
-    const DATE: (PropertyCategory, &'static str) = (PropertyCategory::Temporal, "Date32");
-    const DATETIME: (PropertyCategory, &'static str) =
-        (PropertyCategory::Temporal, "DateTime64(3)");
+    const INT: (PropertyCategory, &str) = (PropertyCategory::Integer, "Int64");
+    const FLOAT: (PropertyCategory, &str) = (PropertyCategory::Float, "Float64");
+    const BOOL: (PropertyCategory, &str) = (PropertyCategory::Boolean, "UInt8");
+    const STR: (PropertyCategory, &str) = (PropertyCategory::String, "String");
+    const DATE: (PropertyCategory, &str) = (PropertyCategory::Temporal, "Date32");
+    const DATETIME: (PropertyCategory, &str) = (PropertyCategory::Temporal, "DateTime64(3)");
 
     fn registry_with(col: &str, state: ColumnTypeState) -> TypeRegistry {
         HashMap::from([(
