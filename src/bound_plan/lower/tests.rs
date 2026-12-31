@@ -16700,6 +16700,8 @@ fn an_element_of_a_spread_dynamic_list_is_a_guarded_join_key_1419() {
     let q = "UNWIND [[1, 2], [3]] AS l MATCH (u:User) WHERE u.user_id = l[0] RETURN u.name";
     let got = squash(&sql(q));
     assert!(!got.contains("ifNull("), "{q}: {got}");
+}
+
 /// #1585 slice 1: `apoc.path.subgraphNodes` on ClickHouse is the bounded
 /// variable-length walk from the start scan (undirected `FOLLOWS`, levels
 /// 1..=2), seeded at each row's start node.

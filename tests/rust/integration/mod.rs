@@ -40,6 +40,7 @@ mod temporal_constructors_live_tests;
 mod tls_config_tests;
 mod subgraph_nodes_live_tests;
 mod subscript_map_key_live_tests;
+mod tls_config_tests;
 mod translate_seam_endpoint_tests;
 mod unwind_facets_live_tests;
 mod variant_null_unwind_live_tests;
