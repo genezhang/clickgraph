@@ -147,7 +147,9 @@ fn the_corpus_lowers_on_databricks() {
 /// #1362: `union_list_literal_nodes_p` / `..._nodes_p_all` /
 /// `union_list_literal_relationships_p` / `..._relationships_p_all` (+4 → 1541).
 /// #1068: three duration/datetime corpus rows (ISO values, fraction trim).
-const LOWERED: usize = 1546;
+/// #1419: three UNWIND facet rows (a null list element, unwound and
+/// returned; `size()` of an unwound string) (+3 → 1540).
+const LOWERED: usize = 1549;
 
 /// The census of the corpus (not of `CENSUS_CORPUS`) lowers [`LOWERED`].
 fn locked(lowered: usize) {

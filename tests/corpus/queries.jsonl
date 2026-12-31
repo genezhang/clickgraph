@@ -1631,3 +1631,6 @@
 {"cypher": "RETURN duration({days: 2, hours: 3}) AS d", "name": "duration_bare_iso_1068", "schema": "social_integration"}
 {"cypher": "RETURN datetime({year: 2024, month: 3, day: 15}) + duration({days: 1}) AS d", "name": "datetime_plus_duration_interval_1068", "schema": "social_integration"}
 {"cypher": "RETURN toString(datetime('2024-03-15T10:30:00')) AS s", "name": "tostring_datetime_flag_off_1068", "schema": "social_integration"}
+{"cypher": "UNWIND [[1, 2], [3], null] AS l RETURN l", "name": "unwind_a_list_literal_with_a_null_list_element_1419", "schema": "social_integration"}
+{"cypher": "RETURN [[1, 2], [3], null] AS l", "name": "a_list_literal_with_a_null_list_element_1419", "schema": "social_integration"}
+{"cypher": "UNWIND ['héllo'] AS s RETURN size(s) AS n", "name": "size_of_an_unwound_string_element_1419", "schema": "social_integration"}

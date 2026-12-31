@@ -587,7 +587,19 @@ impl Lowerer<'_> {
             }
             LogicalExpr::List(xs) => {
                 // T4a (#1396): elements of no common type meet in one.
-                let target = self.list_meeting_type(xs);
+                // (#1419 review round 2: the `Dynamic` meeting is only for
+                // the list `UNWIND` spreads — `allow_dynamic_spread_list`,
+                // consumed here so nested lists keep main's spelling;
+                // elsewhere the list stands as main spells it.)
+                let spread = self.allow_dynamic_spread_list.replace(false);
+                let dynamic = self
+                    .options
+                    .dialect
+                    .cast_target(&KeyPartType::parse("Dynamic"));
+                let target = match self.list_meeting_type(xs) {
+                    Some(t) if !spread && t.eq_ignore_ascii_case(&dynamic) => None,
+                    other => other,
+                };
                 for x in xs {
                     self.no_null_element_list(x, items)?;
                 }
@@ -2178,10 +2190,9 @@ impl Lowerer<'_> {
         // false there) keep today's NULL semantics.
         match (filter, op.operator) {
             (true, O::Equal | O::In)
-                if op
-                    .operands
-                    .iter()
-                    .any(|o| self.reads_unproved_subscript_key(o)) =>
+                if op.operands.iter().any(|o| {
+                    self.reads_unproved_subscript_key(o) || self.reads_dynamic_spread_element(o)
+                }) =>
             {
                 Ok(self.join_key_guard(e))
             }
@@ -4272,6 +4283,13 @@ impl Lowerer<'_> {
                         }),
                         _ => size,
                     });
+                }
+                // Of a proven string: codepoints, not bytes (#1419(b)).
+                // ClickHouse `length` of a string counts bytes; a NULL
+                // string's `lengthUTF8` is NULL on both versions (live).
+                _ if self.proven_string(arg) => {
+                    let s = render_expr_to_sql_plain(&self.expr(arg, items)?);
+                    return Ok(RenderExpr::Raw(current_function_mapper().string_size(&s)));
                 }
                 _ => {}
             }
