@@ -1669,7 +1669,10 @@ impl Lowerer<'_> {
                 if op
                     .operands
                     .iter()
-                    .any(|o| self.reads_unproved_subscript_key(o)) =>
+                    .any(|o| {
+                        self.reads_unproved_subscript_key(o)
+                            || self.reads_dynamic_spread_element(o)
+                    }) =>
             {
                 Ok(self.join_key_guard(e))
             }

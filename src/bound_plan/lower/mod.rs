@@ -6942,7 +6942,9 @@ impl<'s> Lowerer<'s> {
                 };
                 // #1607: an unproved subscript map-key read here is a join
                 // key in waiting; guarded null-safe, as a WHERE equality is.
-                let guarded = |e: RenderExpr| match self.reads_unproved_subscript_key(value) {
+                let unproved = self.reads_unproved_subscript_key(value)
+                    || self.reads_dynamic_spread_element(value);
+                let guarded = |e: RenderExpr| match unproved {
                     true => self.join_key_guard(e),
                     false => e,
                 };

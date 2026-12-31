@@ -1281,6 +1281,37 @@ impl<'s> Lowerer<'s> {
         matches!(e, LogicalExpr::List(xs) if self.list_meets_as_dynamic(xs))
     }
 
+    /// Whether `e` reads an element off such a list's element (`l[0]` where
+    /// `UNWIND [[1, 2], [3], null] AS l`, or a variable a WITH carried it as):
+    /// a `Dynamic` read, which 25.8 joins on without an error and matches
+    /// nothing. Guarded in a filter as an unproved map-key read is (#1607).
+    pub(super) fn reads_dynamic_spread_element(&self, e: &LogicalExpr) -> bool {
+        let mut found = false;
+        crate::bound_plan::expr::visit(e, &mut |x| {
+            let LogicalExpr::ArraySubscript { array, .. } = x else {
+                return;
+            };
+            let mut at: &LogicalExpr = array;
+            while !found {
+                let LogicalExpr::TableAlias(lx::TableAlias(n)) = at else {
+                    return;
+                };
+                let Some(v) = parse_var(n) else {
+                    return;
+                };
+                if let Some(list) = self.unwound_lists.get(&v) {
+                    found = self.unwind_spreads_dynamic(list);
+                    return;
+                }
+                match self.projected.get(&v) {
+                    Some(source) => at = source,
+                    None => return,
+                }
+            }
+        });
+        found
+    }
+
     /// The concrete type of list element `x` (`None` inside: the NULL
     /// literal, of no type; `None` outside: not known here, so the whole
     /// literal is left uncast, as before). A positive integer literal is a

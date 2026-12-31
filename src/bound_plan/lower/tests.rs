@@ -14986,3 +14986,20 @@ fn an_indexed_list_of_node_lists_is_nodes_1378() {
         "a list of nodes or relationships that may be NULL in a list",
     );
 }
+
+/// #1419: an element read off a list `UNWIND` spreads as `Dynamic` is no plain
+/// join key (25.8 joins on it and matches nothing): the equality is guarded.
+#[test]
+fn an_element_of_a_spread_dynamic_list_is_a_guarded_join_key_1419() {
+    for q in [
+        "UNWIND [[1, 2], [3], null] AS l MATCH (u:User) WHERE u.user_id = l[0] RETURN u.name",
+        "UNWIND [[1, 2], [3], null] AS l MATCH (u:User {user_id: l[0]}) RETURN u.name",
+        "UNWIND [[1, 2], [3], null] AS l WITH l AS m MATCH (u:User) WHERE u.user_id = m[0] RETURN u.name",
+    ] {
+        let got = squash(&sql(q));
+        assert!(got.contains("ifNull("), "{q}: {got}");
+    }
+    let q = "UNWIND [[1, 2], [3]] AS l MATCH (u:User) WHERE u.user_id = l[0] RETURN u.name";
+    let got = squash(&sql(q));
+    assert!(!got.contains("ifNull("), "{q}: {got}");
+}
