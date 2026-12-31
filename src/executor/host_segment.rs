@@ -1,6 +1,7 @@
 //! Segmented execution of queries with a host segment (#1585 slice 2):
 //! `gds.graph.project.cypher` / `gds.graph.drop` /
-//! `gds.shortestPath.dijkstra.stream` generate no SQL. The bound plan is
+//! `gds.shortestPath.dijkstra.stream` / `gds.wcc.stream` /
+//! `gds.labelPropagation.stream` generate no SQL. The bound plan is
 //! split at the segment ops into SQL stages (lowered and run through the
 //! active [`QueryExecutor`]) and host stages (evaluated here over the
 //! rows the previous stage exported). A stage after a host segment reads
@@ -23,6 +24,14 @@
 //! over the whole graph, say), load their edges once instead, bounded
 //! by [`MAX_EDGES_HELD`]. Distances stay local in integer-indexed
 //! arrays; a node carries a previous-node pointer, never a path.
+//!
+//! WCC and label propagation are whole-graph segments over the same
+//! projection: a lazy projection loads its edges once here (cached,
+//! under the same caps) into the CSR dijkstra's load-once path built,
+//! and both algorithms work on integer indexes in a `spawn_blocking`
+//! slice — union-find for weakly connected components, synchronous
+//! label arrays for label propagation (deadline checked between
+//! iterations). They emit one row per projected node per input row.
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -58,9 +67,11 @@ pub struct SegmentedResult {
 pub fn contains_host_segment(stmt: &BoundStatement) -> bool {
     fn walk(op: &BoundOp) -> bool {
         match op {
-            BoundOp::ProjectGraph { .. } | BoundOp::DropGraph { .. } | BoundOp::Dijkstra { .. } => {
-                true
-            }
+            BoundOp::ProjectGraph { .. }
+            | BoundOp::DropGraph { .. }
+            | BoundOp::Dijkstra { .. }
+            | BoundOp::Wcc { .. }
+            | BoundOp::LabelPropagation { .. } => true,
             BoundOp::Unit | BoundOp::Input { .. } => false,
             BoundOp::Match { input, .. }
             | BoundOp::Unwind { input, .. }
@@ -134,6 +145,19 @@ fn check_deadline(deadline: Option<Instant>) -> Result<(), String> {
     }
 }
 
+/// [`check_deadline`] under a whole-graph procedure's own name
+/// (label propagation checks between its iterations, in its blocking
+/// slice).
+fn check_deadline_for(deadline: Option<Instant>, proc: &str) -> Result<(), String> {
+    match deadline {
+        Some(d) if Instant::now() >= d => Err(format!(
+            "procedure `{proc}`: host segment timed out \
+             (query timeout reached; stopped between iterations)"
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// A projection's node ids, interned once: `ids[i]` is node `i`'s id
 /// value, ordered by id, and `index_of` maps an id's canonical key to
 /// its integer index. The search works on indexes, not id strings.
@@ -195,6 +219,157 @@ fn csr_row<'a>(
         .iter()
         .copied()
         .zip(weights[s..e].iter().copied())
+}
+
+/// The undirected adjacency of a loaded projection: node `i`'s sorted,
+/// deduplicated neighbours over both CSR directions, self-loops
+/// dropped. WCC and label propagation read the graph weakly through
+/// it; Dijkstra keeps reading the directed CSR.
+fn undirected_adjacency(loaded: &LoadedGraph, n: usize) -> Vec<Vec<u32>> {
+    let mut adj: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for node in 0..n as u32 {
+        let i = node as usize;
+        adj[i].extend(
+            csr_row(&loaded.offsets, &loaded.targets, &loaded.weights, node).map(|(t, _)| t),
+        );
+        adj[i].extend(
+            csr_row(
+                &loaded.rev_offsets,
+                &loaded.rev_targets,
+                &loaded.rev_weights,
+                node,
+            )
+            .map(|(s, _)| s),
+        );
+    }
+    for (i, nbrs) in adj.iter_mut().enumerate() {
+        nbrs.sort_unstable();
+        nbrs.dedup();
+        nbrs.retain(|&t| t as usize != i);
+    }
+    adj
+}
+
+/// Weakly connected components by union-find over integer indexes:
+/// `result[i]` is the smallest index in `i`'s component (indexes order
+/// as node ids do, so it reads as the component's minimum node id). An
+/// isolated node is its own component.
+fn wcc_min_index(adj: &[Vec<u32>]) -> Vec<u32> {
+    fn find(parent: &mut [u32], x: u32) -> u32 {
+        let mut root = x;
+        while parent[root as usize] != root {
+            root = parent[root as usize];
+        }
+        let mut cur = x;
+        while parent[cur as usize] != root {
+            let next = parent[cur as usize];
+            parent[cur as usize] = root;
+            cur = next;
+        }
+        root
+    }
+    let n = adj.len();
+    let mut parent: Vec<u32> = (0..n as u32).collect();
+    for (i, nbrs) in adj.iter().enumerate() {
+        for &t in nbrs {
+            let (ri, rt) = (find(&mut parent, i as u32), find(&mut parent, t));
+            if ri != rt {
+                parent[ri as usize] = rt;
+            }
+        }
+    }
+    let mut min_of = vec![u32::MAX; n];
+    for i in 0..n {
+        let r = find(&mut parent, i as u32) as usize;
+        min_of[r] = min_of[r].min(i as u32);
+    }
+    (0..n as u32)
+        .map(|i| min_of[find(&mut parent, i) as usize])
+        .collect()
+}
+
+/// Synchronous label propagation over integer indexes — the update
+/// rule `gds.labelPropagation.stream` documents: labels start at each
+/// node's own index; every iteration each node adopts the label most
+/// of its neighbours carried in the previous iteration (ties to the
+/// lowest label; an isolated node keeps its own), applied all at
+/// once. Stops when no label moved, when the fraction of moved nodes
+/// falls below `tolerance`, or after `max_iterations` (the binder's
+/// hard cap bounds it); the deadline is checked between iterations.
+fn lpa_labels(
+    adj: &[Vec<u32>],
+    max_iterations: u32,
+    tolerance: f64,
+    deadline: Option<Instant>,
+    proc: &str,
+) -> Result<Vec<u32>, String> {
+    let n = adj.len();
+    let mut labels: Vec<u32> = (0..n as u32).collect();
+    if n == 0 {
+        return Ok(labels);
+    }
+    let mut votes: Vec<u32> = Vec::new();
+    for _ in 0..max_iterations {
+        check_deadline_for(deadline, proc)?;
+        let mut next = labels.clone();
+        let mut changed = 0usize;
+        for (i, nbrs) in adj.iter().enumerate() {
+            if nbrs.is_empty() {
+                continue;
+            }
+            votes.clear();
+            votes.extend(nbrs.iter().map(|&t| labels[t as usize]));
+            votes.sort_unstable();
+            // The longest run wins; runs scan in ascending label
+            // order, so a tie keeps the lowest label.
+            let (mut best_label, mut best_count) = (votes[0], 1usize);
+            let (mut run_label, mut run_count) = (votes[0], 1usize);
+            for &v in &votes[1..] {
+                if v == run_label {
+                    run_count += 1;
+                } else {
+                    run_label = v;
+                    run_count = 1;
+                }
+                if run_count > best_count {
+                    best_label = run_label;
+                    best_count = run_count;
+                }
+            }
+            if best_label != labels[i] {
+                next[i] = best_label;
+                changed += 1;
+            }
+        }
+        labels = next;
+        if changed == 0 || (changed as f64) / (n as f64) < tolerance {
+            break;
+        }
+    }
+    Ok(labels)
+}
+
+/// `(community minimum index, community size)` per node, as
+/// [`community_min_and_size`] computes it.
+type CommunityTable = (Vec<u32>, Vec<u32>);
+
+/// Per node: the smallest index sharing its label, and how many nodes
+/// share it. Indexes order as node ids do, so the minimum index reads
+/// as the community's minimum node id.
+fn community_min_and_size(labels: &[u32]) -> CommunityTable {
+    let mut min_of: HashMap<u32, u32> = HashMap::new();
+    let mut size_of: HashMap<u32, u32> = HashMap::new();
+    for (i, &lab) in labels.iter().enumerate() {
+        min_of
+            .entry(lab)
+            .and_modify(|m| *m = (*m).min(i as u32))
+            .or_insert(i as u32);
+        *size_of.entry(lab).or_insert(0) += 1;
+    }
+    (
+        labels.iter().map(|l| min_of[l]).collect(),
+        labels.iter().map(|l| size_of[l]).collect(),
+    )
 }
 
 /// A projected graph: its node ids (fetched at projection) and its
@@ -490,7 +665,9 @@ impl Ctx<'_> {
                 | BoundOp::Call { input, .. }
                 | BoundOp::ProjectGraph { input, .. }
                 | BoundOp::DropGraph { input, .. }
-                | BoundOp::Dijkstra { input, .. } => {
+                | BoundOp::Dijkstra { input, .. }
+                | BoundOp::Wcc { input, .. }
+                | BoundOp::LabelPropagation { input, .. } => {
                     chain.push(cur);
                     cur = input;
                 }
@@ -513,7 +690,9 @@ impl Ctx<'_> {
             match op {
                 BoundOp::ProjectGraph { .. }
                 | BoundOp::DropGraph { .. }
-                | BoundOp::Dijkstra { .. } => {
+                | BoundOp::Dijkstra { .. }
+                | BoundOp::Wcc { .. }
+                | BoundOp::LabelPropagation { .. } => {
                     json_rows = None;
                     rows = self.host_op(op, rows, declared).await?;
                     // Outputs' declared types for the next stage's Input.
@@ -521,7 +700,9 @@ impl Ctx<'_> {
                         BoundOp::ProjectGraph { graph, .. } | BoundOp::DropGraph { graph, .. } => {
                             declared.insert(*graph, SegType::Str);
                         }
-                        BoundOp::Dijkstra { outputs, .. } => {
+                        BoundOp::Dijkstra { outputs, .. }
+                        | BoundOp::Wcc { outputs, .. }
+                        | BoundOp::LabelPropagation { outputs, .. } => {
                             for (_, var, ty) in outputs {
                                 declared.insert(*var, ty.clone());
                             }
@@ -594,6 +775,8 @@ impl Ctx<'_> {
                             BoundOp::ProjectGraph { .. }
                             | BoundOp::DropGraph { .. }
                             | BoundOp::Dijkstra { .. }
+                            | BoundOp::Wcc { .. }
+                            | BoundOp::LabelPropagation { .. }
                             | BoundOp::Call { .. }
                             | BoundOp::Union { .. } => break,
                             _ => i += 1,
@@ -977,6 +1160,133 @@ impl Ctx<'_> {
                 }
                 Ok(out)
             }
+            BoundOp::Wcc { graph, outputs, .. } => {
+                let proc = "gds.wcc.stream";
+                let mut cache: HashMap<String, Arc<Vec<u32>>> = HashMap::new();
+                let mut out = Vec::new();
+                for row in rows {
+                    check_deadline_for(self.deadline, proc)?;
+                    let gname = eval_string(graph, &row, self.schema, self.params, self.bindings)
+                        .ok_or_else(|| {
+                        format!("procedure `{proc}`: graph name is not a string")
+                    })?;
+                    let g = self.graphs.get(&gname).cloned().ok_or_else(|| {
+                        format!(
+                            "procedure `{proc}`: unknown graph `{gname}` \
+                             (projections are statement-scoped)"
+                        )
+                    })?;
+                    let g = self.ensure_loaded(&gname, &g).await?;
+                    let components = match cache.get(&gname) {
+                        Some(c) => c.clone(),
+                        None => {
+                            let loaded = match &g.edges {
+                                GraphEdges::Loaded(loaded) => loaded.clone(),
+                                GraphEdges::Lazy(_) => {
+                                    unreachable!("ensure_loaded left the graph lazy")
+                                }
+                            };
+                            let n = g.nodes.len();
+                            let computed = tokio::task::spawn_blocking(move || {
+                                wcc_min_index(&undirected_adjacency(&loaded, n))
+                            })
+                            .await
+                            .map_err(|e| {
+                                format!("procedure `{proc}`: component computation panicked: {e}")
+                            })?;
+                            let c = Arc::new(computed);
+                            cache.insert(gname.clone(), c.clone());
+                            c
+                        }
+                    };
+                    for (idx, &comp) in components.iter().enumerate() {
+                        let mut row = row.clone();
+                        for (name, var, _) in outputs {
+                            let v = match name.as_str() {
+                                "nodeId" => g.nodes.id(idx as u32).clone(),
+                                "componentId" => g.nodes.id(comp).clone(),
+                                _ => Value::Null,
+                            };
+                            row.insert(*var, v);
+                        }
+                        out.push(row);
+                    }
+                }
+                Ok(out)
+            }
+            BoundOp::LabelPropagation {
+                graph,
+                max_iterations,
+                tolerance,
+                outputs,
+                ..
+            } => {
+                let proc = "gds.labelPropagation.stream";
+                let mut cache: HashMap<(String, u32, u64), Arc<CommunityTable>> = HashMap::new();
+                let mut out = Vec::new();
+                for row in rows {
+                    check_deadline_for(self.deadline, proc)?;
+                    let gname = eval_string(graph, &row, self.schema, self.params, self.bindings)
+                        .ok_or_else(|| {
+                        format!("procedure `{proc}`: graph name is not a string")
+                    })?;
+                    let g = self.graphs.get(&gname).cloned().ok_or_else(|| {
+                        format!(
+                            "procedure `{proc}`: unknown graph `{gname}` \
+                             (projections are statement-scoped)"
+                        )
+                    })?;
+                    let g = self.ensure_loaded(&gname, &g).await?;
+                    let key = (gname.clone(), *max_iterations, tolerance.to_bits());
+                    let communities = match cache.get(&key) {
+                        Some(c) => c.clone(),
+                        None => {
+                            let loaded = match &g.edges {
+                                GraphEdges::Loaded(loaded) => loaded.clone(),
+                                GraphEdges::Lazy(_) => {
+                                    unreachable!("ensure_loaded left the graph lazy")
+                                }
+                            };
+                            let n = g.nodes.len();
+                            let (max_iterations, tolerance, deadline) =
+                                (*max_iterations, *tolerance, self.deadline);
+                            let computed = tokio::task::spawn_blocking(move || {
+                                let labels = lpa_labels(
+                                    &undirected_adjacency(&loaded, n),
+                                    max_iterations,
+                                    tolerance,
+                                    deadline,
+                                    proc,
+                                )?;
+                                Ok::<_, String>(community_min_and_size(&labels))
+                            })
+                            .await
+                            .map_err(|e| {
+                                format!("procedure `{proc}`: label propagation panicked: {e}")
+                            })??;
+                            let c = Arc::new(computed);
+                            cache.insert(key, c.clone());
+                            c
+                        }
+                    };
+                    for (idx, (&community, &size)) in
+                        communities.0.iter().zip(&communities.1).enumerate()
+                    {
+                        let mut row = row.clone();
+                        for (name, var, _) in outputs {
+                            let v = match name.as_str() {
+                                "nodeId" => g.nodes.id(idx as u32).clone(),
+                                "communityId" => g.nodes.id(community).clone(),
+                                "communitySize" => json!(size),
+                                _ => Value::Null,
+                            };
+                            row.insert(*var, v);
+                        }
+                        out.push(row);
+                    }
+                }
+                Ok(out)
+            }
             _ => unreachable!("host_op on a non-host op"),
         }
     }
@@ -1010,18 +1320,10 @@ impl Ctx<'_> {
         let filterable = frontier_filterable(rel_query);
         let load_once = nodes.len() <= limits.small_graph_nodes || filterable.is_none();
         let edges = if load_once {
-            let rel_rows = run_query(
-                self.schema,
-                self.executor,
-                self.params,
-                self.options,
-                rel_query,
+            GraphEdges::Loaded(
+                self.load_edges_once(nodes.clone(), rel_query, weighted)
+                    .await?,
             )
-            .await?;
-            check_deadline(self.deadline)?;
-            GraphEdges::Loaded(Arc::new(
-                load_edges_blocking(nodes.clone(), rel_rows, weighted, limits).await?,
-            ))
         } else {
             let (source_expr, target_expr) = filterable.expect("filterable checked above");
             GraphEdges::Lazy(Box::new(LazyEdges {
@@ -1032,6 +1334,52 @@ impl Ctx<'_> {
             }))
         };
         Ok(Graph { nodes, edges })
+    }
+
+    /// Fetch a graph's relationship rows once and build their CSR
+    /// (bounded, off the async workers): the fetch `fetch_graph`'s
+    /// load-once branch and [`Self::ensure_loaded`] share.
+    async fn load_edges_once(
+        &self,
+        nodes: NodeIndex,
+        rel_query: &BoundStatement,
+        weighted: bool,
+    ) -> Result<Arc<LoadedGraph>, String> {
+        let rel_rows = run_query(
+            self.schema,
+            self.executor,
+            self.params,
+            self.options,
+            rel_query,
+        )
+        .await?;
+        check_deadline(self.deadline)?;
+        Ok(Arc::new(
+            load_edges_blocking(nodes, rel_rows, weighted, self.limits).await?,
+        ))
+    }
+
+    /// The loaded form of a registered graph: a lazy (large,
+    /// frontier-filterable) projection loads its edges once here —
+    /// bounded by the same caps — and is cached loaded, as the rounds
+    /// search's fallback does. Whole-graph segments (WCC, label
+    /// propagation) read through this.
+    async fn ensure_loaded(&mut self, gname: &str, g: &Arc<Graph>) -> Result<Arc<Graph>, String> {
+        if matches!(g.edges, GraphEdges::Loaded(_)) {
+            return Ok(g.clone());
+        }
+        let GraphEdges::Lazy(lazy) = &g.edges else {
+            unreachable!("checked loaded above")
+        };
+        let loaded = self
+            .load_edges_once(g.nodes.clone(), &lazy.rel_query, lazy.weighted)
+            .await?;
+        let graph = Arc::new(Graph {
+            nodes: g.nodes.clone(),
+            edges: GraphEdges::Loaded(loaded),
+        });
+        self.graphs.insert(gname.to_string(), graph.clone());
+        Ok(graph)
     }
 
     /// One dijkstra search over a registered graph, in rounds. A lazy
@@ -1195,7 +1543,9 @@ fn apply_scope(scope: &mut Vec<(String, VarId)>, op: &BoundOp, stmt: &BoundState
                 insert(scope, name.clone(), *graph);
             }
         }
-        BoundOp::Dijkstra { outputs, .. } => {
+        BoundOp::Dijkstra { outputs, .. }
+        | BoundOp::Wcc { outputs, .. }
+        | BoundOp::LabelPropagation { outputs, .. } => {
             for (name, var, _) in outputs {
                 insert(scope, name.clone(), *var);
             }
@@ -1246,7 +1596,9 @@ fn collect_defs<'a>(op: &'a BoundOp, out: &mut HashMap<VarId, &'a LogicalExpr>) 
         | BoundOp::Limit { input, .. }
         | BoundOp::ProjectGraph { input, .. }
         | BoundOp::DropGraph { input, .. }
-        | BoundOp::Dijkstra { input, .. } => collect_defs(input, out),
+        | BoundOp::Dijkstra { input, .. }
+        | BoundOp::Wcc { input, .. }
+        | BoundOp::LabelPropagation { input, .. } => collect_defs(input, out),
         BoundOp::Call { input, plan, .. } => {
             collect_defs(input, out);
             collect_defs(plan, out);
@@ -3805,6 +4157,182 @@ mod tests {
                 );
             }
             other => panic!("expected a timed-out refusal, got {other:?}"),
+        }
+    }
+
+    /// A loaded CSR over `ids` from directed `(source, target)` id
+    /// pairs, through the same `build_loaded` the projection fetch uses.
+    fn loaded_of(ids: &[i64], edges: &[(i64, i64)]) -> LoadedGraph {
+        let nodes = node_index_of(ids);
+        let rows: Vec<Value> = edges.iter().map(|(a, b)| json!({"0": a, "1": b})).collect();
+        build_loaded(&nodes, &rows, false, SegmentLimits::default()).unwrap()
+    }
+
+    /// Two triangles (1-2-3, 4-5-6), a bridge (3-4) and an isolated
+    /// node (7): the fixture the live proof hand-computes.
+    fn triangles_fixture() -> LoadedGraph {
+        loaded_of(
+            &[1, 2, 3, 4, 5, 6, 7],
+            &[(1, 2), (2, 3), (1, 3), (4, 5), (5, 6), (4, 6), (3, 4)],
+        )
+    }
+
+    #[test]
+    fn wcc_two_triangles_bridge_and_isolated() {
+        let loaded = triangles_fixture();
+        let adj = undirected_adjacency(&loaded, 7);
+        // The bridge makes one weak component of 1..6 (min index 0);
+        // the isolated node is its own component.
+        assert_eq!(wcc_min_index(&adj), [0, 0, 0, 0, 0, 0, 6]);
+        assert!(adj[6].is_empty(), "isolated node has no neighbours");
+        assert!(
+            adj[2].contains(&3),
+            "bridge neighbour of node 3: {:?}",
+            adj[2]
+        );
+    }
+
+    #[test]
+    fn wcc_is_undirected_and_drops_self_loops() {
+        // One directed edge 2->1 and a self-loop on 3: weakly, {1,2}
+        // connect; the self-loop connects nothing.
+        let loaded = loaded_of(&[1, 2, 3], &[(2, 1), (3, 3)]);
+        let adj = undirected_adjacency(&loaded, 3);
+        assert_eq!(wcc_min_index(&adj), [0, 0, 2]);
+        assert!(adj[2].is_empty(), "self-loop dropped: {:?}", adj[2]);
+        // An empty projection has no components at all.
+        let loaded = loaded_of(&[], &[]);
+        assert!(wcc_min_index(&undirected_adjacency(&loaded, 0)).is_empty());
+    }
+
+    #[test]
+    fn lpa_two_triangles_bridge_and_isolated() {
+        // Synchronous updates, lowest label wins ties, own index start:
+        // hand-computed labels converge to [0,0,0,2,2,2,6] (see the
+        // module docs), communities {1,2,3} and {4,5,6} plus {7}.
+        let loaded = triangles_fixture();
+        let adj = undirected_adjacency(&loaded, 7);
+        let labels = lpa_labels(&adj, 10, 0.0001, None, "gds.labelPropagation.stream").unwrap();
+        assert_eq!(labels, [0, 0, 0, 2, 2, 2, 6]);
+        let (community, size) = community_min_and_size(&labels);
+        assert_eq!(community, [0, 0, 0, 3, 3, 3, 6]);
+        assert_eq!(size, [3, 3, 3, 3, 3, 3, 1]);
+    }
+
+    #[test]
+    fn lpa_tie_breaks_to_the_lowest_label() {
+        // A 4-cycle: every node's two neighbours tie at one vote, so
+        // iteration 1 adopts the smaller neighbour label.
+        let loaded = loaded_of(&[10, 20, 30, 40], &[(10, 20), (20, 30), (30, 40), (40, 10)]);
+        let adj = undirected_adjacency(&loaded, 4);
+        let labels = lpa_labels(&adj, 1, 0.0, None, "gds.labelPropagation.stream").unwrap();
+        assert_eq!(labels, [1, 0, 1, 0]);
+    }
+
+    #[test]
+    fn lpa_iteration_cap_and_tolerance_stop_the_run() {
+        // The cap stops mid-flight: a path's labels after one
+        // synchronous iteration are [1,0,1], not yet converged.
+        let loaded = loaded_of(&[1, 2, 3], &[(1, 2), (2, 3)]);
+        let adj = undirected_adjacency(&loaded, 3);
+        let labels = lpa_labels(&adj, 1, 0.0, None, "gds.labelPropagation.stream").unwrap();
+        assert_eq!(labels, [1, 0, 1]);
+        // A two-node graph oscillates under synchronous updates; the
+        // cap (not convergence) ends it, after an odd count swapped.
+        let loaded = loaded_of(&[1, 2], &[(1, 2)]);
+        let adj = undirected_adjacency(&loaded, 2);
+        let labels = lpa_labels(&adj, 3, 0.0, None, "gds.labelPropagation.stream").unwrap();
+        assert_eq!(labels, [1, 0]);
+        // Tolerance: a loose one stops after iteration 1 of the
+        // triangles fixture (6 of 7 labels moved, 6/7 < 0.9) — the
+        // hand-computed first-iteration labels, not the converged ones.
+        let loaded = triangles_fixture();
+        let adj = undirected_adjacency(&loaded, 7);
+        let labels = lpa_labels(&adj, 10, 0.9, None, "gds.labelPropagation.stream").unwrap();
+        assert_eq!(labels, [1, 0, 0, 2, 3, 3, 6]);
+    }
+
+    #[test]
+    fn lpa_deadline_between_iterations_refuses_loudly() {
+        let loaded = loaded_of(&[1, 2, 3], &[(1, 2), (2, 3)]);
+        let adj = undirected_adjacency(&loaded, 3);
+        let past = Some(Instant::now() - Duration::from_secs(1));
+        match lpa_labels(&adj, 10, 0.0, past, "gds.labelPropagation.stream") {
+            Err(e) if e.contains("gds.labelPropagation.stream") && e.contains("timed out") => {}
+            other => panic!("expected a loud timeout, got {other:?}"),
+        }
+    }
+
+    /// WCC over the fake's projection (nodes 1,2,3 fully connected):
+    /// the segment's rows splice into the final stage's SQL as typed
+    /// literals — one per node, component 1 for all.
+    #[tokio::test]
+    async fn wcc_runs_between_sql_stages_on_the_fake() {
+        RECORDED.lock().unwrap().clear();
+        let q = format!(
+            "{PROJECT} \
+             CALL gds.wcc.stream(graphName) YIELD nodeId, componentId \
+             RETURN nodeId AS n, componentId AS c"
+        );
+        let result = run_fake(&q, &Fake::default()).await.unwrap();
+        assert_eq!(result.rows, vec![json!({"c": 5.0})]);
+        let sql = recorded_sqls().join("\n");
+        assert!(sql.contains("__cg_in"), "no spliced stage in:\n{sql}");
+        for lit in ["CAST(1 AS Int64)", "CAST(2 AS Int64)", "CAST(3 AS Int64)"] {
+            assert!(sql.contains(lit), "missing `{lit}` in:\n{sql}");
+        }
+    }
+
+    /// LPA over the fake's projection: one spliced row per node, the
+    /// community size an integer literal among them.
+    #[tokio::test]
+    async fn label_propagation_runs_between_sql_stages_on_the_fake() {
+        RECORDED.lock().unwrap().clear();
+        let q = format!(
+            "{PROJECT} \
+             CALL gds.labelPropagation.stream(graphName, {{maxIterations: 10}}) \
+             YIELD nodeId, communityId, communitySize \
+             RETURN nodeId AS n, communityId AS c, communitySize AS s"
+        );
+        let result = run_fake(&q, &Fake::default()).await.unwrap();
+        assert_eq!(result.rows, vec![json!({"c": 5.0})]);
+        let sql = recorded_sqls().join("\n");
+        assert!(sql.contains("__cg_in"), "no spliced stage in:\n{sql}");
+        // One community of size 3 over nodes 1,2,3.
+        assert!(
+            sql.contains("CAST(3 AS Int64)"),
+            "no size/node 3 in:\n{sql}"
+        );
+    }
+
+    /// The held-state caps the projection fetch enforces reach WCC and
+    /// LPA unchanged: lowered limits refuse by name and count.
+    #[tokio::test]
+    async fn wcc_and_lpa_inherit_the_projection_caps() {
+        let q = format!(
+            "{PROJECT} \
+             CALL gds.wcc.stream(graphName) YIELD nodeId, componentId \
+             RETURN nodeId AS n"
+        );
+        let limits = SegmentLimits {
+            max_nodes: 2,
+            ..SegmentLimits::default()
+        };
+        match run_fake_with(&q, &Fake::default(), limits, None).await {
+            Err(e) if e.contains("limit 2 nodes") => {}
+            other => panic!("expected node-limit refusal, got {other:?}"),
+        }
+        let q = format!(
+            "{PROJECT} \
+             CALL gds.labelPropagation.stream(graphName) YIELD nodeId RETURN nodeId AS n"
+        );
+        let limits = SegmentLimits {
+            max_edges: 1,
+            ..SegmentLimits::default()
+        };
+        match run_fake_with(&q, &Fake::default(), limits, None).await {
+            Err(e) if e.contains("limit 1 edges") => {}
+            other => panic!("expected edge-limit refusal, got {other:?}"),
         }
     }
 }

@@ -695,6 +695,30 @@ handler text routing. Two kinds:
   naming the procedure — today's refusal class, narrowed to unnamed
   procedures only. Standalone procedure-only queries keep today's
   handler path (`handlers.rs:718`, `executor.rs:621`) untouched.
+- *Whole-graph streams* — `gds.wcc.stream(graph)` and
+  `gds.labelPropagation.stream(graph, {maxIterations, tolerance})`
+  run over a projection this statement registered, like dijkstra's,
+  reusing its loaded CSR, its node-index interning, its held-state
+  caps (`MAX_NODES_HELD` / `MAX_EDGES_HELD`, loud over the limit) and
+  its statement-scoped registry (an unprojected name refuses with
+  `unknown graph … (projections are statement-scoped)`). A lazy
+  projection loads its edges once for them and is cached loaded.
+  Both emit one row per projected node per input row in node-id
+  order: WCC yields `nodeId, componentId` — weakly connected
+  components by union-find over integer indexes, `componentId` the
+  component's minimum node id, an isolated node its own component.
+  Label propagation yields `nodeId, communityId, communitySize`:
+  *synchronous* updates from each node's own index (each iteration
+  adopts the majority neighbour label of the previous iteration,
+  ties to the lowest label, isolated nodes keep their own, all
+  adoptions applied at once — deterministic regardless of visit
+  order), stopping when no label moved, when the moved fraction
+  falls below `tolerance` (default 0.0001), or at `maxIterations`
+  (default 10, Neo4j-GDS-like; hard cap 100 refused loudly at bind;
+  both config values must fold to constants, the `subgraphNodes`
+  precedent). `communityId` is the community's minimum node id at
+  convergence. The query timeout is checked between iterations.
+  Stream only — no mutate/write variants.
 - *Map keys*: no new mechanism. `collect({...})` → `UNWIND` keys are
   already typed where proved (`typed_map_keys`,
   `src/bound_plan/lower/unwind.rs:1031`; type proof in `key_value_at`,

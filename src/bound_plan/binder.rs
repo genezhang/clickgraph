@@ -688,6 +688,10 @@ impl Binder {
             "gds.graph.project.cypher" => self.bind_project_graph(input, scope, call, clause),
             "gds.graph.drop" => self.bind_drop_graph(input, scope, call, clause),
             "gds.shortestPath.dijkstra.stream" => self.bind_dijkstra(input, scope, call, clause),
+            "gds.wcc.stream" => self.bind_wcc(input, scope, call, clause),
+            "gds.labelPropagation.stream" => {
+                self.bind_label_propagation(input, scope, call, clause)
+            }
             _ if matches!(input, BoundOp::Unit) && scope.entries().is_empty() => {
                 Err(BindError::NotARead("CALL"))
             }
@@ -897,6 +901,46 @@ impl Binder {
         ))
     }
 
+    /// The graph a `gds.*` segment argument names: a string literal in
+    /// this statement's projection registry, or a YIELDed `graphName`
+    /// binding that names one. Anything else refuses loudly by name.
+    fn graph_arg_name(
+        &self,
+        scope: &Scope,
+        value: &Expression<'_>,
+        proc: &str,
+    ) -> Result<String, BindError> {
+        let graph_name = match value {
+            Expression::Literal(AstLiteral::String(n)) => n.to_string(),
+            Expression::Variable(v) => {
+                let Some(var) = scope.lookup(v) else {
+                    return Err(BindError::UndefinedVariable(v.to_string()));
+                };
+                match self.graph_vars.get(&var) {
+                    Some(n) => n.clone(),
+                    None => {
+                        return Err(BindError::Invalid(format!(
+                            "procedure `{proc}`: `{v}` names no graph this statement projected"
+                        )))
+                    }
+                }
+            }
+            _ => {
+                return Err(BindError::Unsupported(format!(
+                    "procedure `{proc}`: graph must be a name or a projected graphName"
+                )))
+            }
+        };
+        if self.graphs.contains_key(&graph_name) {
+            Ok(graph_name)
+        } else {
+            Err(BindError::Invalid(format!(
+                "procedure `{proc}`: unknown graph `{graph_name}` \
+                 (projections are statement-scoped)"
+            )))
+        }
+    }
+
     /// The outputs `gds.shortestPath.dijkstra.stream` yields, with their
     /// declared types.
     fn dijkstra_outputs() -> Vec<(&'static str, SegType)> {
@@ -961,33 +1005,12 @@ impl Binder {
         };
         // The graph must be one this statement projected: a literal name
         // in the registry, or a YIELDed name binding that names one.
-        let graph_name = match &call.arguments[0].value {
-            Expression::Literal(AstLiteral::String(n)) => n.to_string(),
-            Expression::Variable(v) => {
-                let Some(var) = scope.lookup(v) else {
-                    return Err(BindError::UndefinedVariable(v.to_string()));
-                };
-                match self.graph_vars.get(&var) {
-                    Some(n) => n.clone(),
-                    None => {
-                        return Err(BindError::Invalid(format!(
-                            "procedure `{proc}`: `{v}` names no graph this statement projected"
-                        )))
-                    }
-                }
-            }
-            _ => {
-                return Err(BindError::Unsupported(format!(
-                    "procedure `{proc}`: graph must be a name or a projected graphName"
-                )))
-            }
-        };
-        let Some(declared_weight) = self.graphs.get(&graph_name).cloned() else {
-            return Err(BindError::Invalid(format!(
-                "procedure `{proc}`: unknown graph `{graph_name}` \
-                 (projections are statement-scoped)"
-            )));
-        };
+        let graph_name = self.graph_arg_name(&scope, &call.arguments[0].value, proc)?;
+        let declared_weight = self
+            .graphs
+            .get(&graph_name)
+            .cloned()
+            .expect("graph_arg_name checked the registry");
         if let Some(w) = &weight_property {
             if declared_weight.as_ref() != Some(w) {
                 return Err(BindError::Invalid(format!(
@@ -1009,6 +1032,122 @@ impl Binder {
                 source,
                 target,
                 weight_property,
+                outputs,
+            },
+            scope,
+        ))
+    }
+
+    /// `gds.wcc.stream(graph) YIELD nodeId, componentId`: weakly
+    /// connected components over a projection this statement registered,
+    /// a per-row host segment like dijkstra's (every input row crosses
+    /// with the whole component table). `componentId` is the minimum
+    /// node id of the component. Stream only: no mutate/write mode.
+    fn bind_wcc(
+        &mut self,
+        input: BoundOp,
+        mut scope: Scope,
+        call: &CallClause<'_>,
+        clause: usize,
+    ) -> Result<(BoundOp, Scope), BindError> {
+        let proc = "gds.wcc.stream";
+        if call.arguments.len() != 1 {
+            return Err(BindError::Unsupported(format!(
+                "procedure `{proc}`: expected (graph)"
+            )));
+        }
+        self.graph_arg_name(&scope, &call.arguments[0].value, proc)?;
+        let graph = self.expr(&call.arguments[0].value, &[&scope])?;
+        let canonical = [("nodeId", SegType::Int), ("componentId", SegType::Int)];
+        let outputs = self.yield_bindings(&scope, call, proc, &canonical, clause)?;
+        Self::insert_yielded(&mut scope, &outputs);
+        Ok((
+            BoundOp::Wcc {
+                input: Box::new(input),
+                graph,
+                outputs,
+            },
+            scope,
+        ))
+    }
+
+    /// `gds.labelPropagation.stream(graph, {maxIterations, tolerance})
+    /// YIELD nodeId, communityId, communitySize`: label propagation
+    /// over a registered projection, a host segment like dijkstra's.
+    /// Both config values must fold to constants at bind (the
+    /// subgraphNodes precedent); defaults are
+    /// [`DEFAULT_LPA_MAX_ITERATIONS`] / [`DEFAULT_LPA_TOLERANCE`], and
+    /// `maxIterations` over [`MAX_LPA_ITERATIONS`] refuses loudly.
+    /// `communityId` is the minimum node id of the node's community.
+    /// Stream only: no mutate/write mode.
+    fn bind_label_propagation(
+        &mut self,
+        input: BoundOp,
+        mut scope: Scope,
+        call: &CallClause<'_>,
+        clause: usize,
+    ) -> Result<(BoundOp, Scope), BindError> {
+        let proc = "gds.labelPropagation.stream";
+        if !(1..=2).contains(&call.arguments.len()) {
+            return Err(BindError::Unsupported(format!(
+                "procedure `{proc}`: expected (graph, config?)"
+            )));
+        }
+        let mut max_iterations = DEFAULT_LPA_MAX_ITERATIONS;
+        let mut tolerance = DEFAULT_LPA_TOLERANCE;
+        if let Some(config) = call.arguments.get(1) {
+            let Expression::MapLiteral(entries) = &config.value else {
+                return Err(BindError::Unsupported(format!(
+                    "procedure `{proc}`: config must be a map literal"
+                )));
+            };
+            for (key, value) in entries {
+                match key.as_ref() {
+                    "maxIterations" => {
+                        max_iterations = const_level(value, "maxIterations", proc)?;
+                    }
+                    "tolerance" => {
+                        tolerance = const_tolerance(value, proc)?;
+                    }
+                    other => {
+                        return Err(BindError::Unsupported(format!(
+                            "procedure `{proc}`: unknown config key `{other}`"
+                        )))
+                    }
+                }
+            }
+        }
+        if max_iterations == 0 {
+            return Err(BindError::Invalid(format!(
+                "procedure `{proc}`: maxIterations must be at least 1, got 0"
+            )));
+        }
+        if max_iterations > MAX_LPA_ITERATIONS {
+            return Err(BindError::Invalid(format!(
+                "procedure `{proc}`: maxIterations {max_iterations} exceeds the hard cap \
+                 of {MAX_LPA_ITERATIONS}"
+            )));
+        }
+        if !tolerance.is_finite() || tolerance < 0.0 {
+            return Err(BindError::Invalid(format!(
+                "procedure `{proc}`: tolerance {tolerance} is not a non-negative finite number"
+            )));
+        }
+        self.graph_arg_name(&scope, &call.arguments[0].value, proc)?;
+        let graph = self.expr(&call.arguments[0].value, &[&scope])?;
+        let canonical = [
+            ("nodeId", SegType::Int),
+            ("communityId", SegType::Int),
+            ("communitySize", SegType::Int),
+        ];
+        let outputs = self.yield_bindings(&scope, call, proc, &canonical, clause)?;
+        Self::insert_yielded(&mut scope, &outputs);
+        Ok((
+            BoundOp::LabelPropagation {
+                input: Box::new(input),
+                graph,
+                max_iterations,
+                tolerance,
                 outputs,
             },
             scope,
@@ -1427,7 +1566,11 @@ impl Binder {
             | BoundOp::Call { input, .. }
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
-            | BoundOp::Dijkstra { input, .. } => Self::inexact_union_arm(input, rest, single),
+            | BoundOp::Dijkstra { input, .. }
+            | BoundOp::Wcc { input, .. }
+            | BoundOp::LabelPropagation { input, .. } => {
+                Self::inexact_union_arm(input, rest, single)
+            }
             BoundOp::Union { arms, .. } => arms
                 .iter()
                 .find_map(|a| Self::inexact_union_arm(a, rest, single)),
@@ -1457,8 +1600,12 @@ impl Binder {
             BoundOp::Call { input, plan, .. } => {
                 Self::at_most_one_row(input) && Self::at_most_one_row(plan)
             }
+            // WCC / label propagation emit one row per projected node
+            // per input row: never at most one, even over the Unit.
             BoundOp::Match { .. }
             | BoundOp::Unwind { .. }
+            | BoundOp::Wcc { .. }
+            | BoundOp::LabelPropagation { .. }
             | BoundOp::Union { .. }
             | BoundOp::Input { .. } => false,
         }
@@ -1478,7 +1625,9 @@ impl Binder {
             | BoundOp::Call { input, .. }
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
-            | BoundOp::Dijkstra { input, .. } => 1 + Self::op_depth(input),
+            | BoundOp::Dijkstra { input, .. }
+            | BoundOp::Wcc { input, .. }
+            | BoundOp::LabelPropagation { input, .. } => 1 + Self::op_depth(input),
             BoundOp::Input { .. } => 1,
             BoundOp::Union { arms, .. } => 1 + arms.iter().map(Self::op_depth).max().unwrap_or(0),
         }
@@ -1558,7 +1707,9 @@ impl Binder {
             | BoundOp::Filter { input, .. }
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
-            | BoundOp::Dijkstra { input, .. } => {
+            | BoundOp::Dijkstra { input, .. }
+            | BoundOp::Wcc { input, .. }
+            | BoundOp::LabelPropagation { input, .. } => {
                 Self::inexact_correlated_body(input, rest, single, outer_distinct)
             }
             BoundOp::Input { .. } => None,
@@ -2650,6 +2801,34 @@ fn const_level(e: &Expression<'_>, key: &str, proc: &str) -> Result<u32, BindErr
     fold(e).and_then(|v| u32::try_from(v).ok()).ok_or_else(|| {
         BindError::Unsupported(format!(
             "procedure `{proc}`: {key} must be a constant non-negative integer"
+        ))
+    })
+}
+
+/// A label-propagation tolerance: a constant-folded number (integer or
+/// float literal under `+`, `-`, `*`, `/`); anything else names the
+/// procedure loudly. Sign and finiteness are the caller's check.
+fn const_tolerance(e: &Expression<'_>, proc: &str) -> Result<f64, BindError> {
+    fn fold(e: &Expression<'_>) -> Option<f64> {
+        match e {
+            Expression::Literal(AstLiteral::Integer(i)) => Some(*i as f64),
+            Expression::Literal(AstLiteral::Float(f)) => Some(*f),
+            Expression::OperatorApplicationExp(op) if op.operands.len() == 2 => {
+                let (a, b) = (fold(&op.operands[0])?, fold(&op.operands[1])?);
+                match op.operator {
+                    Operator::Addition => Some(a + b),
+                    Operator::Subtraction => Some(a - b),
+                    Operator::Multiplication => Some(a * b),
+                    Operator::Division => Some(a / b),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+    fold(e).ok_or_else(|| {
+        BindError::Unsupported(format!(
+            "procedure `{proc}`: tolerance must be a constant number"
         ))
     })
 }

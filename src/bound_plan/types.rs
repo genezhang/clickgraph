@@ -242,6 +242,16 @@ impl SegType {
     }
 }
 
+/// `gds.labelPropagation.stream` defaults, Neo4j-GDS-like: at most 10
+/// iterations (its `maxIterations` default), stopping early when the
+/// fraction of nodes that changed label in an iteration falls below
+/// the tolerance (default `0.0001` of nodes).
+pub const DEFAULT_LPA_MAX_ITERATIONS: u32 = 10;
+pub const DEFAULT_LPA_TOLERANCE: f64 = 0.0001;
+/// The hard cap on label-propagation iterations: a configured
+/// `maxIterations` above it refuses loudly at bind, never runs.
+pub const MAX_LPA_ITERATIONS: u32 = 100;
+
 /// The bound plan: a tree of operators over bindings.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BoundOp {
@@ -301,6 +311,28 @@ pub enum BoundOp {
         source: LogicalExpr,
         target: LogicalExpr,
         weight_property: Option<String>,
+        outputs: Vec<(String, VarId, SegType)>,
+    },
+    /// `CALL gds.wcc.stream(graph)` (#1585 host segment): weakly
+    /// connected components over a projection this statement registered,
+    /// as a host segment like `Dijkstra`. One row per projected node;
+    /// `componentId` is the smallest node id of the node's component.
+    Wcc {
+        input: Box<BoundOp>,
+        graph: LogicalExpr,
+        outputs: Vec<(String, VarId, SegType)>,
+    },
+    /// `CALL gds.labelPropagation.stream(graph, config)` (#1585 host
+    /// segment): label propagation over a registered projection.
+    /// `max_iterations`/`tolerance` are resolved at bind from constant
+    /// config values (defaults [`DEFAULT_LPA_MAX_ITERATIONS`] /
+    /// [`DEFAULT_LPA_TOLERANCE`]); `communityId` is the smallest node
+    /// id of the node's community at convergence.
+    LabelPropagation {
+        input: Box<BoundOp>,
+        graph: LogicalExpr,
+        max_iterations: u32,
+        tolerance: f64,
         outputs: Vec<(String, VarId, SegType)>,
     },
     /// Materialized rows an executor stage hands the next SQL stage

@@ -2293,6 +2293,10 @@ impl<'s> Lowerer<'s> {
             BoundOp::Dijkstra { .. } => {
                 unsupported("gds.shortestPath.dijkstra.stream (host segment, #1585 slice 2)")
             }
+            BoundOp::Wcc { .. } => unsupported("gds.wcc.stream (host segment, #1585 slice 2)"),
+            BoundOp::LabelPropagation { .. } => {
+                unsupported("gds.labelPropagation.stream (host segment, #1585 slice 2)")
+            }
             BoundOp::Input { vars } => self.input_rows(vars),
             BoundOp::Union {
                 arms,
@@ -11168,7 +11172,9 @@ fn constraint_reads(stmt: &BoundStatement, schema: &GraphSchema) -> Vec<LogicalE
             | BoundOp::Limit { input, .. }
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
-            | BoundOp::Dijkstra { input, .. } => walk(input, out),
+            | BoundOp::Dijkstra { input, .. }
+            | BoundOp::Wcc { input, .. }
+            | BoundOp::LabelPropagation { input, .. } => walk(input, out),
             BoundOp::Call { input, plan, .. } => {
                 walk(input, out);
                 walk(plan, out);
@@ -11320,6 +11326,10 @@ pub(crate) fn op_exprs<'a>(op: &'a BoundOp, out: &mut Vec<&'a LogicalExpr>) {
             out.push(source);
             out.push(target);
         }
+        BoundOp::Wcc { input, graph, .. } | BoundOp::LabelPropagation { input, graph, .. } => {
+            op_exprs(input, out);
+            out.push(graph);
+        }
         BoundOp::Input { .. } => {}
         BoundOp::Union { arms, .. } => arms.iter().for_each(|a| op_exprs(a, out)),
     }
@@ -11382,7 +11392,9 @@ fn demand(stmt: &BoundStatement, extra: &[LogicalExpr]) -> HashMap<VarId, BTreeS
             | BoundOp::Limit { input, .. }
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
-            | BoundOp::Dijkstra { input, .. } => pass_through(input, out),
+            | BoundOp::Dijkstra { input, .. }
+            | BoundOp::Wcc { input, .. }
+            | BoundOp::LabelPropagation { input, .. } => pass_through(input, out),
             BoundOp::Call { input, plan, .. } => {
                 pass_through(input, out);
                 pass_through(plan, out);
@@ -11419,7 +11431,9 @@ fn demand(stmt: &BoundStatement, extra: &[LogicalExpr]) -> HashMap<VarId, BTreeS
             | BoundOp::Limit { input, .. }
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
-            | BoundOp::Dijkstra { input, .. } => keyed(input, out),
+            | BoundOp::Dijkstra { input, .. }
+            | BoundOp::Wcc { input, .. }
+            | BoundOp::LabelPropagation { input, .. } => keyed(input, out),
             BoundOp::Call { input, plan, .. } => {
                 keyed(input, out);
                 keyed(plan, out);
@@ -11457,7 +11471,9 @@ fn demand(stmt: &BoundStatement, extra: &[LogicalExpr]) -> HashMap<VarId, BTreeS
             | BoundOp::Limit { input, .. }
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
-            | BoundOp::Dijkstra { input, .. } => union_arms(input, out),
+            | BoundOp::Dijkstra { input, .. }
+            | BoundOp::Wcc { input, .. }
+            | BoundOp::LabelPropagation { input, .. } => union_arms(input, out),
             BoundOp::Call { input, plan, .. } => {
                 union_arms(input, out);
                 union_arms(plan, out);
@@ -11667,7 +11683,9 @@ fn element_contexts(op: &BoundOp) -> Vec<&LogicalExpr> {
         | BoundOp::Limit { input, .. }
         | BoundOp::ProjectGraph { input, .. }
         | BoundOp::DropGraph { input, .. }
-        | BoundOp::Dijkstra { input, .. } => element_contexts(input),
+        | BoundOp::Dijkstra { input, .. }
+        | BoundOp::Wcc { input, .. }
+        | BoundOp::LabelPropagation { input, .. } => element_contexts(input),
         BoundOp::Input { .. } => Vec::new(),
         BoundOp::Call { input, plan, .. } => element_contexts(input)
             .into_iter()
@@ -11697,7 +11715,9 @@ fn projected_items(op: &BoundOp) -> HashMap<VarId, &LogicalExpr> {
             | BoundOp::Limit { input, .. }
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
-            | BoundOp::Dijkstra { input, .. } => walk(input, out),
+            | BoundOp::Dijkstra { input, .. }
+            | BoundOp::Wcc { input, .. }
+            | BoundOp::LabelPropagation { input, .. } => walk(input, out),
             BoundOp::Call { input, plan, .. } => {
                 walk(input, out);
                 walk(plan, out);
@@ -11725,7 +11745,9 @@ fn union_outputs(op: &BoundOp) -> HashSet<VarId> {
             | BoundOp::Limit { input, .. }
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
-            | BoundOp::Dijkstra { input, .. } => walk(input, out),
+            | BoundOp::Dijkstra { input, .. }
+            | BoundOp::Wcc { input, .. }
+            | BoundOp::LabelPropagation { input, .. } => walk(input, out),
             BoundOp::Call { input, plan, .. } => {
                 walk(input, out);
                 walk(plan, out);
@@ -11761,7 +11783,9 @@ fn unwound_lists(op: &BoundOp) -> HashMap<VarId, &LogicalExpr> {
             | BoundOp::Limit { input, .. }
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
-            | BoundOp::Dijkstra { input, .. } => walk(input, out),
+            | BoundOp::Dijkstra { input, .. }
+            | BoundOp::Wcc { input, .. }
+            | BoundOp::LabelPropagation { input, .. } => walk(input, out),
             BoundOp::Call { input, plan, .. } => {
                 walk(input, out);
                 walk(plan, out);
@@ -11910,7 +11934,9 @@ fn order_demands(op: &BoundOp, subqueries: &[Subquery]) -> OrderDemands {
             }
             BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
-            | BoundOp::Dijkstra { input, .. } => walk(input, relied, out, all, subqueries),
+            | BoundOp::Dijkstra { input, .. }
+            | BoundOp::Wcc { input, .. }
+            | BoundOp::LabelPropagation { input, .. } => walk(input, relied, out, all, subqueries),
             BoundOp::Input { .. } => {}
             // A MATCH leaves its rows in no order (`Lowerer::relation`).
             BoundOp::Match { input, .. } => walk(input, false, out, all, subqueries),
@@ -12065,7 +12091,9 @@ fn pattern_parts(op: &BoundOp) -> Vec<&PatternPart> {
         | BoundOp::Limit { input, .. }
         | BoundOp::ProjectGraph { input, .. }
         | BoundOp::DropGraph { input, .. }
-        | BoundOp::Dijkstra { input, .. } => pattern_parts(input),
+        | BoundOp::Dijkstra { input, .. }
+        | BoundOp::Wcc { input, .. }
+        | BoundOp::LabelPropagation { input, .. } => pattern_parts(input),
         BoundOp::Input { .. } => Vec::new(),
         BoundOp::Call { input, plan, .. } => pattern_parts(input)
             .into_iter()

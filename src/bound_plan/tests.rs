@@ -66,7 +66,9 @@ fn matches(op: &BoundOp) -> Vec<&BoundOp> {
             | BoundOp::Call { input, .. }
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
-            | BoundOp::Dijkstra { input, .. } => cur = input,
+            | BoundOp::Dijkstra { input, .. }
+            | BoundOp::Wcc { input, .. }
+            | BoundOp::LabelPropagation { input, .. } => cur = input,
             BoundOp::Input { .. } | BoundOp::Union { .. } => break,
         }
     }
@@ -132,7 +134,9 @@ fn has_call(op: &BoundOp) -> bool {
         | BoundOp::Limit { input, .. }
         | BoundOp::ProjectGraph { input, .. }
         | BoundOp::DropGraph { input, .. }
-        | BoundOp::Dijkstra { input, .. } => has_call(input),
+        | BoundOp::Dijkstra { input, .. }
+        | BoundOp::Wcc { input, .. }
+        | BoundOp::LabelPropagation { input, .. } => has_call(input),
         BoundOp::Union { arms, .. } => arms.iter().any(has_call),
         BoundOp::Unit | BoundOp::Input { .. } => false,
     }
@@ -1181,7 +1185,9 @@ fn host_ops(op: &BoundOp) -> Vec<&BoundOp> {
             | BoundOp::Call { input, .. } => cur = input,
             BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
-            | BoundOp::Dijkstra { input, .. } => {
+            | BoundOp::Dijkstra { input, .. }
+            | BoundOp::Wcc { input, .. }
+            | BoundOp::LabelPropagation { input, .. } => {
                 out.push(cur);
                 cur = input;
             }
@@ -1307,6 +1313,170 @@ fn gds_host_segments_refuse_loudly_by_name() {
         Err(BindError::Invalid(m))
             if m.contains("gds.shortestPath.dijkstra.stream") && m.contains("bogus") => {}
         other => panic!("expected Invalid naming output, got {other:?}"),
+    }
+}
+
+#[test]
+fn gds_wcc_and_label_propagation_bind_as_host_segments() {
+    // `gds.wcc.stream(graphName)`: one row per projected node, ids typed
+    // Int at the segment like dijkstra's source/target ids.
+    let s = ok(&format!(
+        "{GDS_PROJECT} \
+         CALL gds.wcc.stream(graphName) YIELD nodeId, componentId \
+         RETURN nodeId, componentId"
+    ));
+    let ops = host_ops(&s.plan);
+    let BoundOp::Wcc { outputs, .. } = ops.last().expect("wcc op") else {
+        panic!("{:?}", ops.last())
+    };
+    let declared: Vec<(&str, SegType)> = outputs
+        .iter()
+        .map(|(n, _, t)| (n.as_str(), t.clone()))
+        .collect();
+    assert_eq!(
+        declared,
+        [("nodeId", SegType::Int), ("componentId", SegType::Int)]
+    );
+    for name in ["nodeId", "componentId"] {
+        assert!(!named(&s, name).is_empty(), "no binding named {name}");
+    }
+    // `gds.labelPropagation.stream(graph, {maxIterations, tolerance})`:
+    // a literal graph name works too, and the config resolves at bind.
+    let s = ok(&format!(
+        "{GDS_PROJECT} \
+         CALL gds.labelPropagation.stream('g', {{maxIterations: 5, tolerance: 0.001}}) \
+         YIELD nodeId, communityId, communitySize \
+         RETURN nodeId, communityId, communitySize"
+    ));
+    let ops = host_ops(&s.plan);
+    let BoundOp::LabelPropagation {
+        max_iterations,
+        tolerance,
+        outputs,
+        ..
+    } = ops.last().expect("lpa op")
+    else {
+        panic!("{:?}", ops.last())
+    };
+    assert_eq!(*max_iterations, 5);
+    assert_eq!(*tolerance, 0.001);
+    let declared: Vec<(&str, SegType)> = outputs
+        .iter()
+        .map(|(n, _, t)| (n.as_str(), t.clone()))
+        .collect();
+    assert_eq!(
+        declared,
+        [
+            ("nodeId", SegType::Int),
+            ("communityId", SegType::Int),
+            ("communitySize", SegType::Int),
+        ]
+    );
+    // No config at all: the documented defaults (Neo4j's 10 iterations,
+    // tolerance 0.0001) bind.
+    let s = ok(&format!(
+        "{GDS_PROJECT} \
+         CALL gds.labelPropagation.stream(graphName) YIELD communityId RETURN communityId"
+    ));
+    let ops = host_ops(&s.plan);
+    let BoundOp::LabelPropagation {
+        max_iterations,
+        tolerance,
+        ..
+    } = ops.last().expect("lpa op")
+    else {
+        panic!("{:?}", ops.last())
+    };
+    assert_eq!(*max_iterations, 10);
+    assert_eq!(*tolerance, 0.0001);
+}
+
+#[test]
+fn gds_wcc_and_label_propagation_refuse_loudly() {
+    // Unknown graph, literal or through a value no project yielded: the
+    // same loud Invalid dijkstra raises, naming procedure and graph.
+    for (q, proc) in [
+        (
+            "MATCH (a:User) CALL gds.wcc.stream('nope') YIELD nodeId RETURN nodeId",
+            "gds.wcc.stream",
+        ),
+        (
+            "MATCH (a:User) CALL gds.labelPropagation.stream('nope') YIELD nodeId \
+             RETURN nodeId",
+            "gds.labelPropagation.stream",
+        ),
+    ] {
+        match bind(q) {
+            Err(BindError::Invalid(m)) if m.contains(proc) && m.contains("nope") => {}
+            other => panic!("expected Invalid naming graph for {proc}, got {other:?}"),
+        }
+    }
+    // A YIELD the procedure does not produce.
+    match bind(&format!(
+        "{GDS_PROJECT} CALL gds.wcc.stream('g') YIELD bogus RETURN bogus"
+    )) {
+        Err(BindError::Invalid(m)) if m.contains("gds.wcc.stream") && m.contains("bogus") => {}
+        other => panic!("expected Invalid naming output, got {other:?}"),
+    }
+    // Wrong argument counts.
+    match bind(&format!(
+        "{GDS_PROJECT} CALL gds.wcc.stream() YIELD nodeId RETURN nodeId"
+    )) {
+        Err(BindError::Unsupported(m)) if m.contains("gds.wcc.stream") => {}
+        other => panic!("expected Unsupported naming wcc, got {other:?}"),
+    }
+    match bind(&format!(
+        "{GDS_PROJECT} CALL gds.wcc.stream('g', {{}}) YIELD nodeId RETURN nodeId"
+    )) {
+        Err(BindError::Unsupported(m)) if m.contains("gds.wcc.stream") => {}
+        other => panic!("expected Unsupported naming wcc, got {other:?}"),
+    }
+    // LPA config: unknown key, non-map config.
+    match bind(&format!(
+        "{GDS_PROJECT} CALL gds.labelPropagation.stream('g', {{bogus: 1}}) \
+         YIELD nodeId RETURN nodeId"
+    )) {
+        Err(BindError::Unsupported(m))
+            if m.contains("gds.labelPropagation.stream") && m.contains("bogus") => {}
+        other => panic!("expected Unsupported naming key, got {other:?}"),
+    }
+    match bind(&format!(
+        "{GDS_PROJECT} CALL gds.labelPropagation.stream('g', 5) YIELD nodeId RETURN nodeId"
+    )) {
+        Err(BindError::Unsupported(m)) if m.contains("gds.labelPropagation.stream") => {}
+        other => panic!("expected Unsupported naming config, got {other:?}"),
+    }
+    // maxIterations: zero, over the hard cap, and not a constant.
+    for (cfg, needle) in [
+        ("{maxIterations: 0}", "maxIterations"),
+        ("{maxIterations: 101}", "100"),
+    ] {
+        match bind(&format!(
+            "{GDS_PROJECT} CALL gds.labelPropagation.stream('g', {cfg}) \
+             YIELD nodeId RETURN nodeId"
+        )) {
+            Err(BindError::Invalid(m))
+                if m.contains("gds.labelPropagation.stream") && m.contains(needle) => {}
+            other => panic!("expected Invalid for {cfg}, got {other:?}"),
+        }
+    }
+    match bind(&format!(
+        "MATCH (a:User) {GDS_PROJECT} \
+         CALL gds.labelPropagation.stream('g', {{maxIterations: a.user_id}}) \
+         YIELD nodeId RETURN nodeId"
+    )) {
+        Err(BindError::Unsupported(m))
+            if m.contains("gds.labelPropagation.stream") && m.contains("maxIterations") => {}
+        other => panic!("expected Unsupported naming maxIterations, got {other:?}"),
+    }
+    // tolerance: negative refuses.
+    match bind(&format!(
+        "{GDS_PROJECT} CALL gds.labelPropagation.stream('g', {{tolerance: -0.5}}) \
+         YIELD nodeId RETURN nodeId"
+    )) {
+        Err(BindError::Invalid(m))
+            if m.contains("gds.labelPropagation.stream") && m.contains("tolerance") => {}
+        other => panic!("expected Invalid naming tolerance, got {other:?}"),
     }
 }
 

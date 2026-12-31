@@ -398,6 +398,117 @@ async fn gds_host_segment_shapes_on_live_clickhouse() {
     assert_eq!(rows[1]["totalWeight"].as_f64(), Some(1.0), "{rows:?}");
 }
 
+/// Minimal two-table fixture for the WCC / label-propagation proof:
+/// two triangles (9001-9002-9003, 9004-9005-9006), a bridge (9003-9004)
+/// and an isolated node (9007), edges stored once, directed, so the
+/// undirected reading is exercised too. Its own setup (under the
+/// shared live lock) keeps the seeded LDBC rows out of the projection.
+async fn setup_gds_wcc() {
+    let stmts = [
+        "CREATE DATABASE IF NOT EXISTS ldbc",
+        "DROP TABLE IF EXISTS ldbc.Person",
+        "CREATE TABLE ldbc.Person (id UInt64, firstName String, lastName String, gender String, birthday String, creationDate String, locationIP String, browserUsed String, email String, speaks String) ENGINE = MergeTree ORDER BY tuple()",
+        "DROP TABLE IF EXISTS ldbc.Person_knows_Person",
+        "CREATE TABLE ldbc.Person_knows_Person (Person1Id UInt64, Person2Id UInt64, creationDate String) ENGINE = MergeTree ORDER BY tuple()",
+        "INSERT INTO ldbc.Person VALUES \
+         (9001,'','','','','','','','',''),(9002,'','','','','','','','',''),\
+         (9003,'','','','','','','','',''),(9004,'','','','','','','','',''),\
+         (9005,'','','','','','','','',''),(9006,'','','','','','','','',''),\
+         (9007,'','','','','','','','','')",
+        "INSERT INTO ldbc.Person_knows_Person VALUES \
+         (9001,9002,''),(9002,9003,''),(9001,9003,''),\
+         (9004,9005,''),(9005,9006,''),(9004,9006,''),(9003,9004,'')",
+    ];
+    for sql in stmts {
+        post(sql).await;
+    }
+}
+
+const GDS_WCC_PROJECT: &str = "CALL gds.graph.project.cypher('wccg', \
+    'MATCH (p:Person) RETURN id(p) AS id', \
+    'MATCH (x:Person)-[:KNOWS]->(y:Person) RETURN id(x) AS source, id(y) AS target') \
+    YIELD graphName";
+
+/// `gds.wcc.stream` / `gds.labelPropagation.stream` end-to-end on a
+/// live ClickHouse: the hand-computed components and communities of
+/// the triangles+bridge+isolated fixture.
+#[tokio::test]
+async fn gds_wcc_and_label_propagation_on_live_clickhouse() {
+    if std::env::var("CLICKHOUSE_URL").is_err() {
+        println!("skipping: CLICKHOUSE_URL not set (offline suite)");
+        return;
+    }
+    let _guard = crate::LDBC_LIVE_LOCK.lock().await;
+    setup_gds_wcc().await;
+
+    // WCC: the bridge joins both triangles into one weak component
+    // (minimum id 9001); the isolated node is its own component.
+    let rows = run(&format!(
+        "{GDS_WCC_PROJECT} \
+         CALL gds.wcc.stream(graphName) YIELD nodeId, componentId \
+         RETURN nodeId AS nodeId, componentId AS componentId \
+         ORDER BY nodeId"
+    ))
+    .await;
+    let got: Vec<(u64, u64)> = rows
+        .iter()
+        .map(|r| {
+            (
+                r["nodeId"].as_u64().unwrap(),
+                r["componentId"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (9001, 9001),
+            (9002, 9001),
+            (9003, 9001),
+            (9004, 9001),
+            (9005, 9001),
+            (9006, 9001),
+            (9007, 9007),
+        ],
+        "wcc: {rows:?}"
+    );
+
+    // LPA (synchronous, lowest label wins ties — hand-computed in the
+    // unit pins): the bridge does not merge the triangles; each
+    // triangle is a community of 3 named by its minimum id.
+    let rows = run(&format!(
+        "{GDS_WCC_PROJECT} \
+         CALL gds.labelPropagation.stream(graphName, {{maxIterations: 10, tolerance: 0.0001}}) \
+         YIELD nodeId, communityId, communitySize \
+         RETURN nodeId AS nodeId, communityId AS communityId, communitySize AS communitySize \
+         ORDER BY nodeId"
+    ))
+    .await;
+    let got: Vec<(u64, u64, u64)> = rows
+        .iter()
+        .map(|r| {
+            (
+                r["nodeId"].as_u64().unwrap(),
+                r["communityId"].as_u64().unwrap(),
+                r["communitySize"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (9001, 9001, 3),
+            (9002, 9001, 3),
+            (9003, 9001, 3),
+            (9004, 9004, 3),
+            (9005, 9004, 3),
+            (9006, 9004, 3),
+            (9007, 9007, 1),
+        ],
+        "lpa: {rows:?}"
+    );
+}
+
 /// #1585 slice 2 review (rounds): on a graph above the load-once
 /// threshold, dijkstra fetches only its frontier's edges — the
 /// captured relationship SQL carries the frontier `IN` filter, each
