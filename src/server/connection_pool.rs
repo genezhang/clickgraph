@@ -32,6 +32,13 @@ struct ConnectionConfig {
     password: String,
     database: String,
     max_cte_depth: u32,
+    /// Opt-in result bound (`CLICKGRAPH_MAX_RESULT_ROWS`); `None`
+    /// (the default) emits no setting, so ClickHouse's own default
+    /// applies.
+    max_result_rows: Option<u64>,
+    /// Opt-in result bound (`CLICKGRAPH_MAX_RESULT_BYTES`); `None`
+    /// (the default) emits no setting.
+    max_result_bytes: Option<u64>,
 }
 
 /// Timeout for cluster discovery query during startup.
@@ -70,6 +77,10 @@ impl RoleConnectionPool {
             password: password.to_string(),
             database: database.unwrap_or("default").to_string(),
             max_cte_depth,
+            // Explicit-params construction carries no env bounds: the
+            // opt-in result limits come only from `from_env`.
+            max_result_rows: None,
+            max_result_bytes: None,
         };
 
         if config.cluster_name.is_some() {
@@ -180,7 +191,12 @@ impl RoleConnectionPool {
             user: self.base_config.user.clone(),
             password: self.base_config.password.clone(),
             database: self.base_config.database.clone(),
-            options: ConnectionConfig::standard_options(self.base_config.max_cte_depth, role),
+            options: ConnectionConfig::standard_options(
+                self.base_config.max_cte_depth,
+                self.base_config.max_result_rows,
+                self.base_config.max_result_bytes,
+                role,
+            ),
         }
     }
 
@@ -217,6 +233,19 @@ pub struct ChHttpEndpoint {
     pub options: Vec<(String, String)>,
 }
 
+/// Parse an optional numeric env var: unset/empty = `None` (the
+/// setting is omitted entirely), a present value must parse.
+fn parse_opt_env_u64(key: &str) -> Result<Option<u64>, String> {
+    match env::var(key) {
+        Ok(v) if !v.trim().is_empty() => v
+            .trim()
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|e| format!("{key}={v:?} is not a number: {e}")),
+        _ => Ok(None),
+    }
+}
+
 impl ConnectionConfig {
     fn from_env(max_cte_depth: u32) -> Result<Self, String> {
         let url = env::var("CLICKHOUSE_URL").map_err(|_| "CLICKHOUSE_URL not set".to_string())?;
@@ -231,6 +260,8 @@ impl ConnectionConfig {
             // Database is optional - defaults to "default". All queries use fully-qualified table names anyway.
             database: env::var("CLICKHOUSE_DATABASE").unwrap_or_else(|_| "default".to_string()),
             max_cte_depth,
+            max_result_rows: parse_opt_env_u64("CLICKGRAPH_MAX_RESULT_ROWS")?,
+            max_result_bytes: parse_opt_env_u64("CLICKGRAPH_MAX_RESULT_BYTES")?,
         })
     }
 
@@ -315,7 +346,12 @@ impl ConnectionConfig {
     /// the `clickhouse`-crate client and the metrics reqwest path (which reads
     /// `X-ClickHouse-Summary`) apply identical settings — any drift would make
     /// the two execution paths return different results.
-    fn standard_options(max_cte_depth: u32, role: Option<&str>) -> Vec<(String, String)> {
+    fn standard_options(
+        max_cte_depth: u32,
+        max_result_rows: Option<u64>,
+        max_result_bytes: Option<u64>,
+        role: Option<&str>,
+    ) -> Vec<(String, String)> {
         // Result-correctness settings first (shared with chdb and SQL-only
         // output via `portable_sql`), then limits and formats.
         let mut opts: Vec<(String, String)> = crate::sql_generator::session_settings()
@@ -341,13 +377,24 @@ impl ConnectionConfig {
             ("max_query_size".to_string(), "10485760".to_string()), // 10MB
             // Large VLP SQL also creates large ASTs; default 50000 is too small.
             ("max_ast_elements".to_string(), "1000000".to_string()), // 1M
-            // Bound the buffered result exactly like the admin client
-            // (clickhouse_client): 1M rows / 1GiB, throw on overflow —
-            // one LIMIT-less query must not OOM this process.
-            ("max_result_rows".to_string(), "1000000".to_string()),
-            ("max_result_bytes".to_string(), "1073741824".to_string()),
-            ("result_overflow_mode".to_string(), "throw".to_string()),
         ]);
+        // Result bounds are opt-in (`CLICKGRAPH_MAX_RESULT_ROWS` /
+        // `CLICKGRAPH_MAX_RESULT_BYTES`): unset emits nothing, so
+        // ClickHouse's own defaults apply and large results work as
+        // before. When either bound is configured, overflow throws
+        // instead of truncating (mirroring the admin client).
+        let mut bounded = false;
+        if let Some(rows) = max_result_rows {
+            opts.push(("max_result_rows".to_string(), rows.to_string()));
+            bounded = true;
+        }
+        if let Some(bytes) = max_result_bytes {
+            opts.push(("max_result_bytes".to_string(), bytes.to_string()));
+            bounded = true;
+        }
+        if bounded {
+            opts.push(("result_overflow_mode".to_string(), "throw".to_string()));
+        }
         if let Some(role_name) = role {
             opts.push(("role".to_string(), role_name.to_string()));
         }
@@ -360,7 +407,12 @@ impl ConnectionConfig {
             .with_user(&self.user)
             .with_password(&self.password)
             .with_database(&self.database);
-        for (name, value) in Self::standard_options(self.max_cte_depth, role) {
+        for (name, value) in Self::standard_options(
+            self.max_cte_depth,
+            self.max_result_rows,
+            self.max_result_bytes,
+            role,
+        ) {
             client = client.with_option(name, value);
         }
         if role.is_some() {
@@ -409,16 +461,84 @@ mod tests {
     use super::*;
     use serial_test::serial;
 
-    /// The execution pool bounds result size exactly like the admin
-    /// client (1M rows / 1GiB, throw on overflow), so one LIMIT-less
-    /// query cannot buffer an unbounded result in this process.
+    /// Configured result bounds mirror the admin client (1M rows /
+    /// 1GiB, throw on overflow): one LIMIT-less query cannot buffer
+    /// an unbounded result in this process.
     #[test]
-    fn standard_options_bound_result_size() {
-        let opts = ConnectionConfig::standard_options(100, None);
+    fn standard_options_bound_result_size_when_configured() {
+        let opts =
+            ConnectionConfig::standard_options(100, Some(1_000_000), Some(1_073_741_824), None);
         let has = |k: &str, v: &str| opts.iter().any(|(ok, ov)| ok == k && ov == v);
         assert!(has("max_result_rows", "1000000"), "{opts:?}");
         assert!(has("max_result_bytes", "1073741824"), "{opts:?}");
         assert!(has("result_overflow_mode", "throw"), "{opts:?}");
+    }
+
+    /// With nothing configured, no result bound is emitted —
+    /// ClickHouse's own defaults apply, so a >1M-row result works as
+    /// it did before the bounds existed (`UNWIND range(1, 1200000)`).
+    #[test]
+    fn standard_options_omit_result_bounds_by_default() {
+        let opts = ConnectionConfig::standard_options(100, None, None, None);
+        for k in [
+            "max_result_rows",
+            "max_result_bytes",
+            "result_overflow_mode",
+        ] {
+            assert!(
+                !opts.iter().any(|(ok, _)| ok == k),
+                "{k} emitted by default: {opts:?}"
+            );
+        }
+        // One configured bound still throws on overflow.
+        let opts = ConnectionConfig::standard_options(100, Some(5), None, None);
+        assert!(
+            opts.iter().any(|(k, _)| k == "result_overflow_mode"),
+            "{opts:?}"
+        );
+        assert!(
+            !opts.iter().any(|(k, _)| k == "max_result_bytes"),
+            "{opts:?}"
+        );
+    }
+
+    /// The env bounds thread through `ConnectionConfig::from_env`:
+    /// unset = `None` (omitted), set = parsed, garbage = refused.
+    #[test]
+    #[serial]
+    fn result_bounds_come_from_env_only_when_set() {
+        // SAFETY: `#[serial]` serializes process-wide env mutation.
+        unsafe {
+            env::set_var("CLICKHOUSE_URL", "http://localhost:8123");
+            env::set_var("CLICKHOUSE_USER", "test_user");
+            env::remove_var("CLICKGRAPH_MAX_RESULT_ROWS");
+            env::remove_var("CLICKGRAPH_MAX_RESULT_BYTES");
+        }
+        let config = ConnectionConfig::from_env(100).unwrap();
+        assert_eq!(config.max_result_rows, None);
+        assert_eq!(config.max_result_bytes, None);
+        // SAFETY: still inside the serialized test.
+        unsafe {
+            env::set_var("CLICKGRAPH_MAX_RESULT_ROWS", "42");
+            env::set_var("CLICKGRAPH_MAX_RESULT_BYTES", "2048");
+        }
+        let config = ConnectionConfig::from_env(100).unwrap();
+        assert_eq!(config.max_result_rows, Some(42));
+        assert_eq!(config.max_result_bytes, Some(2048));
+        // SAFETY: still serialized; variables restored/removed below.
+        unsafe {
+            env::set_var("CLICKGRAPH_MAX_RESULT_ROWS", "lots");
+            env::remove_var("CLICKGRAPH_MAX_RESULT_BYTES");
+        }
+        assert!(
+            ConnectionConfig::from_env(100).is_err(),
+            "garbage bound must be refused"
+        );
+        // SAFETY: still inside the serialized test.
+        unsafe {
+            env::remove_var("CLICKGRAPH_MAX_RESULT_ROWS");
+            env::remove_var("CLICKGRAPH_MAX_RESULT_BYTES");
+        }
     }
 
     #[tokio::test]

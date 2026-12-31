@@ -464,6 +464,18 @@ fn make_query_semaphore(config: &ServerConfig) -> Option<Arc<Semaphore>> {
     }
 }
 
+/// Create the Bolt connection semaphore from config. Deliberately
+/// separate from the query semaphore: idle Bolt connections (a driver
+/// pool holds up to ~100) must not consume the concurrent-query
+/// budget. `None` when `max_bolt_connections` is 0 (unlimited).
+fn make_bolt_connection_semaphore(config: &ServerConfig) -> Option<Arc<Semaphore>> {
+    if config.max_bolt_connections > 0 {
+        Some(Arc::new(Semaphore::new(config.max_bolt_connections)))
+    } else {
+        None
+    }
+}
+
 /// Build the fully-layered HTTP router for the given state and config.
 ///
 /// Extracted from `run_server` so it can be exercised directly in tests via
@@ -555,6 +567,9 @@ async fn run_server(app_state: AppState, config: ServerConfig) {
     if config.max_concurrent_queries > 0 {
         log::info!("Max concurrent queries: {}", config.max_concurrent_queries);
     }
+    if config.bolt_enabled && config.max_bolt_connections > 0 {
+        log::info!("Max Bolt connections: {}", config.max_bolt_connections);
+    }
 
     let http_listener = match TcpListener::bind(&http_bind_address).await {
         Ok(listener) => {
@@ -620,12 +635,13 @@ async fn run_server(app_state: AppState, config: ServerConfig) {
             }
         };
 
-        // Bolt connection cap: the same numeric bound as
-        // max_concurrent_queries, held for each connection's lifetime
-        // (one RUN at a time per Bolt connection), so idle pre-handshake
-        // sockets and parallel Bolt execution cannot exceed it. `None`
-        // only when the operator set the bound to 0 (documented opt-out).
-        let bolt_conn_sem = make_query_semaphore(&config);
+        // Bolt connection cap: its own setting
+        // (`max_bolt_connections`, default 256), held for each
+        // connection's lifetime, so idle pre-handshake sockets cannot
+        // accumulate without bound — but idle connections no longer
+        // count against the concurrent-query budget. `None` only when
+        // the operator set the cap to 0 (documented opt-out).
+        let bolt_conn_sem = make_bolt_connection_semaphore(&config);
         // Spawn Bolt server task
         tokio::spawn(async move {
             println!("Bolt server loop starting, listening for connections...");
@@ -1107,5 +1123,42 @@ graph_schema:
         // before the test returns.
         unsafe { std::env::remove_var("GRAPH_CONFIG_PATH") };
         assert_eq!(got, None);
+    }
+}
+
+#[cfg(test)]
+mod bolt_connection_cap_tests {
+    use super::{make_bolt_connection_semaphore, ServerConfig};
+
+    /// The Bolt cap is its own setting: with the query cap at 4, idle
+    /// Bolt connections still get the full default connection budget,
+    /// and 0 means unlimited.
+    #[test]
+    fn bolt_cap_is_separate_from_query_cap() {
+        let config = ServerConfig {
+            max_concurrent_queries: 4,
+            ..ServerConfig::default()
+        };
+        let sem = make_bolt_connection_semaphore(&config).expect("capped");
+        assert_eq!(sem.available_permits(), 256);
+
+        let custom = ServerConfig {
+            max_concurrent_queries: 4,
+            max_bolt_connections: 7,
+            ..ServerConfig::default()
+        };
+        assert_eq!(
+            make_bolt_connection_semaphore(&custom)
+                .expect("capped")
+                .available_permits(),
+            7
+        );
+
+        let unlimited = ServerConfig {
+            max_concurrent_queries: 4,
+            max_bolt_connections: 0,
+            ..ServerConfig::default()
+        };
+        assert!(make_bolt_connection_semaphore(&unlimited).is_none());
     }
 }
