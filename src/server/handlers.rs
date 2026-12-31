@@ -1848,12 +1848,13 @@ async fn query_handler_inner(
                         view_parameter_values,
                         payload.tenant_id.as_deref(),
                     );
-                    match crate::executor::host_segment::execute_statement(
+                    match crate::executor::host_segment::execute_statement_with_timeout(
                         &bound,
                         &graph_schema,
                         &*app_state.executor,
                         &params,
                         &options,
+                        app_state.config.query_timeout_secs,
                     )
                     .await
                     {

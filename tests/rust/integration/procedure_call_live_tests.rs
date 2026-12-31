@@ -25,6 +25,10 @@ fn schema() -> GraphSchema {
     load_schema_entry(map.get("ldbc_official").expect("ldbc_official fixture"))
 }
 
+/// Every (SQL, row count) the recording executor was handed, for the
+/// frontier-fetch assertions.
+static RECORDED: std::sync::Mutex<Vec<(String, usize)>> = std::sync::Mutex::new(Vec::new());
+
 /// The test's `QueryExecutor`: ClickHouse over HTTP, `JSONEachRow` out.
 struct HttpExecutor;
 
@@ -36,11 +40,13 @@ impl QueryExecutor for HttpExecutor {
         _role: Option<&str>,
     ) -> Result<Vec<Value>, ExecutorError> {
         let text = post_raw(sql).await.map_err(ExecutorError::QueryFailed)?;
-        Ok(text
+        let rows: Vec<Value> = text
             .lines()
             .filter(|l| !l.trim().is_empty())
             .map(|l| serde_json::from_str(l).map_err(|e| ExecutorError::QueryFailed(e.to_string())))
-            .collect::<Result<Vec<Value>, _>>()?)
+            .collect::<Result<Vec<Value>, _>>()?;
+        RECORDED.lock().unwrap().push((sql.to_string(), rows.len()));
+        Ok(rows)
     }
 
     async fn execute_text(
@@ -389,4 +395,103 @@ async fn gds_host_segment_shapes_on_live_clickhouse() {
     assert_eq!(rows[0]["totalWeight"].as_f64(), Some(1.0), "{rows:?}");
     assert_eq!(rows[1]["person1Id"].as_u64(), Some(68), "{rows:?}");
     assert_eq!(rows[1]["totalWeight"].as_f64(), Some(1.0), "{rows:?}");
+}
+
+/// #1585 slice 2 review (rounds): on a graph above the load-once
+/// threshold, dijkstra fetches only its frontier's edges — the
+/// captured relationship SQL carries the frontier `IN` filter, each
+/// fetch returns fewer rows than the whole edge table holds, and the
+/// cost is still the graph's shortest.
+#[tokio::test]
+async fn gds_rounds_fetch_only_frontier_edges_on_live_clickhouse() {
+    if std::env::var("CLICKHOUSE_URL").is_err() {
+        println!("skipping: CLICKHOUSE_URL not set (offline suite)");
+        return;
+    }
+    let _guard = crate::LDBC_LIVE_LOCK.lock().await;
+    setup().await;
+    RECORDED.lock().unwrap().clear();
+
+    // Padding persons (ids 20000+) push the projection past the
+    // 4096-node load-once threshold; the search itself runs
+    // 14 -> middles(2001..2100) -> 27 -> 28, cost 3.
+    let mut persons = String::from("INSERT INTO ldbc.Person VALUES ");
+    for (i, id) in (2001..2100u64).chain([28]).chain(20000..25000).enumerate() {
+        if i > 0 {
+            persons.push(',');
+        }
+        persons.push_str(&format!("({id},'','','','','','','','','')"));
+    }
+    post(&persons).await;
+    let mut knows = String::from("INSERT INTO ldbc.Person_knows_Person VALUES ");
+    let mut first = true;
+    for m in 2001..2100u64 {
+        for (a, b) in [(14, m), (m, 27)] {
+            if !first {
+                knows.push(',');
+            }
+            first = false;
+            knows.push_str(&format!("({a},{b},'')"));
+        }
+    }
+    knows.push_str(",(27,28,'')");
+    post(&knows).await;
+
+    let rows = run(
+        "MATCH (a:Person {id: 14}), (b:Person {id: 28}) \
+         CALL gds.graph.project.cypher('rounds', \
+           'MATCH (p:Person) RETURN id(p) AS id', \
+           'MATCH (x:Person)-[:KNOWS]->(y:Person) RETURN id(x) AS source, id(y) AS target, 1.0 AS weight') \
+         YIELD graphName \
+         CALL gds.shortestPath.dijkstra.stream(graphName, \
+           {sourceNode: a, targetNode: b, relationshipWeightProperty: 'weight'}) \
+         YIELD totalCost \
+         RETURN totalCost AS c",
+    )
+    .await;
+    assert_eq!(rows.len(), 1, "rounds search: {rows:?}");
+    assert_eq!(rows[0]["c"].as_f64(), Some(3.0), "rounds search: {rows:?}");
+
+    let recorded = RECORDED.lock().unwrap().clone();
+    let edge_fetches: Vec<&(String, usize)> = recorded
+        .iter()
+        .filter(|(sql, _)| sql.contains("Person_knows_Person"))
+        .collect();
+    assert!(
+        !edge_fetches.is_empty(),
+        "no relationship fetch recorded:\\n{}",
+        recorded
+            .iter()
+            .map(|(s, _)| s.as_str())
+            .collect::<Vec<_>>()
+            .join("\\n")
+    );
+    // The whole edge table holds the 6 seeded knows edges plus the
+    // 199 inserted above; a frontier fetch never returns them all.
+    for (sql, n) in &edge_fetches {
+        assert!(
+            sql.contains(" IN (") || sql.contains(" = "),
+            "unfiltered relationship fetch (no frontier filter):\\n{sql}"
+        );
+        assert!(
+            *n < 205,
+            "fetch returned {n} rows (no whole-table fetch):\\n{sql}"
+        );
+    }
+    // A multi-node frontier renders as an IN list or its OR-chain
+    // expansion (the lowerer's spelling): some fetch's WHERE pins at
+    // least two distinct frontier ids.
+    let multi = edge_fetches.iter().any(|(sql, _)| {
+        let where_part = sql.split("WHERE").nth(1).unwrap_or_default();
+        where_part.matches(".id = '").count() >= 2 || where_part.contains(" IN (")
+    });
+    assert!(
+        multi,
+        "no multi-node frontier fetch in:\n{}",
+        edge_fetches
+            .iter()
+            .map(|(s, _)| s.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    );
 }
