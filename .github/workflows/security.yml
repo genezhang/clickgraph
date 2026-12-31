@@ -27,11 +27,11 @@ jobs:
         run: cargo install cargo-audit --locked --version 0.22.0
 
       - name: Run cargo audit
-        # No ignores: the former RUSTSEC-2025-0134 / RUSTSEC-2026-0258
-        # suppressions (reqwest 0.11 via chdb-rust) are gone since the
-        # vendored chdb-rust builds with ureq (#1098). Remaining
-        # unmaintained-crate warnings live in deny.toml.
-        run: cargo audit
+        # RUSTSEC-2026-0258 (h2 0.3 via chdb-rust's reqwest 0.11) is gone
+        # since the forked chdb-rust builds with ureq (#1098); only the
+        # direct rustls-pemfile unmaintained warning is ignored — see
+        # deny.toml.
+        run: cargo audit --ignore RUSTSEC-2025-0134
 
   deny:
     name: cargo deny

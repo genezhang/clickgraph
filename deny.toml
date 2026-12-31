@@ -7,10 +7,11 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 # Deny crates with known vulnerabilities
 # (rand's RUSTSEC-2026-0097 is fixed rather than suppressed: the lockfile pin
 # moved to 0.8.6, the patched release.)
-# RUSTSEC-2025-0134 (rustls-pemfile) and RUSTSEC-2026-0258 (h2 0.3) are gone
-# rather than suppressed: both entered only via chdb-rust's reqwest 0.11
-# build dependency, which the vendored third_party/chdb-rust replaces with
-# ureq (#1098).
+# RUSTSEC-2025-0134: rustls-pemfile is unmaintained. It remains as a direct
+# dependency for TLS PEM parsing (#1560); the former transitive copy via
+# chdb-rust's reqwest 0.11 is gone with the forked ureq build (#1098).
+# RUSTSEC-2026-0258 (h2 0.3) is gone rather than suppressed: it entered only
+# via that same reqwest 0.11 build dependency.
 # RUSTSEC-2026-0173: proc-macro-error2 is unmaintained. Compile-time-only
 # transitive dependency pulled in via validator → validator_derive (a
 # proc-macro crate); it never ships in any runtime artifact and is not a
@@ -33,6 +34,7 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 # checked against every temporal path).
 ignore = [
     "RUSTSEC-2024-0449",
+    "RUSTSEC-2025-0134",
     "RUSTSEC-2026-0173",
     "RUSTSEC-2026-0441",
     "RUSTSEC-2026-0543",
