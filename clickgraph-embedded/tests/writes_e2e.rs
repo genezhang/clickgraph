@@ -50,6 +50,11 @@ graph_schema:
         score: score
         h: h
         hm: hm
+        f1: f1
+        f2: f2
+        f3: f3
+        b1: b1
+        n1: n1
   edges:
     - type: KNOWS
       database: default
@@ -477,6 +482,151 @@ fn create_values_from_variables_and_columns_are_type_checked() {
         ),
         0,
         "nothing written (whole statement)"
+    );
+}
+
+/// #1681 review rows: CREATE…SELECT values are typed by
+/// `DESCRIBE TABLE (<select>)`, never by reading the rows back as
+/// JSON (which turned `30.0` into an integer, `inf` into NULL and a
+/// Bool into 0/1, and cost seconds per large write). Each row uses
+/// its own undeclared column (`f1`/`f2`/`f3`/`b1`/`n1`), written
+/// only here. The 200k row asserts completion under a loose 60 s
+/// bound (the INSERT…SELECT itself is sub-second on the review
+/// machine; this bound only catches a read-back regression, it is
+/// not a perf gate) plus the exact row count.
+#[test]
+fn create_select_values_take_describe_types() {
+    let Some(conn) = conn() else { return };
+    let numeric = |v: &clickgraph_embedded::Value| -> f64 {
+        v.as_f64()
+            .or_else(|| v.as_i64().map(|i| i as f64))
+            .unwrap_or_else(|| panic!("{v:?} is not numeric"))
+    };
+
+    // UNWIND [1.0, 2.5] into the undeclared f1: DESCRIBE says
+    // Float64, so both are stored (a JSON-read first value 1 would
+    // have set an integer column and refused the 2.5).
+    conn.query(
+        "UNWIND [1.0, 2.5] AS f CREATE (:Person {person_id: 'dt_f1_' + toString(f), f1: f})",
+    )
+    .expect("floats unwound into undeclared f1");
+    let mut result = conn
+        .query(
+            "MATCH (a:Person) WHERE a.person_id IN ['dt_f1_1', 'dt_f1_2.5'] \
+             RETURN a.f1 AS v ORDER BY a.person_id",
+        )
+        .expect("read back f1");
+    assert_eq!(numeric(result.next().unwrap().get("v").unwrap()), 1.0);
+    assert_eq!(numeric(result.next().unwrap().get("v").unwrap()), 2.5);
+
+    // A source score of 30.0 copied into the undeclared f2: DESCRIBE
+    // of the select is Float64 (the column's type), so f2 becomes a
+    // float column even though the value spells `30` in JSON — and
+    // a later literal 2.5 is stored, not refused. The source is
+    // seeded by an unwound float computation (30.5 - 0.5), not a
+    // bare `score: 30.0` literal: a whole-number float literal's
+    // first-value classification follows its SQL spelling (`30` →
+    // integer, the pre-existing literal path), which would race
+    // `computed_set_values_are_type_checked`'s 1.5 for which type
+    // `score` takes. Either order now sets/checks Float64, and the
+    // stored value is exactly 30.0.
+    conn.query(
+        "UNWIND [30.5] AS s \
+         CREATE (:Person {person_id: 'dt_src', name: 'dt_src', age: 30, score: s - 0.5})",
+    )
+    .expect("source node with a whole-number float score");
+    conn.query(
+        "MATCH (p:Person) WHERE p.person_id = 'dt_src' \
+         CREATE (:Person {person_id: 'dt_copy', f2: p.score})",
+    )
+    .expect("30.0 copied into undeclared f2");
+    conn.query("CREATE (a:Person {person_id: 'dt_half', f2: 2.5})")
+        .expect("2.5 into the float f2 column");
+    let mut result = conn
+        .query("MATCH (a:Person) WHERE a.person_id = 'dt_half' RETURN a.f2 AS v")
+        .expect("read back f2");
+    assert_eq!(numeric(result.next().unwrap().get("v").unwrap()), 2.5);
+
+    // p.score / 0.0 stored into the undeclared f3 is inf, not NULL:
+    // the value never crosses JSON on the way in.
+    conn.query(
+        "MATCH (p:Person) WHERE p.person_id = 'dt_src' \
+         CREATE (:Person {person_id: 'dt_inf', f3: p.score / 0.0})",
+    )
+    .expect("inf into undeclared f3");
+    assert_eq!(
+        count(
+            &conn,
+            "MATCH (a:Person) WHERE a.person_id = 'dt_inf' AND a.f3 > 1e307 RETURN count(a) AS c"
+        ),
+        1,
+        "f3 holds a huge non-NULL value"
+    );
+    // Read back through toString: a bare float read-back crosses
+    // the executor's JSONEachRow read path, which spells inf as
+    // Null for every read (pre-existing, unrelated to this write
+    // path — the predicate above already proves the stored value).
+    let mut result = conn
+        .query("MATCH (a:Person) WHERE a.person_id = 'dt_inf' RETURN toString(a.f3) AS v")
+        .expect("read back f3");
+    let inf = result.next().unwrap().get("v").unwrap().clone();
+    assert!(
+        matches!(inf.as_str(), Some("inf" | "Infinity" | "+inf")),
+        "f3 read back as inf, got {inf:?}"
+    );
+
+    // p.age > 7 into the undeclared b1: DESCRIBE says Nullable(Bool),
+    // so the column is Bool and the values read back true/false,
+    // not 0/1.
+    conn.query("CREATE (a:Person {person_id: 'dt_young', name: 'dt_young', age: 5})")
+        .expect("young source node");
+    conn.query(
+        "MATCH (p:Person) WHERE p.person_id = 'dt_src' \
+         CREATE (:Person {person_id: 'dt_b1', b1: p.age > 7})",
+    )
+    .expect("true into undeclared b1");
+    conn.query(
+        "MATCH (p:Person) WHERE p.person_id = 'dt_young' \
+         CREATE (:Person {person_id: 'dt_b0', b1: p.age > 7})",
+    )
+    .expect("false into undeclared b1");
+    let bool_of = |id: &str| -> bool {
+        let mut result = conn
+            .query(&format!(
+                "MATCH (a:Person) WHERE a.person_id = '{id}' RETURN a.b1 AS v"
+            ))
+            .expect("read back b1");
+        let v = result.next().unwrap().get("v").unwrap().clone();
+        v.as_bool()
+            .or_else(|| match v.as_str() {
+                Some("true") => Some(true),
+                Some("false") => Some(false),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("b1 read back neither Bool nor bool text: {v:?}"))
+    };
+    assert!(bool_of("dt_b1"), "age 30 > 7 reads back true");
+    assert!(!bool_of("dt_b0"), "age 5 > 7 reads back false");
+
+    // 200,000 unwound rows in one CREATE…SELECT: completes (bound
+    // above) with every row inserted; no row is materialized in Rust.
+    let start = std::time::Instant::now();
+    conn.query(
+        "UNWIND range(0, 199999) AS i \
+         CREATE (:Person {person_id: 'dt_p_' + toString(i), n1: i})",
+    )
+    .expect("200k unwound CREATE");
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(60),
+        "200k CREATE…SELECT took {elapsed:?}"
+    );
+    assert_eq!(
+        count(
+            &conn,
+            "MATCH (a:Person) WHERE a.person_id STARTS WITH 'dt_p_' RETURN count(a) AS c"
+        ),
+        200_000
     );
 }
 

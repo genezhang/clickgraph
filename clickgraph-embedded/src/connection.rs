@@ -196,6 +196,7 @@ impl<'db> Connection<'db> {
             &self.executor,
             writes,
             &[],
+            &[],
         ))
     }
 
@@ -1537,17 +1538,33 @@ impl<'db> Connection<'db> {
                 ),
                 _ => None,
             };
-            let write_plan = read_ids(write_plan, &executor).await?;
             // First-value property types (#1436): validate the whole
             // statement's writes and alter/record newly set columns
             // before any statement of it runs. A mismatch fails the
-            // statement with nothing written.
+            // statement with nothing written. All three collects run
+            // on the plan as written, before `read_ids` below: it
+            // materializes a multi-statement INSERT's SELECT into
+            // VALUES rows (the record snapshot), and those JSON rows
+            // must not be reclassified — the DESCRIBE path already
+            // types that INSERT (#1681), and an empty one's rows drop
+            // there.
             let type_writes = collect_write_values(&write_plan, &schema);
             // #1665: computed values (a SET's RHS, a CREATE's computed
             // property) the literal classifier could not decide are
             // typed here, before anything is written.
             let computed_writes = collect_computed_writes(&write_plan, &schema);
-            apply_first_value_types(&schema, &executor, &type_writes, &computed_writes).await?;
+            // #1681: a CREATE…SELECT's values are typed from
+            // `DESCRIBE TABLE (<select>)`, never from read-back rows.
+            let select_writes = collect_insert_selects(&write_plan, &schema);
+            let write_plan = read_ids(write_plan, &executor).await?;
+            apply_first_value_types(
+                &schema,
+                &executor,
+                &type_writes,
+                &computed_writes,
+                &select_writes,
+            )
+            .await?;
             let counters = execute_write(&write_plan, &executor).await?;
             let execution_time_ms = exec_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -1664,19 +1681,19 @@ async fn read_ids(
         }
     }
     let mut ops = flatten(plan);
-    // An INSERT of a SELECT read first: its rows, as VALUES (none: no
-    // INSERT). Both READs (a statement of several, read before any runs)
-    // and a single CREATE's `Sql` select: materializing the latter is
-    // what lets the first-value typing below see a CREATE's per-record
-    // values at all (#1665b: UNWIND/MATCH-sourced values otherwise reach
-    // ClickHouse as an unchecked INSERT…SELECT, which casts a wrong-type
-    // string into an integer column as NULL instead of erroring, and
-    // never sets an undeclared column's type).
+    // An INSERT of a SELECT read first ([`RowSource::Read`]: a
+    // statement of several, its records read before any runs): its
+    // rows, as VALUES (none: no INSERT). A single CREATE's `Sql`
+    // select is NOT read back (#1681, replacing #1665b's read-back):
+    // it stays an INSERT…SELECT, typed by DESCRIBE
+    // (`collect_insert_selects`), so no value crosses JSON — `30.0`
+    // stays a float, `inf` stays `inf`, a Bool stays a Bool — and a
+    // large write never materializes its rows in Rust.
     let mut kept = Vec::with_capacity(ops.len());
     for mut op in ops {
         if let WriteRenderPlan::Insert(insert) = &mut op {
             let select_sql = match &insert.select {
-                Some(RowSource::Sql(sql) | RowSource::Read(sql)) => Some(sql.clone()),
+                Some(RowSource::Read(sql)) => Some(sql.clone()),
                 _ => None,
             };
             if let Some(sql) = select_sql {
@@ -1868,18 +1885,26 @@ fn flatten(
 /// loud refusal when its target column already has a declared or
 /// previously set type (an unset column keeps the old behaviour:
 /// the value sets nothing).
+///
+/// `selects` are the #1681 CREATE…SELECT inserts: each is typed by
+/// `DESCRIBE TABLE (<select>)` ([`resolve_select_writes`]) — a
+/// declared/set target from DESCRIBE alone, an undeclared one only
+/// when the same select finds rows (a count probe), so an empty
+/// result never sets a type. No row is read back.
 async fn apply_first_value_types(
     schema: &GraphSchema,
     executor: &Arc<dyn QueryExecutor>,
     writes: &[ColumnWrite],
     computed: &[ComputedWrite],
+    selects: &[InsertSelectWrite],
 ) -> Result<(), EmbeddedError> {
-    if writes.iter().all(|w| w.category.is_none()) && computed.is_empty() {
+    if writes.iter().all(|w| w.category.is_none()) && computed.is_empty() && selects.is_empty() {
         return Ok(());
     }
     let declared = property_types::declared_states(schema);
     let mut databases: Vec<String> = writes.iter().map(|w| w.database.clone()).collect();
     databases.extend(computed.iter().map(|w| w.database.clone()));
+    databases.extend(selects.iter().map(|s| s.database.clone()));
     databases.sort();
     databases.dedup();
     let mut registry = property_types::TypeRegistry::new();
@@ -1903,6 +1928,12 @@ async fn apply_first_value_types(
                 .filter(|w| &w.database == database)
                 .map(|w| w.table.clone()),
         );
+        tables.extend(
+            selects
+                .iter()
+                .filter(|s| &s.database == database)
+                .map(|s| s.table.clone()),
+        );
         tables.sort();
         tables.dedup();
         let rows = executor
@@ -1922,6 +1953,10 @@ async fn apply_first_value_types(
         all_writes =
             resolve_computed_writes(executor, &registry, &declared, writes, computed, all_writes)
                 .await?;
+    }
+    if !selects.is_empty() {
+        all_writes =
+            resolve_select_writes(executor, &registry, &declared, all_writes, selects).await?;
     }
     let new_types = property_types::plan_writes(&registry, &declared, &all_writes)
         .map_err(EmbeddedError::Validation)?;
@@ -2125,25 +2160,14 @@ fn effective_state(
         .unwrap_or(ColumnTypeState::Unset)
 }
 
-/// Type each computed value (#1665) and append the decided ones to
-/// `all_writes` (the literal writes) in plan order. Static
-/// operand-class inference decides arithmetic over columns of
-/// known category, literals and known functions; where it cannot,
-/// a read-only `toTypeName(<rhs>)` probe against the embedded session
-/// decides — its RHS is the write planner's own rendering, already
-/// refused by the planner when it reads another variable, a
-/// subquery, a CTE or a join (`lower_write_value`: a SET value is
-/// a pure expression of its node's own row), so evaluating it in a
-/// `SELECT … LIMIT 1` writes nothing. Still unknown into a typed
-/// column: a loud error, nothing written.
-async fn resolve_computed_writes(
-    executor: &Arc<dyn QueryExecutor>,
+/// The overlay `plan_writes` builds from `writes` alone: each
+/// column's first classified value, where the registry/declared
+/// state left it unset.
+fn overlay_of(
+    writes: &[ColumnWrite],
     registry: &property_types::TypeRegistry,
     declared: &property_types::TypeRegistry,
-    writes: &[ColumnWrite],
-    computed: &[ComputedWrite],
-    mut all_writes: Vec<ColumnWrite>,
-) -> Result<Vec<ColumnWrite>, EmbeddedError> {
+) -> HashMap<property_types::RegistryKey, ColumnTypeState> {
     let mut overlay: HashMap<property_types::RegistryKey, ColumnTypeState> = HashMap::new();
     for write in writes {
         let Some(category) = write.category else {
@@ -2167,6 +2191,249 @@ async fn resolve_computed_writes(
             );
         }
     }
+    overlay
+}
+
+/// One CREATE…SELECT insert (#1681): its target table, its select,
+/// and per non-ID column the column and its select alias index
+/// (`__cg_v{i}`, `i` over ALL insert columns, ID columns included —
+/// the planner's alias order).
+#[derive(Debug, Clone, PartialEq)]
+struct InsertSelectWrite {
+    database: String,
+    table: String,
+    sql: String,
+    columns: Vec<(String, usize)>,
+}
+
+/// The CREATE…SELECT inserts of a write plan, in plan order (ID/FK
+/// columns excluded: they are never retyped). An insert of only ID
+/// columns needs no typing and is skipped.
+fn collect_insert_selects(
+    plan: &clickgraph::render_plan::WriteRenderPlan,
+    schema: &GraphSchema,
+) -> Vec<InsertSelectWrite> {
+    use clickgraph::render_plan::write_render::{RowSource, WriteRenderPlan};
+    let ids = property_types::id_columns(schema);
+    let mut writes = Vec::new();
+    for op in flatten(plan.clone()) {
+        let WriteRenderPlan::Insert(insert) = &op else {
+            continue;
+        };
+        let Some(RowSource::Sql(sql) | RowSource::Read(sql)) = &insert.select else {
+            continue;
+        };
+        let columns: Vec<(String, usize)> = insert
+            .columns
+            .iter()
+            .enumerate()
+            .filter_map(|(i, column)| {
+                let key = (
+                    insert.database.clone(),
+                    insert.table.clone(),
+                    column.clone(),
+                );
+                (!ids.contains(&key)).then(|| (column.clone(), i))
+            })
+            .collect();
+        if !columns.is_empty() {
+            writes.push(InsertSelectWrite {
+                database: insert.database.clone(),
+                table: insert.table.clone(),
+                sql: sql.clone(),
+                columns,
+            });
+        }
+    }
+    writes
+}
+
+/// Type each CREATE…SELECT column (#1681) and append the decided
+/// ones to `all_writes` (the literal and computed writes so far).
+/// ClickHouse decides: `DESCRIBE TABLE (<select>)` names every
+/// value column's type without reading a row, so values cross no
+/// JSON and the INSERT…SELECT runs unchanged afterwards. A
+/// declared/set target is checked from DESCRIBE alone; an
+/// undeclared one takes its type (or an unknown-type refusal) only
+/// when the same select finds rows — DESCRIBE types even an empty
+/// result, and an empty result must set nothing, so one count
+/// probe per insert decides that case. Unknown (`Variant`, …) into
+/// a typed target, or into an undeclared one with rows, is a loud
+/// refusal before anything is written.
+async fn resolve_select_writes(
+    executor: &Arc<dyn QueryExecutor>,
+    registry: &property_types::TypeRegistry,
+    declared: &property_types::TypeRegistry,
+    mut all_writes: Vec<ColumnWrite>,
+    selects: &[InsertSelectWrite],
+) -> Result<Vec<ColumnWrite>, EmbeddedError> {
+    use property_types::DescribeCategory;
+    let mut overlay = overlay_of(&all_writes, registry, declared);
+    for sel in selects {
+        let described = describe_select_types(executor, &sel.sql).await?;
+        // (column, key, state, raw described type, its category)
+        let mut decisions: Vec<(
+            String,
+            property_types::RegistryKey,
+            ColumnTypeState,
+            String,
+            DescribeCategory,
+        )> = Vec::with_capacity(sel.columns.len());
+        for (column, index) in &sel.columns {
+            let raw = described_type(&described, *index);
+            let key = (sel.database.clone(), sel.table.clone(), column.clone());
+            let state = effective_state(&overlay, registry, declared, &key);
+            decisions.push((
+                column.clone(),
+                key,
+                state,
+                raw.clone(),
+                property_types::describe_category(&raw),
+            ));
+        }
+        let needs_count = decisions.iter().any(|(_, _, state, _, kind)| {
+            *state == ColumnTypeState::Unset && *kind != DescribeCategory::Null
+        });
+        let empty = if needs_count {
+            select_is_empty(executor, &sel.sql).await?
+        } else {
+            false
+        };
+        for (column, key, state, raw, kind) in decisions {
+            match kind {
+                DescribeCategory::Null => {}
+                DescribeCategory::Unknown => {
+                    if state == ColumnTypeState::Unset && empty {
+                        continue;
+                    }
+                    let target = match &state {
+                        ColumnTypeState::Set { category, ch_type } => {
+                            format!("is {} ({}) but the write has", category.as_str(), ch_type)
+                        }
+                        ColumnTypeState::Unset => "is undeclared but the write has".to_string(),
+                    };
+                    return Err(EmbeddedError::Validation(format!(
+                        "property type mismatch: `{}`.`{}`.`{}` {} a value of unknown type \
+                         (`{}`): nothing was written",
+                        sel.database, sel.table, column, target, raw,
+                    )));
+                }
+                DescribeCategory::Typed(category, base) => {
+                    if state == ColumnTypeState::Unset && empty {
+                        continue;
+                    }
+                    let setting = if state == ColumnTypeState::Unset {
+                        let s = property_types::setting_ch_type(category, &base);
+                        overlay.insert(key.clone(), ColumnTypeState::set(category, s.clone()));
+                        s
+                    } else {
+                        base
+                    };
+                    all_writes.push(ColumnWrite::typed(
+                        sel.database.clone(),
+                        sel.table.clone(),
+                        column,
+                        category,
+                        setting,
+                    ));
+                }
+            }
+        }
+    }
+    Ok(all_writes)
+}
+
+/// `DESCRIBE TABLE (<sql>)` as `(name, type)` rows in select order.
+/// A failure (the select itself is invalid) propagates: the
+/// INSERT…SELECT would fail the same way, and silently mistyping
+/// it is worse.
+async fn describe_select_types(
+    executor: &Arc<dyn QueryExecutor>,
+    sql: &str,
+) -> Result<Vec<(Option<String>, String)>, EmbeddedError> {
+    let rows = executor
+        .execute_json(&format!("DESCRIBE TABLE ({sql})"), None)
+        .await
+        .map_err(EmbeddedError::from)?;
+    Ok(rows
+        .iter()
+        .map(|row| {
+            (
+                row.get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string),
+                row.get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            )
+        })
+        .collect())
+}
+
+/// The described type of alias `__cg_v{index}`: by name when the
+/// row carries one, else by position (DESCRIBE lists a select's
+/// columns in order). A missing row describes nothing: unknown.
+fn described_type(described: &[(Option<String>, String)], index: usize) -> String {
+    let alias = format!("__cg_v{index}");
+    described
+        .iter()
+        .find(|(name, _)| name.as_deref() == Some(alias.as_str()))
+        .map(|(_, t)| t.clone())
+        .or_else(|| described.get(index).map(|(_, t)| t.clone()))
+        .unwrap_or_default()
+}
+
+/// Whether a select finds no rows: one `count()` over it. The
+/// INSERT…SELECT's own counter probe counts it again at execution;
+/// this probe runs only when an undeclared target needs the answer.
+async fn select_is_empty(
+    executor: &Arc<dyn QueryExecutor>,
+    sql: &str,
+) -> Result<bool, EmbeddedError> {
+    let rows = executor
+        .execute_json(
+            &format!("SELECT count() AS __cg_count FROM ({sql}) AS __cg_rows"),
+            None,
+        )
+        .await
+        .map_err(EmbeddedError::from)?;
+    let count = rows.first().and_then(|row| {
+        row.get("__cg_count").and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_u64().map(|u| i64::try_from(u).unwrap_or(i64::MAX)))
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        })
+    });
+    match count {
+        Some(0) => Ok(true),
+        Some(_) => Ok(false),
+        None => Err(EmbeddedError::Query(format!(
+            "the count probe of a CREATE…SELECT (`{sql}`) found no count"
+        ))),
+    }
+}
+
+/// Type each computed value (#1665) and append the decided ones to
+/// `all_writes` (the literal writes) in plan order. Static
+/// operand-class inference decides arithmetic over columns of
+/// known category, literals and known functions; where it cannot,
+/// a read-only `toTypeName(<rhs>)` probe against the embedded session
+/// decides — its RHS is the write planner's own rendering, already
+/// refused by the planner when it reads another variable, a
+/// subquery, a CTE or a join (`lower_write_value`: a SET value is
+/// a pure expression of its node's own row), so evaluating it in a
+/// `SELECT … LIMIT 1` writes nothing. Still unknown into a typed
+/// column: a loud error, nothing written.
+async fn resolve_computed_writes(
+    executor: &Arc<dyn QueryExecutor>,
+    registry: &property_types::TypeRegistry,
+    declared: &property_types::TypeRegistry,
+    writes: &[ColumnWrite],
+    computed: &[ComputedWrite],
+    mut all_writes: Vec<ColumnWrite>,
+) -> Result<Vec<ColumnWrite>, EmbeddedError> {
+    let mut overlay = overlay_of(writes, registry, declared);
     for cw in computed {
         let key = (cw.database.clone(), cw.table.clone(), cw.column.clone());
         let state = effective_state(&overlay, registry, declared, &key);
@@ -2260,26 +2527,14 @@ async fn probe_value_category(
 
 /// A ClickHouse type name (a `toTypeName` answer) as a category and
 /// base type; `None` for types no scalar property column holds.
+/// The same mapping as a DESCRIBE answer (#1681:
+/// [`property_types::describe_category`]), so a SET probe and a
+/// CREATE…SELECT agree on every type name.
 fn probe_category(ch_type: &str) -> Option<(PropertyCategory, String)> {
-    let base = property_types::base_ch_type(ch_type);
-    let lower = base.to_lowercase();
-    let category = if lower.starts_with("int") || lower.starts_with("uint") {
-        PropertyCategory::Integer
-    } else if lower.starts_with("float")
-        || lower.starts_with("decimal")
-        || lower.starts_with("bfloat")
-    {
-        PropertyCategory::Float
-    } else if lower == "bool" {
-        PropertyCategory::Boolean
-    } else if lower.starts_with("string") || lower.starts_with("fixedstring") || lower == "uuid" {
-        PropertyCategory::String
-    } else if lower.starts_with("date") {
-        PropertyCategory::Temporal
-    } else {
-        return None;
-    };
-    Some((category, base))
+    match property_types::describe_category(ch_type) {
+        property_types::DescribeCategory::Typed(category, base) => Some((category, base)),
+        _ => None,
+    }
 }
 
 /// What static inference over a rendered SQL expression decided.
@@ -3496,13 +3751,15 @@ graph_schema:
     fn make_registry_db(
         schema: Arc<GraphSchema>,
     ) -> (Database, Arc<std::sync::Mutex<Vec<String>>>) {
-        make_registry_db_inner(schema, None, Vec::new())
+        make_registry_db_inner(schema, None, Vec::new(), Vec::new(), 1)
     }
 
     fn make_registry_db_inner(
         schema: Arc<GraphSchema>,
         probe_type: Option<String>,
         insert_rows: Vec<serde_json::Value>,
+        describe_rows: Vec<serde_json::Value>,
+        describe_count: i64,
     ) -> (Database, Arc<std::sync::Mutex<Vec<String>>>) {
         use async_trait::async_trait;
         use clickgraph::executor::{ExecutorError, QueryExecutor};
@@ -3513,6 +3770,8 @@ graph_schema:
             store: RegistryStore,
             probe_type: Option<String>,
             insert_rows: Vec<serde_json::Value>,
+            describe_rows: Vec<serde_json::Value>,
+            describe_count: i64,
         }
         #[async_trait]
         impl QueryExecutor for RegistryExecutor {
@@ -3540,6 +3799,15 @@ graph_schema:
                         })
                         .collect());
                 }
+                // #1681: a canned `DESCRIBE TABLE (<select>)` answer
+                // (`__cg_v{i}` names, in property order) and the
+                // emptiness count probe over the same select.
+                if trimmed.starts_with("DESCRIBE") {
+                    return Ok(self.describe_rows.clone());
+                }
+                if trimmed.starts_with("SELECT count() AS __cg_count") {
+                    return Ok(vec![serde_json::json!({"__cg_count": self.describe_count})]);
+                }
                 if trimmed.starts_with("SELECT count() AS n") {
                     return Ok(vec![serde_json::json!({"n": 1})]);
                 }
@@ -3552,8 +3820,9 @@ graph_schema:
                         return Ok(vec![serde_json::json!({"__cg_type": t})]);
                     }
                 }
-                // #1665b: canned rows of a CREATE's INSERT…SELECT
-                // (`__cg_v{i}` aliases, in property order).
+                // Canned rows of a multi-statement CREATE's read-back
+                // snapshot (`__cg_v{i}` aliases, in property order;
+                // single CREATEs…SELECT are DESCRIBE-typed, above).
                 if sql.contains("__cg_v") {
                     return Ok(self.insert_rows.clone());
                 }
@@ -3592,6 +3861,8 @@ graph_schema:
                 store: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 probe_type,
                 insert_rows,
+                describe_rows,
+                describe_count,
             }),
             remote_executor: None,
             schema,
@@ -3612,17 +3883,37 @@ graph_schema:
         schema: Arc<GraphSchema>,
         probe_type: &str,
     ) -> (Database, Arc<std::sync::Mutex<Vec<String>>>) {
-        make_registry_db_inner(schema, Some(probe_type.to_string()), Vec::new())
+        make_registry_db_inner(
+            schema,
+            Some(probe_type.to_string()),
+            Vec::new(),
+            Vec::new(),
+            1,
+        )
     }
 
-    /// Like [`make_registry_db`], but a CREATE's INSERT…SELECT reads
-    /// back `insert_rows` (#1665b rows: the executor materializes the
-    /// read part's rows per record).
-    fn make_registry_db_with_insert_rows(
+    /// Like [`make_registry_db`], but a CREATE…SELECT's `DESCRIBE`
+    /// answers `types` (`__cg_v{i}` in property order) and its
+    /// emptiness count probe answers `describe_count` (#1681: types
+    /// come from DESCRIBE, never from read-back rows).
+    fn make_registry_db_with_describe_count(
         schema: Arc<GraphSchema>,
-        insert_rows: Vec<serde_json::Value>,
+        types: &[&str],
+        describe_count: i64,
     ) -> (Database, Arc<std::sync::Mutex<Vec<String>>>) {
-        make_registry_db_inner(schema, None, insert_rows)
+        let describe_rows = types
+            .iter()
+            .enumerate()
+            .map(|(i, t)| serde_json::json!({"name": format!("__cg_v{i}"), "type": t}))
+            .collect();
+        make_registry_db_inner(schema, None, Vec::new(), describe_rows, describe_count)
+    }
+
+    fn make_registry_db_with_describe(
+        schema: Arc<GraphSchema>,
+        types: &[&str],
+    ) -> (Database, Arc<std::sync::Mutex<Vec<String>>>) {
+        make_registry_db_with_describe_count(schema, types, 1)
     }
 
     fn person_props(id: &str, age: Value) -> HashMap<String, Value> {
@@ -3994,16 +4285,14 @@ graph_schema:
         Arc::new(config.to_graph_schema().expect("valid schema"))
     }
 
-    /// #1665b row 1: `UNWIND ['a','b'] AS s CREATE (:Person {age: s})` —
-    /// the unwound strings into the declared-integer age are an error
+    /// #1665b row 1 (#1681: typed by DESCRIBE, not read-back rows):
+    /// `UNWIND ['a','b'] AS s CREATE (:Person {age: s})` — the
+    /// unwound strings into the declared-integer age are an error
     /// and nothing is written (no ALTER, no persons INSERT).
     #[test]
     fn unwind_var_create_into_declared_int_is_an_error() {
-        let rows = vec![
-            serde_json::json!({"__cg_v0": "r1_a", "__cg_v1": "a"}),
-            serde_json::json!({"__cg_v0": "r1_b", "__cg_v1": "b"}),
-        ];
-        let (db, captured) = make_registry_db_with_insert_rows(build_create_values_schema(), rows);
+        let (db, captured) =
+            make_registry_db_with_describe(build_create_values_schema(), &["String", "String"]);
         let conn = Connection::new(&db).unwrap();
         let err = conn
             .query("UNWIND ['a', 'b'] AS s CREATE (:Person {person_id: 'r1_' + s, age: s})")
@@ -4022,13 +4311,15 @@ graph_schema:
         );
     }
 
-    /// #1665b row 2: `MATCH (p) CREATE (:Person {age: p.name})` — a
-    /// cross-node string into the declared-integer age is an error;
-    /// the same-type cross-node CREATE (`age: p.age`) runs.
+    /// #1665b row 2 (#1681: DESCRIBE types): `MATCH (p) CREATE
+    /// (:Person {age: p.name})` — a cross-node string into the
+    /// declared-integer age is an error; the same-type cross-node
+    /// CREATE (`age: p.age`, `Nullable(Int64)`) runs as an
+    /// INSERT…SELECT (no VALUES round-trip).
     #[test]
     fn cross_node_create_values_are_checked() {
-        let rows = vec![serde_json::json!({"__cg_v0": "q1", "__cg_v1": "Alice"})];
-        let (db, captured) = make_registry_db_with_insert_rows(build_create_values_schema(), rows);
+        let (db, captured) =
+            make_registry_db_with_describe(build_create_values_schema(), &["String", "String"]);
         let conn = Connection::new(&db).unwrap();
         let err = conn
             .query("MATCH (p:Person) CREATE (:Person {person_id: 'q1', age: p.name})")
@@ -4045,35 +4336,33 @@ graph_schema:
             "nothing inserted"
         );
 
-        let rows = vec![serde_json::json!({"__cg_v0": "q2", "__cg_v1": 30})];
-        let (db, captured) = make_registry_db_with_insert_rows(build_create_values_schema(), rows);
+        let (db, captured) = make_registry_db_with_describe(
+            build_create_values_schema(),
+            &["String", "Nullable(Int64)"],
+        );
         let conn = Connection::new(&db).unwrap();
         conn.query("MATCH (p:Person) CREATE (:Person {person_id: 'q2', age: p.age})")
             .expect("same-type cross-node CREATE");
         assert!(
-            captured
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|s| s.starts_with("INSERT INTO `test_db`.`persons`") && s.contains("VALUES")),
-            "the INSERT ran"
+            captured.lock().unwrap().iter().any(|s| {
+                s.starts_with("INSERT INTO `test_db`.`persons`") && s.contains("SELECT * FROM")
+            }),
+            "the INSERT…SELECT ran unchanged"
         );
     }
 
-    /// #1665b row 3 + edges: `UNWIND [3, 4] AS i CREATE (:Person {h: i})`
-    /// — the first integer sets the undeclared `h` column to Int64
-    /// before the INSERT; a mixed `[5, 'x']` unwound into the same
-    /// undeclared column errors on the later row with nothing written
+    /// #1665b row 3 + edges (#1681: DESCRIBE types): `UNWIND [3, 4]
+    /// AS i CREATE (:Person {h: i})` — DESCRIBE's `UInt8` sets the
+    /// undeclared `h` column (widened to Int64) before the INSERT; a
+    /// mixed `[5, 'x']` (`Variant(String, UInt8)`) into the same
+    /// undeclared column is refused with nothing written
     /// (whole-statement atomicity, as `plan_writes` validates before
-    /// any statement runs); a NULL unwound element into the declared
-    /// integer age stays allowed.
+    /// any statement runs); a NULL-able integer (`Nullable(UInt8)`)
+    /// into the declared integer age stays allowed.
     #[test]
     fn unwind_var_create_sets_undeclared_type_and_mixed_errors_atomically() {
-        let rows = vec![
-            serde_json::json!({"__cg_v0": "u3", "__cg_v1": 3}),
-            serde_json::json!({"__cg_v0": "u4", "__cg_v1": 4}),
-        ];
-        let (db, captured) = make_registry_db_with_insert_rows(build_create_values_schema(), rows);
+        let (db, captured) =
+            make_registry_db_with_describe(build_create_values_schema(), &["String", "UInt8"]);
         let conn = Connection::new(&db).unwrap();
         conn.query("UNWIND [3, 4] AS i CREATE (:Person {person_id: 'u' + toString(i), h: i})")
             .expect("int unwound into undeclared h");
@@ -4086,9 +4375,9 @@ graph_schema:
             let insert = sqls
                 .iter()
                 .position(|s| {
-                    s.starts_with("INSERT INTO `test_db`.`persons`") && s.contains("VALUES")
+                    s.starts_with("INSERT INTO `test_db`.`persons`") && s.contains("SELECT * FROM")
                 })
-                .expect("a persons INSERT VALUES");
+                .expect("a persons INSERT…SELECT");
             assert!(alter < insert, "ALTER before INSERT: {sqls:?}");
             assert!(
                 sqls.iter()
@@ -4097,16 +4386,16 @@ graph_schema:
             );
         }
 
-        let rows = vec![
-            serde_json::json!({"__cg_v0": "m5", "__cg_v1": 5}),
-            serde_json::json!({"__cg_v0": "mx", "__cg_v1": "x"}),
-        ];
-        let (db, captured) = make_registry_db_with_insert_rows(build_create_values_schema(), rows);
+        let (db, captured) = make_registry_db_with_describe(
+            build_create_values_schema(),
+            &["String", "Variant(String, UInt8)"],
+        );
         let conn = Connection::new(&db).unwrap();
         let err = conn
             .query("UNWIND [5, 'x'] AS i CREATE (:Person {person_id: 'm' + toString(i), h: i})")
             .unwrap_err();
         assert!(err.to_string().contains("property type mismatch"), "{err}");
+        assert!(err.to_string().contains("Variant(String, UInt8)"), "{err}");
         assert!(
             !captured
                 .lock()
@@ -4116,14 +4405,74 @@ graph_schema:
             "nothing inserted (atomic)"
         );
 
-        let rows = vec![
-            serde_json::json!({"__cg_v0": "n1", "__cg_v1": serde_json::Value::Null}),
-            serde_json::json!({"__cg_v0": "n2", "__cg_v1": 7}),
-        ];
-        let (db, _captured) = make_registry_db_with_insert_rows(build_create_values_schema(), rows);
+        let (db, _captured) = make_registry_db_with_describe(
+            build_create_values_schema(),
+            &["String", "Nullable(UInt8)"],
+        );
         let conn = Connection::new(&db).unwrap();
         conn.query("UNWIND [null, 7] AS i CREATE (:Person {person_id: 'n' + toString(i), age: i})")
             .expect("NULL into a declared column stays allowed");
+    }
+
+    /// #1681 caveat: DESCRIBE types a select even when it finds
+    /// nothing, but an UNDECLARED column must not take that type from
+    /// an empty result — the count probe over the same select decides
+    /// (0 rows: no ALTER, no registry row, the INSERT…SELECT still
+    /// runs and inserts nothing). A DECLARED target is type-checked
+    /// from DESCRIBE alone, empty or not.
+    #[test]
+    fn empty_select_sets_no_undeclared_type_but_declared_targets_still_check() {
+        let (db, captured) = make_registry_db_with_describe_count(
+            build_create_values_schema(),
+            &["String", "Float64"],
+            0,
+        );
+        let conn = Connection::new(&db).unwrap();
+        conn.query("UNWIND [1.0, 2.5] AS f CREATE (:Person {person_id: 'e' + toString(f), h: f})")
+            .expect("an empty select writes nothing and sets nothing");
+        {
+            let sqls = captured.lock().unwrap();
+            assert!(
+                sqls.iter().any(|s| s.contains("__cg_count")),
+                "the emptiness count probe ran: {sqls:?}"
+            );
+            assert!(
+                !sqls.iter().any(|s| s.contains("MODIFY COLUMN `h`")),
+                "no ALTER from an empty result: {sqls:?}"
+            );
+            assert!(
+                !sqls.iter().any(|s| s.contains("'persons', 'h', 'set'")),
+                "no registry row from an empty result: {sqls:?}"
+            );
+            assert!(
+                sqls.iter().any(|s| {
+                    s.starts_with("INSERT INTO `test_db`.`persons`") && s.contains("SELECT * FROM")
+                }),
+                "the INSERT…SELECT still ran: {sqls:?}"
+            );
+        }
+
+        let (db, captured) = make_registry_db_with_describe_count(
+            build_create_values_schema(),
+            &["String", "String"],
+            0,
+        );
+        let conn = Connection::new(&db).unwrap();
+        let err = conn
+            .query("UNWIND ['a'] AS s CREATE (:Person {person_id: 'e' + s, age: s})")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("property type mismatch"),
+            "declared target checks from DESCRIBE alone: {err}"
+        );
+        assert!(
+            !captured
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.starts_with("INSERT INTO `test_db`.`persons`")),
+            "nothing inserted"
+        );
     }
 
     /// #1665: a computed value neither static inference nor a probe
