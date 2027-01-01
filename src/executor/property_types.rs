@@ -29,6 +29,15 @@
 //! column. Bool is distinct from integer both ways. Date and
 //! datetime share the temporal category, so each accepts the other
 //! (ClickHouse casts).
+//!
+//! A `CREATE … SELECT`'s values are typed by ClickHouse itself
+//! (`DESCRIBE TABLE (<select>)`, #1681), never by reading rows back:
+//! [`describe_category`] maps each described type (nullability
+//! ignored, `Decimal` is float, `Variant`/`Array`/... unknown and
+//! refused, but for a list into an undeclared column, which is its text as
+//! a literal list is), and [`setting_ch_type`] spells the type an undeclared
+//! column takes — including a DESCRIBE `Bool`'s own `Bool` (a
+//! literal `true` still sets `UInt8`, above).
 //! The same check serves columns whose type a schema declares
 //! (`property_types` / Decision 0.5, gap #1665): a declared column
 //! starts out set to its declared type, so a mismatched first write
@@ -388,6 +397,121 @@ pub fn base_ch_type(ch_type: &str) -> String {
     KeyPartType::parse(ch_type).raw
 }
 
+/// What a `DESCRIBE TABLE (<select>)` type name (#1681) decides for
+/// one written column: nothing (a bare NULL: `Nullable(Nothing)`),
+/// a category with its faithful base type, or unknown — a type no
+/// scalar property column holds (`Variant`, `Array`, `Map`, ...),
+/// which a typed target refuses loudly and an undeclared target
+/// refuses once the select is known non-empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DescribeCategory {
+    /// Always NULL: allowed anywhere, sets nothing.
+    Null,
+    /// A scalar category and its base ClickHouse type (wrappers
+    /// removed, parameters kept: `Decimal(10, 2)`, `DateTime64(3)`).
+    Typed(PropertyCategory, String),
+    /// No scalar category: refused into a typed target, and into an
+    /// undeclared one when the select finds rows.
+    Unknown,
+}
+
+/// A `DESCRIBE`/`toTypeName` type name as a [`DescribeCategory`].
+/// Nullability is ignored for the category (`Nullable(Bool)` is
+/// boolean). `Decimal` is float (as [`PropertyCategory::from_clickhouse_type`]
+/// already maps it); `Enum`/`UUID`/`FixedString` are string text.
+pub fn describe_category(ch_type: &str) -> DescribeCategory {
+    let base = base_ch_type(ch_type);
+    let lower = base.to_lowercase();
+    if lower == "nothing" || lower == "null" {
+        return DescribeCategory::Null;
+    }
+    let typed = |category| DescribeCategory::Typed(category, base.clone());
+    if matches!(
+        lower.as_str(),
+        "int8"
+            | "int16"
+            | "int32"
+            | "int64"
+            | "int128"
+            | "int256"
+            | "uint8"
+            | "uint16"
+            | "uint32"
+            | "uint64"
+            | "uint128"
+            | "uint256"
+    ) {
+        typed(PropertyCategory::Integer)
+    } else if lower.starts_with("float") || lower.starts_with("decimal") || lower == "bfloat16" {
+        typed(PropertyCategory::Float)
+    } else if lower == "bool" {
+        typed(PropertyCategory::Boolean)
+    } else if lower == "string"
+        || lower.starts_with("fixedstring")
+        || lower.starts_with("enum8")
+        || lower.starts_with("enum16")
+        || lower == "uuid"
+    {
+        typed(PropertyCategory::String)
+    } else if lower == "date"
+        || lower == "date32"
+        || lower == "datetime"
+        || lower.starts_with("datetime64(")
+    {
+        typed(PropertyCategory::Temporal)
+    } else {
+        DescribeCategory::Unknown
+    }
+}
+
+/// The ClickHouse type an UNDECLARED column is altered to for a
+/// first value of `category` with DESCRIBE base type `base`:
+/// the canonical first-value spellings a literal write sets
+/// (small integers widen to `Int64`, `Float32`/`BFloat16` to
+/// `Float64`, text spellings to `String`), with wider-than-64-bit,
+/// decimal, `Bool` and temporal spellings standing as described.
+pub fn setting_ch_type(category: PropertyCategory, base: &str) -> String {
+    let lower = base.to_lowercase();
+    match category {
+        PropertyCategory::Integer => {
+            if matches!(
+                lower.as_str(),
+                "uint64" | "int128" | "uint128" | "int256" | "uint256"
+            ) {
+                base.to_string()
+            } else {
+                "Int64".to_string()
+            }
+        }
+        PropertyCategory::Float => {
+            if lower.starts_with("decimal") || lower == "float64" {
+                base.to_string()
+            } else {
+                "Float64".to_string()
+            }
+        }
+        PropertyCategory::Boolean => {
+            if lower == "bool" {
+                "Bool".to_string()
+            } else {
+                base.to_string()
+            }
+        }
+        PropertyCategory::String | PropertyCategory::TemporalText => {
+            if lower.starts_with("fixedstring")
+                || lower.starts_with("enum8")
+                || lower.starts_with("enum16")
+                || lower == "uuid"
+            {
+                "String".to_string()
+            } else {
+                base.to_string()
+            }
+        }
+        PropertyCategory::Temporal => base.to_string(),
+    }
+}
+
 /// The registry rows a table needs when it is (re)created: a table
 /// this code just created starts declared columns set and the rest
 /// unset; a table that already existed keeps its columns, recorded
@@ -596,6 +720,154 @@ mod tests {
             PropertyCategory::from_clickhouse_type("Bool"),
             PropertyCategory::Boolean
         );
+    }
+
+    /// #1681 review: a `DESCRIBE TABLE (<select>)` type name as a
+    /// category. `Nullable(X)` is `X` (nullability ignored);
+    /// `Nullable(Nothing)` (a bare NULL) decides nothing; `Variant` /
+    /// `Array` / `Map` / `Tuple` / `Dynamic` and everything else no
+    /// scalar property column holds is unknown (refused).
+    #[test]
+    fn describe_type_categories_are_pinned() {
+        use DescribeCategory::*;
+        for (ch, want) in [
+            (
+                "Float64",
+                Typed(PropertyCategory::Float, "Float64".to_string()),
+            ),
+            (
+                "Nullable(Float64)",
+                Typed(PropertyCategory::Float, "Float64".to_string()),
+            ),
+            (
+                "String",
+                Typed(PropertyCategory::String, "String".to_string()),
+            ),
+            (
+                "Nullable(String)",
+                Typed(PropertyCategory::String, "String".to_string()),
+            ),
+            (
+                "FixedString(8)",
+                Typed(PropertyCategory::String, "FixedString(8)".to_string()),
+            ),
+            ("UUID", Typed(PropertyCategory::String, "UUID".to_string())),
+            (
+                "Enum8('a' = 1, 'b' = 2)",
+                Typed(
+                    PropertyCategory::String,
+                    "Enum8('a' = 1, 'b' = 2)".to_string(),
+                ),
+            ),
+            (
+                "LowCardinality(String)",
+                Typed(PropertyCategory::String, "String".to_string()),
+            ),
+            (
+                "Nullable(LowCardinality(String))",
+                Typed(PropertyCategory::String, "String".to_string()),
+            ),
+            (
+                "UInt8",
+                Typed(PropertyCategory::Integer, "UInt8".to_string()),
+            ),
+            (
+                "Nullable(UInt8)",
+                Typed(PropertyCategory::Integer, "UInt8".to_string()),
+            ),
+            (
+                "Int64",
+                Typed(PropertyCategory::Integer, "Int64".to_string()),
+            ),
+            (
+                "UInt64",
+                Typed(PropertyCategory::Integer, "UInt64".to_string()),
+            ),
+            ("Bool", Typed(PropertyCategory::Boolean, "Bool".to_string())),
+            (
+                "Nullable(Bool)",
+                Typed(PropertyCategory::Boolean, "Bool".to_string()),
+            ),
+            (
+                "Date",
+                Typed(PropertyCategory::Temporal, "Date".to_string()),
+            ),
+            (
+                "Date32",
+                Typed(PropertyCategory::Temporal, "Date32".to_string()),
+            ),
+            (
+                "DateTime",
+                Typed(PropertyCategory::Temporal, "DateTime".to_string()),
+            ),
+            (
+                "DateTime64(3)",
+                Typed(PropertyCategory::Temporal, "DateTime64(3)".to_string()),
+            ),
+            (
+                "Nullable(DateTime64(3))",
+                Typed(PropertyCategory::Temporal, "DateTime64(3)".to_string()),
+            ),
+            (
+                "Decimal(10, 2)",
+                Typed(PropertyCategory::Float, "Decimal(10, 2)".to_string()),
+            ),
+            (
+                "Decimal32(4)",
+                Typed(PropertyCategory::Float, "Decimal32(4)".to_string()),
+            ),
+            (
+                "Float32",
+                Typed(PropertyCategory::Float, "Float32".to_string()),
+            ),
+            (
+                "BFloat16",
+                Typed(PropertyCategory::Float, "BFloat16".to_string()),
+            ),
+            ("Nullable(Nothing)", Null),
+            ("Nothing", Null),
+            ("Variant(String, UInt8)", Unknown),
+            ("Nullable(Variant(String, UInt8))", Unknown),
+            ("Array(String)", Unknown),
+            ("Map(String, Int64)", Unknown),
+            ("Tuple(Int64, String)", Unknown),
+            ("Dynamic", Unknown),
+            ("IPv4", Unknown),
+            ("IntervalDay", Unknown),
+        ] {
+            assert_eq!(describe_category(ch), want, "{ch}");
+        }
+    }
+
+    /// The ClickHouse type an undeclared column is altered to for a
+    /// DESCRIBE-typed first value: small integers widen to `Int64`
+    /// (as a literal integer sets), `Float32`/`BFloat16` to `Float64`,
+    /// text spellings (`FixedString`, `Enum`, `UUID`) to `String`;
+    /// 64-bit-plus-wide, decimal, bool and temporal spellings stand.
+    #[test]
+    fn setting_ch_type_widens_and_normalizes() {
+        use PropertyCategory::*;
+        for (cat, base, want) in [
+            (Integer, "UInt8", "Int64"),
+            (Integer, "Int16", "Int64"),
+            (Integer, "UInt32", "Int64"),
+            (Integer, "Int64", "Int64"),
+            (Integer, "UInt64", "UInt64"),
+            (Integer, "Int128", "Int128"),
+            (Float, "Float32", "Float64"),
+            (Float, "BFloat16", "Float64"),
+            (Float, "Float64", "Float64"),
+            (Float, "Decimal(10, 2)", "Decimal(10, 2)"),
+            (Boolean, "Bool", "Bool"),
+            (String, "String", "String"),
+            (String, "FixedString(8)", "String"),
+            (String, "Enum8('a' = 1)", "String"),
+            (String, "UUID", "String"),
+            (Temporal, "Date32", "Date32"),
+            (Temporal, "DateTime64(3)", "DateTime64(3)"),
+        ] {
+            assert_eq!(setting_ch_type(cat, base), want, "{cat:?} {base}");
+        }
     }
 
     #[test]
