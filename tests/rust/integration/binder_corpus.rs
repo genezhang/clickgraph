@@ -165,8 +165,8 @@ fn the_corpus_lowers_on_databricks() {
 /// #1585 CALL {} slice: `social_integration/correlated_call_duplicate_outer_rows`
 /// and `correlated_call_union_arm_distinct` (a per-row number carries the
 /// body / arm over duplicate outer rows; +2 both dialects).
-const LOWERED_CLICKHOUSE: usize = 1594;
-const LOWERED_DATABRICKS: usize = 1593;
+const LOWERED_CLICKHOUSE: usize = 1597;
+const LOWERED_DATABRICKS: usize = 1596;
 
 /// The census of the corpus (not of `CENSUS_CORPUS`) lowers its dialect's
 /// count above.

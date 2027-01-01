@@ -300,14 +300,17 @@ pub enum BoundOp {
     /// `CALL gds.shortestPath.dijkstra.stream(graph, config)` (#1585
     /// slice 2): a per-row host segment over the projection's CSR, with
     /// declared typed outputs (`index` BIGINT, `totalCost` DOUBLE, …) the
-    /// next stage's typing reads (`SegType`).
+    /// next stage's typing reads (`SegType`). Each output keeps the
+    /// canonical name the procedure produces beside the bound name a
+    /// `YIELD … AS …` alias introduced: the executor fills rows by the
+    /// canonical name, downstream clauses read the bound one.
     Dijkstra {
         input: Box<BoundOp>,
         graph: LogicalExpr,
         source: LogicalExpr,
         target: LogicalExpr,
         weight_property: Option<String>,
-        outputs: Vec<(String, VarId, SegType)>,
+        outputs: Vec<(String, String, VarId, SegType)>,
     },
     /// Materialized rows an executor stage hands the next SQL stage
     /// (#1585 slice 2): the executor splices their values into the stage

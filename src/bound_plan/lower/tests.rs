@@ -9443,6 +9443,137 @@ graph_schema:
     }
 }
 
+/// #1585 item 3: a collected map's key whose value is an aggregate, an
+/// arithmetic, a `coalesce`, a `CASE` or a `head` of provable parts reads
+/// through `UNWIND` and off a subscript of the collected list in the type
+/// those parts prove (the same agreement `map_key_values` holds a list of
+/// maps to), never `Dynamic`. The bi-19 tail shape: the total is a `sum`.
+#[test]
+fn a_collected_map_unwound_reads_an_aggregates_keys_as_their_types_1585() {
+    let schema = GraphSchemaConfig::from_yaml_str(
+        r#"
+name: t
+graph_schema:
+  nodes:
+    - label: User
+      database: db
+      table: users
+      node_id: user_id
+      property_mappings: { user_id: user_id, name: full_name, score: score, age: age }
+      column_types: { user_id: UInt64, full_name: String, score: "Nullable(Float64)", age: Int64 }
+  edges: []
+"#,
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap();
+    let read = |q: &str| {
+        translate_bound_plan(q, &schema, &ReadOptions::default())
+            .unwrap_or_else(|e| panic!("{q}: {e}"))
+            .sql
+    };
+    // The bi-19 tail, adapted: `totalWeight` is a `sum` alias, the ids a
+    // grouped property alias; the `WHERE` reads the collected list back.
+    let got = squash(&read(
+        "MATCH (u:User) WITH u.user_id AS person1Id, sum(u.score) AS totalWeight \
+         WITH collect({person1Id: person1Id, totalWeight: totalWeight}) AS results \
+         UNWIND results AS result \
+         WITH result.person1Id AS person1Id, result.totalWeight AS totalWeight \
+         WHERE totalWeight = results[0].totalWeight \
+         RETURN person1Id, totalWeight ORDER BY person1Id",
+    ));
+    for part in [
+        "CAST(w3.v4['person1Id'] AS Nullable(UInt64))",
+        "CAST(w3.v4['totalWeight'] AS Nullable(Float64))",
+        "CAST(arrayElementOrNull(w3.v3, 1)['totalWeight'] AS Nullable(Float64))",
+    ] {
+        assert!(got.contains(part), "missing `{part}` in\n{got}");
+    }
+    // One key per shape, read off `results[0]` and through `UNWIND`.
+    for (value, cast) in [
+        ("sum(u.score)", "Nullable(Float64)"),
+        ("avg(u.score)", "Nullable(Float64)"),
+        ("min(u.score)", "Nullable(Float64)"),
+        ("max(u.age)", "Nullable(Int64)"),
+        ("sum(u.age)", "Nullable(Int64)"),
+        ("sum(u.user_id)", "Nullable(UInt64)"),
+        ("u.user_id + u.user_id", "Nullable(UInt64)"),
+        // ClickHouse's difference of two unsigned numbers is signed.
+        ("u.user_id - u.user_id", "Nullable(Int64)"),
+        ("min(u.user_id - u.user_id)", "Nullable(Int64)"),
+        ("u.score + 1.0", "Nullable(Float64)"),
+        ("u.score * u.score", "Nullable(Float64)"),
+        ("u.age + 1", "Nullable(Int64)"),
+        ("u.age / 2", "Nullable(Int64)"),
+        ("coalesce(u.score, 0.0)", "Nullable(Float64)"),
+        (
+            "CASE WHEN u.age > 0 THEN u.score ELSE 0.0 END",
+            "Nullable(Float64)",
+        ),
+        ("head(collect(u.score))", "Nullable(Float64)"),
+    ] {
+        let q = format!(
+            "MATCH (u:User) WITH {value} AS w \
+             WITH collect({{w: w}}) AS results UNWIND results AS result \
+             RETURN result.w AS w, results[0].w AS s"
+        );
+        let got = squash(&read(&q));
+        assert!(
+            got.matches(&format!("AS {cast}")).count() >= 2,
+            "{value}: expected the `{cast}` cast on the UNWIND and subscript reads in\n{got}"
+        );
+    }
+    // bi-20's `collect({...})[0] AS top` shape, the value a `sum` alias.
+    let got = squash(&read(
+        "MATCH (u:User) WITH u.user_id AS person1Id, sum(u.score) AS score \
+         WITH collect({person1Id: person1Id, score: score})[0] AS top \
+         RETURN top.person1Id AS a, top.score AS s",
+    ));
+    assert!(got.contains("__k0") && got.contains("__k1"), "{got}");
+}
+
+/// #1585 item 3, the unproved side stays as it was: a key whose value no
+/// proof types (`sum` of text), or whose parts' types meet in none
+/// (unsigned beside signed), leaves the whole collect's keys untyped, so
+/// its `UNWIND` read is refused exactly as before.
+#[test]
+fn a_collected_map_unwound_refuses_a_key_no_proof_types_1585() {
+    let schema = GraphSchemaConfig::from_yaml_str(
+        r#"
+name: t
+graph_schema:
+  nodes:
+    - label: User
+      database: db
+      table: users
+      node_id: user_id
+      property_mappings: { user_id: user_id, name: full_name, score: score, age: age }
+      column_types: { user_id: UInt64, full_name: String, score: "Nullable(Float64)", age: Int64 }
+  edges: []
+"#,
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap();
+    for q in [
+        "MATCH (u:User) WITH sum(u.name) AS w \
+         WITH collect({w: w}) AS results UNWIND results AS result RETURN result.w AS w",
+        "MATCH (u:User) WITH u.user_id + u.age AS w \
+         WITH collect({w: w}) AS results UNWIND results AS result RETURN result.w AS w",
+        // One unproved key leaves the proved one's read refused, as before.
+        "MATCH (u:User) WITH u.user_id AS person1Id, sum(u.name) AS w \
+         WITH collect({person1Id: person1Id, w: w}) AS results \
+         UNWIND results AS result RETURN result.person1Id AS a",
+        // Disagreeing maps of a list keep the refusal (#1587).
+        "UNWIND [{a: 1}, {a: 'x'}] AS m RETURN m.a AS a",
+    ] {
+        match translate_bound_plan(q, &schema, &ReadOptions::default()) {
+            Err(e) if e.contains("a property of a map") => {}
+            other => panic!("{q}: expected refused, got {:?}", other.map(|t| t.sql)),
+        }
+    }
+}
+
 /// S8d: the schema of the composite-id walks: accounts by `(bank, num)`.
 fn composite_walk_schema() -> GraphSchema {
     GraphSchemaConfig::from_yaml_str(

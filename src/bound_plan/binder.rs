@@ -751,8 +751,12 @@ impl Binder {
 
     /// The bindings a `YIELD` produces from `canonical` (name, declared
     /// type) in declaration order: no YIELD binds them all; a YIELD binds
-    /// the named subset, in YIELD order. An unknown output names the
-    /// procedure and the output.
+    /// the named subset, in YIELD order. Each binding keeps BOTH names —
+    /// the canonical output name (what the procedure produces, e.g.
+    /// `totalCost`) and the bound name (`totalCost AS cost` binds
+    /// `cost`) — because the executor fills a row by the canonical name
+    /// while the scope downstream reads the bound one. An unknown output
+    /// names the procedure and the output.
     fn yield_bindings(
         &mut self,
         scope: &Scope,
@@ -760,47 +764,53 @@ impl Binder {
         proc: &str,
         canonical: &[(&str, SegType)],
         clause: usize,
-    ) -> Result<Vec<(String, VarId, SegType)>, BindError> {
-        let wanted: Vec<(&str, SegType)> = match call.yield_items.as_deref() {
-            None => canonical.to_vec(),
+    ) -> Result<Vec<(String, String, VarId, SegType)>, BindError> {
+        let wanted: Vec<(&str, &str, SegType)> = match call.yield_items.as_deref() {
+            None => canonical
+                .iter()
+                .map(|(name, ty)| (*name, *name, ty.clone()))
+                .collect(),
             Some(items) => {
-                let mut out: Vec<(&str, SegType)> = Vec::new();
+                let mut out: Vec<(&str, &str, SegType)> = Vec::new();
                 for item in items {
-                    let Some((_, ty)) = canonical.iter().find(|(n, _)| *n == item.name) else {
+                    let Some((canonical_name, ty)) =
+                        canonical.iter().find(|(n, _)| *n == item.name)
+                    else {
                         return Err(BindError::Invalid(format!(
                             "procedure `{proc}`: unknown output `{}`",
                             item.name
                         )));
                     };
                     let bound = item.output_name();
-                    if out.iter().any(|(n, _)| *n == bound) || scope.lookup(bound).is_some() {
+                    if out.iter().any(|(_, n, _)| *n == bound) || scope.lookup(bound).is_some() {
                         return Err(BindError::AlreadyDeclared(bound.to_string()));
                     }
-                    out.push((bound, ty.clone()));
+                    out.push((canonical_name, bound, ty.clone()));
                 }
                 out
             }
         };
         let mut out = Vec::new();
-        for (name, ty) in wanted {
-            if scope.lookup(name).is_some() {
-                return Err(BindError::AlreadyDeclared(name.to_string()));
+        for (canonical_name, bound, ty) in wanted {
+            if scope.lookup(bound).is_some() {
+                return Err(BindError::AlreadyDeclared(bound.to_string()));
             }
             let var = self.new_binding(
-                Some(name),
+                Some(bound),
                 BindingKind::Value,
                 false,
                 BindingSource::Projection { clause, of: None },
             );
-            out.push((name.to_string(), var, ty));
+            out.push((canonical_name.to_string(), bound.to_string(), var, ty));
         }
         Ok(out)
     }
 
-    /// Insert YIELD outputs into `scope` (their names were checked fresh).
-    fn insert_yielded(scope: &mut Scope, outputs: &[(String, VarId, SegType)]) {
-        for (name, var, _) in outputs {
-            scope.insert(name, *var);
+    /// Insert YIELD outputs into `scope` under their bound names (their
+    /// names were checked fresh).
+    fn insert_yielded(scope: &mut Scope, outputs: &[(String, String, VarId, SegType)]) {
+        for (_, bound, var, _) in outputs {
+            scope.insert(bound, *var);
         }
     }
 
@@ -887,7 +897,7 @@ impl Binder {
         }
         let outputs =
             self.yield_bindings(&scope, call, proc, &[("graphName", SegType::Str)], clause)?;
-        let graph = outputs[0].1;
+        let graph = outputs[0].2;
         if let Some(n) = Self::known_name(&name) {
             self.graph_vars.insert(graph, n);
         }
@@ -936,7 +946,7 @@ impl Binder {
         }
         let outputs =
             self.yield_bindings(&scope, call, proc, &[("graphName", SegType::Str)], clause)?;
-        let graph = outputs[0].1;
+        let graph = outputs[0].2;
         Self::insert_yielded(&mut scope, &outputs);
         Ok((
             BoundOp::DropGraph {
