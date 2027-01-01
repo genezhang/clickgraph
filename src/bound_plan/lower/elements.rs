@@ -795,6 +795,66 @@ impl<'s> Lowerer<'s> {
         }
     }
 
+    /// The value of a list of `kind` whose SQL is `list` (`list_value` at
+    /// depth 0): for a map key's carried tuple list, whose kind is known
+    /// but which has no expression of its own here (#1378b).
+    pub(super) fn list_kind_value(
+        &self,
+        kind: &Kind,
+        list: &str,
+    ) -> Result<(GraphType, String), LowerError> {
+        self.list_value(kind, list, 0)
+    }
+
+    /// One element's order key for `min`/`max` of an element list (#1378b):
+    /// its canonical identity text first (Neo4j orders nodes by elementId,
+    /// `EXPLICIT_SCOPE.md` S15b — `elem_identity_text`, the label:id text a
+    /// path's identity spells, a relationship's rel key), then its
+    /// properties' text, as DISTINCT compares whole tuples. A tuple of the
+    /// two, so the identity decides before any property does.
+    fn element_order_key(&self, t: &str, elem: &Elem) -> Result<String, LowerError> {
+        let layout = self.layout(elem)?;
+        let g = super::value::spelling()?;
+        let Some(spelling) = current_function_mapper().lists() else {
+            return unsupported("a list of nodes or relationships in this SQL dialect");
+        };
+        let identity = self.elem_identity_text(t, elem, "")?;
+        let props: Vec<String> = layout
+            .props
+            .iter()
+            .map(|p| (spelling.element)(t, layout.prop_slot(p).unwrap_or_default() + 1))
+            .collect();
+        let props_text = (g.tuple_text)(&props);
+        Ok((spelling.tuple)(&[identity, props_text]))
+    }
+
+    /// The order key of a list of `kind` whose SQL is `list` (#1378b): per
+    /// element its [`Self::element_order_key`], recursing per list depth.
+    /// ClickHouse (and Spark) compare arrays lexicographically, a shorter
+    /// prefix smaller — as Neo4j compares lists.
+    pub(super) fn list_order_key(
+        &self,
+        kind: &Kind,
+        list: &str,
+        depth: usize,
+    ) -> Result<String, LowerError> {
+        match kind {
+            Kind::Element(elem) => self.element_order_key(list, elem),
+            Kind::List(inner) => {
+                let Some(spelling) = current_function_mapper().lists() else {
+                    return unsupported("a list of nodes or relationships in this SQL dialect");
+                };
+                let x = match depth {
+                    0 => "__cg_e".to_string(),
+                    d => format!("__cg_e{d}"),
+                };
+                let key = self.list_order_key(inner, &x, depth + 1)?;
+                Ok((spelling.map)(&x, &key, list))
+            }
+            _ => unsupported("internal: a list order key of no nodes or relationships"),
+        }
+    }
+
     fn kinds_hold_elements(&self, k: &Kind) -> bool {
         match k {
             Kind::Element(_) => true,
