@@ -2385,7 +2385,7 @@ impl<'s> Lowerer<'s> {
     /// 2): the `__cg_in` CTE the executor splices into the SQL. A value
     /// variable reads its column (typed as the segment declared it); a
     /// node variable scans as its label's node at the CTE, its identity
-    /// columns exported, other properties refused where read.
+    /// columns and the properties this stage demands exported (#1682).
     fn input_rows(&mut self, vars: &[(VarId, SegType)]) -> Result<(), LowerError> {
         self.from = Some(table_ref("__cg_in".to_string(), "__cg_in"));
         self.emitted = vec!["__cg_in".to_string()];
@@ -2420,6 +2420,23 @@ impl<'s> Lowerer<'s> {
                                 );
                             }
                         }
+                    }
+                    // Properties read downstream of the segment (#1682):
+                    // the executor carries exactly the demanded ones
+                    // (every declared property when read whole) as
+                    // `{var}__prop__{prop}` columns of the splice.
+                    let mut demanded: BTreeSet<String> = BTreeSet::new();
+                    for p in self.demand.get(var).into_iter().flatten() {
+                        if p == ALL_PROPERTIES {
+                            demanded.extend(schema.property_mappings.keys().cloned());
+                        } else if !p.starts_with('#') {
+                            demanded.insert(p.clone());
+                        }
+                    }
+                    for prop in demanded {
+                        props.entry(prop.clone()).or_insert_with(|| {
+                            col_at("__cg_in", &format!("{}__prop__{}", var.name(), prop))
+                        });
                     }
                     self.scans.insert(
                         *var,
@@ -11325,6 +11342,18 @@ pub(crate) fn op_exprs<'a>(op: &'a BoundOp, out: &mut Vec<&'a LogicalExpr>) {
     }
 }
 
+/// The property demand of `stmt` for the segment executor (#1682):
+/// what a synthetic statement over a host segment's suffix reads of
+/// the variables carried into it — the set its `__cg_in` splice must
+/// carry for each carried node.
+pub(crate) fn carried_demand(
+    stmt: &BoundStatement,
+    schema: &GraphSchema,
+) -> HashMap<VarId, BTreeSet<String>> {
+    let constraints = constraint_reads(stmt, schema);
+    demand(stmt, &constraints)
+}
+
 fn demand(stmt: &BoundStatement, extra: &[LogicalExpr]) -> HashMap<VarId, BTreeSet<String>> {
     let mut all = Vec::new();
     op_exprs(&stmt.plan, &mut all);
@@ -12152,6 +12181,7 @@ fn seg_kind(ty: &SegType) -> unwind::Kind {
 fn seg_key_part(ty: &SegType) -> Option<KeyPartType> {
     let t = match ty {
         SegType::Int => "Int64",
+        SegType::UInt => "UInt64",
         SegType::Float => "Float64",
         SegType::Str => "String",
         SegType::Bool => "Bool",

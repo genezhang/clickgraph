@@ -11,10 +11,13 @@
 //! statement through the executor, gone when it ends. A graph name no
 //! statement projected is a loud error, never catalog state.
 //!
-//! Dijkstra runs in rounds (#1585 slice 2 review): the search expands
-//! the frontier (the cheapest unsettled batch on one side) at a time,
-//! from both ends, and stops when the cheapest open node on each side
-//! sums to at least the best complete path found. Each round asks the
+//! Dijkstra runs in rounds (#1585 slice 2 review, delta-stepped
+//! #1682): the search expands a cost window of the frontier (every
+//! open node within the largest fetched edge weight of that side's
+//! cheapest open node, re-expanding nodes improved inside the
+//! window) at a time, from both ends, and stops when the cheapest
+//! open node on each side sums to at least the best complete path
+//! found. Each round asks the
 //! executor only for the edges of the frontier nodes about to expand —
 //! the filter is pushed into the relationship query as an `IN` list
 //! when that query is a plain scan-and-project; the fetched edges are
@@ -25,7 +28,7 @@
 //! arrays; a node carries a previous-node pointer, never a path.
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -589,7 +592,7 @@ impl Ctx<'_> {
                     }
                     let stage: Vec<&BoundOp> = chain[i..].to_vec();
                     let (out_rows, out_shape, out_json) = self
-                        .sql_stage(stmt, &stage, &rows, &scope, declared)
+                        .sql_stage(stmt, &stage, &[], &rows, &scope, declared)
                         .await?;
                     rows = out_rows;
                     shape = out_shape;
@@ -612,8 +615,9 @@ impl Ctx<'_> {
                     }
                     let stage = &chain[start..i];
                     let last = i == chain.len();
-                    let (out_rows, out_shape, out_json) =
-                        self.sql_stage(stmt, stage, &rows, &scope, declared).await?;
+                    let (out_rows, out_shape, out_json) = self
+                        .sql_stage(stmt, stage, &chain[i..], &rows, &scope, declared)
+                        .await?;
                     rows = out_rows;
                     shape = out_shape;
                     if last {
@@ -721,6 +725,7 @@ impl Ctx<'_> {
         &mut self,
         stmt: &BoundStatement,
         ops: &[&BoundOp],
+        after: &[&BoundOp],
         input_rows: &[Row],
         scope: &[(String, VarId)],
         declared: &HashMap<VarId, SegType>,
@@ -775,7 +780,7 @@ impl Ctx<'_> {
         }
         let is_final = matches!(plan, BoundOp::Project { .. })
             && matches!(ops.last(), Some(BoundOp::Project { projection, .. }) if matches!(projection.kind, ProjectionKind::Return));
-        let (stage_stmt, map_vars): (BoundStatement, Vec<VarId>) = if is_final {
+        let (stage_stmt, map_vars): (BoundStatement, Vec<ExportVar>) = if is_final {
             (
                 BoundStatement {
                     plan: plan.clone(),
@@ -783,13 +788,21 @@ impl Ctx<'_> {
                     columns: stmt.columns.clone(),
                     subqueries: stmt.subqueries.clone(),
                 },
-                stmt.columns.iter().map(|(_, v)| *v).collect(),
+                stmt.columns
+                    .iter()
+                    .map(|(_, v)| ExportVar::Var(*v))
+                    .collect(),
             )
         } else {
             // Append a bare export projection over the stage's scope.
+            // A node variable exports its identity plus each property
+            // a later stage demands of it (#1682) — nothing more.
+            let out_vars: Vec<VarId> = out_scope.iter().map(|(_, v)| *v).collect();
+            let export_props = suffix_node_props(stmt, self.schema, &out_vars, after);
             let mut bindings = stmt.bindings.clone();
             let mut items = Vec::new();
             let mut export_vars: Vec<(String, VarId, VarId)> = Vec::new();
+            let mut exports: Vec<ExportVar> = Vec::new();
             for (name, var) in &out_scope {
                 let src = &stmt.bindings[var.0 as usize];
                 let new_var = VarId(bindings.len() as u32);
@@ -803,9 +816,6 @@ impl Ctx<'_> {
                         of: Some(*var),
                     },
                 });
-                // A node variable exports only its identity: its other
-                // properties do not cross a host segment (a whole-node
-                // export would demand them all).
                 let expr = match src.kind {
                     BindingKind::Node { .. } => LogicalExpr::ScalarFnCall(
                         crate::query_planner::logical_expr::ScalarFnCall {
@@ -823,6 +833,39 @@ impl Ctx<'_> {
                     carried: false,
                 });
                 export_vars.push((name.clone(), *var, new_var));
+                exports.push(ExportVar::Var(*var));
+                if let Some(props) = export_props.get(var) {
+                    for prop in props {
+                        let pvar = VarId(bindings.len() as u32);
+                        let pname = format!("{}__prop__{}", var.name(), prop);
+                        bindings.push(Binding {
+                            id: pvar,
+                            name: Some(pname.clone()),
+                            kind: BindingKind::Value,
+                            nullable: src.nullable,
+                            source: BindingSource::Projection {
+                                clause: 0,
+                                of: Some(*var),
+                            },
+                        });
+                        items.push(ProjItem {
+                            var: pvar,
+                            name: pname,
+                            expr: LogicalExpr::PropertyAccessExp(
+                                crate::query_planner::logical_expr::PropertyAccess {
+                                    table_alias: TableAlias(var.name()),
+                                    column: crate::graph_catalog::expression_parser::PropertyValue::Column(prop.clone()),
+                                },
+                            ),
+                            aggregate: false,
+                            carried: false,
+                        });
+                        exports.push(ExportVar::Prop {
+                            src: *var,
+                            prop: prop.clone(),
+                        });
+                    }
+                }
             }
             let plan = BoundOp::Project {
                 input: Box::new(plan),
@@ -846,7 +889,7 @@ impl Ctx<'_> {
                         .collect(),
                     subqueries: stmt.subqueries.clone(),
                 },
-                export_vars.iter().map(|(_, src, _)| *src).collect(),
+                exports,
             )
         };
         let lowered = lower_statement(&stage_stmt, self.schema, self.options)
@@ -857,7 +900,13 @@ impl Ctx<'_> {
         if has_input {
             let names: HashMap<VarId, String> =
                 scope.iter().map(|(n, v)| (*v, n.clone())).collect();
-            let cte = input_cte(&input_vars, input_rows, &names)?;
+            // The splice carries the demanded node properties for
+            // this stage and every stage after it (#1682).
+            let in_vars: Vec<VarId> = scope.iter().map(|(_, v)| *v).collect();
+            let mut suffix: Vec<&BoundOp> = ops.to_vec();
+            suffix.extend(after.iter().copied());
+            let node_props = suffix_node_props(stmt, self.schema, &in_vars, &suffix);
+            let cte = input_cte(&input_vars, input_rows, &names, &node_props, self.schema)?;
             sql = splice_input(&sql, &cte);
         }
         let sql = substitute(&sql, self.params)?;
@@ -1139,6 +1188,122 @@ impl Ctx<'_> {
     }
 }
 
+/// One exported shape column of a SQL stage: a scope variable, or
+/// one demanded property of a node scope variable (#1682), packed
+/// into that node's segment object when rows are mapped.
+enum ExportVar {
+    Var(VarId),
+    Prop { src: VarId, prop: String },
+}
+
+/// The node properties later ops demand of `vars` (#1682): the
+/// lowering demand pass run over a synthetic statement whose plan is
+/// `suffix` grafted onto an `Input` of `vars`, with host segments
+/// reduced to pass-throughs carrying dummy arguments — a host
+/// argument's own property reads keep refusing loudly where they
+/// always did, so they demand nothing here. `*` (read whole)
+/// expands to every declared property; identity properties ride the
+/// id columns already. Only demanded properties are carried.
+fn suffix_node_props(
+    stmt: &BoundStatement,
+    schema: &GraphSchema,
+    vars: &[VarId],
+    suffix: &[&BoundOp],
+) -> HashMap<VarId, Vec<String>> {
+    let dummy = |l: Literal| LogicalExpr::Literal(l);
+    let mut plan = BoundOp::Input {
+        vars: vars.iter().map(|v| (*v, SegType::Int)).collect(),
+    };
+    for op in suffix {
+        plan = match op {
+            BoundOp::ProjectGraph {
+                graph,
+                node_query,
+                rel_query,
+                ..
+            } => BoundOp::ProjectGraph {
+                input: Box::new(plan),
+                name: dummy(Literal::String("g".to_string())),
+                graph: *graph,
+                node_query: node_query.clone(),
+                rel_query: rel_query.clone(),
+            },
+            BoundOp::DropGraph { graph, .. } => BoundOp::DropGraph {
+                input: Box::new(plan),
+                name: dummy(Literal::String("g".to_string())),
+                graph: *graph,
+                require: dummy(Literal::Boolean(false)),
+            },
+            BoundOp::Dijkstra {
+                weight_property,
+                outputs,
+                ..
+            } => BoundOp::Dijkstra {
+                input: Box::new(plan),
+                graph: dummy(Literal::String("g".to_string())),
+                source: dummy(Literal::Integer(0)),
+                target: dummy(Literal::Integer(0)),
+                weight_property: weight_property.clone(),
+                outputs: outputs.clone(),
+            },
+            BoundOp::Call {
+                plan: body,
+                outputs,
+                ..
+            } => BoundOp::Call {
+                input: Box::new(plan),
+                plan: body.clone(),
+                outputs: outputs.clone(),
+            },
+            BoundOp::Union { .. } => {
+                plan = (*op).clone();
+                break;
+            }
+            _ => graft(plan, (*op).clone()),
+        };
+    }
+    let synthetic = BoundStatement {
+        plan,
+        bindings: stmt.bindings.clone(),
+        columns: stmt.columns.clone(),
+        subqueries: stmt.subqueries.clone(),
+    };
+    let demand = crate::bound_plan::lower::carried_demand(&synthetic, schema);
+    let mut out: HashMap<VarId, Vec<String>> = HashMap::new();
+    for var in vars {
+        let BindingKind::Node { labels } = &stmt.bindings[var.0 as usize].kind else {
+            continue;
+        };
+        if labels.len() != 1 {
+            continue;
+        }
+        let label = labels.iter().next().unwrap();
+        let Some(ns) = schema.node_schema_opt(label) else {
+            continue;
+        };
+        let id_cols = ns.id_physical_columns();
+        let mut props: BTreeSet<String> = BTreeSet::new();
+        for p in demand.get(var).into_iter().flatten() {
+            if p == "*" {
+                props.extend(ns.property_mappings.keys().cloned());
+            } else if !p.starts_with('#') {
+                props.insert(p.clone());
+            }
+        }
+        props.retain(|p| {
+            !matches!(
+                ns.property_mappings.get(p),
+                Some(crate::graph_catalog::expression_parser::PropertyValue::Column(c))
+                    if id_cols.contains(c)
+            )
+        });
+        if !props.is_empty() {
+            out.insert(*var, props.into_iter().collect());
+        }
+    }
+    out
+}
+
 /// The plan `op` over `base`: `op`'s chain with its input replaced.
 fn graft(base: BoundOp, op: BoundOp) -> BoundOp {
     match op {
@@ -1348,6 +1513,7 @@ fn node_id_seg_type(rows: &[Row], var: VarId) -> SegType {
                 Value::Bool(_) => "bool",
                 Value::String(_) => "string",
                 Value::Number(n) if n.as_f64().is_some_and(|f| f.fract() != 0.0) => "float",
+                Value::Number(n) if n.as_u64().is_some_and(|u| u > i64::MAX as u64) => "uint",
                 Value::Number(_) => "int",
                 _ => "other",
             };
@@ -1368,6 +1534,7 @@ fn node_id_seg_type(rows: &[Row], var: VarId) -> SegType {
         ["bool"] => SegType::Bool,
         ["string"] => SegType::Str,
         ["float"] | ["int", "float"] | ["float", "int"] => SegType::Float,
+        ["uint"] | ["int", "uint"] | ["uint", "int"] => SegType::UInt,
         _ => SegType::Int,
     }
 }
@@ -1589,7 +1756,13 @@ fn infer_expr(
                 }
                 if tys
                     .iter()
-                    .all(|t| matches!(t, SegType::Int | SegType::Float))
+                    .all(|t| matches!(t, SegType::Int | SegType::UInt))
+                {
+                    return Ok(SegType::UInt);
+                }
+                if tys
+                    .iter()
+                    .all(|t| matches!(t, SegType::Int | SegType::UInt | SegType::Float))
                 {
                     return Ok(SegType::Float);
                 }
@@ -1770,7 +1943,9 @@ fn seg_type_of_value(v: &Value) -> Option<SegType> {
         Value::Bool(_) => Some(SegType::Bool),
         Value::String(_) => Some(SegType::Str),
         Value::Number(n) => {
-            if n.is_i64() || n.is_u64() || n.as_f64().is_some_and(|f| f.fract() == 0.0) {
+            if n.as_u64().is_some_and(|u| u > i64::MAX as u64) {
+                Some(SegType::UInt)
+            } else if n.is_i64() || n.is_u64() || n.as_f64().is_some_and(|f| f.fract() == 0.0) {
                 Some(SegType::Int)
             } else {
                 Some(SegType::Float)
@@ -1802,7 +1977,7 @@ fn seg_type_of_value(v: &Value) -> Option<SegType> {
 fn json_rows_to_rows(
     json_rows: &[Value],
     shape: &[ResultColumn],
-    vars: &[VarId],
+    vars: &[ExportVar],
     stmt: &BoundStatement,
     schema: &GraphSchema,
 ) -> Vec<Row> {
@@ -1813,7 +1988,27 @@ fn json_rows_to_rows(
                 return HashMap::new();
             };
             let mut out: Row = HashMap::new();
-            for (col, var) in shape.iter().zip(vars) {
+            for (col, export) in shape.iter().zip(vars) {
+                // A demanded node property (#1682): pack it into its
+                // node's segment object, exported just before it.
+                if let ExportVar::Prop { src, prop } = export {
+                    if let Some((_, column)) = col.columns.first() {
+                        let v = obj.get(column).cloned().unwrap_or(Value::Null);
+                        if let Some(Value::Object(node)) = out.get_mut(src) {
+                            let props = node
+                                .entry("__seg_props".to_string())
+                                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                            if let Some(props) = props.as_object_mut() {
+                                props.insert(prop.clone(), v);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let var = match export {
+                    ExportVar::Var(var) => var,
+                    ExportVar::Prop { .. } => unreachable!("handled above"),
+                };
                 let b = &stmt.bindings[var.0 as usize];
                 match (&b.kind, &col.kind) {
                     (BindingKind::Node { .. }, ResultKind::NodeId { label }) => {
@@ -1912,6 +2107,7 @@ fn seg_sql_type(ty: &SegType) -> String {
     let spark = matches!(dialect(), SqlDialect::Databricks);
     match ty {
         SegType::Int => if spark { "BIGINT" } else { "Int64" }.to_string(),
+        SegType::UInt => if spark { "BIGINT" } else { "UInt64" }.to_string(),
         SegType::Float => if spark { "DOUBLE" } else { "Float64" }.to_string(),
         SegType::Str => if spark { "STRING" } else { "String" }.to_string(),
         SegType::Bool => if spark { "BOOLEAN" } else { "Bool" }.to_string(),
@@ -1966,9 +2162,18 @@ fn check_carried(v: &Value, ty: &SegType, name: &str) -> Result<(), String> {
     };
     match ty {
         SegType::Int => match v.as_f64() {
-            Some(f) if f.fract() == 0.0 => Ok(()),
+            Some(f) if f.fract() == 0.0 && v.as_u64().is_none_or(|u| u <= i64::MAX as u64) => {
+                Ok(())
+            }
             _ => refuse("an integer"),
         },
+        SegType::UInt => {
+            if v.as_u64().is_some() {
+                Ok(())
+            } else {
+                refuse("an unsigned integer")
+            }
+        }
         SegType::Float => match v.as_f64() {
             Some(_) => Ok(()),
             None => refuse("a number"),
@@ -2002,15 +2207,20 @@ fn check_carried(v: &Value, ty: &SegType, name: &str) -> Result<(), String> {
 /// The `__cg_in` CTE body: value vars by generated name, typed as
 /// declared; node vars by `{var}__{index}` over their id tuple (the
 /// lowerer's `Input` reads them by that index), each part typed from its
-/// first carried value. ClickHouse reads all rows from one literal
-/// ([`literal_input_cte`]; one SELECT per row UNION ALLed blows the
-/// optimizer limit at a few thousand rows); Databricks keeps the per-row
-/// SELECTs. The empty relation types its columns from the declarations.
-/// Every value is verified against its declared type first.
+/// first carried value, plus one `{var}__prop__{prop}` column per
+/// demanded node property (#1682), typed as the schema declares the
+/// property or as its carried values prove. ClickHouse reads all rows
+/// from one literal ([`literal_input_cte`]; one SELECT per row UNION
+/// ALLed blows the optimizer limit at a few thousand rows);
+/// Databricks keeps the per-row SELECTs. The empty relation types its
+/// columns from the declarations. Every value var is verified against
+/// its declared type first.
 fn input_cte(
     vars: &[(VarId, SegType)],
     rows: &[Row],
     names: &HashMap<VarId, String>,
+    node_props: &HashMap<VarId, Vec<String>>,
+    schema: &GraphSchema,
 ) -> Result<String, String> {
     let spark = matches!(dialect(), SqlDialect::Databricks);
     let int_ty = if spark { "BIGINT" } else { "Int64" };
@@ -2028,10 +2238,14 @@ fn input_cte(
     // each node id part's kind across rows (a part typed from its first
     // row must not truncate a later fractional one).
     let mut columns: Vec<(String, String)> = Vec::new();
+    let mut node_arity: HashMap<VarId, usize> = HashMap::new();
+    let mut node_vars: HashSet<VarId> = HashSet::new();
     for (var, ty) in vars {
         let name = names.get(var).cloned().unwrap_or_else(|| var.name());
-        let is_node = rows.iter().any(|r| seg_node(r.get(var)).is_some());
+        let is_node =
+            node_props.contains_key(var) || rows.iter().any(|r| seg_node(r.get(var)).is_some());
         if is_node {
+            node_vars.insert(*var);
             let arity = rows
                 .iter()
                 .filter_map(|r| seg_node(r.get(var)))
@@ -2039,9 +2253,16 @@ fn input_cte(
                 .max()
                 .unwrap_or(1)
                 .max(1);
+            node_arity.insert(*var, arity);
+            let id_label = rows
+                .iter()
+                .filter_map(|r| seg_node(r.get(var)))
+                .map(|n| n.0)
+                .next();
             for i in 0..arity {
                 let mut part: Option<String> = None;
                 let mut kinds: Vec<&'static str> = Vec::new();
+                let (mut huge, mut negative) = (false, false);
                 for r in rows {
                     let Some((_, ids)) = seg_node(r.get(var)) else {
                         continue;
@@ -2058,6 +2279,12 @@ fn input_cte(
                     };
                     if !kinds.contains(&kind) {
                         kinds.push(kind);
+                    }
+                    if v.as_u64().is_some_and(|u| u > i64::MAX as u64) {
+                        huge = true;
+                    }
+                    if v.as_i64().is_some_and(|x| x < 0) {
+                        negative = true;
                     }
                     let t = part_ty(v);
                     part = Some(match part {
@@ -2078,10 +2305,65 @@ fn input_cte(
                          identity part {i} changes kind across rows"
                     ));
                 }
-                columns.push((
-                    format!("{}__{}", var.name(), i),
-                    part.unwrap_or_else(|| int_ty.to_string()),
-                ));
+                if huge && negative {
+                    return Err(format!(
+                        "variable `{name}` cannot be carried across a host segment: its \
+                         identity part {i} is both negative and above 2^63 across rows"
+                    ));
+                }
+                // True CH type when the schema knows the id column
+                // (#1682 review): a UInt64 id stays UInt64 even when
+                // this row's value is small; any value above 2^63
+                // forces unsigned regardless (Int64 would wrap it
+                // negative, silently). Spark keeps BIGINT: shortcut,
+                // Databricks digits above 2^63 are out of scope there.
+                let schema_ty = id_label
+                    .as_deref()
+                    .and_then(|l| schema.node_schema_opt(l))
+                    .and_then(|ns| {
+                        let cols = ns.id_physical_columns();
+                        cols.get(i).and_then(|c| ns.column_types.get(c))
+                    })
+                    .and_then(|t| SegType::from_plain_column(&t.raw));
+                let mut ty = part.unwrap_or_else(|| int_ty.to_string());
+                let is_float = ty.contains("Float") || ty.contains("DOUBLE");
+                if !is_float && !spark {
+                    if huge || schema_ty == Some(SegType::UInt) {
+                        ty = "UInt64".to_string();
+                    } else if schema_ty == Some(SegType::Int) {
+                        ty = int_ty.to_string();
+                    }
+                }
+                columns.push((format!("{}__{}", var.name(), i), ty));
+            }
+            // Demanded properties (#1682), in demand order.
+            if let Some(props) = node_props.get(var) {
+                let label = rows
+                    .iter()
+                    .filter_map(|r| seg_node(r.get(var)))
+                    .map(|n| n.0)
+                    .next();
+                for prop in props {
+                    let col = format!("{}__prop__{}", var.name(), prop);
+                    let from_schema = label
+                        .as_deref()
+                        .and_then(|l| schema.node_schema_opt(l))
+                        .and_then(|ns| ns.property_column_type(prop))
+                        .and_then(|t| SegType::from_plain_column(&t.raw));
+                    let ty = from_schema.or_else(|| {
+                        let mut values: Vec<Value> = Vec::new();
+                        for r in rows {
+                            if let Some(v) = seg_props_of(r.get(var)).get(prop) {
+                                if !v.is_null() {
+                                    values.push(v.clone());
+                                }
+                            }
+                        }
+                        seg_type_of_values(&values)
+                    });
+                    let ty = ty.unwrap_or(SegType::Int);
+                    columns.push((col, seg_sql_type(&ty)));
+                }
             }
         } else {
             for row in rows {
@@ -2097,13 +2379,26 @@ fn input_cte(
             // a relation of no rows.
             .map(|(c, t)| match spark {
                 true => format!("CAST(NULL AS {t}) AS {c}"),
-                false => format!("defaultValueOfTypeName('{t}') AS {c}"),
+                // Same Nullable wrapping as `literal_input_cte` (Arrays
+                // excepted: ClickHouse has no Nullable(Array(…))).
+                false if t.starts_with("Array(") => {
+                    format!("defaultValueOfTypeName('{t}') AS {c}")
+                }
+                false => format!("defaultValueOfTypeName('Nullable({t})') AS {c}"),
             })
             .collect();
         return Ok(format!("SELECT {} WHERE false", sels.join(", ")));
     }
     if !spark {
-        return literal_input_cte(&columns, vars, rows, names);
+        return literal_input_cte(
+            &columns,
+            vars,
+            rows,
+            names,
+            &node_vars,
+            &node_arity,
+            node_props,
+        );
     }
     let col_ty: HashMap<&str, &str> = columns
         .iter()
@@ -2113,17 +2408,31 @@ fn input_cte(
     for row in rows {
         let mut cells: Vec<String> = Vec::new();
         for (var, ty) in vars {
-            let is_node = seg_node(row.get(var)).is_some();
-            if is_node {
-                let (_, ids) = seg_node(row.get(var)).unwrap();
-                for (i, id) in ids.iter().enumerate() {
+            if node_vars.contains(var) {
+                let ids = seg_node(row.get(var)).map(|n| n.1).unwrap_or_default();
+                let arity = node_arity.get(var).copied().unwrap_or(1);
+                for i in 0..arity {
                     let col = format!("{}__{}", var.name(), i);
+                    let id = ids.get(i).cloned().unwrap_or(Value::Null);
                     cells.push(format!(
                         "CAST({} AS {}) AS {}",
-                        seg_literal(id),
+                        seg_literal(&id),
                         col_ty.get(col.as_str()).copied().unwrap_or(int_ty),
                         col
                     ));
+                }
+                if let Some(props) = node_props.get(var) {
+                    let carried = seg_props_of(row.get(var));
+                    for prop in props {
+                        let col = format!("{}__prop__{}", var.name(), prop);
+                        let v = carried.get(prop).cloned().unwrap_or(Value::Null);
+                        cells.push(format!(
+                            "CAST({} AS {}) AS {}",
+                            seg_literal(&v),
+                            col_ty.get(col.as_str()).copied().unwrap_or(int_ty),
+                            col
+                        ));
+                    }
                 }
             } else {
                 let v = row.get(var).cloned().unwrap_or(Value::Null);
@@ -2143,53 +2452,61 @@ fn input_cte(
 /// The ClickHouse `__cg_in` body: every row in one text literal, cast to
 /// the types `input_cte` declared. `format(JSONEachRow, …)` would read as
 /// well, but a table function that is not `values` needs the grant `CREATE
-/// TEMPORARY TABLE`, which a user that may only read does not have. The
-/// cast refuses a value that is not of its type, but reads a NULL as the
-/// type's default, so a NULL is refused here, by its variable's name.
+/// TEMPORARY TABLE`, which a user that may only read does not have. Every
+/// non-Array column is `Nullable(<type>)` (#1682 review): a NULL in any
+/// carried value — a node property above all — reads back as NULL for
+/// that cell instead of failing the whole query (Code 70). ClickHouse
+/// has no `Nullable(Array(…))`, so a NULL list still refuses loudly by
+/// its variable's name.
 fn literal_input_cte(
     columns: &[(String, String)],
     vars: &[(VarId, SegType)],
     rows: &[Row],
     names: &HashMap<VarId, String>,
+    node_vars: &HashSet<VarId>,
+    node_arity: &HashMap<VarId, usize>,
+    node_props: &HashMap<VarId, Vec<String>>,
 ) -> Result<String, String> {
-    fn cell(v: Option<&Value>, name: &str) -> Result<String, String> {
-        fn has_null(v: &Value) -> bool {
-            match v {
-                Value::Null => true,
-                Value::Array(items) => items.iter().any(has_null),
-                _ => false,
-            }
+    let nullable = |t: &str| -> String {
+        if t.starts_with("Array(") {
+            t.to_string()
+        } else {
+            format!("Nullable({t})")
         }
-        match v {
-            Some(v) if !has_null(v) => Ok(seg_literal(v)),
-            _ => Err(format!(
-                "variable `{name}` cannot be carried across a host segment: its \
-                 value is NULL and cannot be typed as the declared non-nullable type"
-            )),
-        }
-    }
+    };
     let mut tuples = Vec::with_capacity(rows.len());
     for row in rows {
         let mut cells = Vec::with_capacity(columns.len());
         for (var, _) in vars {
             let name = names.get(var).cloned().unwrap_or_else(|| var.name());
-            let part_prefix = format!("{}__", var.name());
-            let parts = columns
-                .iter()
-                .filter(|(c, _)| c.starts_with(&part_prefix))
-                .count();
-            if parts == 0 {
-                cells.push(cell(row.get(var), &name)?);
+            if !node_vars.contains(var) {
+                let cell_idx = columns.iter().position(|(c, _)| c == &var.name());
+                let v = row.get(var).cloned().unwrap_or(Value::Null);
+                if v.is_null() && cell_idx.is_some_and(|i| columns[i].1.starts_with("Array(")) {
+                    return Err(format!(
+                        "variable `{name}` cannot be carried across a host segment: its \
+                         value is NULL and cannot be typed as the declared list type"
+                    ));
+                }
+                cells.push(seg_literal(&v));
                 continue;
             }
             let ids = seg_node(row.get(var)).map_or_else(Vec::new, |(_, ids)| ids);
-            for i in 0..parts {
-                cells.push(cell(ids.get(i), &name)?);
+            for i in 0..node_arity.get(var).copied().unwrap_or(1) {
+                cells.push(seg_literal(&ids.get(i).cloned().unwrap_or(Value::Null)));
+            }
+            if let Some(props) = node_props.get(var) {
+                let carried = seg_props_of(row.get(var));
+                for prop in props {
+                    cells.push(seg_literal(
+                        &carried.get(prop).cloned().unwrap_or(Value::Null),
+                    ));
+                }
             }
         }
         tuples.push(format!("({})", cells.join(",")));
     }
-    let types: Vec<&str> = columns.iter().map(|(_, t)| t.as_str()).collect();
+    let types: Vec<String> = columns.iter().map(|(_, t)| nullable(t)).collect();
     let selected: Vec<String> = columns
         .iter()
         .enumerate()
@@ -2201,6 +2518,47 @@ fn literal_input_cte(
         crate::utils::sql_literal::string_value_to_sql_literal(&format!("[{}]", tuples.join(","))),
         types.join(", ")
     ))
+}
+
+/// A segment node object's carried properties (#1682), empty for a
+/// value that is no node object.
+fn seg_props_of(v: Option<&Value>) -> serde_json::Map<String, Value> {
+    let Some(Value::Object(obj)) = v else {
+        return serde_json::Map::new();
+    };
+    match obj.get("__seg_props").and_then(|p| p.as_object()) {
+        Some(props) => props.clone(),
+        None => serde_json::Map::new(),
+    }
+}
+
+/// The segment type carried values prove together (#1682): one kind
+/// for all, int+uint meeting at uint (a negative among them cannot
+/// come from one column and falls to string, as any mixture does),
+/// int+float meeting at float, any other mixture at string (every
+/// scalar casts to text); lists prove their element type.
+fn seg_type_of_values(values: &[Value]) -> Option<SegType> {
+    fn neg(v: &Value) -> bool {
+        v.as_i64().is_some_and(|i| i < 0)
+    }
+    let mut out: Option<SegType> = None;
+    for v in values {
+        if v.is_null() {
+            continue;
+        }
+        let ty = seg_type_of_value(v)?;
+        match &out {
+            None => out = Some(ty),
+            Some(SegType::UInt) if ty == SegType::Int && !neg(v) => {}
+            Some(SegType::Int) if ty == SegType::UInt && !values.iter().any(neg) => {
+                out = Some(SegType::UInt)
+            }
+            Some(SegType::Int) if ty == SegType::Float => out = Some(SegType::Float),
+            Some(prev) if *prev == ty => {}
+            Some(_) => return Some(SegType::Str),
+        }
+    }
+    out
 }
 
 /// A segment node object: (label, id tuple).
@@ -2717,11 +3075,34 @@ impl Ord for QueueEntry {
 }
 
 /// Bidirectional Dijkstra in rounds over `provider` (the maintainer's
-/// #1585 design): each round settles the cheapest frontier batch on
-/// one side — fetching only that batch's edges — and the search stops
-/// when the cheapest open node on each side sums to at least the best
-/// complete path found (`mu`). Distances live in integer-indexed
-/// arrays with previous-node pointers; no queue entry carries a path.
+/// #1585 design; batching per the #1690 review): each round expands
+/// the cheapest `N` open nodes on the side whose frontier minimum is
+/// smaller, fetching only those nodes' edges in one call, and `N`
+/// doubles every round that side takes (1, 2, 4, … per side). A wider
+/// cost window (the previous form: every node within the largest
+/// weight seen) lets one heavy edge swallow the graph; a count window
+/// cannot. A node is not expanded in a round when its cost plus the
+/// other side's smallest open cost cannot beat the best complete path
+/// found (`mu`); it stays open (never settled) for a later round.
+/// The search stops when the cheapest open node on each side sums to
+/// at least `mu`. Distances live in integer-indexed arrays with
+/// previous-node pointers; no queue entry carries a path.
+///
+/// Soundness: heap tops are lower bounds on each side's undiscovered
+/// distances (every tentative distance is a real path's cost via its
+/// predecessor chain, and relaxations only lower a distance along a
+/// real edge, so `mu` is always the cost of a real src→dst walk and
+/// never below the optimum). A node settled in a batch may still
+/// improve within that batch's fetch; the improvement re-opens it
+/// (strict `<`, so zero-weight cycles terminate) and it is expanded
+/// again before it can be relied on. Pruning only ever *defers* a
+/// node: its cost and the other side's top are both recomputed next
+/// round, tops being non-decreasing as the search proceeds (every
+/// new or improved tentative distance is formed from an expanded
+/// node's distance, itself ≥ that side's top when expanded). When
+/// the loop stops, `top_f + top_b ≥ mu` bounds every path the search
+/// has not priced through an open node, so the recorded meet — a
+/// real walk priced `mu` — is optimal and reconstructs exactly.
 async fn bidirectional<P: EdgeProvider>(
     provider: &mut P,
     nodes: &NodeIndex,
@@ -2760,6 +3141,9 @@ async fn bidirectional<P: EdgeProvider>(
     }));
     let mut mu = inf;
     let mut meet: Option<(u32, u32, f64)> = None; // (forward end, backward end, edge weight)
+                                                  // Cheapest-N batch sizes (#1690 review): each side starts at 1 and
+                                                  // doubles after every round it takes, independently.
+    let (mut batch_f, mut batch_b) = (1usize, 1usize);
 
     fn clean_top(
         heap: &mut BinaryHeap<std::cmp::Reverse<QueueEntry>>,
@@ -2776,20 +3160,28 @@ async fn bidirectional<P: EdgeProvider>(
             return Some(e.cost);
         }
     }
+    /// The cheapest `cap` open nodes, marked settled (expanded at
+    /// their current distance; an improvement re-opens them). Popping
+    /// stops — leaving the node open and unsettled — at the first node
+    /// whose cost plus `other_top` cannot beat `mu`, since heap order
+    /// means no later node in this round can beat it either.
     fn settle_batch(
         heap: &mut BinaryHeap<std::cmp::Reverse<QueueEntry>>,
         dist: &[f64],
         settled: &mut [bool],
-        cost: f64,
+        cap: usize,
+        other_top: f64,
+        mu: f64,
     ) -> Vec<u32> {
         let mut batch = Vec::new();
-        while let Some(top) = heap.peek() {
+        while batch.len() < cap {
+            let Some(&top) = heap.peek() else { break };
             let e = top.0;
             if settled[e.node as usize] || dist[e.node as usize] != e.cost {
                 heap.pop();
                 continue;
             }
-            if e.cost != cost {
+            if mu.is_finite() && e.cost + other_top >= mu {
                 break;
             }
             heap.pop();
@@ -2811,50 +3203,63 @@ async fn bidirectional<P: EdgeProvider>(
             break;
         }
         if top_f <= top_b {
-            let batch = settle_batch(&mut heap_f, &dist_f, &mut settled_f, top_f);
+            // One round on this side: fetch the cheapest `batch_f`
+            // open nodes in a single call. Nodes re-opened by an
+            // improvement inside this fetch are picked up by a later
+            // round (this side's next turn, or its turn again at once
+            // if its top is again the smaller).
+            let batch = settle_batch(&mut heap_f, &dist_f, &mut settled_f, batch_f, top_b, mu);
+            batch_f = batch_f.saturating_mul(2).max(1);
             if batch.is_empty() {
                 break;
             }
-            let edges = provider.out_edges(&batch).await?;
-            check_deadline(deadline)?;
-            for (u, v, w) in edges {
-                let du = dist_f[u as usize];
-                let nd = du + w;
-                if nd < dist_f[v as usize] {
-                    dist_f[v as usize] = nd;
-                    prev_f[v as usize] = u;
-                    prev_wf[v as usize] = w;
-                    heap_f.push(std::cmp::Reverse(QueueEntry { cost: nd, node: v }));
-                }
-                if dist_b[v as usize] < inf {
-                    let cand = du + w + dist_b[v as usize];
-                    if cand < mu {
-                        mu = cand;
-                        meet = Some((u, v, w));
+            {
+                let edges = provider.out_edges(&batch).await?;
+                check_deadline(deadline)?;
+                for (u, v, w) in edges {
+                    let du = dist_f[u as usize];
+                    let nd = du + w;
+                    if nd < dist_f[v as usize] {
+                        dist_f[v as usize] = nd;
+                        prev_f[v as usize] = u;
+                        prev_wf[v as usize] = w;
+                        settled_f[v as usize] = false;
+                        heap_f.push(std::cmp::Reverse(QueueEntry { cost: nd, node: v }));
+                    }
+                    if dist_b[v as usize] < inf {
+                        let cand = du + w + dist_b[v as usize];
+                        if cand < mu {
+                            mu = cand;
+                            meet = Some((u, v, w));
+                        }
                     }
                 }
             }
         } else {
-            let batch = settle_batch(&mut heap_b, &dist_b, &mut settled_b, top_b);
+            let batch = settle_batch(&mut heap_b, &dist_b, &mut settled_b, batch_b, top_f, mu);
+            batch_b = batch_b.saturating_mul(2).max(1);
             if batch.is_empty() {
                 break;
             }
-            let edges = provider.in_edges(&batch).await?;
-            check_deadline(deadline)?;
-            for (u, v, w) in edges {
-                let dv = dist_b[v as usize];
-                let nd = dv + w;
-                if nd < dist_b[u as usize] {
-                    dist_b[u as usize] = nd;
-                    prev_b[u as usize] = v;
-                    prev_wb[u as usize] = w;
-                    heap_b.push(std::cmp::Reverse(QueueEntry { cost: nd, node: u }));
-                }
-                if dist_f[u as usize] < inf {
-                    let cand = dist_f[u as usize] + w + dv;
-                    if cand < mu {
-                        mu = cand;
-                        meet = Some((u, v, w));
+            {
+                let edges = provider.in_edges(&batch).await?;
+                check_deadline(deadline)?;
+                for (u, v, w) in edges {
+                    let dv = dist_b[v as usize];
+                    let nd = dv + w;
+                    if nd < dist_b[u as usize] {
+                        dist_b[u as usize] = nd;
+                        prev_b[u as usize] = v;
+                        prev_wb[u as usize] = w;
+                        settled_b[u as usize] = false;
+                        heap_b.push(std::cmp::Reverse(QueueEntry { cost: nd, node: u }));
+                    }
+                    if dist_f[u as usize] < inf {
+                        let cand = dist_f[u as usize] + w + dv;
+                        if cand < mu {
+                            mu = cand;
+                            meet = Some((u, v, w));
+                        }
                     }
                 }
             }
@@ -3072,8 +3477,8 @@ fn seg_property(
             .and_then(|b| b.name.clone())
             .unwrap_or_else(|| var.name());
         return Err(format!(
-            "property `{prop}` of `{name}` was not carried across the host segment \
-             (only its id crosses); project it as a value before the segment"
+            "property `{prop}` of `{name}` was not carried across the host segment; \
+             project it as a value before the segment"
         ));
     }
     match base {
@@ -3183,8 +3588,14 @@ mod tests {
             _role: Option<&str>,
         ) -> Result<Vec<Value>, ExecutorError> {
             RECORDED.with_borrow_mut(|sqls| sqls.push(sql.to_string()));
-            if sql.contains("__cg_in") {
+            if sql.contains("__cg_in") && !sql.contains("users_test") {
+                // The final stage reads only the splice; an intermediate
+                // stage (a MATCH after a projection) exports its scope
+                // from the prefix row instead.
                 return Ok(vec![json!({"c": 5.0})]);
+            }
+            if sql.contains("__cg_in") {
+                return Ok(vec![self.prefix_row.clone()]);
             }
             if sql.contains("user_follows_test") {
                 if !self.delay.is_zero() {
@@ -3941,17 +4352,28 @@ mod tests {
             ],
             &rows,
             &HashMap::new(),
+            &HashMap::new(),
+            &social(),
         )
         .unwrap();
         assert_eq!(
             got,
             "SELECT __cg_row.1 AS v1__0, __cg_row.2 AS v2__0, __cg_row.3 AS v3 FROM \
              (SELECT arrayJoin(CAST('[(1,3,5.0),(3,1,5.0)]' AS \
-             Array(Tuple(Int64, Int64, Float64)))) AS __cg_row)"
+             Array(Tuple(Nullable(Int64), Nullable(Int64), Nullable(Float64))))) AS __cg_row)"
         );
+        // A NULL carries as NULL (#1690 review: one NULL must not fail
+        // the whole query) — the Nullable tuple type above admits it.
         let null = vec![HashMap::from([(VarId(3), Value::Null)])];
-        let err = input_cte(&[(VarId(3), SegType::Float)], &null, &HashMap::new()).unwrap_err();
-        assert!(err.contains("its value is NULL"), "{err}");
+        let got = input_cte(
+            &[(VarId(3), SegType::Float)],
+            &null,
+            &HashMap::new(),
+            &HashMap::new(),
+            &social(),
+        )
+        .unwrap();
+        assert!(got.contains("(NULL)"), "{got}");
     }
 
     /// No path is no row: the stage after the search reads a typed relation
@@ -3963,12 +4385,14 @@ mod tests {
             &[(cost, SegType::Float), (name, SegType::Str)],
             &[],
             &HashMap::new(),
+            &HashMap::new(),
+            &social(),
         )
         .unwrap();
         assert_eq!(
             got,
-            "SELECT defaultValueOfTypeName('Float64') AS v1, \
-             defaultValueOfTypeName('String') AS v2 WHERE false"
+            "SELECT defaultValueOfTypeName('Nullable(Float64)') AS v1, \
+             defaultValueOfTypeName('Nullable(String)') AS v2 WHERE false"
         );
     }
 
@@ -4006,5 +4430,409 @@ mod tests {
             }
             other => panic!("expected a timed-out refusal, got {other:?}"),
         }
+    }
+
+    /// Independent textbook Dijkstra over an edge list (#1682).
+    fn reference_cost(edges: &[(i64, i64, f64)], src: i64, dst: i64) -> Option<f64> {
+        let mut adj: HashMap<i64, Vec<(i64, f64)>> = HashMap::new();
+        let mut nodes: Vec<i64> = vec![src, dst];
+        for (a, b, w) in edges {
+            adj.entry(*a).or_default().push((*b, *w));
+            if !nodes.contains(a) {
+                nodes.push(*a);
+            }
+            if !nodes.contains(b) {
+                nodes.push(*b);
+            }
+        }
+        let mut dist: HashMap<i64, f64> = nodes.iter().map(|n| (*n, f64::INFINITY)).collect();
+        let mut done: HashSet<i64> = HashSet::new();
+        dist.insert(src, 0.0);
+        loop {
+            let Some(u) = nodes
+                .iter()
+                .filter(|n| !done.contains(n))
+                .min_by(|x, y| dist[*x].total_cmp(&dist[*y]))
+                .copied()
+            else {
+                break;
+            };
+            if dist[&u].is_infinite() {
+                break;
+            }
+            done.insert(u);
+            if u == dst {
+                return Some(dist[&u]);
+            }
+            for (v, w) in adj.get(&u).cloned().unwrap_or_default() {
+                let nd = dist[&u] + w;
+                if nd < dist[&v] {
+                    dist.insert(v, nd);
+                }
+            }
+        }
+        let d = dist[&dst];
+        (!d.is_infinite()).then_some(d)
+    }
+
+    /// #1682 item 1: fractional weights must batch into few fetches
+    /// (a cost window, not one fetch per distinct distance) while
+    /// still pricing exactly as a full Dijkstra.
+    #[tokio::test]
+    async fn fractional_weights_batch_into_few_fetches_and_match_reference() {
+        let (layers, width) = (12i64, 8i64);
+        let id = |l: i64, i: i64| l * width + i + 1;
+        let mut edges: Vec<(i64, i64, f64)> = Vec::new();
+        for l in 0..layers - 1 {
+            for a in 0..width {
+                for b in 0..width {
+                    let w = 0.11 + ((a * 7 + b * 13 + l * 3).rem_euclid(17)) as f64 * 0.07;
+                    edges.push((id(l, a), id(l + 1, b), w));
+                }
+            }
+        }
+        for l in 0..layers - 2 {
+            for a in 0..width {
+                edges.push((
+                    id(l, a),
+                    id(l + 2, a),
+                    2.51 + (a as f64) * 0.13 + (l as f64) * 0.07,
+                ));
+            }
+        }
+        let (src, dst) = (1, id(layers - 1, 3));
+        let want = reference_cost(&edges, src, dst).unwrap();
+        let (found, provider) = search_ids(edges.clone(), src, dst).await;
+        let found = found.unwrap();
+        let got = *found.costs.last().unwrap();
+        assert!(
+            (got - want).abs() < 1e-9,
+            "rounds cost {got} != reference {want}"
+        );
+        let ids = path_ids(&provider, &found);
+        assert_eq!((ids.first(), ids.last()), (Some(&src), Some(&dst)));
+        let priced: f64 = ids
+            .windows(2)
+            .map(|w| {
+                edges
+                    .iter()
+                    .filter(|(a, b, _)| *a == w[0] && *b == w[1])
+                    .map(|(_, _, x)| *x)
+                    .fold(f64::INFINITY, f64::min)
+            })
+            .sum();
+        assert!(
+            (priced - want).abs() < 1e-9,
+            "path prices {priced} != {want}"
+        );
+        let fetches = provider.calls.len();
+        let n_nodes = (layers * width) as usize;
+        assert!(
+            fetches * 3 < n_nodes,
+            "{fetches} fetches for {n_nodes} nodes: fractional weights still fetch per distinct distance"
+        );
+    }
+
+    /// #1682 item 1: zero and tiny (1e-9-ish) weights price exactly.
+    #[tokio::test]
+    async fn tiny_and_zero_weights_match_reference() {
+        for edges in [
+            vec![
+                (1, 2, 0.0),
+                (2, 1, 0.0),
+                (2, 3, 1e-9),
+                (3, 4, 0.0),
+                (4, 5, 2e-9),
+                (1, 5, 5.0),
+            ],
+            vec![
+                (1, 2, 1e-9),
+                (2, 3, 1.5e-9),
+                (3, 4, 0.5e-9),
+                (4, 5, 2e-9),
+                (1, 5, 1e-6),
+                (2, 5, 9e-9),
+            ],
+        ] {
+            let want = reference_cost(&edges, 1, 5).unwrap();
+            let (found, provider) = search_ids(edges, 1, 5).await;
+            let found = found.unwrap();
+            let got = *found.costs.last().unwrap();
+            assert!(
+                (got - want).abs() < 1e-12,
+                "rounds cost {got} != reference {want}"
+            );
+            assert_eq!(path_ids(&provider, &found).first(), Some(&1));
+        }
+    }
+
+    /// A fake whose prefix row keys the s/t exports (and any demanded
+    /// `t` properties, as `{var}__prop__{prop}`) by binding position.
+    fn fake_for_named(q: &str, t_props: &[(&str, Value)]) -> Fake {
+        let schema = social();
+        let (_, stmt) = crate::open_cypher_parser::clause_list::parse_clause_statement(q).unwrap();
+        let bound = bind_statement(&stmt, &schema).unwrap();
+        let var_of = |name: &str| {
+            bound
+                .bindings
+                .iter()
+                .find(|b| b.name.as_deref() == Some(name))
+                .map(|b| b.id)
+                .unwrap_or_else(|| panic!("no binding {name}"))
+        };
+        let mut row = serde_json::Map::new();
+        row.insert(var_of("graphName").name(), json!("g"));
+        row.insert(var_of("s").name(), json!(1));
+        row.insert(var_of("t").name(), json!(3));
+        for (prop, v) in t_props {
+            row.insert(format!("{}__prop__{}", var_of("t").name(), prop), v.clone());
+        }
+        Fake {
+            prefix_row: Value::Object(row),
+            delay: Duration::ZERO,
+        }
+    }
+
+    /// #1682 item 2: the reviewer's query — a property of a node bound
+    /// before the search reads after it.
+    #[tokio::test]
+    async fn node_property_reads_after_the_search() {
+        RECORDED.with_borrow_mut(Vec::clear);
+        let q = format!(
+            "{PROJECT} \
+             MATCH (s:User), (t:User) WHERE s.user_id = 1 AND t.user_id = 3 \
+             CALL gds.shortestPath.dijkstra.stream(graphName, \
+               {{sourceNode: s, targetNode: t, relationshipWeightProperty: 'weight'}}) \
+             YIELD totalCost \
+             RETURN t.name AS name, totalCost AS c"
+        );
+        let fake = fake_for_named(&q, &[("name", json!("Carol"))]);
+        run_fake(&q, &fake).await.unwrap();
+        let sql = recorded_sqls().join("\n");
+        assert!(
+            sql.contains("full_name"),
+            "prefix export does not read t.name:\n{sql}"
+        );
+        assert!(
+            sql.contains("__prop__name"),
+            "no carried name column:\n{sql}"
+        );
+        assert!(
+            sql.contains("Carol") && sql.contains("Nullable(String)"),
+            "carried name value never spliced:\n{sql}"
+        );
+    }
+
+    /// #1682 item 2: whole-node return after the search carries every
+    /// declared property; an undeclared property stays NULL-valued.
+    #[tokio::test]
+    async fn whole_node_and_undeclared_property_after_the_search() {
+        RECORDED.with_borrow_mut(Vec::clear);
+        let props: Vec<(&str, Value)> = vec![
+            ("name", json!("Carol")),
+            ("email", json!("c@x.test")),
+            ("age", json!(42)),
+            ("registration_date", json!("2024-01-01")),
+            ("is_active", json!(true)),
+            ("country", json!("XX")),
+            ("city", json!("Y")),
+        ];
+        let q = format!(
+            "{PROJECT} \
+             MATCH (s:User), (t:User) WHERE s.user_id = 1 AND t.user_id = 3 \
+             CALL gds.shortestPath.dijkstra.stream(graphName, \
+               {{sourceNode: s, targetNode: t, relationshipWeightProperty: 'weight'}}) \
+             YIELD totalCost \
+             RETURN t AS t, totalCost AS c"
+        );
+        let fake = fake_for_named(&q, &props);
+        run_fake(&q, &fake).await.unwrap();
+        let sql = recorded_sqls().join("\n");
+        for col in [
+            "__prop__name",
+            "__prop__email",
+            "__prop__age",
+            "__prop__city",
+        ] {
+            assert!(
+                sql.contains(col),
+                "whole-node export missing `{col}`:\n{sql}"
+            );
+        }
+        RECORDED.with_borrow_mut(Vec::clear);
+        let q = format!(
+            "{PROJECT} \
+             MATCH (s:User), (t:User) WHERE s.user_id = 1 AND t.user_id = 3 \
+             CALL gds.shortestPath.dijkstra.stream(graphName, \
+               {{sourceNode: s, targetNode: t, relationshipWeightProperty: 'weight'}}) \
+             YIELD totalCost \
+             RETURN t.bogus AS b, totalCost AS c"
+        );
+        let fake = fake_for_named(&q, &[("bogus", Value::Null)]);
+        run_fake(&q, &fake).await.unwrap();
+    }
+
+    fn fetched_nodes(provider: &MapProvider) -> usize {
+        provider.calls.iter().map(|(_, f)| f.len()).sum()
+    }
+
+    /// #1690 review item 1: one heavy edge must not widen the round to
+    /// the whole graph (the old cost window did exactly that). The
+    /// cheapest-N rounds price the 3-hop path fetching only a handful
+    /// of frontier nodes, leaves on heavy edges untouched.
+    #[tokio::test]
+    async fn heavy_edges_do_not_widen_the_round() {
+        let mut edges = vec![(1, 2, 1000.0), (1, 3, 1.0), (3, 4, 1.0), (4, 2, 1.0)];
+        for leaf in 5..60 {
+            edges.push((1, leaf, 1000.0));
+            edges.push((leaf, 2, 1000.0));
+        }
+        let want = reference_cost(&edges, 1, 2).unwrap();
+        let (found, provider) = search_ids(edges, 1, 2).await;
+        let found = found.unwrap();
+        assert_eq!(*found.costs.last().unwrap(), want);
+        assert_eq!(path_ids(&provider, &found), [1, 3, 4, 2]);
+        let (calls, nodes) = (provider.calls.len(), fetched_nodes(&provider));
+        assert!(
+            calls <= 8 && nodes <= 12,
+            "{calls} fetches / {nodes} expanded nodes: heavy edge widened the round"
+        );
+    }
+
+    /// #1690 review item 1: on generated fractional and integer graphs
+    /// the doubling rounds stay in the exact-minimum ballpark (fetches
+    /// counted here; generous margins over the observed counts) while
+    /// pricing exactly as a full Dijkstra.
+    #[tokio::test]
+    async fn doubling_rounds_match_reference_with_few_fetches() {
+        let gen = |frac: bool| -> Vec<(i64, i64, f64)> {
+            let mut seed: u64 = if frac { 0x51ab } else { 0x1a7e };
+            let mut next = move || {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (seed >> 33) as u32
+            };
+            let mut edges = Vec::new();
+            for i in 1..400i64 {
+                for _ in 0..4 {
+                    let to = 1 + (next() % 400) as i64;
+                    let w = if frac {
+                        ((next() % 1000) as f64) / 1000.0 * 0.9 + 0.05
+                    } else {
+                        1.0 + (next() % 10) as f64
+                    };
+                    if to != i {
+                        edges.push((i, to, w));
+                    }
+                }
+                edges.push((i, i + 1, if frac { 0.37 } else { 3.0 }));
+            }
+            edges
+        };
+        for frac in [true, false] {
+            let edges = gen(frac);
+            let want = reference_cost(&edges, 1, 400).unwrap();
+            let (found, provider) = search_ids(edges, 1, 400).await;
+            let found = found.unwrap();
+            let got = *found.costs.last().unwrap();
+            assert!(
+                (got - want).abs() < 1e-9,
+                "frac={frac}: rounds cost {got} != reference {want}"
+            );
+            let (calls, nodes) = (provider.calls.len(), fetched_nodes(&provider));
+            eprintln!("frac={frac}: {calls} fetches, {nodes} expanded nodes");
+            assert!(
+                calls <= 40 && nodes <= 400,
+                "frac={frac}: {calls} fetches / {nodes} expanded nodes out of ballpark"
+            );
+        }
+    }
+
+    /// #1690 review item 2a: a UInt64 id and property above 2^63 carry
+    /// at UInt64 with their digits exact (18446744073709551001 must not
+    /// come back as -615 through an Int64 cast).
+    #[test]
+    fn huge_u64_id_and_property_carry_unsigned_exact() {
+        let big = 18_446_744_073_709_551_001u64;
+        let node = |id: u64, age: Value| json!({"__seg_label": "Ghost", "__seg_id": [id], "__seg_props": {"age": age}});
+        let rows: Vec<Row> = vec![
+            HashMap::from([(VarId(1), node(big, json!(big)))]),
+            HashMap::from([(VarId(1), node(7, json!(7)))]),
+        ];
+        let props = HashMap::from([(VarId(1), vec!["age".to_string()])]);
+        let got = input_cte(
+            &[(VarId(1), SegType::UInt)],
+            &rows,
+            &HashMap::new(),
+            &props,
+            &social(),
+        )
+        .unwrap();
+        assert!(got.contains("Nullable(UInt64)"), "{got}");
+        assert!(got.contains("18446744073709551001"), "{got}");
+        assert!(!got.contains("Nullable(Int64)"), "{got}");
+        // A declared UInt value variable carries unsigned too.
+        let rows: Vec<Row> = vec![HashMap::from([(VarId(2), json!(big))])];
+        let got = input_cte(
+            &[(VarId(2), SegType::UInt)],
+            &rows,
+            &HashMap::new(),
+            &HashMap::new(),
+            &social(),
+        )
+        .unwrap();
+        assert!(
+            got.contains("Nullable(UInt64)") && got.contains("18446744073709551001"),
+            "{got}"
+        );
+    }
+
+    /// #1690 review item 2b: one NULL property among rows carries as
+    /// NULL in a Nullable column; the whole query must not fail.
+    #[test]
+    fn null_property_row_carries_as_nullable() {
+        let node = |id: i64, age: Value| json!({"__seg_label": "Ghost", "__seg_id": [id], "__seg_props": {"age": age}});
+        let rows: Vec<Row> = vec![
+            HashMap::from([(VarId(1), node(1, Value::Null))]),
+            HashMap::from([(VarId(1), node(2, json!(42)))]),
+        ];
+        let props = HashMap::from([(VarId(1), vec!["age".to_string()])]);
+        let got = input_cte(
+            &[(VarId(1), SegType::Int)],
+            &rows,
+            &HashMap::new(),
+            &props,
+            &social(),
+        )
+        .unwrap();
+        assert!(got.contains("Nullable(Int64)"), "{got}");
+        assert!(got.contains("NULL"), "{got}");
+    }
+
+    /// #1682 item 2: a property no clause after the segment reads must
+    /// not widen the prefix fetch.
+    #[tokio::test]
+    async fn undemanded_properties_do_not_widen_the_prefix_fetch() {
+        RECORDED.with_borrow_mut(Vec::clear);
+        let q = format!(
+            "{PROJECT} \
+             MATCH (s:User), (t:User) WHERE s.user_id = 1 AND t.user_id = 3 \
+             CALL gds.shortestPath.dijkstra.stream(graphName, \
+               {{sourceNode: s, targetNode: t, relationshipWeightProperty: 'weight'}}) \
+             YIELD totalCost \
+             RETURN totalCost AS c"
+        );
+        let fake = fake_for_named(&q, &[("name", json!("Carol"))]);
+        run_fake(&q, &fake).await.unwrap();
+        let sql = recorded_sqls().join("\n");
+        assert!(
+            !sql.contains("__prop__"),
+            "undemanded property widened the splice:\n{sql}"
+        );
+        assert!(
+            !sql.contains("full_name"),
+            "undemanded property widened the prefix:\n{sql}"
+        );
     }
 }

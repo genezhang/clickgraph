@@ -189,11 +189,20 @@ impl Lowerer<'_> {
             At::Exported { alias, props, .. } => {
                 return match props.get(prop) {
                     Some(e) => Ok(e.clone()),
+                    // An undeclared property of a carried node is
+                    // absent (NULL, as in Cypher) when its properties
+                    // are complete, exactly as a table scan reads it.
+                    None if alias == "__cg_in"
+                        && mapping.is_none()
+                        && (closed || self.options.neo4j_compat) =>
+                    {
+                        Ok(RenderExpr::Literal(Literal::Null))
+                    }
                     None if alias == "__cg_in" => unsupported(format!(
                         "a property of {v} other than its id, carried across a host segment"
                     )),
                     None => unsupported(format!("internal: {v}.{prop} is not exported")),
-                }
+                };
             }
         };
         let column = match mapping {
