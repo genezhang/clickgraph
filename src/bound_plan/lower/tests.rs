@@ -9497,6 +9497,10 @@ graph_schema:
         ("max(u.age)", "Nullable(Int64)"),
         ("sum(u.age)", "Nullable(Int64)"),
         ("sum(u.user_id)", "Nullable(UInt64)"),
+        ("u.user_id + u.user_id", "Nullable(UInt64)"),
+        // ClickHouse's difference of two unsigned numbers is signed.
+        ("u.user_id - u.user_id", "Nullable(Int64)"),
+        ("min(u.user_id - u.user_id)", "Nullable(Int64)"),
         ("u.score + 1.0", "Nullable(Float64)"),
         ("u.score * u.score", "Nullable(Float64)"),
         ("u.age + 1", "Nullable(Int64)"),

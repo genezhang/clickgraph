@@ -2759,7 +2759,7 @@ impl<'s> Lowerer<'s> {
             }
             // Arithmetic of proven values (#1585 item 3): a float operand
             // makes a float, two signed make a signed 64, two unsigned an
-            // unsigned 64, two strings (added) a string; a signed beside
+            // unsigned 64 (their difference a signed one), two strings (added) a string; a signed beside
             // an unsigned proves nothing. Integer division is typed only
             // where the renderer spells it as one (`operand_class`, #1605).
             LogicalExpr::Operator(op) | LogicalExpr::OperatorApplicationExp(op)
@@ -2803,6 +2803,8 @@ impl<'s> Lowerer<'s> {
                             },
                             (NumFam::Unsigned, NumFam::Unsigned) => match plain_division {
                                 true => None,
+                                // `3 - 5` of two unsigned columns is -2.
+                                false if op.operator == O::Subtraction => typed("Int64"),
                                 false => typed("UInt64"),
                             },
                             _ => None,
