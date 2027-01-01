@@ -123,6 +123,8 @@ livenessProbe:
   failureThreshold: 3
 
 # Readiness probe configuration
+# With CLICKGRAPH_SCHEMA_REPLAY_BACKGROUND=true, set the path to /ready, so that
+# a pod gets traffic only after its stored schemas are restored.
 readinessProbe:
   httpGet:
     path: /health

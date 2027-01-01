@@ -202,11 +202,11 @@ RBAC is opt-in (#1562). Set `CLICKGRAPH_RBAC_ENABLED=true` with
 or two principals that map to the same Bolt password variable — see
 below — is a startup error). With RBAC off (the default) nothing
 changes. With it on there is no anonymous-role knob: an unmapped or
-absent principal is denied everything except `GET /health`.
+absent principal is denied everything except `GET /health` and `GET /ready`.
 
 | Operation | Required role |
 |---|---|
-| `GET /health` | anyone (including anonymous) |
+| `GET /health`, `GET /ready` | anyone (including anonymous) |
 | Read queries, `POST /query/sql`, `GET /schemas`, `GET /schemas/{name}`, `POST /schemas/draft` | `read` |
 | Write queries, `COPY … TO`, `apoc.export.*.query()` (both transports) | `write` |
 | `POST /schemas/introspect`, `POST /schemas/discover-prompt`, `POST /schemas/load`, `DELETE /schemas/{name}`, `GET /metrics`, `GET /stats`, `GET /stats/queries` | `admin` |
@@ -226,8 +226,8 @@ resolved server-side from the principals map, never taken from the
 client. The header is honoured **only** when
 `CLICKGRAPH_RBAC_HTTP_HEADER_TRUST=true` is also set. Without it (the
 default) the header is ignored entirely: every HTTP caller is
-`anonymous`, so only `GET /health` is reachable over HTTP — startup does
-not error either way. **Set the trust variable only behind a
+`anonymous`, so only `GET /health` and `GET /ready` are reachable over HTTP —
+startup does not error either way. **Set the trust variable only behind a
 gateway/proxy that strips any client-supplied header and sets its own,
 or on a trusted network:** v1 has no HTTP credential verification, so
 anyone who can reach the port could otherwise name any principal,

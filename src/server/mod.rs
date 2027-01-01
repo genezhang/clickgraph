@@ -606,6 +606,8 @@ async fn run_server(mut app_state: AppState, config: ServerConfig) {
     let replay_needed = config.schema_persistence == SchemaPersistenceMode::Clickhouse
         && app_state.clickhouse_client.is_some();
     let background_replay = config.schema_replay_background && replay_needed;
+    // The names the config file declared, before a client can add others.
+    let configured_names = graph_catalog::list_available_schemas().await;
     if background_replay {
         app_state.schema_restore.begin();
     } else {
@@ -969,7 +971,7 @@ async fn run_server(mut app_state: AppState, config: ServerConfig) {
         let replay_state = app_state.clone();
         let replay_config = config.clone();
         tokio::spawn(async move {
-            schema_registry::replay(&replay_state, &replay_config).await;
+            schema_registry::replay_over(&replay_state, &replay_config, configured_names).await;
         });
     }
 

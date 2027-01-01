@@ -475,3 +475,20 @@ async fn unknown_schema_503_while_restoring_then_404() {
     let (status, _, _) = get_json(app, "DELETE", uri).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn the_schema_list_says_when_it_is_not_complete_yet() {
+    ensure_global_schemas().await;
+    let progress = Arc::new(SchemaRestoreProgress::new());
+    let cfg = flag_on_config();
+    let app = build_router(test_state(cfg.clone(), progress.clone()), &cfg);
+
+    progress.begin();
+    let (status, _, body) = get_json(app.clone(), "GET", "/schemas").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["schema_restore"], "in_progress");
+
+    progress.finish();
+    let (_, _, body) = get_json(app, "GET", "/schemas").await;
+    assert!(body.get("schema_restore").is_none(), "{body}");
+}
