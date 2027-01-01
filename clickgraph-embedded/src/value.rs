@@ -10,6 +10,10 @@ pub enum Value {
     Null,
     Bool(bool),
     Int64(i64),
+    /// A whole number above `i64::MAX` (a UInt64 column/id): kept exact
+    /// instead of degrading to `Float64` as a plain `i64` conversion
+    /// would. Numbers that fit `i64` still read back as `Int64`.
+    UInt64(u64),
     Float64(f64),
     String(String),
     /// Date in `YYYY-MM-DD` format (e.g., `"2024-01-15"`).
@@ -44,10 +48,22 @@ impl Value {
         }
     }
 
-    /// Return the value as an `i64`, or `None` if not an integer.
+    /// Return the value as an `i64`, or `None` if not an integer that
+    /// fits one.
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             Value::Int64(n) => Some(*n),
+            Value::UInt64(n) => i64::try_from(*n).ok(),
+            _ => None,
+        }
+    }
+
+    /// Return the value as a `u64`, or `None` if not a non-negative
+    /// integer.
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            Value::Int64(n) => u64::try_from(*n).ok(),
+            Value::UInt64(n) => Some(*n),
             _ => None,
         }
     }
@@ -79,6 +95,7 @@ impl Value {
             Value::Null => "Null",
             Value::Bool(_) => "Bool",
             Value::Int64(_) => "Int64",
+            Value::UInt64(_) => "UInt64",
             Value::Float64(_) => "Float64",
             Value::String(_) => "String",
             Value::Date(_) => "Date",
@@ -105,6 +122,7 @@ impl Value {
             Value::Bool(true) => Ok("1".to_string()),
             Value::Bool(false) => Ok("0".to_string()),
             Value::Int64(n) => Ok(n.to_string()),
+            Value::UInt64(n) => Ok(n.to_string()),
             Value::Float64(f) => Ok(f.to_string()),
             // Escape backslashes first, then single quotes, to prevent
             // backslash-quote injection (e.g., `\' OR 1=1--`).
@@ -192,6 +210,9 @@ impl From<JsonValue> for Value {
             JsonValue::Number(n) => {
                 if let Some(i) = n.as_i64() {
                     Value::Int64(i)
+                } else if let Some(u) = n.as_u64() {
+                    // Above i64::MAX: exact UInt64, never a lossy float.
+                    Value::UInt64(u)
                 } else {
                     Value::Float64(n.as_f64().unwrap_or(f64::NAN))
                 }
@@ -223,6 +244,7 @@ impl std::fmt::Display for Value {
             Value::Null => write!(f, "NULL"),
             Value::Bool(b) => write!(f, "{}", b),
             Value::Int64(n) => write!(f, "{}", n),
+            Value::UInt64(n) => write!(f, "{}", n),
             Value::Float64(n) => write!(f, "{}", n),
             Value::String(s) | Value::Date(s) | Value::Timestamp(s) | Value::UUID(s) => {
                 write!(f, "{}", s)
@@ -277,6 +299,20 @@ mod tests {
         assert_eq!(v, Value::Int64(42));
         assert_eq!(v.as_i64(), Some(42));
         assert_eq!(v.as_f64(), None);
+    }
+
+    #[test]
+    fn test_uint64_above_i64_max_stays_exact() {
+        let v = Value::from(serde_json::json!(18_446_744_073_709_551_001u64));
+        assert_eq!(v, Value::UInt64(18_446_744_073_709_551_001));
+        assert_eq!(v.as_u64(), Some(18_446_744_073_709_551_001));
+        assert_eq!(v.as_i64(), None);
+        assert_eq!(v.type_name(), "UInt64");
+        assert_eq!(v.to_string(), "18446744073709551001");
+        assert_eq!(v.to_sql_literal().unwrap(), "18446744073709551001");
+        // Values that fit i64 keep reading back as Int64.
+        assert_eq!(Value::from(json!(42)), Value::Int64(42));
+        assert_eq!(Value::UInt64(7).as_i64(), Some(7));
     }
 
     #[test]

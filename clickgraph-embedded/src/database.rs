@@ -345,6 +345,14 @@ impl Database {
         &self.schema
     }
 
+    /// The executor behind this database's connections, on the same
+    /// session (chdb allows one session per process, so a second
+    /// executor cannot be opened alongside). Lets a caller run raw SQL
+    /// inspection (e.g. `system.tables`) against the live session.
+    pub fn executor(&self) -> Arc<dyn QueryExecutor> {
+        Arc::clone(&self.executor)
+    }
+
     /// What loading the schema could not do and did without: the column
     /// types it could not read (docs/design/VALUE_TYPES.md T1), whose tables
     /// then translate as with unknown types. Empty when nothing was skipped.

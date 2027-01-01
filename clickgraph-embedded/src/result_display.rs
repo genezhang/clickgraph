@@ -69,6 +69,7 @@ pub fn format_value(val: &Value) -> String {
         Value::Null => "null".to_string(),
         Value::Bool(b) => if *b { "true" } else { "false" }.to_string(),
         Value::Int64(n) => n.to_string(),
+        Value::UInt64(n) => n.to_string(),
         Value::Float64(f) => format_float(*f),
         Value::String(s) => {
             // If the string looks like a JSON array, parse and format as a Cypher list.
