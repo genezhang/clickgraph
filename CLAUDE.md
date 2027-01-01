@@ -244,6 +244,7 @@ Five schema variations exist: Standard, FK-edge, Denormalized, Polymorphic, Comp
 | `CLICKGRAPH_SCHEMA_REPLAY_MAX_ROWS` | Boot-replay row budget (default 500): the oldest-first prefix up to the cap is restored; the exact overage is WARNed |
 | `CLICKGRAPH_SCHEMA_REPLAY_MAX_BYTES` | Boot-replay payload budget in bytes (default 67108864 = 64 MiB), enforced in the fetch itself |
 | `CLICKGRAPH_SCHEMA_REPLAY_BACKGROUND` | Opt-in (default false): bind the listeners first and restore the persisted schemas in the background (`docs/design/BOOT_REPLAY_BACKGROUND.md`). `/ready` answers 503 until done; use it as the readiness probe |
+| `CLICKGRAPH_SCHEMA_REFRESH_SECS` | Opt-in (default 0 = off): with persistence on, re-read the shared registry every N seconds, so that schemas registered or deleted on one server reach the others (`docs/configuration.md`) |
 | `CLICKGRAPH_CHDB_TESTS` | Set to `1` to enable chdb e2e tests |
 | `CLICKGRAPH_LLM_PROVIDER` | LLM provider for schema discovery (`anthropic` or `openai`) |
 | `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` | API keys for LLM schema discovery |

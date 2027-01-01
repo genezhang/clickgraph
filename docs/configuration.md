@@ -246,6 +246,55 @@ naming the principal (never the value). Two principals that munge to
 the same variable (`bob`/`BOB`, `a-b`/`a_b`) would share a password, so
 that combination is a startup error naming the collision.
 
+### Schema Persistence Across Replicas (Load Balancer Pattern)
+
+Runtime schema registrations (`POST /schemas/load`) can persist in a shared
+ClickHouse registry table (`CLICKGRAPH_SCHEMA_PERSISTENCE=clickhouse`,
+replayed at boot). Behind a load balancer with N stateless replicas sharing
+that one store, boot replay alone is not enough: a schema loaded through
+replica A would be invisible on replica B until B restarts. Enable periodic
+refresh on **every** replica:
+
+```bash
+export CLICKGRAPH_SCHEMA_PERSISTENCE=clickhouse
+export CLICKGRAPH_SCHEMA_REFRESH_SECS=60   # 0 (default) = off
+```
+
+Each interval, a replica re-reads the registry (bounded by the existing
+replay budgets: 500 rows / 64 MiB — that full re-read is the cost of this
+mode, roughly one bounded read per replica per interval) and converges:
+
+- a stored row whose `registered_at_ms` stamp is newer than the stamp this
+  replica has applied for that name is loaded (last-writer-wins by stamp);
+- a name this replica applied that a **complete** re-read no longer
+  contains was deleted on another replica and is removed locally (a
+  truncated fetch never deletes anything — absence only counts when the
+  fetch saw the whole table);
+- a live registration made on *this* replica wins over older or equal
+  stored stamps and is never clobbered by a refresh.
+
+Boot replay still runs first, before the listener binds or in the background
+(`CLICKGRAPH_SCHEMA_REPLAY_BACKGROUND=true`); refresh waits until it is done.
+Config-file schemas (`GRAPH_CONFIG_PATH`) always win: refresh neither
+overwrites nor removes them.
+
+A registry with more rows than `CLICKGRAPH_SCHEMA_REPLAY_MAX_ROWS` (default
+500) or `CLICKGRAPH_SCHEMA_REPLAY_MAX_BYTES` does not converge: the newest rows
+are the ones left out, and nothing is removed. Each refresh then logs a WARN;
+raise the budget.
+
+Residuals to know: stamps are wall-clock-derived (`registered_at_ms` from
+the writing replica's clock). A refresh moves a replica's next stamp past
+every stamp it has seen, so an overwrite wins over a row it has already read
+even if the other replica's clock is ahead. Two replicas writing the same name
+within one interval are still ordered by their clocks, so keep those
+NTP-synced; a same-millisecond rewrite can lose to the copy already applied. Deletions propagate by absence in a complete re-read, so there are
+no tombstone rows to clean up in the store; the only retained markers are
+tiny per-process entries for names deleted locally (one per distinct name,
+dropped when the name is later re-applied). Schemas registered locally with
+persistence off or with a failed store write are not tracked and are not
+removed by another replica's delete.
+
 ## Schema Configuration
 
 ### Single Schema (Traditional)

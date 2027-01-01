@@ -674,8 +674,10 @@ Semantics (Kafka Connect's `config.storage.topic` pattern, applied on ClickHouse
   they could reach a node without the table (or a local copy replay never reads).
 - **Restart restore goes through the same load path** as a live registration (same alias and
   cache semantics).
-- Single instance per registry table is the supported shape: multi-instance replay is out of
-  scope for v1 (`docs/design/SCHEMA_PERSISTENCE.md`).
+- **Several servers on one registry table**: each reads the table at boot only, unless
+  `CLICKGRAPH_SCHEMA_REFRESH_SECS` is set on all of them; then a schema registered or deleted on
+  one reaches the others within that interval. See
+  [Schema Persistence Across Replicas](../configuration.md#schema-persistence-across-replicas-load-balancer-pattern).
 
 **Examples:**
 

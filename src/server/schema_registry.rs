@@ -41,10 +41,15 @@
 //!   replay with a stated reason. A persisted store is a *runtime* ledger,
 //!   never a shadow of declared intent.
 //! - One boot, one pass: replay runs before the listener binds and is
-//!   read-only against the store. Multi-instance replay is out of scope;
-//!   single-instance deployments are the target (see the spec).
+//!   read-only against the store. Multi-instance convergence is opt-in
+//!   (`CLICKGRAPH_SCHEMA_REFRESH_SECS > 0`): a background loop periodically
+//!   re-reads the shared store and applies rows newer than this replica's
+//!   applied stamp (last-writer-wins by `registered_at_ms`), removing
+//!   locally applied schemas that a complete re-read no longer contains
+//!   (deleted on another replica). Default off: single-instance behavior
+//!   is byte-identical to before.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -437,6 +442,161 @@ pub fn partition_for_replay(
     (to_restore, shadowed)
 }
 
+// ------------------------------------------------- multi-instance refresh
+//
+// The stamp is the pre-existing `registered_at_ms` row field: strictly
+// increasing per writing process and seeded from the table high-water mark
+// at ensure time (see `next_registered_at_ms`), so no schema change is
+// needed. It remains a wall-clock-derived stamp across replicas: two
+// replicas can mint the same millisecond, and clock skew can order two
+// writes differently than they happened. Ordering is therefore
+// last-writer-wins by (stamp, name) — the same order the replay fetch
+// already uses — and skew is a documented residual, not a solved problem:
+// keep replica clocks NTP-synced. Ties at equal stamp for the same name
+// resolve to "already applied" (skip), so a tied rewrite converges on
+// whichever copy a replica applied first rather than flapping.
+
+/// What this replica last applied (or deleted) for a schema name, by the
+/// store row's `registered_at_ms` stamp. `Deleted` is a *local* marker
+/// only — the store itself hard-deletes rows (see `delete_inner`), and
+/// deletions propagate to other replicas by absence in a complete
+/// re-read, not by tombstone rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppliedStamp {
+    /// This replica applied (or itself wrote) the row at this stamp.
+    Live(u64),
+    /// This replica deleted the name when the store's newest row for it
+    /// carried this stamp. A fetched row at or below it must not
+    /// resurrect the schema here.
+    Deleted(u64),
+}
+
+/// One refresh row's verdict (pure — unit-tested).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshDecision {
+    Apply,
+    SkipConfigured,
+    SkipAlreadyApplied,
+    SkipDeleted,
+    SkipLiveWins,
+}
+
+/// Decide one fetched row against this replica's tracker (pure).
+///
+/// Precedence, in order: config-defined names are never overwritten by the
+/// store; a stamp at or below the applied stamp is already applied (for a
+/// `Live` marker) or was deleted at/after it (for a `Deleted` marker) —
+/// this is the "live registration on this replica wins over older stored
+/// rows" rule, and it also makes an older-stamped overwrite from a
+/// clock-skewed replica lose; a newer stamp applies (last-writer-wins);
+/// with no marker at all, a name that is already live locally keeps the
+/// live registration (the background boot-replay skip-live rule — its
+/// provenance is local or config, never this store), and a name that is
+/// not live applies.
+pub fn refresh_decision(
+    row_stamp: u64,
+    applied: Option<AppliedStamp>,
+    live: bool,
+    configured: bool,
+) -> RefreshDecision {
+    if configured {
+        return RefreshDecision::SkipConfigured;
+    }
+    match applied {
+        Some(AppliedStamp::Live(stamp)) if stamp >= row_stamp => {
+            RefreshDecision::SkipAlreadyApplied
+        }
+        Some(AppliedStamp::Deleted(stamp)) if stamp >= row_stamp => RefreshDecision::SkipDeleted,
+        Some(_) => RefreshDecision::Apply,
+        None => {
+            if live {
+                RefreshDecision::SkipLiveWins
+            } else {
+                RefreshDecision::Apply
+            }
+        }
+    }
+}
+
+/// Whether a replay fetch saw the whole table: every counted row was
+/// fetched and none vanished between the metadata and payload reads.
+/// Only a complete fetch may drive deletion reconciliation — on a
+/// truncated fetch, absence proves nothing.
+pub fn fetch_is_complete(fetch: &ReplayFetch) -> bool {
+    fetch.total_rows as usize == fetch.fetched && fetch.vanished == 0
+}
+
+/// The newest stamp in a fetch, whatever bucket its row is in (0: no rows).
+fn newest_stamp(fetch: &ReplayFetch) -> u64 {
+    fetch
+        .restorable
+        .iter()
+        .chain(&fetch.future_versioned)
+        .chain(&fetch.unknown_source)
+        .chain(&fetch.invalid_name)
+        .map(|row| row.registered_at_ms)
+        .max()
+        .unwrap_or(0)
+}
+
+/// What one refresh cycle should change in memory (pure — unit-tested).
+#[derive(Debug, Default)]
+pub struct RefreshPlan {
+    /// Rows to (re)load, in fetch order (oldest stamp first).
+    pub apply: Vec<Registration>,
+    /// Names to remove: locally `Live`-applied, absent from every bucket
+    /// of a complete fetch, and not config-defined. Sorted for
+    /// deterministic logs/tests.
+    pub remove: Vec<String>,
+}
+
+/// Plan one refresh cycle (pure): apply = rows `refresh_decision` admits;
+/// remove = absence-based deletion, only on a complete fetch. Presence in
+/// ANY fetch bucket (restorable, future-versioned, unknown-source,
+/// invalid-name) counts as present — a row this server cannot restore is
+/// still a row another replica wrote, and deleting the local copy over it
+/// would be wrong.
+pub fn plan_refresh(
+    applied: &HashMap<String, AppliedStamp>,
+    configured: &HashSet<String>,
+    live: &HashSet<String>,
+    fetch: &ReplayFetch,
+) -> RefreshPlan {
+    let mut apply = Vec::new();
+    for row in &fetch.restorable {
+        let decision = refresh_decision(
+            row.registered_at_ms,
+            applied.get(&row.name).copied(),
+            live.contains(&row.name),
+            configured.contains(&row.name),
+        );
+        if decision == RefreshDecision::Apply {
+            apply.push(row.clone());
+        }
+    }
+    let mut remove = Vec::new();
+    if fetch_is_complete(fetch) {
+        let present: HashSet<&str> = fetch
+            .restorable
+            .iter()
+            .chain(&fetch.future_versioned)
+            .chain(&fetch.unknown_source)
+            .chain(&fetch.invalid_name)
+            .map(|row| row.name.as_str())
+            .collect();
+        for (name, stamp) in applied {
+            if matches!(stamp, AppliedStamp::Live(_))
+                && !present.contains(name.as_str())
+                && !configured.contains(name)
+            {
+                remove.push(name.clone());
+            }
+        }
+        remove.sort();
+    }
+    RefreshPlan { apply, remove }
+}
+
 // -------------------------------------------------------------------- store
 
 /// The durable store strategy. A closed enum instead of a trait object: two
@@ -473,6 +633,16 @@ impl SchemaStore {
             };
         }
         SchemaStore::Off
+    }
+
+    /// The ClickHouse store behind this enum, if any. The refresh loop and
+    /// boot replay reach the tracker through here; `Off` has no tracker
+    /// because nothing was ever persisted or applied through it.
+    pub(crate) fn clickhouse_store(&self) -> Option<&ClickhouseSchemaStore> {
+        match self {
+            SchemaStore::Off => None,
+            SchemaStore::Clickhouse(store) => Some(store.as_ref()),
+        }
     }
 
     /// Persist a YAML registration. `Err` = the store refused — the
@@ -617,6 +787,18 @@ pub struct ClickhouseSchemaStore {
     /// time, raised by every write this process makes (see
     /// [`ClickhouseSchemaStore::next_registered_at_ms`]).
     registered_at_floor: AtomicU64,
+    /// Per-name applied stamps for multi-instance refresh (see
+    /// [`AppliedStamp`]): written by this store's own upserts/deletes, by
+    /// boot replay's successful restores, and by refresh cycles. Keyed by
+    /// schema name; `Deleted` markers are one tiny entry per distinct name
+    /// deleted during this process's life, replaced by `Live` if the name
+    /// is ever re-applied (refresh prunes a `Live` entry only when it
+    /// removes the schema by absence).
+    applied_stamps: tokio::sync::Mutex<HashMap<String, AppliedStamp>>,
+    /// Names declared by the config file at boot (captured by boot replay
+    /// before it restores anything): the store never overwrites or removes
+    /// these. Empty until boot replay runs.
+    configured_names: tokio::sync::Mutex<HashSet<String>>,
     /// Per-instance op bounds, defaulting to the module constants: the
     /// production paths run the shipped values; unit tests reach the same
     /// call sites with short bounds instead of a free fn that ignores the
@@ -641,6 +823,8 @@ impl ClickhouseSchemaStore {
             role_pool,
             table_prepared: tokio::sync::Mutex::new(None),
             registered_at_floor: AtomicU64::new(0),
+            applied_stamps: tokio::sync::Mutex::new(HashMap::new()),
+            configured_names: tokio::sync::Mutex::new(HashSet::new()),
             call_bound: STORE_CALL_TIMEOUT,
             replay_bound: REPLAY_READ_TIMEOUT,
         }
@@ -814,6 +998,57 @@ impl ClickhouseSchemaStore {
         }
     }
 
+    /// Keep this process's next stamps above every stamp seen in the store.
+    /// Another replica's clock can be ahead; without this, a row written here
+    /// afterwards would carry a lower stamp and lose to the older row, while
+    /// the caller is told it was persisted.
+    fn raise_registered_at_floor(&self, seen: u64) {
+        self.registered_at_floor.fetch_max(seen, Ordering::Relaxed);
+    }
+
+    // ------------------------------------------------------- refresh tracker
+
+    /// Record that this replica now serves the store row `name` at `stamp`
+    /// (own upsert, boot-replay restore, or refresh apply). Own upserts
+    /// record here so a later refresh re-reading that same row is an
+    /// idempotent skip, not a reload.
+    pub(crate) async fn record_applied(&self, name: &str, stamp: u64) {
+        self.applied_stamps
+            .lock()
+            .await
+            .insert(name.to_string(), AppliedStamp::Live(stamp));
+    }
+
+    /// Record a local delete: the marker blocks resurrection from a stale
+    /// fetch snapshot taken before the delete landed in the store.
+    pub(crate) async fn record_deleted(&self, name: &str, stamp: u64) {
+        self.applied_stamps
+            .lock()
+            .await
+            .insert(name.to_string(), AppliedStamp::Deleted(stamp));
+    }
+
+    /// Drop a name's tracker entry (refresh confirmed it absent from a
+    /// complete fetch and removed it locally; a future registration of the
+    /// name then applies from scratch).
+    pub(crate) async fn prune_applied(&self, name: &str) {
+        self.applied_stamps.lock().await.remove(name);
+    }
+
+    /// Boot replay's capture of the config-declared names (taken before any
+    /// restore, so only config-file schemas are in it).
+    pub(crate) async fn note_configured_names(&self, names: &[String]) {
+        *self.configured_names.lock().await = names.iter().cloned().collect();
+    }
+
+    pub(crate) async fn applied_snapshot(&self) -> HashMap<String, AppliedStamp> {
+        self.applied_stamps.lock().await.clone()
+    }
+
+    pub(crate) async fn configured_snapshot(&self) -> HashSet<String> {
+        self.configured_names.lock().await.clone()
+    }
+
     async fn upsert(
         &self,
         name: &str,
@@ -838,13 +1073,14 @@ impl ClickhouseSchemaStore {
     ) -> Result<(), String> {
         let client = self.client_for_write(role).await;
         self.ensure_table(&client).await?;
+        let stamp = self.next_registered_at_ms();
         let row = Registration {
             name: name.to_string(),
             source: source.to_string(),
             format: format.to_string(),
             payload,
             registry_version: REGISTRY_VERSION,
-            registered_at_ms: self.next_registered_at_ms(),
+            registered_at_ms: stamp,
         };
         let mut insert = client
             .insert(REGISTRY_TABLE)
@@ -857,6 +1093,10 @@ impl ClickhouseSchemaStore {
             .end()
             .await
             .map_err(|e| format!("registry insert failed: {e}"))?;
+        // This replica wrote (and serves) exactly this row: a refresh
+        // re-reading it must skip, not reload. Recorded only on success —
+        // a failed write leaves the tracker at the previous stamp.
+        self.record_applied(name, stamp).await;
         Ok(())
     }
 
@@ -1176,6 +1416,12 @@ impl ClickhouseSchemaStore {
                 .await
                 .map_err(|e| format!("registry read after the delete failed: {e}"))?;
             if survivors == 0 {
+                // Local deletion marker at the newest stamp the delete
+                // removed: a refresh holding a pre-delete fetch snapshot
+                // must not resurrect the name from it. (Other replicas
+                // learn of the delete by absence in a complete re-read;
+                // the store row itself stays hard-deleted, as before.)
+                self.record_deleted(name, newest).await;
                 return Ok(true);
             }
             log::warn!(
@@ -1411,7 +1657,16 @@ pub(crate) async fn replay_one_row(
             )
             .await
             {
-                Ok(()) => ReplayRowOutcome::Restored,
+                Ok(()) => {
+                    // Seed the refresh tracker while the row's turn still
+                    // holds: this replica now serves the row at its stamp, so
+                    // a refresh skips it until a newer one appears. A failed
+                    // restore records nothing, and the refresh retries it.
+                    if let Some(store) = app_state.schema_store.clickhouse_store() {
+                        store.record_applied(&row.name, row.registered_at_ms).await;
+                    }
+                    ReplayRowOutcome::Restored
+                }
                 Err(e) => ReplayRowOutcome::Failed(e),
             }
         }
@@ -1471,6 +1726,13 @@ pub async fn replay_over(
     }
     // Background mode: the flag is on and a real store exists (the early
     // return above is the "replay unnecessary" case, phase stays `off`).
+    // The refresh loop must never overwrite or remove a schema the config file
+    // declares. Before the fetch, so that it also knows them when that fails.
+    if let Some(clickhouse_store) = store.clickhouse_store() {
+        clickhouse_store
+            .note_configured_names(&configured_names)
+            .await;
+    }
     // `_finish` ends the phase on every exit — degraded endings (fetch
     // failure, failed/skipped rows, a panic) end `complete`, never stuck.
     let background = config.schema_replay_background;
@@ -1654,6 +1916,203 @@ pub async fn replay_over(
             lost_between_reads: fetch.vanished,
             failed_names: &failed_names,
         }
+    );
+}
+
+// ------------------------------------------------------------ refresh loop
+
+/// One multi-instance refresh cycle: re-read the shared store under the
+/// boot-replay budgets, plan against this replica's tracker
+/// ([`plan_refresh`]), and execute the plan — each row under the same
+/// `schema_registry_gate` the admin handlers hold, re-deciding under the
+/// gate so a local load/delete that landed between the fetch and the lock
+/// wins. Boot-replay progress state is deliberately NOT touched: refresh
+/// is steady-state convergence, not restoration.
+///
+/// Cost, honestly: every cycle transfers up to the full replay budgets
+/// (500 rows / 64 MiB) of payloads even when nothing changed — the
+/// two-phase fetch only saves the payloads of rows the gate refuses, and
+/// restorable rows' payloads always cross the wire. At the shipped caps
+/// that is one bounded read per interval per replica; a watermark
+/// (`registered_at_ms > last`) fetch would avoid it but cannot express
+/// deletions, which is why the full re-read wins at this scale.
+///
+/// Convergence races are bounded by the next cycle: a row deleted on
+/// another replica between this cycle's fetch and its gate turn can be
+/// applied once (stamp recorded), then removed by the next complete
+/// fetch's absence reconciliation.
+pub async fn refresh_once(
+    app_state: &super::AppState,
+    config: &ServerConfig,
+) -> Result<(), String> {
+    let Some(store) = app_state.schema_store.clickhouse_store() else {
+        return Ok(());
+    };
+    // A background boot replay restores the same rows; let it finish first.
+    if app_state.schema_restore.is_in_progress() {
+        return Ok(());
+    }
+    // Before the fetch: a schema registered while it runs is not in the
+    // fetched rows, and must not look like one that was deleted.
+    let applied = store.applied_snapshot().await;
+    let fetch = store
+        .load_replay_rows(
+            config.schema_replay_max_rows,
+            config.schema_replay_max_bytes,
+        )
+        .await?;
+    store.raise_registered_at_floor(newest_stamp(&fetch));
+    let complete = fetch_is_complete(&fetch);
+    if !complete {
+        log::warn!(
+            "schema refresh: fetch incomplete ({fetched} of {total} rows, \
+             {vanished} vanished) — deletion reconciliation skipped this round",
+            fetched = fetch.fetched,
+            total = fetch.total_rows,
+            vanished = fetch.vanished,
+        );
+    }
+    let live: HashSet<String> = graph_catalog::list_available_schemas()
+        .await
+        .into_iter()
+        .collect();
+    let configured = store.configured_snapshot().await;
+    let plan = plan_refresh(&applied, &configured, &live, &fetch);
+
+    let mut n_applied = 0usize;
+    for row in &plan.apply {
+        let _gate = app_state.schema_registry_gate.clone().lock_owned().await;
+        // Re-decide under the gate against fresh tracker/live state: a
+        // local load or delete that raced the fetch wins over this row.
+        let live_now = graph_catalog::schema_exists(&row.name).await;
+        let applied_now = store.applied_snapshot().await;
+        let decision = refresh_decision(
+            row.registered_at_ms,
+            applied_now.get(&row.name).copied(),
+            live_now,
+            configured.contains(&row.name),
+        );
+        if decision != RefreshDecision::Apply {
+            continue;
+        }
+        let outcome = match row.format.as_str() {
+            FORMAT_YAML => {
+                graph_catalog::load_schema_from_content(
+                    &row.name,
+                    &row.payload,
+                    app_state.clickhouse_client.clone(),
+                    false,
+                )
+                .await
+            }
+            other => Err(format!("unknown registry format '{other}'")),
+        };
+        match outcome {
+            Ok(()) => {
+                store.record_applied(&row.name, row.registered_at_ms).await;
+                invalidate_query_cache(&row.name);
+                n_applied += 1;
+                log::info!(
+                    "schema refresh: applied '{}' from another replica (stamp {})",
+                    log_safe(&row.name),
+                    row.registered_at_ms
+                );
+            }
+            Err(e) => {
+                // No tracker record: the next cycle retries this row.
+                log::warn!(
+                    "schema refresh: could not apply '{}' ({reason}); will retry next cycle",
+                    log_safe(&row.name),
+                    reason = log_safe(&e)
+                );
+            }
+        }
+    }
+
+    let mut n_removed = 0usize;
+    for name in &plan.remove {
+        let _gate = app_state.schema_registry_gate.clone().lock_owned().await;
+        // Re-check under the gate: the plan holds only for the registration
+        // it was made for. A load or delete here since then has changed the
+        // stamp, and the next cycle decides about that one.
+        if store.applied_snapshot().await.get(name) != applied.get(name) {
+            continue;
+        }
+        match graph_catalog::remove_schema(name).await {
+            Ok(()) => {
+                store.prune_applied(name).await;
+                invalidate_query_cache(name);
+                n_removed += 1;
+                log::info!(
+                    "schema refresh: removed '{}' (deleted on another replica)",
+                    log_safe(name)
+                );
+            }
+            Err(_) if !graph_catalog::schema_exists(name).await => {
+                // Already gone locally (e.g. a local delete pruned nothing
+                // because the handler path records Deleted — converge the
+                // tracker anyway so the name does not linger as Live).
+                store.prune_applied(name).await;
+            }
+            Err(e) => {
+                log::warn!(
+                    "schema refresh: could not remove '{}' ({reason}); will retry next cycle",
+                    log_safe(name),
+                    reason = log_safe(&e)
+                );
+            }
+        }
+    }
+
+    if n_applied > 0 || n_removed > 0 {
+        log::info!("schema refresh: applied {n_applied}, removed {n_removed}");
+    }
+    Ok(())
+}
+
+fn invalidate_query_cache(schema_name: &str) {
+    if let Some(cache) = super::GLOBAL_QUERY_CACHE.get() {
+        cache.invalidate_schema(schema_name);
+        log::info!("Cache invalidated for schema: {}", log_safe(schema_name));
+    }
+}
+
+/// Spawn the periodic refresh loop when `CLICKGRAPH_SCHEMA_REFRESH_SECS > 0`
+/// and this server mode has a persistent store. Call once per boot, after
+/// boot replay (the initial pass still applies first — refresh is
+/// steady-state convergence on top of it). The task ends with the process;
+/// a failed cycle logs WARN and the loop continues.
+pub fn spawn_refresh_loop(app_state: &super::AppState, config: &ServerConfig) {
+    if config.schema_refresh_secs == 0 {
+        return;
+    }
+    if app_state.schema_store.clickhouse_store().is_none() {
+        log::warn!(
+            "CLICKGRAPH_SCHEMA_REFRESH_SECS={} but this server has no persistent \
+             schema store (mode '{:?}' or no ClickHouse client) — periodic schema \
+             refresh stays off; it requires CLICKGRAPH_SCHEMA_PERSISTENCE=clickhouse",
+            config.schema_refresh_secs,
+            config.schema_persistence,
+        );
+        return;
+    }
+    let state = app_state.clone();
+    let cfg = config.clone();
+    let interval = Duration::from_secs(config.schema_refresh_secs);
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.tick().await; // first cycle after one full interval
+        loop {
+            ticker.tick().await;
+            if let Err(e) = refresh_once(&state, &cfg).await {
+                log::warn!("schema refresh cycle failed ({e}); will retry next interval");
+            }
+        }
+    });
+    log::info!(
+        "schema refresh: multi-instance convergence on every {}s \
+         (CLICKGRAPH_SCHEMA_REFRESH_SECS)",
+        config.schema_refresh_secs
     );
 }
 
@@ -1987,6 +2446,237 @@ mod tests {
         );
         assert_eq!(log_safe("carriage-return\r"), "carriage-return?");
         assert_eq!(log_safe("normal-name.0"), "normal-name.0");
+    }
+
+    // ------------------------------------------- multi-instance refresh (RED pins, task 48)
+
+    #[test]
+    fn refresh_decision_is_stamp_ordered_last_writer_wins() {
+        // Newer stored stamp applies over an older applied registration.
+        assert_eq!(
+            refresh_decision(200, Some(AppliedStamp::Live(100)), true, false),
+            RefreshDecision::Apply
+        );
+        // Equal stamp: already applied — idempotent skip.
+        assert_eq!(
+            refresh_decision(100, Some(AppliedStamp::Live(100)), true, false),
+            RefreshDecision::SkipAlreadyApplied
+        );
+        // Older stored stamp loses to this replica's newer registration
+        // (clock-skewed overwrite on another replica must not regress us).
+        assert_eq!(
+            refresh_decision(50, Some(AppliedStamp::Live(100)), true, false),
+            RefreshDecision::SkipAlreadyApplied
+        );
+        // No applied entry + not live: a schema learned from another replica.
+        assert_eq!(
+            refresh_decision(100, None, false, false),
+            RefreshDecision::Apply
+        );
+        // No applied entry + live locally: the live registration wins over
+        // the stored row (background boot-replay skip-live rule), whatever
+        // the stored stamp — we never applied this name from the store, so
+        // its provenance is local/config and a refresh must not clobber it.
+        assert_eq!(
+            refresh_decision(999, None, true, false),
+            RefreshDecision::SkipLiveWins
+        );
+        // Config-defined names are never overwritten by the store.
+        assert_eq!(
+            refresh_decision(999, Some(AppliedStamp::Live(1)), true, true),
+            RefreshDecision::SkipConfigured
+        );
+        assert_eq!(
+            refresh_decision(999, None, false, true),
+            RefreshDecision::SkipConfigured
+        );
+    }
+
+    #[test]
+    fn refresh_decision_deleted_marker_blocks_stale_rows_but_not_recreations() {
+        // A locally deleted name (marker at the deleted row's stamp): a
+        // stale fetched copy at or below the marker must not resurrect it.
+        assert_eq!(
+            refresh_decision(100, Some(AppliedStamp::Deleted(100)), false, false),
+            RefreshDecision::SkipDeleted
+        );
+        assert_eq!(
+            refresh_decision(90, Some(AppliedStamp::Deleted(100)), false, false),
+            RefreshDecision::SkipDeleted
+        );
+        // A genuinely newer re-registration after the delete applies.
+        assert_eq!(
+            refresh_decision(101, Some(AppliedStamp::Deleted(100)), false, false),
+            RefreshDecision::Apply
+        );
+    }
+
+    fn fetch_of(rows: Vec<Registration>, total: u64, vanished: usize) -> ReplayFetch {
+        let fetched = rows.len();
+        ReplayFetch {
+            restorable: rows,
+            future_versioned: Vec::new(),
+            unknown_source: Vec::new(),
+            invalid_name: Vec::new(),
+            total_rows: total,
+            fetched,
+            vanished,
+        }
+    }
+
+    #[test]
+    fn plan_refresh_removes_absent_names_only_on_a_complete_fetch() {
+        let applied: HashMap<String, AppliedStamp> = [("gone".to_string(), AppliedStamp::Live(10))]
+            .into_iter()
+            .collect();
+        let configured = std::collections::HashSet::new();
+        let live: std::collections::HashSet<String> = ["gone".to_string()].into_iter().collect();
+
+        // Complete fetch, name absent everywhere: another replica deleted it.
+        let plan = plan_refresh(&applied, &configured, &live, &fetch_of(vec![], 0, 0));
+        assert_eq!(plan.remove, vec!["gone".to_string()]);
+        assert!(plan.apply.is_empty());
+
+        // Truncated fetch (over budget): absence proves nothing — no removal.
+        let plan = plan_refresh(&applied, &configured, &live, &fetch_of(vec![], 5, 0));
+        assert!(
+            plan.remove.is_empty(),
+            "truncated fetch must skip deletion reconciliation"
+        );
+
+        // A row lost between the metadata and payload reads: also incomplete.
+        let plan = plan_refresh(&applied, &configured, &live, &fetch_of(vec![], 0, 1));
+        assert!(
+            plan.remove.is_empty(),
+            "vanished rows make the fetch incomplete"
+        );
+
+        // Present in a non-restorable bucket still counts as present.
+        let mut fetch = fetch_of(vec![], 1, 0);
+        fetch.future_versioned = vec![row("gone", 10)];
+        fetch.fetched = 1;
+        let plan = plan_refresh(&applied, &configured, &live, &fetch);
+        assert!(
+            plan.remove.is_empty(),
+            "present (future-versioned) is not absent"
+        );
+    }
+
+    #[test]
+    fn plan_refresh_never_removes_configured_names() {
+        let applied: HashMap<String, AppliedStamp> = [("cfg".to_string(), AppliedStamp::Live(10))]
+            .into_iter()
+            .collect();
+        let configured: std::collections::HashSet<String> =
+            ["cfg".to_string()].into_iter().collect();
+        let live: std::collections::HashSet<String> = ["cfg".to_string()].into_iter().collect();
+        let plan = plan_refresh(&applied, &configured, &live, &fetch_of(vec![], 0, 0));
+        assert!(
+            plan.remove.is_empty(),
+            "config file wins: never removed by refresh"
+        );
+    }
+
+    /// Two simulated replicas sharing one fake store (a name → row map).
+    /// Each replica has its own memory map and applied-stamp tracker, exactly
+    /// the per-process state the production refresh maintains; the plan/apply
+    /// logic under test is the production `plan_refresh`.
+    #[test]
+    fn two_replicas_converge_through_the_shared_store() {
+        struct Replica {
+            memory: HashMap<String, String>,
+            applied: HashMap<String, AppliedStamp>,
+            configured: std::collections::HashSet<String>,
+        }
+        impl Replica {
+            fn new(configured: &[&str]) -> Self {
+                Self {
+                    memory: HashMap::new(),
+                    applied: HashMap::new(),
+                    configured: configured.iter().map(|s| s.to_string()).collect(),
+                }
+            }
+            fn local_load(&mut self, store: &mut HashMap<String, Registration>, r: &Registration) {
+                self.memory.insert(r.name.clone(), r.payload.clone());
+                self.applied
+                    .insert(r.name.clone(), AppliedStamp::Live(r.registered_at_ms));
+                store.insert(r.name.clone(), r.clone());
+            }
+            fn local_delete(
+                &mut self,
+                store: &mut HashMap<String, Registration>,
+                name: &str,
+                deleted_stamp: u64,
+            ) {
+                self.memory.remove(name);
+                self.applied
+                    .insert(name.to_string(), AppliedStamp::Deleted(deleted_stamp));
+                store.remove(name);
+            }
+            fn refresh(&mut self, store: &HashMap<String, Registration>) {
+                let rows: Vec<Registration> = store.values().cloned().collect();
+                let total = rows.len() as u64;
+                let fetch = fetch_of(rows, total, 0);
+                let live: std::collections::HashSet<String> = self.memory.keys().cloned().collect();
+                let plan = plan_refresh(&self.applied, &self.configured, &live, &fetch);
+                for row in plan.apply {
+                    self.memory.insert(row.name.clone(), row.payload.clone());
+                    self.applied
+                        .insert(row.name.clone(), AppliedStamp::Live(row.registered_at_ms));
+                }
+                for name in plan.remove {
+                    self.memory.remove(&name);
+                    self.applied.remove(&name);
+                }
+            }
+        }
+
+        let mut store: HashMap<String, Registration> = HashMap::new();
+        let mut a = Replica::new(&["cfg"]);
+        let mut b = Replica::new(&["cfg"]);
+        let mk = |name: &str, payload: &str, stamp: u64| Registration {
+            payload: payload.to_string(),
+            ..row(name, stamp)
+        };
+
+        // A loads X; B gains it on refresh without restart.
+        a.local_load(&mut store, &mk("x", "x-v1", 100));
+        b.refresh(&store);
+        assert_eq!(b.memory.get("x").map(String::as_str), Some("x-v1"));
+
+        // A overwrites X with an OLDER stamp: B keeps its newer content.
+        store.insert("x".into(), mk("x", "x-stale", 50));
+        b.refresh(&store);
+        assert_eq!(b.memory.get("x").map(String::as_str), Some("x-v1"));
+
+        // A overwrites X with a newer stamp: B sees the new content.
+        a.local_load(&mut store, &mk("x", "x-v2", 200));
+        b.refresh(&store);
+        assert_eq!(b.memory.get("x").map(String::as_str), Some("x-v2"));
+
+        // A deletes X: B loses it on the next refresh (complete fetch).
+        a.local_delete(&mut store, "x", 200);
+        b.refresh(&store);
+        assert!(
+            !b.memory.contains_key("x"),
+            "deletion must propagate: {:?}",
+            b.memory
+        );
+
+        // Live-wins: B loads Y locally without a store write (no applied
+        // entry from B's perspective afterwards simulate by forgetting the
+        // tracker entry), a stored Y exists — refresh must not clobber.
+        b.memory.insert("y".into(), "y-live".into());
+        store.insert("y".into(), mk("y", "y-stored", 10));
+        b.refresh(&store);
+        assert_eq!(b.memory.get("y").map(String::as_str), Some("y-live"));
+
+        // Deleted-marker: B deletes Y (marker 10); a stale stored copy at
+        // stamp 10 reappearing must not resurrect it on B.
+        b.local_delete(&mut store, "y", 10);
+        store.insert("y".into(), mk("y", "y-stored", 10));
+        b.refresh(&store);
+        assert!(!b.memory.contains_key("y"));
     }
 
     #[test]
@@ -3134,6 +3824,107 @@ mod mutation_tests {
                 Err((status, value))
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_schema_registered_while_a_refresh_reads_the_store_stays_registered() {
+        ensure_globals().await;
+        let fake = FakeClickHouse::spawn().await;
+        let app = app_state(fake.client(), None, persisted_config());
+        let (before, during) = (unique_name("before"), unique_name("during"));
+        register(&app, &before).await;
+
+        // The refresh has read which rows there are, and waits for their
+        // payloads, when the second schema is registered.
+        fake.set_hang_on("SELECT name, registered_at_ms, payload");
+        let refreshing = tokio::spawn({
+            let app = app.clone();
+            async move { refresh_once(&app, &app.config).await }
+        });
+        fake.wait_for("the payload read", Duration::from_secs(10), |reqs| {
+            reqs.iter()
+                .any(|r| r.sql.contains("SELECT name, registered_at_ms, payload"))
+        })
+        .await;
+        register(&app, &during).await;
+        fake.release();
+        refreshing.await.expect("joins").expect("refreshes");
+
+        for name in [&before, &during] {
+            assert!(
+                graph_catalog::schema_exists(name).await,
+                "'{name}' is registered here and stored: a refresh must keep it"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refresh_waits_for_a_background_restore_and_then_removes_what_is_gone() {
+        ensure_globals().await;
+        let fake = FakeClickHouse::spawn().await;
+        let app = app_state(
+            fake.client(),
+            None,
+            ServerConfig {
+                schema_replay_background: true,
+                ..persisted_config()
+            },
+        );
+        let name = unique_name("restored");
+        fake.shared.rows.lock().unwrap().push(Registration {
+            payload: tiny_yaml(&name),
+            ..stored_row(&name, 1_700_000_000_001)
+        });
+
+        app.schema_restore.begin();
+        refresh_once(&app, &app.config).await.expect("waits");
+        assert!(
+            fake.requests_snapshot().is_empty(),
+            "no read while restoring"
+        );
+
+        // Restored from the store, so a delete on another replica removes it.
+        replay_over(&app, &app.config, Vec::new()).await;
+        assert!(graph_catalog::schema_exists(&name).await, "restored");
+        refresh_once(&app, &app.config).await.expect("refreshes");
+        assert!(graph_catalog::schema_exists(&name).await, "still stored");
+        fake.shared.rows.lock().unwrap().clear();
+        refresh_once(&app, &app.config).await.expect("refreshes");
+        assert!(!graph_catalog::schema_exists(&name).await, "deleted there");
+    }
+
+    #[tokio::test]
+    async fn an_overwrite_here_outranks_a_row_from_a_replica_whose_clock_is_ahead() {
+        ensure_globals().await;
+        let fake = FakeClickHouse::spawn().await;
+        let app = app_state(fake.client(), None, persisted_config());
+        // This process has seeded its stamps before the other row appears.
+        register(&app, &unique_name("seeds-the-floor")).await;
+        let name = unique_name("skewed");
+        let ahead = Registration::now_ms() + 3_600_000;
+        fake.shared.rows.lock().unwrap().push(Registration {
+            payload: tiny_yaml(&name),
+            ..stored_row(&name, ahead)
+        });
+        refresh_once(&app, &app.config).await.expect("refreshes");
+
+        register(&app, &name).await;
+        let stored = fake.rows_snapshot();
+        let row = stored.iter().find(|r| r.name == name).expect("stored");
+        assert!(
+            row.registered_at_ms > ahead,
+            "the overwrite must replace the older row, not lose to it"
+        );
+    }
+
+    /// Register a schema the way `POST /schemas/load` does.
+    async fn register(app: &Arc<AppState>, name: &str) {
+        let body = body_json(
+            load_schema_handler(State(app.clone()), Json(load_request(name, None))).await,
+        )
+        .await
+        .expect("load 200");
+        assert_eq!(body["persisted"], serde_json::json!(true), "{body}");
     }
 
     #[tokio::test]
