@@ -375,7 +375,14 @@ pub(super) fn path_cte(schema: &GraphSchema, call: PathCall<'_>) -> Result<PathC
             },
             rel: match call.rel_values {
                 true => Some((
-                    super::value::table_rel_object(&g, call.edge, call.rel_type, REL, &call.ends)?,
+                    super::value::table_rel_object(
+                        &g,
+                        call.edge,
+                        call.rel_type,
+                        REL,
+                        &call.ends,
+                        &Default::default(),
+                    )?,
                     (g.list)(&[]),
                 )),
                 false => None,
@@ -589,7 +596,14 @@ pub(super) fn expanded_path_cte(
                 false => arr(&rels
                     .iter()
                     .map(|a| {
-                        super::value::table_rel_object(g, call.edge, call.rel_type, a, &call.ends)
+                        super::value::table_rel_object(
+                            g,
+                            call.edge,
+                            call.rel_type,
+                            a,
+                            &call.ends,
+                            &Default::default(),
+                        )
                     })
                     .collect::<Result<Vec<_>, _>>()?),
             };
@@ -971,6 +985,7 @@ impl PathCall<'_> {
                 self.rel_type,
                 &rel_alias,
                 &self.ends,
+                &Default::default(),
             )?),
             None => None,
         };

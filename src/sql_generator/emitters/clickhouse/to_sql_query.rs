@@ -3050,8 +3050,13 @@ impl RenderExpr {
                     // position) or `PropertyAccess("a", "*")` (projection
                     // position). Returns the alias.
                     fn bare_node_alias(e: &RenderExpr) -> Option<&str> {
+                        // #1698: an internal `__cg_` alias is a value (an
+                        // ARRAY JOIN element of an array-valued end), never
+                        // a bare node: its equality is a value equality.
                         match e {
-                            RenderExpr::TableAlias(t) => Some(t.0.as_str()),
+                            RenderExpr::TableAlias(t) if !t.0.starts_with("__cg_") => {
+                                Some(t.0.as_str())
+                            }
                             RenderExpr::PropertyAccessExp(p) if p.column.raw() == "*" => {
                                 Some(p.table_alias.0.as_str())
                             }

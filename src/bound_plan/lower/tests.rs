@@ -902,6 +902,99 @@ fn coupled_expansion_survives_an_optional_drive() {
     assert!(got.contains("__cg_v3_answers AS \"rip.ip\""), "{got}");
 }
 
+/// #1698 shape 1: two relationships into the same array-valued node in one
+/// MATCH: the second relationship's scan expands its own column too, so
+/// its tie (and the pair's uniqueness) compares element with element,
+/// never the raw array with the first scan's element.
+#[test]
+fn coupled_second_pattern_at_same_array_node_expands_its_own_scan() {
+    let schema = coupled_schema("      column_types: {answers: \"Array(String)\"}\n");
+    for q in [
+        "MATCH (d1:Domain)-[:RESOLVED_TO]->(rip:ResolvedIP), \
+         (d2:Domain)-[:RESOLVED_TO]->(rip) RETURN d1.name, d2.name, rip.ip",
+        "MATCH (d1:Domain)-[:RESOLVED_TO]->(rip:ResolvedIP)\
+         <-[:RESOLVED_TO]-(d2:Domain) RETURN d1.name, d2.name, rip.ip",
+    ] {
+        let got = lowered(q, &schema, &LowerOptions::default());
+        assert!(
+            got.contains("ARRAY JOIN v4.answers") || got.contains("ARRAY JOIN v3.answers"),
+            "{q}\n{got}"
+        );
+        assert!(
+            got.contains("__cg_v4_answers = __cg_v1_answers")
+                || got.contains("__cg_v3_answers = __cg_v1_answers"),
+            "{q}\n{got}"
+        );
+        assert!(!got.contains("v4.answers ="), "{q}\n{got}");
+        assert!(!got.contains("v3.answers ="), "{q}\n{got}");
+        assert!(!got.contains("<> v4.answers"), "{q}\n{got}");
+        assert!(!got.contains("<> v3.answers"), "{q}\n{got}");
+    }
+}
+
+/// #1698 shape 2: the array-valued node carried through WITH and matched
+/// again: the new relationship's scan expands, and its tie (and `id()` of
+/// it, shape 3) reads the element.
+#[test]
+fn coupled_rematch_after_with_expands_the_new_scan() {
+    let schema = coupled_schema("      column_types: {answers: \"Array(String)\"}\n");
+    let got = lowered(
+        "MATCH (d:Domain)-[:RESOLVED_TO]->(rip:ResolvedIP) WITH rip \
+         MATCH (d2:Domain)-[r2:RESOLVED_TO]->(rip) RETURN rip.ip, d2.name, id(r2)",
+        &schema,
+        &LowerOptions::default(),
+    );
+    assert!(
+        got.contains("ARRAY JOIN v5.answers AS __cg_v5_answers"),
+        "{got}"
+    );
+    assert!(!got.contains("v5.answers = w1"), "{got}");
+    assert!(got.contains("toString(__cg_v5_answers)"), "{got}");
+    assert!(!got.contains("toString(v5.answers)"), "{got}");
+}
+
+/// #1698 shape 4: an exact-range variable-length relationship over the
+/// coupled edge: its relationships relation ARRAY JOINs the array end, so
+/// the walk's end columns are elements (as the expanded node relation's
+/// are), one relationship per answer.
+#[test]
+fn coupled_exact_range_walk_expands_the_array_end() {
+    let schema = coupled_schema("      column_types: {answers: \"Array(String)\"}\n");
+    let got = lowered(
+        "MATCH (d:Domain)-[:RESOLVED_TO*1..1]->(rip:ResolvedIP) RETURN d.name, rip.ip",
+        &schema,
+        &LowerOptions::default(),
+    );
+    assert!(
+        got.contains("ARRAY JOIN e.answers AS __cg_e_answers"),
+        "{got}"
+    );
+    assert!(!got.contains("e.answers AS \"__cg_end_0\""), "{got}");
+    assert!(!got.contains("e.answers AS \"__cg_to_0\""), "{got}");
+    assert!(!got.contains("e.answers AS \"__cg_rid_1\""), "{got}");
+}
+
+/// #1698 shape 5: an undirected relationship with no labels meeting at the
+/// array-valued node: its relationships union ARRAY JOINs the array end
+/// in every arm, so neither orientation's start/end is the raw array.
+#[test]
+fn coupled_bare_undirected_expands_the_array_end() {
+    let schema = coupled_schema("      column_types: {answers: \"Array(String)\"}\n");
+    let got = lowered(
+        "MATCH (d)-[:RESOLVED_TO]-(x) RETURN count(*) AS c",
+        &schema,
+        &LowerOptions::default(),
+    );
+    assert_eq!(
+        got.matches("ARRAY JOIN e.answers AS __cg_e_answers")
+            .count(),
+        2,
+        "{got}"
+    );
+    assert!(!got.contains("e.answers AS \"__cg_end_0\""), "{got}");
+    assert!(!got.contains("e.answers AS \"__cg_start_0\""), "{got}");
+}
+
 #[test]
 fn a_closed_pattern_ties_one_scan_twice() {
     has(
