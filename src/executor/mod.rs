@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 pub mod errors;
+pub mod host_segment;
 pub mod remote;
 pub use errors::ExecutorError;
 
@@ -54,6 +55,13 @@ pub trait QueryExecutor: Send + Sync {
         format: &str,
         role: Option<&str>,
     ) -> Result<String, ExecutorError>;
+
+    /// Whether a readiness probe may send this backend a `SELECT 1` every few
+    /// seconds. Backends where that costs money or waits behind a running
+    /// query say no.
+    fn can_ping(&self) -> bool {
+        true
+    }
 
     /// Downcast hook for callers that need a backend's concrete capabilities
     /// beyond this trait — currently only the Databricks executor, whose

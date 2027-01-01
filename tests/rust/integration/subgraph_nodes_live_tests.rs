@@ -132,6 +132,7 @@ async fn bi_10_subgraph_nodes_difference_on_live_clickhouse() {
         println!("skipping: CLICKHOUSE_URL not set (offline suite)");
         return;
     }
+    let _guard = crate::LDBC_LIVE_LOCK.lock().await;
     setup().await;
     let sql = clickgraph::clickhouse_query_generator::cypher_to_sql(BI_10, &schema()).unwrap();
     let text = post(&sql).await;

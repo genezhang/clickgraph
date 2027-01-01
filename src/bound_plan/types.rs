@@ -208,6 +208,40 @@ impl Projection {
     }
 }
 
+/// The declared type of a host-segment output (#1585 slice 2): what the
+/// segment executor produces and what the next SQL stage's typing reads
+/// of the variable (a map key's DOUBLE proof, a list's element type).
+#[derive(Debug, Clone, PartialEq)]
+pub enum SegType {
+    Int,
+    Float,
+    Str,
+    Bool,
+    List(Box<SegType>),
+}
+
+impl SegType {
+    /// The segment type a plain column type (`schema_types::KeyPartType`'s
+    /// raw spelling) carries across a host segment, when it carries one
+    /// faithfully: integer/uint, float/double, string/text, bool, and
+    /// arrays of those. Anything else (dates, decimals, enums) declares
+    /// none — carrying it would guess.
+    pub fn from_plain_column(raw: &str) -> Option<SegType> {
+        let l = raw.trim().to_ascii_lowercase();
+        if let Some(inner) = l.strip_prefix("array(").and_then(|s| s.strip_suffix(')')) {
+            return SegType::from_plain_column(inner).map(|t| SegType::List(Box::new(t)));
+        }
+        let t = match l.as_str() {
+            s if s.starts_with("int") || s.starts_with("uint") => SegType::Int,
+            s if s.starts_with("float") || s == "double" => SegType::Float,
+            "string" | "text" => SegType::Str,
+            "bool" | "boolean" => SegType::Bool,
+            _ => return None,
+        };
+        Some(t)
+    }
+}
+
 /// The bound plan: a tree of operators over bindings.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BoundOp {
@@ -236,6 +270,44 @@ pub enum BoundOp {
         plan: Box<BoundOp>,
         outputs: Vec<(String, VarId)>,
     },
+    /// `CALL gds.graph.project.cypher(name, nodeQuery, relQuery)` (#1585
+    /// slice 2): a host segment generating no SQL. The two Cypher strings
+    /// are bound against the schema as statements of their own; the
+    /// executor fetches their relations once per statement and registers
+    /// the projection query-scoped. `graph` is the YIELDed name binding.
+    ProjectGraph {
+        input: Box<BoundOp>,
+        name: LogicalExpr,
+        graph: VarId,
+        node_query: Box<BoundStatement>,
+        rel_query: Box<BoundStatement>,
+    },
+    /// `CALL gds.graph.drop(name, require)` (#1585 slice 2): removes the
+    /// registration and echoes `graph`; a missing graph is a no-op row
+    /// when `require` is false, a loud error when true.
+    DropGraph {
+        input: Box<BoundOp>,
+        name: LogicalExpr,
+        graph: VarId,
+        require: LogicalExpr,
+    },
+    /// `CALL gds.shortestPath.dijkstra.stream(graph, config)` (#1585
+    /// slice 2): a per-row host segment over the projection's CSR, with
+    /// declared typed outputs (`index` BIGINT, `totalCost` DOUBLE, …) the
+    /// next stage's typing reads (`SegType`).
+    Dijkstra {
+        input: Box<BoundOp>,
+        graph: LogicalExpr,
+        source: LogicalExpr,
+        target: LogicalExpr,
+        weight_property: Option<String>,
+        outputs: Vec<(String, VarId, SegType)>,
+    },
+    /// Materialized rows an executor stage hands the next SQL stage
+    /// (#1585 slice 2): the executor splices their values into the stage
+    /// SQL as the `__cg_in` CTE; a node variable's identity columns ride
+    /// it (its other properties do not cross a segment).
+    Input { vars: Vec<(VarId, SegType)> },
     Project {
         input: Box<BoundOp>,
         projection: Projection,

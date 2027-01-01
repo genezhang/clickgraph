@@ -630,6 +630,12 @@ impl QueryExecutor for DatabricksSqlExecutor {
         super::text_format::format_rows(&columns, &data, format)
     }
 
+    /// Every statement restarts the warehouse's auto-stop timer, and wakes a
+    /// stopped one: a probe would keep it running, and billed, around the clock.
+    fn can_ping(&self) -> bool {
+        false
+    }
+
     fn as_any(&self) -> Option<&(dyn std::any::Any + 'static)> {
         Some(self)
     }

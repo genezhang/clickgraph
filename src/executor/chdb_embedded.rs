@@ -241,6 +241,12 @@ fn parse_json_each_row(text: &str) -> Result<Vec<Value>, ExecutorError> {
 
 #[async_trait]
 impl QueryExecutor for ChdbExecutor {
+    /// All queries share one session: a ping would wait for the running one,
+    /// and call a busy server unavailable.
+    fn can_ping(&self) -> bool {
+        false
+    }
+
     async fn execute_json(
         &self,
         sql: &str,

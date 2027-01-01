@@ -99,6 +99,9 @@ fn databricks_state(server: &MockServer, catalog: Option<&str>) -> (AppState, Se
         // config flag is set (same rule `run_server` applies).
         schema_store: std::sync::Arc::new(clickgraph::server::schema_registry::SchemaStore::Off),
         schema_registry_gate: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+        schema_restore: std::sync::Arc::new(
+            clickgraph::server::schema_registry::SchemaRestoreProgress::new(),
+        ),
         security: std::sync::Arc::new(clickgraph::server::security::SecurityServices::env_default()),
     };
     (state, config)
