@@ -1,11 +1,9 @@
 //! S15a/S15b live rows (#1380, #1378): mixed-label node lists return
 //! graph values, and pattern comprehensions / CASE / index / slice /
 //! DISTINCT of node lists answer as Neo4j does (the #1378 table:
-//! counts 5 / 2 / 0), on a real ClickHouse. `min()` of a node list
-//! stays refused by name. Skipped without `CLICKHOUSE_URL`.
-//!
-//! The #1378-residual block at the end (`head`/`last`/`tail`, three
-//! levels) is LIVE PROOF OWED: written offline, not yet run live.
+//! counts 5 / 2 / 0), on a real ClickHouse. `min`/`max`/`reverse` of a
+//! node list and a map holding one (#1378b) answer at the end, with
+//! hand-computed rows. Skipped without `CLICKHOUSE_URL`.
 
 use serde_json::Value;
 
@@ -225,18 +223,7 @@ async fn node_list_shapes_on_live_clickhouse_1380_1378() {
         .collect();
     sizes.sort();
     assert_eq!(sizes, [1, 1, 1, 2], "{got:?}");
-    // `min()` of a node list stays refused by name (no SQL to run).
-    let err = clickgraph::clickhouse_query_generator::cypher_to_sql(
-        "MATCH (a:Person)-[:KNOWS]->(b:Person) WITH a, collect(b) AS bs \
-         RETURN min(bs) AS m",
-        &schema(),
-    )
-    .unwrap_err();
-    assert!(
-        err.contains("min() of lists of nodes or relationships"),
-        "{err}"
-    );
-    // ---- #1378 residual shapes: LIVE PROOF OWED (not run offline) ----
+    // ---- #1378 residual shapes ----
     // Expected values hand-computed from the fixture above: KNOWS is
     // 1->2, 1->3, 2->3, 3->4, 4->5, so `bs = collect(b)` per `a` is
     // [2, 3], [3], [4], [5] (its order unspecified: asserted as a set
@@ -372,16 +359,116 @@ async fn node_list_shapes_on_live_clickhouse_1380_1378() {
     let got = rows("MATCH (a:Person) WHERE a.id = 1 RETURN [[[a]]] AS x").await;
     assert_eq!(got[0]["x"][0][0][0]["elementId"], "Person:1-", "{got:?}");
     assert_eq!(got[0]["x"][0][0][0]["properties"]["name"], "Ann", "{got:?}");
-    // `max()` of a node list stays refused by name, like `min()` above.
-    let err = clickgraph::clickhouse_query_generator::cypher_to_sql(
-        "MATCH (a:Person)-[:KNOWS]->(b:Person) WITH a, collect(b) AS bs \
-         RETURN max(bs) AS m",
-        &schema(),
+    // ---- #1378b: `min`/`max` of node lists ----
+    // Ordering (repo oracle, `EXPLICIT_SCOPE.md` S15b): Neo4j orders lists
+    // lexicographically by their elements' elementIds. The fixture ids
+    // are single-digit, so elementId text order and numeric order agree.
+    // With `b` ordered, `bs` per `a` is [2, 3], [3], [4], [5]: the least
+    // list starts at 2, the greatest at 5.
+    let got = rows(
+        "MATCH (a:Person)-[:KNOWS]->(b:Person) WITH a, b ORDER BY b.id \
+         WITH a, collect(b) AS bs RETURN min(bs) AS mn, max(bs) AS mx",
     )
-    .unwrap_err();
-    assert!(
-        err.contains("max() of lists of nodes or relationships"),
-        "{err}"
+    .await;
+    assert_eq!(
+        element_ids(&got[0]["mn"]),
+        ["Person:2-", "Person:3-"],
+        "{got:?}"
     );
+    assert_eq!(got[0]["mn"][0]["properties"]["name"], "Bob", "{got:?}");
+    assert_eq!(element_ids(&got[0]["mx"]), ["Person:5-"], "{got:?}");
+    // An empty list is present and smallest: over every person (a=5
+    // collects none), `min` is `[]`, `max` still [5].
+    let got = rows(
+        "MATCH (a:Person) OPTIONAL MATCH (a)-[:KNOWS]->(b:Person) \
+         WITH a, collect(b) AS bs RETURN min(bs) AS mn, max(bs) AS mx",
+    )
+    .await;
+    assert_eq!(got[0]["mn"], serde_json::json!([]), "{got:?}");
+    assert_eq!(element_ids(&got[0]["mx"]), ["Person:5-"], "{got:?}");
+    // NULL lists are present-only (the `count()` precedent): rows 1-2
+    // give [1], [2]; the rest NULL. Least/greatest are those two.
+    let got = rows(
+        "MATCH (a:Person) WITH CASE WHEN a.id <= 2 THEN [a] END AS l \
+         RETURN min(l) AS mn, max(l) AS mx",
+    )
+    .await;
+    assert_eq!(element_ids(&got[0]["mn"]), ["Person:1-"], "{got:?}");
+    assert_eq!(element_ids(&got[0]["mx"]), ["Person:2-"], "{got:?}");
+    // No rows at all: `min`/`max` are NULL, not `[]`.
+    let got =
+        rows("MATCH (a:Person) WHERE a.id > 99 WITH [a] AS l RETURN min(l) AS mn, max(l) AS mx")
+            .await;
+    assert_eq!(got[0]["mn"], Value::Null, "{got:?}");
+    assert_eq!(got[0]["mx"], Value::Null, "{got:?}");
+    // Through a WITH, the minimum is carried as a node list.
+    let got = rows(
+        "MATCH (a:Person)-[:KNOWS]->(b:Person) WITH a, b ORDER BY b.id \
+         WITH a, collect(b) AS bs WITH min(bs) AS m RETURN m AS l",
+    )
+    .await;
+    assert_eq!(
+        element_ids(&got[0]["l"]),
+        ["Person:2-", "Person:3-"],
+        "{got:?}"
+    );
+    // ---- #1378b: `reverse()` of a node list ----
+    let got = rows(
+        "MATCH (a:Person)-[:KNOWS]->(b:Person) WITH a, b ORDER BY b.id \
+         WITH a, collect(b) AS bs RETURN a.id AS id, reverse(bs) AS r ORDER BY id",
+    )
+    .await;
+    assert_eq!(
+        element_ids(&got[0]["r"]),
+        ["Person:3-", "Person:2-"],
+        "{got:?}"
+    );
+    assert_eq!(element_ids(&got[1]["r"]), ["Person:3-"], "{got:?}");
+    assert_eq!(element_ids(&got[3]["r"]), ["Person:5-"], "{got:?}");
+    // ---- #1378b: a map holding a node list ----
+    let got = rows(
+        "MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.id = 1 AND b.id = 2 \
+         RETURN {bs: [a, b]} AS m",
+    )
+    .await;
+    assert_eq!(
+        element_ids(&got[0]["m"]["bs"]),
+        ["Person:1-", "Person:2-"],
+        "{got:?}"
+    );
+    assert_eq!(got[0]["m"]["bs"][0]["properties"]["name"], "Ann", "{got:?}");
+    assert_eq!(
+        got[0]["m"]["bs"][1]["labels"],
+        serde_json::json!(["Person"]),
+        "{got:?}"
+    );
+    // Read back through a WITH: `m.bs` is the node list, `m` whole too.
+    let got = rows(
+        "MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.id = 1 AND b.id = 2 \
+         WITH {bs: [a, b]} AS m RETURN m.bs AS l, m AS whole, m.bs[0].name AS n",
+    )
+    .await;
+    assert_eq!(
+        element_ids(&got[0]["l"]),
+        ["Person:1-", "Person:2-"],
+        "{got:?}"
+    );
+    assert_eq!(
+        element_ids(&got[0]["whole"]["bs"]),
+        ["Person:1-", "Person:2-"],
+        "{got:?}"
+    );
+    assert_eq!(got[0]["n"], "Ann", "{got:?}");
+    // A collected list in a map, per group.
+    let got = rows(
+        "MATCH (a:Person)-[:KNOWS]->(b:Person) WITH a, collect(b) AS bs \
+         RETURN a.id AS id, {bs: bs} AS m ORDER BY id",
+    )
+    .await;
+    assert_eq!(element_ids(&got[1]["m"]["bs"]), ["Person:3-"], "{got:?}");
+    assert_eq!(element_ids(&got[2]["m"]["bs"]), ["Person:4-"], "{got:?}");
+    let mut ids = element_ids(&got[0]["m"]["bs"]);
+    ids.sort();
+    assert_eq!(ids, ["Person:2-", "Person:3-"], "{got:?}");
     cleanup().await;
 }

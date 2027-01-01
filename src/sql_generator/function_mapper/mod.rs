@@ -768,6 +768,10 @@ pub(crate) struct Lists {
     /// An aggregate `{0}` (`min`, `max`) of the group's values of `{1}` for
     /// which `{2}` holds.
     pub aggregate_if: fn(&str, &str, &str) -> String,
+    /// The group's value of `{1}` whose key `{2}` is least (`{0}` true) or
+    /// greatest, over the rows where `{3}` holds (#1378b: `min`/`max` of a
+    /// list of nodes, keyed by its elements' identity texts).
+    pub arg_by: fn(bool, &str, &str, &str) -> String,
     /// A 64-bit hash of the value `{0}` (a list of tuples).
     pub fingerprint: fn(&str) -> String,
     /// An empty list of elements of the type `{0}`: ClickHouse

@@ -1879,6 +1879,11 @@ impl<'s> Lowerer<'s> {
                     "count" | "sum" | "avg" => Kind::Scalar,
                     "min" | "max" => match arg {
                         Kind::Scalar | Kind::Boolean | Kind::Null => Kind::Scalar,
+                        // Of a list of nodes or relationships (#1378b): that
+                        // list, held where it is NULL (`null_list.rs`
+                        // `min_max_list` tells its consumers when: a group
+                        // with no list that is not NULL).
+                        l @ Kind::List(_) if element_list(&l) => l,
                         // Of lists of values that may be NULL (ClickHouse,
                         // `null_list.rs`): a list, NULL of a group of none.
                         Kind::List(k)
@@ -1914,12 +1919,21 @@ impl<'s> Lowerer<'s> {
                 }
                 kinds.into_iter().reduce(Kind::either).unwrap_or(Kind::Null)
             }
-            LogicalExpr::ArraySubscript { array, .. } => match self.kind(array) {
+            LogicalExpr::ArraySubscript { array, index } => match self.kind(array) {
                 // A list of nodes or relationships of a list of them: that
                 // kind, held as `[]` where it is NULL (`null_list.rs`).
                 Kind::List(e) if matches!(&*e, Kind::List(_)) && element_list(&e) => *e,
                 // NULL out of range.
                 Kind::List(e) => e.either(Kind::Null),
+                // A map's key by a literal (`m['k']`, #1378b): the entry's
+                // kind, as `m.k`'s is (`property_kind`).
+                Kind::Map(entries) => match index.as_ref() {
+                    LogicalExpr::Literal(lx::Literal::String(k)) => entries
+                        .iter()
+                        .find(|(key, _)| key == &crate::utils::sql_literal::cypher_string_value(k))
+                        .map_or(Kind::Null, |(_, kind)| kind.clone()),
+                    _ => Kind::Unknown,
+                },
                 _ => Kind::Unknown,
             },
             LogicalExpr::ArraySlicing { array, .. } => match self.kind(array) {
@@ -1933,6 +1947,16 @@ impl<'s> Lowerer<'s> {
     /// What property `p` of node or relationship `v` is: a value of the
     /// type every label / type of `v` declares, if they do.
     fn property_kind(&self, v: VarId, p: &str) -> Kind {
+        // A map value's key (`m.k`, #1378b): the kind the map's entries
+        // record for it (a node list a key holds is typed as it is, so a
+        // returned `m.k` renders its elements' values); a key no map has
+        // is NULL.
+        if let Some(Kind::Map(entries)) = self.var_kind(v) {
+            return entries
+                .iter()
+                .find(|(key, _)| key == p)
+                .map_or(Kind::Null, |(_, k)| k.clone());
+        }
         match self.declared_types(v, p).as_slice() {
             [] => Kind::Unknown,
             ts if ts.iter().all(|t| t == &Some(&SchemaType::Boolean)) => Kind::Boolean,

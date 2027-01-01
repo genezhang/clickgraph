@@ -512,6 +512,14 @@ impl FunctionMapper for DatabricksFunctionMapper {
             null_list: |c, l| format!("CASE WHEN {c} THEN NULL ELSE {l} END"),
             null_as_empty: false,
             aggregate_if: |f, v, c| format!("{f}(CASE WHEN {c} THEN {v} END)"),
+            // `min_by`/`max_by` ignore a NULL key, so the present rows are
+            // those whose key is not nulled out.
+            arg_by: |is_min, v, k, present| {
+                format!(
+                    "{}_by({v}, CASE WHEN {present} THEN {k} END)",
+                    if is_min { "min" } else { "max" }
+                )
+            },
             fingerprint: |v| format!("xxhash64({v})"),
             typed_empty: |t| format!("CAST(array() AS ARRAY<{}>)", elem_type_name(t)),
             dynamic_is_bool: |v| format!("schema_of_variant({v}) = 'BOOLEAN'"),
