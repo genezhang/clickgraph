@@ -9,7 +9,7 @@ workstreams. The design docs say *how* to do each slice
 
 > **For agents**: before starting work, read §1 (rules) and pick the
 > highest-priority unblocked item in §2. When your PR merges, update this
-> doc's §2/§4 in the same PR (or a same-day follow-up docs commit). If you
+> doc's §2 in the same PR (or a same-day follow-up docs commit). If you
 > believe the priority order is wrong, say so in your report — do not
 > silently work on something else.
 
@@ -781,7 +781,11 @@ With ~4 concurrent agent lanes: 1× P-0 until green (then it folds into a
 standing nightly-triage duty), 1× P-1 standing, 1–2× P-2/P-3 (then P-4
 after P-2 merges), 1× P-5 S1. Re-balance here, in writing, not ad hoc.
 
-## 4. Merge log (newest first — append on merge)
+## 4. Decisions (newest first)
+
+Only the user's decisions that steer later work go here, and open work goes in
+§2. What merged is in `CHANGELOG.md` and the GitHub release notes (user
+2026-12-31: no merge log). The entries up to that date are the old merge log.
 
 - 2026-12-31: **Starting with many saved schemas, and several servers on one registry, both opt-in** (by hari2353; spec `BOOT_REPLAY_BACKGROUND.md`, #1673 merged `843e9c1a`). #1674 (merged `ca138c4b`): with `CLICKGRAPH_SCHEMA_REPLAY_BACKGROUND=true` the server listens first and restores the schemas after (281 schemas took about 280 s, and Kubernetes killed the pod); `/ready` answers 503 until done. Our commit ends the restore state when the restore task panics, which left `/ready` at 503 for good. #1675 (merged `9d34a612`): `/ready` also pings ClickHouse; our commit leaves Databricks out, where the ping would keep a paid warehouse running. #1677 (merged `2e83d960`): `CLICKGRAPH_SCHEMA_REFRESH_SECS` re-reads the shared registry. Our commit fixes two losses: a schema registered during a refresh vanished until the next one (16 of 296, now 0 of 265), and an overwrite could lose to an older row from a server whose clock runs ahead while reporting success. Open: Bolt and `POST /query/sql` answer "schema not found" during a restore, the Helm chart's readiness probe is still `/health`, and a registry above the replay row or byte budget does not converge.
 - 2026-12-31: **`chdb-rust` from a fork until upstream releases** (#1672 by hari2353, closes #1098, merged `4666444b`). Its build script downloads with `ureq`, which removes reqwest 0.11 and its advisories; a git dependency pinned to one commit, nothing copied into this repo (user 2026-12-31). Drop it when chdb-io/chdb-rust#81 is released.
