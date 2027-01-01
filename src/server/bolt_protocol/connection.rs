@@ -43,6 +43,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
     /// Create a new Bolt connection
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         stream: S,
         context: Arc<Mutex<BoltContext>>,
@@ -50,6 +51,7 @@ where
         executor: Arc<dyn QueryExecutor>,
         security: Arc<crate::server::security::SecurityServices>,
         authenticator: Arc<super::auth::Authenticator>,
+        schema_restore: Arc<crate::server::schema_registry::SchemaRestoreProgress>,
         peer_addr: String,
     ) -> Self {
         BoltConnection {
@@ -62,6 +64,7 @@ where
                 executor,
                 security,
                 authenticator,
+                schema_restore,
                 peer_addr,
             ),
         }
@@ -708,6 +711,7 @@ mod tests {
                 false,
                 Some("brahmand".to_string()),
             )),
+            Arc::new(crate::server::schema_registry::SchemaRestoreProgress::new()),
             "127.0.0.1:0".to_string(),
         );
         // Verify the connection is created without panics
@@ -753,6 +757,7 @@ mod tests {
                 false,
                 Some("brahmand".to_string()),
             )),
+            Arc::new(crate::server::schema_registry::SchemaRestoreProgress::new()),
             "127.0.0.1:0".to_string(),
         );
         let wire = connection
@@ -809,6 +814,7 @@ mod tests {
                 false,
                 Some("brahmand".to_string()),
             )),
+            Arc::new(crate::server::schema_registry::SchemaRestoreProgress::new()),
             "127.0.0.1:0".to_string(),
         );
         let encoded = |value: Value| {

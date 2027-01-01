@@ -2,7 +2,7 @@ use std::{collections::HashMap, sync::Arc, time::Instant};
 
 use axum::{
     extract::State,
-    http::StatusCode,
+    http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Json, Response},
 };
 
@@ -64,6 +64,46 @@ pub async fn sql_generation_handler(
                 .into_response());
         }
         payload.role = None;
+    }
+    // Background boot replay (#1674 follow-up): while the restore is
+    // `in_progress`, a schema name that is not registered yet may simply
+    // not be restored — answering the inner handler's plain schema error
+    // would mislead clients into treating it as absent. Answer the same
+    // 503 + `Retry-After: 5` the named-schema HTTP sites use, in this
+    // endpoint's `SqlGenerationError` shape. Only the boot window pays
+    // the extra resolution; off-window this is a boolean check, and a
+    // name that fails the front end falls through to the inner handler's
+    // own refusal, unchanged.
+    if app_state.schema_restore.is_in_progress() {
+        if let Ok(prepared) = crate::translate::PreparedStatement::parse(&payload.query) {
+            if let Ok(graph) = prepared.targets.graph(payload.schema_name.as_deref()) {
+                if graph_catalog::get_graph_schema_by_name(graph.as_str())
+                    .await
+                    .is_err()
+                {
+                    let mut resp = (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(SqlGenerationError {
+                            cypher_query: payload.query.clone(),
+                            error: "schema restore in progress".to_string(),
+                            error_type: "SchemaError".to_string(),
+                            error_details: Some(ErrorDetails {
+                                position: None,
+                                line: None,
+                                column: None,
+                                hint: Some(
+                                    "Schema restore is in progress; retry shortly".to_string(),
+                                ),
+                            }),
+                        }),
+                    )
+                        .into_response();
+                    resp.headers_mut()
+                        .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+                    return Ok(resp);
+                }
+            }
+        }
     }
     let audit_schema = if audit_on {
         // The resolved graph (the inner handler applies the same rule).

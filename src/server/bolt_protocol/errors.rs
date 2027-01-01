@@ -22,6 +22,10 @@ pub enum QueryErrorKind {
     ParameterMissing,
     /// The graph (database) the statement names is not loaded.
     DatabaseNotFound,
+    /// The graph is not loaded because background boot replay is still
+    /// restoring it: retryable — drivers' managed transactions retry on
+    /// `Neo.TransientError.General.DatabaseUnavailable`.
+    DatabaseUnavailable,
     /// No procedure of that name.
     ProcedureNotFound,
     /// A procedure failed (an unknown index, an invalid argument value).
@@ -39,6 +43,7 @@ impl QueryErrorKind {
             QueryErrorKind::Argument => "Neo.ClientError.Statement.ArgumentError",
             QueryErrorKind::ParameterMissing => "Neo.ClientError.Statement.ParameterMissing",
             QueryErrorKind::DatabaseNotFound => "Neo.ClientError.Database.DatabaseNotFound",
+            QueryErrorKind::DatabaseUnavailable => "Neo.TransientError.General.DatabaseUnavailable",
             QueryErrorKind::ProcedureNotFound => "Neo.ClientError.Procedure.ProcedureNotFound",
             QueryErrorKind::ProcedureCallFailed => "Neo.ClientError.Procedure.ProcedureCallFailed",
             QueryErrorKind::ExecutionFailed => "Neo.DatabaseError.Statement.ExecutionFailed",
@@ -163,6 +168,13 @@ impl BoltError {
         Self::query(QueryErrorKind::DatabaseNotFound, message)
     }
 
+    /// The statement's graph is not loaded yet because boot replay is
+    /// still restoring it: `Neo.TransientError.General.DatabaseUnavailable`
+    /// (retryable; managed transactions retry on it).
+    pub fn database_unavailable<S: Into<String>>(message: S) -> Self {
+        Self::query(QueryErrorKind::DatabaseUnavailable, message)
+    }
+
     /// A query error from a translation's: invalid Cypher is a syntax error
     /// (as Neo4j reports an undefined variable), what is not translated is
     /// not supported, a broken invariant is internal.
@@ -248,6 +260,10 @@ impl BoltError {
         match self {
             BoltError::ConnectionTimeout { .. } => true,
             BoltError::TransactionError { .. } => true,
+            BoltError::QueryError {
+                kind: QueryErrorKind::DatabaseUnavailable,
+                ..
+            } => true, // Transient error, client can retry
             BoltError::MutexPoisoned { .. } => true, // Transient error, client can retry
             BoltError::Internal { .. } => false,
             BoltError::Io(_) => false,
@@ -304,6 +320,10 @@ mod tests {
             (
                 BoltError::database_not_found("x"),
                 "Neo.ClientError.Database.DatabaseNotFound",
+            ),
+            (
+                BoltError::database_unavailable("x"),
+                "Neo.TransientError.General.DatabaseUnavailable",
             ),
             (
                 BoltError::query(QueryErrorKind::ProcedureNotFound, "x"),

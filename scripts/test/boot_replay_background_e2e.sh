@@ -6,7 +6,8 @@
 # server on the host, and starts it with persistence + background replay
 # on. Asserts, while the restore is running: /health answers 200 with a
 # `schema_restore` field, /ready answers 503 with restored/total counts,
-# and an unknown schema answers 503 + Retry-After instead of 404. After
+# and an unknown schema answers 503 + Retry-After instead of 404 (checked
+# on GET /schemas and on POST /query/sql). After
 # the restore: /ready 200, /health schema_restore=complete, the unknown
 # schema is a plain 404, and a seeded schema loads.
 #
@@ -200,6 +201,7 @@ echo "health during/after boot: schema_restore=$phase"
 # --- Poll /ready: must observe the restoring state, then ready -----------
 saw_restoring=0
 saw_503=0
+saw_sql_503=0
 deadline=$(( $(date +%s) + 120 ))
 while true; do
     kill -0 "$SERVER_PID" 2>/dev/null || fail "server exited during replay poll"
@@ -224,14 +226,26 @@ while true; do
             && printf '%s' "$unknown_headers" | grep -qi '^retry-after: 5'; then
             saw_503=1
         fi
+        # POST /query/sql for an unknown schema while restoring: the same
+        # 503 + Retry-After, in the SqlGenerationError shape.
+        sql_headers="$(curl -sS -i --max-time 3 -X POST "${SERVER_URL}/query/sql" \
+            -H 'content-type: application/json' \
+            -d '{"query":"MATCH (n) RETURN n","target_database":"clickhouse","schema_name":"bootreplay_unknown"}' 2>/dev/null)" || sql_headers=""
+        sql_status="$(printf '%s' "$sql_headers" | head -1 | awk '{print $2}')"
+        if [ "$sql_status" = "503" ] \
+            && printf '%s' "$sql_headers" | grep -qi '^retry-after: 5' \
+            && printf '%s' "$sql_headers" | grep -q 'schema restore in progress'; then
+            saw_sql_503=1
+        fi
     fi
     [ "$(date +%s)" -lt "$deadline" ] || fail "/ready never became 200 (last: $ready_status)"
     sleep 0.05
 done
-echo "ready=200 (saw_restoring=$saw_restoring saw_unknown_503=$saw_503)"
+echo "ready=200 (saw_restoring=$saw_restoring saw_unknown_503=$saw_503 saw_sql_503=$saw_sql_503)"
 
 [ "$saw_restoring" = 1 ] || fail "never observed /ready 503 while restoring"
 [ "$saw_503" = 1 ] || fail "never observed 503+Retry-After for an unknown schema during restore"
+[ "$saw_sql_503" = 1 ] || fail "never observed 503+Retry-After for POST /query/sql during restore"
 
 # --- Steady state ---------------------------------------------------------
 health_body="$(curl -sS --max-time 3 "${SERVER_URL}/health")" \

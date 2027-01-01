@@ -269,6 +269,7 @@ async fn duration_and_datetime_iso_values_on_live_clickhouse_1068() {
         Arc::new(PostingExecutor),
         Arc::new(clickgraph::server::security::SecurityServices::env_default()),
         authenticator,
+        Arc::new(clickgraph::server::schema_registry::SchemaRestoreProgress::new()),
         "127.0.0.1:0".to_string(),
     );
     let hello = BoltMessage::new(

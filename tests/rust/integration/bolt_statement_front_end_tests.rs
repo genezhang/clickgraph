@@ -92,6 +92,7 @@ async fn logged_on(
         Arc::new(Capturing(captured.clone())),
         Arc::new(clickgraph::server::security::SecurityServices::env_default()),
         authenticator,
+        Arc::new(clickgraph::server::schema_registry::SchemaRestoreProgress::new()),
         "127.0.0.1:0".to_string(),
     );
     let mut hello = HashMap::from([(

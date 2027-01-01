@@ -476,6 +476,110 @@ async fn unknown_schema_503_while_restoring_then_404() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+async fn post_query_sql(
+    app: axum::Router,
+    body: serde_json::Value,
+) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/query/sql")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("read body");
+    let json: Value = serde_json::from_slice(&bytes).expect("JSON body");
+    (status, headers, json)
+}
+
+/// Register the benchmark schema as "default" (the pattern
+/// `sql_generation_handler_comment_tests` uses) so a known-schema
+/// `/query/sql` translation can succeed without ClickHouse.
+async fn ensure_benchmark_default_schema() {
+    let _ = clickgraph::server::GLOBAL_SCHEMAS
+        .set(tokio::sync::RwLock::new(std::collections::HashMap::new()));
+    let schema = clickgraph::graph_catalog::GraphSchemaConfig::from_yaml_file(
+        "benchmarks/social_network/schemas/social_benchmark.yaml",
+    )
+    .expect("load benchmark schema")
+    .to_graph_schema()
+    .expect("convert benchmark schema");
+    let mut map = clickgraph::server::GLOBAL_SCHEMAS
+        .get()
+        .expect("GLOBAL_SCHEMAS set above")
+        .write()
+        .await;
+    map.entry("default".to_string()).or_insert(schema);
+}
+
+#[tokio::test]
+async fn query_sql_unknown_schema_503_while_restoring_then_400() {
+    ensure_global_schemas().await;
+    let progress = Arc::new(SchemaRestoreProgress::new());
+    let cfg = flag_on_config();
+    let app = build_router(test_state(cfg.clone(), progress.clone()), &cfg);
+    let body = serde_json::json!({
+        "query": "MATCH (n) RETURN n",
+        "target_database": "clickhouse",
+        "schema_name": "definitely-not-registered-restore-probe",
+    });
+
+    progress.begin();
+    progress.set_total(1);
+    let (status, headers, resp_body) = post_query_sql(app.clone(), body.clone()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        headers.get("retry-after").and_then(|v| v.to_str().ok()),
+        Some("5"),
+        "503 while restoring carries Retry-After: 5"
+    );
+    assert_eq!(resp_body["error"], "schema restore in progress");
+    assert_eq!(resp_body["error_type"], "SchemaError");
+
+    progress.finish();
+    let (status, _, resp_body) = post_query_sql(app, body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(resp_body["error_type"], "SchemaError");
+    assert!(
+        resp_body["error"].as_str().unwrap_or_default() != "schema restore in progress",
+        "after the restore, an absent schema is the plain schema error: {resp_body}"
+    );
+}
+
+#[tokio::test]
+async fn query_sql_known_schema_unaffected_while_restoring() {
+    ensure_global_schemas().await;
+    ensure_benchmark_default_schema().await;
+    let progress = Arc::new(SchemaRestoreProgress::new());
+    let cfg = flag_on_config();
+    let app = build_router(test_state(cfg.clone(), progress.clone()), &cfg);
+
+    progress.begin();
+    let (status, _, body) = post_query_sql(
+        app,
+        serde_json::json!({
+            "query": "MATCH (n:User) RETURN n.user_id AS id",
+            "target_database": "clickhouse",
+            "schema_name": "default",
+        }),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a live-registered schema translates normally while restoring: {body}"
+    );
+    assert!(body["sql"].as_array().is_some(), "{body}");
+}
+
 #[tokio::test]
 async fn the_schema_list_says_when_it_is_not_complete_yet() {
     ensure_global_schemas().await;

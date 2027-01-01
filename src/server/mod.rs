@@ -755,7 +755,12 @@ async fn run_server(mut app_state: AppState, config: ServerConfig) {
         // Clone the executor from app_state for Bolt server
         let bolt_executor = app_state.executor.clone();
         let bolt_server = Arc::new(
-            match BoltServer::new(bolt_config, bolt_executor, app_state.security.clone()) {
+            match BoltServer::new(
+                bolt_config,
+                bolt_executor,
+                app_state.security.clone(),
+                app_state.schema_restore.clone(),
+            ) {
                 Ok(server) => server,
                 Err(e) => {
                     // RBAC Bolt provisioning (§3.5): a mapped principal
