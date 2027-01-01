@@ -8169,10 +8169,6 @@ impl<'s> Lowerer<'s> {
         items: &HashMap<VarId, RenderExpr>,
         of_group: Option<&HashSet<VarId>>,
     ) -> Result<Vec<OrderByItem>, LowerError> {
-        if keys.iter().any(|k| self.holds_elements(&k.expr)) {
-            // A tuple would sort by its columns.
-            return unsupported("ORDER BY a node or relationship of a list");
-        }
         if keys.iter().any(|k| self.is_mixed_element_list(&k.expr)) {
             return unsupported(
                 "ORDER BY a list of nodes or relationships of several labels or types",
@@ -8260,7 +8256,37 @@ impl<'s> Lowerer<'s> {
             // comparable type keeps the native ORDER BY, which orders
             // numbers numerically and dates chronologically. (#1491)
             let kind = self.kind(&k.expr);
-            let mixed_key = if self.options.dialect.is_clickhouse() {
+            // A list of nodes or relationships (any depth, one shape), or
+            // one such element, orders by the per-element order key
+            // `min`/`max` use (`list_order_key`, #1378c): identity text
+            // first, properties text second, lists lexicographically —
+            // never by the tuple columns a list holds. A single element
+            // that may be NULL (an index out of range, an OPTIONAL
+            // MATCH's) also orders by its presence first: NULL last
+            // ascending, first descending, as Neo4j sorts (a NULL
+            // literal's key would read a tuple of nothing).
+            let orders_elements =
+                self.holds_elements(&k.expr) && !matches!(e, RenderExpr::Literal(Literal::Null));
+            let element_absent = match (&kind, orders_elements) {
+                (unwind::Kind::Element(elem), true) => {
+                    let id = self.elem_identity(&e, elem)?;
+                    let presence: Vec<_> = match elem {
+                        elements::Elem::Node(_) if id.len() > 1 => id,
+                        _ => id.into_iter().take(1).collect(),
+                    };
+                    Some(null_test(&presence, true))
+                }
+                _ => None,
+            };
+            let e = match orders_elements {
+                true => {
+                    RenderExpr::Raw(self.list_order_key(&kind, &render_expr_to_sql_plain(&e), 0)?)
+                }
+                false => e,
+            };
+            let mixed_key = if orders_elements {
+                None
+            } else if self.options.dialect.is_clickhouse() {
                 // (A map, or a list of known maps, was refused above.)
                 match &kind {
                     // A list of one known element type orders natively even
@@ -8299,7 +8325,8 @@ impl<'s> Lowerer<'s> {
                 Some(key) => RenderExpr::Raw(key(&render_expr_to_sql_plain(&e))),
                 // A map's value is its `Dynamic` entry, which ClickHouse
                 // refuses in an order key (Code 44).
-                None if self.options.dialect.is_clickhouse()
+                None if !orders_elements
+                    && self.options.dialect.is_clickhouse()
                     && self.reads_dynamic_map_key(&k.expr) =>
                 {
                     match current_function_mapper()
@@ -8326,10 +8353,14 @@ impl<'s> Lowerer<'s> {
                 });
                 found
             });
-            let e = match (reads_group, current_function_mapper().cypher_union()) {
-                (true, Some(u)) => RenderExpr::Raw((u.any)(&render_expr_to_sql_plain(&e))),
+            let (e, element_absent) = match (reads_group, current_function_mapper().cypher_union())
+            {
+                (true, Some(u)) => (
+                    RenderExpr::Raw((u.any)(&render_expr_to_sql_plain(&e))),
+                    element_absent.map(|f| RenderExpr::Raw((u.any)(&render_expr_to_sql_plain(&f)))),
+                ),
                 (true, None) => return unsupported("ORDER BY a grouped list in this SQL dialect"),
-                (false, _) => e,
+                (false, _) => (e, element_absent),
             };
             // A list that may be NULL, held as `[]` (`null_list.rs`): NULL
             // last ascending, first descending, as Neo4j sorts.
@@ -8340,6 +8371,15 @@ impl<'s> Lowerer<'s> {
                         order: order.clone(),
                     });
                 }
+            }
+            // A single element: its presence (its identity's NULL-ness),
+            // before its key (above), NULL last ascending / first
+            // descending — constant false where it is never NULL.
+            if let Some(f) = element_absent {
+                sorted.push(OrderByItem {
+                    expression: f,
+                    order: order.clone(),
+                });
             }
             // #1416: an aggregate-constant term (`CASE WHEN count(*) >= 0
             // THEN x ELSE x END`) is `x` in every group. A dialect that
@@ -8929,6 +8969,29 @@ impl<'s> Lowerer<'s> {
                         columns: vec![(it.name.clone(), column)],
                     });
                     continue;
+                }
+                // A map holding a node list, returned whole (#1378b): its
+                // entries' values at depth. (Its grouping/DISTINCT key
+                // above is the tuple map's, as a list's is its tuples.)
+                if let Some(rendered) = self.map_rendered_value(&it.expr)? {
+                    let column = body.column(RenderExpr::Raw(rendered), &it.name);
+                    if map_key.is_some() {
+                        body.determined.push(column.clone());
+                    }
+                    shape.push(ResultColumn {
+                        name: it.name.clone(),
+                        kind: ResultKind::Value,
+                        columns: vec![(it.name.clone(), column)],
+                    });
+                    continue;
+                }
+                // A map, or a list of maps, holding elements returned
+                // whole with no rendering seam above (`collect({n: a})`,
+                // `ms[0]`, `head(collect({n: a}))`, #1378c): its tuples
+                // would print — loud, never silent. (A collected map a
+                // WITH carries was already refused by its keys, above.)
+                if self.is_map_holding_elements_whole(&it.expr) {
+                    return unsupported("a map of nodes or relationships");
                 }
             }
             if let (Some(Some(c)), true) = (&list_null, aggregating && !it.aggregate) {
@@ -9665,6 +9728,114 @@ impl<'s> Lowerer<'s> {
                 Ok(parse_var(n).and_then(|v| self.map_keys.get(&v).cloned()))
             }
             _ => Ok(None),
+        }
+    }
+
+    /// A map holding a node list, or a direct node or relationship
+    /// (#1378b, #1378c), as a final RETURN item, rendered whole: its
+    /// element and element-list entries as their elements' values (at
+    /// depth), its other entries as they are. `None`: not such a map
+    /// (its entries are of no element list or direct element, or its
+    /// keys are not known here — a collected map is refused elsewhere,
+    /// by its keys). The map itself holds tuples internally (`expr`'s
+    /// map literal); only this rendering turns them into values, as
+    /// `elements_value` does for a top-level list or element.
+    fn map_rendered_value(&self, e: &LogicalExpr) -> Result<Option<String>, LowerError> {
+        use crate::sql_generator::function_mapper::MapEntry;
+        fn holds(k: &unwind::Kind) -> bool {
+            match k {
+                unwind::Kind::Element(_) => true,
+                unwind::Kind::List(k) => holds(k),
+                _ => false,
+            }
+        }
+        let is_element_list = |k: &unwind::Kind| matches!(k, unwind::Kind::List(_)) && holds(k);
+        let held_element =
+            |k: &unwind::Kind| matches!(k, unwind::Kind::Element(_)) || is_element_list(k);
+        // (key, entry kind, entry SQL) per entry, in key order.
+        let mut entries: Vec<(String, unwind::Kind, String, bool)> = Vec::new();
+        match e {
+            LogicalExpr::MapLiteral(es) => {
+                for (k, v) in es {
+                    let kind = self.kind(v);
+                    let (sql, empty) = match &kind {
+                        k if is_element_list(k) => {
+                            let tuples = self.element(v, &HashMap::new())?;
+                            let tuples = render_expr_to_sql_plain(&tuples);
+                            (
+                                self.list_kind_value(&kind, &tuples)?.1,
+                                expr::holds_empty_list(v),
+                            )
+                        }
+                        // A direct node or relationship (#1378c): its
+                        // tuple as its value (NULL where it is NULL).
+                        unwind::Kind::Element(elem) => {
+                            let tuple = self.element(v, &HashMap::new())?;
+                            let g = value::spelling()?;
+                            (
+                                self.elem_value(&g, &render_expr_to_sql_plain(&tuple), elem)?,
+                                expr::holds_empty_list(v),
+                            )
+                        }
+                        _ => {
+                            let value = self.element(v, &HashMap::new())?;
+                            (render_expr_to_sql_plain(&value), expr::holds_empty_list(v))
+                        }
+                    };
+                    entries.push((k.clone(), kind, sql, empty));
+                }
+            }
+            LogicalExpr::TableAlias(crate::query_planner::logical_expr::TableAlias(n)) => {
+                let Some(v) = parse_var(n) else {
+                    return Ok(None);
+                };
+                let (Some(keys), Some(unwind::Kind::Map(kinds))) =
+                    (self.map_keys.get(&v), self.var_kind(v))
+                else {
+                    return Ok(None);
+                };
+                for (k, col) in keys {
+                    let Some((_, kind)) = kinds.iter().find(|(key, _)| key == k) else {
+                        return Ok(None);
+                    };
+                    let sql = match kind {
+                        k if is_element_list(k) => {
+                            self.list_kind_value(kind, &render_expr_to_sql_plain(col))?
+                                .1
+                        }
+                        // A direct node or relationship a WITH carried
+                        // as its key's own column (#1378c): its tuple
+                        // column as its value.
+                        unwind::Kind::Element(elem) => self.elem_value(
+                            &value::spelling()?,
+                            &render_expr_to_sql_plain(col),
+                            elem,
+                        )?,
+                        _ => render_expr_to_sql_plain(col),
+                    };
+                    entries.push((k.clone(), kind.clone(), sql, false));
+                }
+            }
+            _ => return Ok(None),
+        }
+        if !entries.iter().any(|(_, k, _, _)| held_element(k)) {
+            return Ok(None);
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let Some(spelling) = current_function_mapper().lists() else {
+            return unsupported("a map literal in this SQL dialect");
+        };
+        let map_entries: Vec<MapEntry> = entries
+            .into_iter()
+            .map(|(key, _, value, holds_empty_list)| MapEntry {
+                key,
+                value,
+                holds_empty_list,
+            })
+            .collect();
+        match (spelling.map_of)(&map_entries) {
+            Some(map) => Ok(Some(map)),
+            None => unsupported("a map holding an empty list in this SQL dialect"),
         }
     }
 
