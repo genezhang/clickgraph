@@ -295,6 +295,96 @@ dropped when the name is later re-applied). Schemas registered locally with
 persistence off or with a failed store write are not tracked and are not
 removed by another replica's delete.
 
+### Schema Bundles (`cg schema export` / `import`) and `GET /capabilities`
+
+`cg schema export <file>` writes every schema registered on a server to
+one JSON bundle (`{format_version: 1, schemas: [{name, config}]}`,
+sorted by name; hard caps: 1000 schemas and 16 MiB — past them the
+export/import fails loudly, never truncated). `cg schema import
+<file>` validates the bundle and POSTs each schema to `/schemas/load`
+sequentially, reporting ok/fail per schema and exiting non-zero if any
+failed. The bundle holds schema **text only** — backing up the graph
+data stays ClickHouse's job (the tables the schemas point at).
+
+```bash
+cg --server http://localhost:7475 schema export bundle.json
+cg --server http://localhost:7475 schema import bundle.json
+```
+
+Server URL, by precedence: `--server` flag / `CG_SERVER` env /
+`[server] url` in `~/.config/cg/config.toml`.
+
+**Principal header (RBAC servers).** Export reads full schema configs
+and import loads schemas — both are admin actions when RBAC is on, so
+`cg` presents a principal: `--principal <name>` / `CG_PRINCIPAL` env /
+`[server] principal` in the config file, sent as the
+`X-ClickGraph-Principal` header on every request. Without it the
+server answers 403 (anonymous has no role). The header is only
+honoured when the server's HTTP header trust is on
+(`CLICKGRAPH_RBAC_HTTP_HEADER_TRUST=true`, see the RBAC section
+above) — behind a gateway that strips client-supplied headers.
+
+**`config_content` gating.** `GET /schemas/{name}` returns only a
+summary (counts and label/type names) by default — at every tier.
+The full config text comes back only when asked (`?config=true`) and,
+under RBAC, only to the **admin** tier (`schema_config_read`):
+schema YAML can embed source credentials (e.g. an
+`s3(…, 'KEY', 'SECRET')` table function), so a read-tier caller never
+sees it, asked or not (403). With RBAC off any local caller may ask
+(trusted single-tenant mode). `cg schema export` always asks
+explicitly. The text is the live parsed config re-serialized to YAML;
+comments and formatting of the original POST are not retained.
+
+**The `default` schema.** In a server's schema list, `default` is an
+alias of the config-file schema, not an independent registration.
+Export therefore **skips `default`** (a note is printed), and import
+**refuses** a bundle containing it — importing it would replace the
+target server's default schema, silently retargeting every
+unqualified query. Pass `--include-default` to either command to
+bundle/import it deliberately.
+
+**`--dry-run` (import).** Posts nothing and never calls the server.
+It parses every schema locally with the same full
+`GraphSchemaConfig` parse + validation + build `cg schema validate`
+runs (no ClickHouse), and the `default` policy. Any failure is
+reported per schema (name + error) and exits non-zero; garbage YAML
+cannot pass as "valid".
+
+**`persisted: false` (import).** With
+`CLICKGRAPH_SCHEMA_PERSISTENCE=clickhouse`, a load answer carries
+`persisted: true|false`. Import surfaces it per schema
+(`ok 'x' (persisted: true)`) and treats `persisted: false` — loaded in
+memory but **not stored**, so it would vanish on restart — as a
+failure: shown, counted, and the command exits non-zero after
+attempting every schema.
+
+**Boot-replay interplay.** With background boot replay
+(`CLICKGRAPH_SCHEMA_REPLAY_BACKGROUND=true`, see “Schema Persistence”
+above), `GET /schemas` carries `"schema_restore": "in_progress"`
+while stored schemas are still being restored (and `/health` /
+`/ready` report the phase). `cg schema export` checks that field and
+**aborts without writing a file** — the list is partial mid-restore.
+Server-side, `GET /schemas/{name}?config=true` during a restore
+answers 503 (`Retry-After: 5`) for the same reason. Wait for
+`GET /ready` to answer 200, then export.
+
+**`GET /capabilities`** reports what this build/process supports,
+derived live at request time (read tier under RBAC; public when RBAC
+is off): `version`, HTTP/Bolt endpoints, `limits`, `features`, and
+
+- `dialects`: `{"compiled": [...], "active": "<name>"}` — the dialects
+  compiled into the binary (build features) beside the **active**
+  server dialect this process renders queries with (the
+  `--databricks` serve flag / process default);
+- `procedures`: every callable procedure as `{name, source}` —
+  `source` is where it is served from: `registry` (the procedure
+  registry), `sql` (SQL-routed: `db.index.vector.queryNodes`,
+  `db.index.fulltext.queryNodes`, `apoc.export.{csv,json,parquet}.query`,
+  `apoc.path.subgraphNodes`), or `host_segment` (the `gds.*`
+  project/drop/dijkstra procedures that run in-process). Entries carry
+  names only — the registry has no argument metadata, so there are no
+  signatures.
+
 ## Schema Configuration
 
 ### Single Schema (Traditional)

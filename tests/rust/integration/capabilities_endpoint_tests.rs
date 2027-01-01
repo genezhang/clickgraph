@@ -47,6 +47,7 @@ fn test_state(config: ServerConfig) -> AppState {
         pool: None,
         schema_store: Arc::new(clickgraph::server::schema_registry::SchemaStore::Off),
         schema_registry_gate: Arc::new(tokio::sync::Mutex::new(())),
+        schema_restore: Arc::new(clickgraph::server::schema_registry::SchemaRestoreProgress::new()),
         security: std::sync::Arc::new(clickgraph::server::security::SecurityServices::env_default()),
     }
 }
@@ -89,11 +90,23 @@ async fn capabilities_echoes_live_config_and_registry() {
     assert_eq!(body["bolt"]["port"], json!(17687));
     assert_eq!(body["bolt"]["enabled"], json!(false));
 
-    let dialects = body["dialects"].as_array().expect("dialects array");
-    assert!(dialects.iter().any(|d| d == "clickhouse"), "{dialects:?}");
+    // Dialects: what was compiled in, plus the ACTIVE server dialect
+    // (the `query_context` server dialect this process serves with).
+    let compiled = body["dialects"]["compiled"]
+        .as_array()
+        .expect("dialects.compiled array");
+    assert!(compiled.iter().any(|d| d == "clickhouse"), "{compiled:?}");
     if cfg!(feature = "databricks") {
-        assert!(dialects.iter().any(|d| d == "databricks"), "{dialects:?}");
+        assert!(compiled.iter().any(|d| d == "databricks"), "{compiled:?}");
     }
+    let active = body["dialects"]["active"]
+        .as_str()
+        .expect("dialects.active");
+    assert_eq!(
+        active,
+        clickgraph::server::query_context::get_server_dialect().as_str(),
+        "active dialect is the process server dialect: {body}"
+    );
 
     let limits = &body["limits"];
     assert_eq!(limits["max_concurrent_queries"], json!(7));
@@ -111,13 +124,35 @@ async fn capabilities_echoes_live_config_and_registry() {
         json!(cfg!(feature = "tls"))
     );
 
-    // Procedures: complete vs the live registry, sorted, name+signature.
+    // Procedures: the live registry PLUS the non-registry procedures
+    // people look for (SQL-routed search/export, in-query
+    // subgraphNodes, gds.* host segments) — sorted, name only (the
+    // registry carries no argument metadata, so no fake `name()`
+    // signatures), each entry marking where it is served from.
     let mut expected: Vec<String> = ProcedureRegistry::new()
         .names()
         .into_iter()
         .map(str::to_string)
         .collect();
+    for extra in [
+        "db.index.vector.queryNodes",
+        "db.index.fulltext.queryNodes",
+        "apoc.export.csv.query",
+        "apoc.export.json.query",
+        "apoc.export.parquet.query",
+        "apoc.path.subgraphNodes",
+        "gds.graph.project.cypher",
+        "gds.graph.drop",
+        "gds.shortestPath.dijkstra.stream",
+    ] {
+        assert!(
+            !expected.iter().any(|n| n == extra),
+            "{extra} must be a non-registry procedure (else this pin is stale)"
+        );
+        expected.push(extra.to_string());
+    }
     expected.sort();
+    expected.dedup();
     let procs = body["procedures"].as_array().expect("procedures array");
     assert!(!procs.is_empty());
     let got: Vec<String> = procs
@@ -126,13 +161,31 @@ async fn capabilities_echoes_live_config_and_registry() {
         .collect();
     assert_eq!(
         got, expected,
-        "procedures must cover the whole registry, sorted"
+        "procedures must cover the registry + non-registry lookups, sorted, unique"
     );
     for p in procs {
-        let name = p["name"].as_str().unwrap();
-        let sig = p["signature"].as_str().expect("signature");
-        assert!(sig.starts_with(name), "signature {sig} for {name}");
+        assert!(
+            p.get("signature").is_none(),
+            "no fabricated signature field: {p}"
+        );
+        assert!(
+            p["source"].as_str().is_some_and(|s| !s.is_empty()),
+            "every entry marks its source: {p}"
+        );
     }
+    let source_of = |name: &str| {
+        procs
+            .iter()
+            .find(|p| p["name"] == name)
+            .and_then(|p| p["source"].as_str())
+            .map(str::to_string)
+    };
+    assert_eq!(source_of("db.labels").as_deref(), Some("registry"));
+    assert_eq!(
+        source_of("db.index.vector.queryNodes").as_deref(),
+        Some("sql")
+    );
+    assert_eq!(source_of("gds.graph.drop").as_deref(), Some("host_segment"));
 }
 
 /// The globals a POST /schemas/load needs (same get_or_init pattern the
@@ -190,11 +243,26 @@ async fn get_schema_carries_config_content_that_round_trips() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
+    // Default GET is config-free (the pre-bundle shape — a read-tier
+    // caller must never see embedded credentials).
     let (status, body) = get_json(ServerConfig::default(), &format!("/schemas/{name}")).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(
+        body.get("config_content").is_none(),
+        "default GET carries no config_content: {body}"
+    );
+
+    // Only ?config=true asks for the config (admin-gated under RBAC; this
+    // state has RBAC off, which is the trusted single-tenant mode).
+    let (status, body) = get_json(
+        ServerConfig::default(),
+        &format!("/schemas/{name}?config=true"),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     let yaml = body["config_content"]
         .as_str()
-        .expect("config_content present for a loaded schema");
+        .expect("config_content present when ?config=true for an loaded schema");
     let parsed: GraphSchemaConfig =
         serde_yaml::from_str(yaml).expect("config_content is valid schema YAML");
     assert_eq!(parsed.graph_schema.nodes.len(), 1);

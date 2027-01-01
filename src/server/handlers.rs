@@ -424,17 +424,43 @@ fn schema_restore_in_progress_response(app_state: &AppState) -> Option<Response>
     Some(resp)
 }
 
+/// Procedures served outside [`ProcedureRegistry`](crate::procedures::ProcedureRegistry):
+/// the SQL-routed ones answer by building SQL from the call's arguments
+/// ([`is_sql_procedure`](crate::procedures::is_sql_procedure): vector /
+/// fulltext search, APOC export) plus the in-query `apoc.path.subgraphNodes`
+/// walk the bound-plan binder accepts; the `gds.*` three are host
+/// segments (project/drop/dijkstra) the binder binds and the executor
+/// runs without SQL. Names are the predicates'/binder's own spellings.
+const SQL_ROUTED_PROCEDURES: &[&str] = &[
+    "db.index.vector.queryNodes",
+    "db.index.fulltext.queryNodes",
+    "apoc.export.csv.query",
+    "apoc.export.json.query",
+    "apoc.export.parquet.query",
+    "apoc.path.subgraphNodes",
+];
+
+/// The `gds.*` host-segment procedures (binder arms, executor host
+/// segment): projected graphs live and die in-process, so these are
+/// capabilities of this server process, not of any one schema.
+const HOST_SEGMENT_PROCEDURES: &[&str] = &[
+    "gds.graph.project.cypher",
+    "gds.graph.drop",
+    "gds.shortestPath.dijkstra.stream",
+];
+
 /// `GET /capabilities` — what this build/process actually supports, derived
-/// live from `ServerConfig` and the procedure registry at request time (no
-/// static copy to rot). Bounded by construction: everything is fixed-size
-/// except the procedure list, which is the registry's own names.
+/// live from `ServerConfig` and the procedure registries at request time
+/// (no static copy to rot). Bounded by construction: everything is
+/// fixed-size except the procedure list, which is the registries' own
+/// names.
 ///
 /// RBAC-gated at the read tier (like the schema list): public only when
-/// RBAC is off. The registry stores fn pointers only — no argument
-/// metadata — so a procedure's `signature` is the same `{name}()`
-/// derivation `dbms.procedures()` already uses; the SQL-routed
-/// procedures (vector/fulltext search, APOC export) bypass the
-/// registry and are not listed here.
+/// RBAC is off. Procedure entries are `{name, source}` only — the
+/// registry stores fn pointers, no argument metadata, so there are no
+/// (fabricated `{name}()`-shaped) signatures to report. `dialects`
+/// names both axes honestly: `compiled` (build features) and `active`
+/// (the process-wide server dialect queries are rendered with).
 pub async fn capabilities_handler(State(app_state): State<Arc<AppState>>) -> Response {
     // RBAC (§3.3): read tier, denied (and audited) first.
     let principal = current_http_principal();
@@ -457,16 +483,26 @@ pub async fn capabilities_handler(State(app_state): State<Arc<AppState>>) -> Res
         }
     }
     let config = &app_state.config;
-    let mut dialects = vec!["clickhouse"];
+    let mut compiled_dialects = vec!["clickhouse"];
     if cfg!(feature = "databricks") {
-        dialects.push("databricks");
+        compiled_dialects.push("databricks");
     }
+    // Registry first, then the non-registry lookups; sorted by name,
+    // deduplicated (a name that joins the registry later keeps the
+    // registry source rather than appearing twice).
     let registry = crate::procedures::ProcedureRegistry::new();
-    let mut names: Vec<&str> = registry.names();
-    names.sort_unstable();
-    let procedures: Vec<serde_json::Value> = names
+    let mut procedures: Vec<(&str, &str)> = registry
+        .names()
         .into_iter()
-        .map(|name| serde_json::json!({ "name": name, "signature": format!("{name}()") }))
+        .map(|name| (name, "registry"))
+        .collect();
+    procedures.extend(SQL_ROUTED_PROCEDURES.iter().map(|&n| (n, "sql")));
+    procedures.extend(HOST_SEGMENT_PROCEDURES.iter().map(|&n| (n, "host_segment")));
+    procedures.sort_unstable();
+    procedures.dedup_by(|a, b| a.0 == b.0);
+    let procedures: Vec<serde_json::Value> = procedures
+        .into_iter()
+        .map(|(name, source)| serde_json::json!({ "name": name, "source": source }))
         .collect();
     Json(serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -476,7 +512,10 @@ pub async fn capabilities_handler(State(app_state): State<Arc<AppState>>) -> Res
             "port": config.bolt_port,
             "enabled": config.bolt_enabled,
         },
-        "dialects": dialects,
+        "dialects": {
+            "compiled": compiled_dialects,
+            "active": crate::server::query_context::get_server_dialect().as_str(),
+        },
         "procedures": procedures,
         "limits": {
             "max_concurrent_queries": config.max_concurrent_queries,
@@ -3180,9 +3219,26 @@ async fn load_schema_handler_inner(
     }
 }
 
+/// Query parameter of `GET /schemas/{name}`: `?config=true` asks for
+/// the schema's full config text (`config_content`) on top of the
+/// read-tier summary. The config can embed source credentials (e.g. an
+/// `s3(...)` table function key pair), so asking is admin-tier
+/// ([`security::Action::SchemaConfigRead`]) and the field is absent
+/// unless asked — the default response is byte-identical to the
+/// pre-bundle shape at every tier.
+#[derive(Deserialize)]
+pub struct GetSchemaParams {
+    pub config: Option<String>,
+}
+
+fn wants_config(params: &GetSchemaParams) -> bool {
+    matches!(params.config.as_deref(), Some("true" | "1"))
+}
+
 pub async fn get_schema_handler(
     State(app_state): State<Arc<AppState>>,
     axum::extract::Path(schema_name): axum::extract::Path<String>,
+    axum::extract::Query(params): axum::extract::Query<GetSchemaParams>,
 ) -> Result<Json<serde_json::Value>, Response> {
     let start = Instant::now();
     let audit_name = schema_name.clone();
@@ -3198,46 +3254,75 @@ pub async fn get_schema_handler(
     ) {
         return Err(deny.into_response());
     }
-    let result = match graph_catalog::get_graph_schema_by_name(&schema_name).await {
-        Ok(schema) => {
-            let node_count = schema.all_node_schemas().len();
-            let relationship_count = schema.get_relationships_schemas().len();
-
-            let mut body = serde_json::json!({
-                "schema_name": schema_name,
-                "node_types": node_count,
-                "relationship_types": relationship_count,
-                "nodes": schema.all_node_schemas().keys().collect::<Vec<_>>(),
-                "relationships": schema.get_relationships_schemas().keys().collect::<Vec<_>>()
-            });
-            // Additive: the schema's config as YAML, serialized from the
-            // live parsed `GraphSchemaConfig` (the raw text a POST carried
-            // is dropped at load). This is what `cg schema export` bundles;
-            // comments/formatting of the original are not retained, the
-            // parsed config is. Omitted (not null) when this name has no
-            // view config — the pre-existing shape is unchanged then.
-            if let Ok(view_config) = graph_catalog::get_view_config_by_name(&schema_name).await {
-                match serde_yaml::to_string(&view_config) {
-                    Ok(yaml) => body["config_content"] = serde_json::json!(yaml),
-                    Err(e) => log::warn!(
-                        "schema '{}': serializing its config for GET failed: {e}",
-                        schema_registry::log_safe(&schema_name)
-                    ),
-                }
-            }
-            Ok(Json(body))
+    let wants_config = wants_config(&params);
+    if wants_config {
+        if let Some(deny) = rbac_deny_json(
+            &app_state,
+            &principal,
+            security::AuditKind::SchemaRead,
+            security::Action::SchemaConfigRead,
+            None,
+            Some(&audit_name),
+            start,
+        ) {
+            return Err(deny.into_response());
         }
-        Err(e) => {
+    }
+    let result = 'fetch: {
+        // A config read mid-restore cannot promise a complete registry
+        // (export would bundle a partial set), so it takes the same 503
+        // the not-yet-restored 404 takes. Plain reads keep their shape.
+        if wants_config {
             if let Some(resp) = schema_restore_in_progress_response(&app_state) {
-                Err(resp)
-            } else {
-                Err((
-                    StatusCode::NOT_FOUND,
-                    Json(serde_json::json!({
-                        "error": e
-                    })),
-                )
-                    .into_response())
+                break 'fetch Err(resp);
+            }
+        }
+        match graph_catalog::get_graph_schema_by_name(&schema_name).await {
+            Ok(schema) => {
+                let node_count = schema.all_node_schemas().len();
+                let relationship_count = schema.get_relationships_schemas().len();
+
+                let mut body = serde_json::json!({
+                    "schema_name": schema_name,
+                    "node_types": node_count,
+                    "relationship_types": relationship_count,
+                    "nodes": schema.all_node_schemas().keys().collect::<Vec<_>>(),
+                    "relationships": schema.get_relationships_schemas().keys().collect::<Vec<_>>()
+                });
+                // Only when asked (?config=true, admin-gated above): the
+                // schema's config as YAML, serialized from the live parsed
+                // `GraphSchemaConfig` (the raw text a POST carried is dropped
+                // at load). This is what `cg schema export` bundles;
+                // comments/formatting of the original are not retained, the
+                // parsed config is. Omitted (not null) when this name has no
+                // view config — the pre-existing shape is unchanged then.
+                if wants_config {
+                    if let Ok(view_config) =
+                        graph_catalog::get_view_config_by_name(&schema_name).await
+                    {
+                        match serde_yaml::to_string(&view_config) {
+                            Ok(yaml) => body["config_content"] = serde_json::json!(yaml),
+                            Err(e) => log::warn!(
+                                "schema '{}': serializing its config for GET failed: {e}",
+                                schema_registry::log_safe(&schema_name)
+                            ),
+                        }
+                    }
+                }
+                Ok(Json(body))
+            }
+            Err(e) => {
+                if let Some(resp) = schema_restore_in_progress_response(&app_state) {
+                    Err(resp)
+                } else {
+                    Err((
+                        StatusCode::NOT_FOUND,
+                        Json(serde_json::json!({
+                            "error": e
+                        })),
+                    )
+                        .into_response())
+                }
             }
         }
     };
@@ -3253,7 +3338,11 @@ pub async fn get_schema_handler(
     audit_schema(
         &app_state,
         security::AuditKind::SchemaRead,
-        security::Action::SchemaRead,
+        if wants_config {
+            security::Action::SchemaConfigRead
+        } else {
+            security::Action::SchemaRead
+        },
         Some(&audit_name),
         schema_hash,
         start,

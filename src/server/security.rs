@@ -384,6 +384,10 @@ pub enum Action {
     Export,
     SqlGeneration,
     SchemaRead,
+    /// Reading a schema's full config text (`GET /schemas/{n}?config=true`):
+    /// the config can embed source credentials, so this is admin-tier
+    /// even though the plain schema read is read-tier.
+    SchemaConfigRead,
     SchemaIntrospect,
     SchemaLoad,
     SchemaDelete,
@@ -440,6 +444,7 @@ impl Action {
             Action::Export => "export",
             Action::SqlGeneration => "sql_generation",
             Action::SchemaRead => "schema_read",
+            Action::SchemaConfigRead => "schema_config_read",
             Action::SchemaIntrospect => "schema_introspect",
             Action::SchemaLoad => "schema_load",
             Action::SchemaDelete => "schema_delete",
@@ -455,6 +460,7 @@ impl Action {
             Action::QueryRead | Action::SqlGeneration | Action::SchemaRead => 1,
             Action::QueryWrite | Action::Export => 2,
             Action::SchemaIntrospect
+            | Action::SchemaConfigRead
             | Action::SchemaLoad
             | Action::SchemaDelete
             | Action::MetricsRead

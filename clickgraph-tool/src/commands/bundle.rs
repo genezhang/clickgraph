@@ -12,7 +12,20 @@ use std::collections::BTreeSet;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 
+use clickgraph::graph_catalog::config::GraphSchemaConfig;
+
 use crate::config::CgConfig;
+
+/// The reserved alias name: `default` in a server's schema list is the
+/// config-file schema under a second name, not an independent
+/// registration. Bundling it exports a copy of whichever schema the
+/// source happened to default to, and importing it replaces the
+/// target's default — hence excluded/refused unless `--include-default`.
+pub const DEFAULT_SCHEMA_NAME: &str = "default";
+
+/// HTTP header an RBAC-enabled server reads the caller's principal
+/// from (the gateway-header convention; see `docs/configuration.md`).
+pub const PRINCIPAL_HEADER: &str = "X-ClickGraph-Principal";
 
 pub const BUNDLE_FORMAT_VERSION: u32 = 1;
 /// Hard cap on schemas in one bundle — past it, export/import fail loudly
@@ -89,6 +102,52 @@ pub fn serialize_bundle(bundle: &SchemaBundle) -> Result<String> {
     Ok(text)
 }
 
+/// The `default`-alias policy for import: a bundle carrying `default`
+/// is refused unless the caller opted in with `--include-default`.
+fn check_default_policy(bundle: &SchemaBundle, include_default: bool) -> Result<()> {
+    if !include_default && bundle.schemas.iter().any(|s| s.name == DEFAULT_SCHEMA_NAME) {
+        return Err(anyhow!(
+            "bundle contains a '{DEFAULT_SCHEMA_NAME}' schema (the alias of a server's \
+             config-file schema); refusing to import it — pass --include-default to \
+             replace this server's default schema deliberately"
+        ));
+    }
+    Ok(())
+}
+
+/// Parse + validate one schema's config text exactly as
+/// `cg schema validate` does (full `GraphSchemaConfig` parse, structural
+/// validation, declared-only build) but from a string and without a
+/// ClickHouse connection — the dry-run check. Errors name the schema.
+fn parse_schema_config(name: &str, config: &str) -> Result<()> {
+    let parsed = GraphSchemaConfig::from_yaml_str(config)
+        .map_err(|e| anyhow!("schema '{name}': YAML parse error: {e}"))?;
+    parsed
+        .validate()
+        .map_err(|e| anyhow!("schema '{name}': schema validation failed: {e}"))?;
+    parsed
+        .to_graph_schema_declared_only()
+        .map_err(|e| anyhow!("schema '{name}': schema build error: {e}"))?;
+    Ok(())
+}
+
+/// Client carrying the principal header when one is configured
+/// (`--principal` / `CG_PRINCIPAL` / `[server] principal`).
+fn http_client(cfg: &CgConfig) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder();
+    if let Some(principal) = cfg.principal.as_deref() {
+        let value = reqwest::header::HeaderValue::from_str(principal).map_err(|e| {
+            anyhow!("invalid --principal {principal:?} for the {PRINCIPAL_HEADER} header: {e}")
+        })?;
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(PRINCIPAL_HEADER, value);
+        builder = builder.default_headers(headers);
+    }
+    builder
+        .build()
+        .map_err(|e| anyhow!("failed to build HTTP client: {e}"))
+}
+
 fn server_base(cfg: &CgConfig) -> Result<String> {
     let url = cfg
         .server_url
@@ -106,13 +165,18 @@ fn schema_url(base: &str, name: &str) -> Result<reqwest::Url> {
     Ok(url)
 }
 
-/// `cg schema export <file>` — fetch every registered schema's config from
-/// the server and write one sorted bundle. Fails (writing nothing) if any
-/// schema's GET carries no `config_content` (a pre-bundle server) or a cap
-/// is exceeded.
-pub async fn run_export(out_path: &str, cfg: &CgConfig) -> Result<()> {
+/// `cg schema export <file> [--include-default]` — fetch every
+/// registered schema's config from the server and write one sorted
+/// bundle. The `default` alias is skipped unless `--include-default`.
+/// Fails (writing nothing) while the server reports a background
+/// schema restore (`schema_restore: in_progress` — the list is then
+/// partial), if any schema's GET carries no `config_content` (a
+/// pre-bundle server), or a cap is exceeded. Config text is asked for
+/// explicitly (`?config=true`, admin-tier on an RBAC server) because
+/// the default read-tier GET is config-free.
+pub async fn run_export(out_path: &str, include_default: bool, cfg: &CgConfig) -> Result<()> {
     let base = server_base(cfg)?;
-    let client = reqwest::Client::new();
+    let client = http_client(cfg)?;
 
     let list_url = format!("{base}/schemas");
     let list: serde_json::Value = client
@@ -125,6 +189,15 @@ pub async fn run_export(out_path: &str, cfg: &CgConfig) -> Result<()> {
         .json()
         .await
         .map_err(|e| anyhow!("GET {list_url}: invalid JSON: {e}"))?;
+    // Boot replay (#1674): while the restore runs, the list is whatever
+    // has been replayed so far — exporting now writes a partial bundle.
+    if list["schema_restore"].as_str() == Some("in_progress") {
+        return Err(anyhow!(
+            "GET {list_url}: server reports \"schema_restore\": \"in_progress\"; \
+             refusing to export a partial bundle — retry once the restore \
+             completes (poll GET /ready)"
+        ));
+    }
     let entries = list["schemas"]
         .as_array()
         .ok_or_else(|| anyhow!("GET {list_url}: response has no 'schemas' array"))?;
@@ -135,10 +208,18 @@ pub async fn run_export(out_path: &str, cfg: &CgConfig) -> Result<()> {
             .ok_or_else(|| anyhow!("GET {list_url}: schema entry without a name"))?;
         names.push(name.to_string());
     }
+    if !include_default && names.iter().any(|n| n == DEFAULT_SCHEMA_NAME) {
+        println!(
+            "Skipping '{DEFAULT_SCHEMA_NAME}' (alias of the config-file schema); \
+             pass --include-default to bundle it."
+        );
+        names.retain(|n| n != DEFAULT_SCHEMA_NAME);
+    }
 
     let mut schemas = Vec::with_capacity(names.len());
     for name in &names {
-        let url = schema_url(&base, name)?;
+        let mut url = schema_url(&base, name)?;
+        url.query_pairs_mut().append_pair("config", "true");
         let detail: serde_json::Value = client
             .get(url.clone())
             .send()
@@ -176,34 +257,59 @@ pub async fn run_export(out_path: &str, cfg: &CgConfig) -> Result<()> {
     Ok(())
 }
 
-/// `cg schema import <file> [--dry-run]` — validate the bundle, then POST
-/// each schema to `/schemas/load` sequentially, reporting ok/fail per
-/// schema and exiting non-zero if any failed. `--dry-run` validates and
-/// lists what would load, posting nothing.
-pub async fn run_import(path: &str, dry_run: bool, cfg: &CgConfig) -> Result<()> {
+/// `cg schema import <file> [--dry-run] [--include-default]` — validate
+/// the bundle (shape/caps, the `default` policy, and under `--dry-run`
+/// a full local parse of every schema), then POST each schema to
+/// `/schemas/load` sequentially, reporting ok/fail per schema and
+/// exiting non-zero if any failed — including a schema the server
+/// accepted in memory but reported `persisted: false` (with persistence
+/// on, that schema would not survive a restart). `--dry-run` posts
+/// nothing and never calls the server.
+pub async fn run_import(
+    path: &str,
+    dry_run: bool,
+    include_default: bool,
+    cfg: &CgConfig,
+) -> Result<()> {
     let text = read_bundle_file(path)?;
     let bundle: SchemaBundle = serde_json::from_str(&text)
         .map_err(|e| anyhow!("bundle '{path}' is not valid bundle JSON: {e}"))?;
     validate_bundle(&bundle)?;
+    check_default_policy(&bundle, include_default)?;
 
     if dry_run {
+        let mut failures: Vec<String> = Vec::new();
         for schema in &bundle.schemas {
-            println!(
-                "would load '{}' ({} bytes)",
-                schema.name,
-                schema.config.len()
-            );
+            match parse_schema_config(&schema.name, &schema.config) {
+                Ok(()) => println!(
+                    "would load '{}' ({} bytes)",
+                    schema.name,
+                    schema.config.len()
+                ),
+                Err(e) => {
+                    eprintln!("FAIL '{e}'");
+                    failures.push(schema.name.clone());
+                }
+            }
         }
-        println!(
-            "Dry run: {} schema(s) in '{}' are valid; nothing was loaded.",
+        if failures.is_empty() {
+            println!(
+                "Dry run: {} schema(s) in '{}' are valid; nothing was loaded.",
+                bundle.schemas.len(),
+                path
+            );
+            return Ok(());
+        }
+        return Err(anyhow!(
+            "dry run rejected {} of {} schema(s): {}",
+            failures.len(),
             bundle.schemas.len(),
-            path
-        );
-        return Ok(());
+            failures.join(", ")
+        ));
     }
 
     let base = server_base(cfg)?;
-    let client = reqwest::Client::new();
+    let client = http_client(cfg)?;
     let load_url = format!("{base}/schemas/load");
     let mut failed: Vec<String> = Vec::new();
     for schema in &bundle.schemas {
@@ -213,7 +319,31 @@ pub async fn run_import(path: &str, dry_run: bool, cfg: &CgConfig) -> Result<()>
         });
         match client.post(&load_url).json(&body).send().await {
             Ok(resp) if resp.status().is_success() => {
-                println!("ok '{}'", schema.name);
+                // With persistence on the load answer carries
+                // `persisted: bool`: a 2xx with `persisted: false` means
+                // the schema is live in memory but was NOT stored — show
+                // it and fail the import, never a bare `ok`.
+                let text = resp.text().await.unwrap_or_default();
+                let answer: serde_json::Value =
+                    serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+                match answer["persisted"].as_bool() {
+                    Some(false) => {
+                        println!(
+                            "FAIL '{}': server reported persisted: false \
+                             (loaded in memory only, not stored)",
+                            schema.name
+                        );
+                        failed.push(schema.name.clone());
+                    }
+                    Some(true) => {
+                        if answer["restorable"].as_bool() == Some(false) {
+                            println!("ok '{}' (persisted: true, restorable: false)", schema.name);
+                        } else {
+                            println!("ok '{}' (persisted: true)", schema.name);
+                        }
+                    }
+                    None => println!("ok '{}'", schema.name),
+                }
             }
             Ok(resp) => {
                 let status = resp.status();
@@ -314,6 +444,35 @@ mod tests {
             let e = validate_bundle(&b).unwrap_err().to_string();
             assert!(e.contains(needle), "{e}");
         }
+    }
+
+    const TINY_YAML: &str = "name: t\ngraph_schema:\n  nodes:\n  - label: Doc\n    database: mutation_tests\n    table: it_dummy_table\n    node_id: id\n    property_mappings:\n      id: id\n  edges: []\n";
+
+    #[test]
+    fn dry_run_parse_accepts_valid_and_rejects_garbage() {
+        assert!(parse_schema_config("t", TINY_YAML).is_ok());
+        let e = parse_schema_config("broken", "this is : not [ a schema")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("broken"), "{e}");
+        // Structurally invalid (no nodes) parses as YAML but fails validate.
+        let e = parse_schema_config("empty", "name: empty\ngraph_schema:\n  nodes: []\n")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("empty"), "{e}");
+    }
+
+    #[test]
+    fn default_policy_refuses_unless_opted_in() {
+        let b = bundle(vec![schema("alpha", "x"), schema("default", "y")]);
+        let e = check_default_policy(&b, false).unwrap_err().to_string();
+        assert!(
+            e.contains("default") && e.contains("--include-default"),
+            "{e}"
+        );
+        assert!(check_default_policy(&b, true).is_ok());
+        let b = bundle(vec![schema("alpha", "x")]);
+        assert!(check_default_policy(&b, false).is_ok());
     }
 
     #[test]
