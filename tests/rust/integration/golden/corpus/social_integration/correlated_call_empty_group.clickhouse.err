@@ -1,1 +1,0 @@
-not supported: a CALL { } subquery that aggregates with no grouping key: over an empty group it returns one row (count 0), an inlined body none

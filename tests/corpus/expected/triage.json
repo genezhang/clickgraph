@@ -1,9 +1,4 @@
 {
- "social_integration/correlated_call_empty_group": {
-  "category": "KNOWN_LOUD",
-  "ref": "#1585",
-  "verdict": "CG_ERROR"
- },
  "social_integration/correlated_call_per_row_limit": {
   "category": "KNOWN_LOUD",
   "ref": "#1585",

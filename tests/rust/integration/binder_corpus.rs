@@ -165,8 +165,12 @@ fn the_corpus_lowers_on_databricks() {
 /// #1585 CALL {} slice: `social_integration/correlated_call_duplicate_outer_rows`
 /// and `correlated_call_union_arm_distinct` (a per-row number carries the
 /// body / arm over duplicate outer rows; +2 both dialects).
-const LOWERED_CLICKHOUSE: usize = 1597;
-const LOWERED_DATABRICKS: usize = 1596;
+/// #1585 CALL residuals: `correlated_call_empty_group` (both dialects),
+/// `correlated_call_per_row_limit` and `correlated_call_union_arm_limit`
+/// (ClickHouse only: per-row LIMIT spells `LIMIT n BY` the row number,
+/// which Databricks has no spelling for and refuses loudly; +3 CH, +1 DB).
+const LOWERED_CLICKHOUSE: usize = 1600;
+const LOWERED_DATABRICKS: usize = 1597;
 
 /// The census of the corpus (not of `CENSUS_CORPUS`) lowers its dialect's
 /// count above.

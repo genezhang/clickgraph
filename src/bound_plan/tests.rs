@@ -209,17 +209,57 @@ fn a_correlated_call_distinct_over_several_rows_carries_a_row_number() {
 }
 
 #[test]
-fn a_correlated_call_refuses_an_aggregate_with_no_grouping_key() {
-    // An empty group is one row in Neo4j (count 0); the inlined body has none.
-    unsupported(
+fn a_correlated_call_aggregates_with_no_grouping_key_over_a_row_number() {
+    // An empty group is one row in Neo4j (count 0): the body's MATCH is
+    // optionalised on the retry, so the outer row survives with a null
+    // match and the aggregate groups by the row number.
+    let s = ok(
         "UNWIND [1] AS x CALL { WITH x MATCH (u:User) WHERE u.user_id > 99 \
          RETURN count(u) AS c } RETURN x, c",
+    );
+    assert!(has_rowid(&s.plan), "{:?}", s.plan);
+    // Not every such body is preserved: a FILTER after the MATCH still
+    // drops the null-extended row, so it stays refused.
+    unsupported(
+        "UNWIND [1] AS x CALL { WITH x MATCH (u:User) WITH u, u.user_id AS id WHERE id > 99 \
+         RETURN count(u) AS c } RETURN x, c",
+    );
+    // An aggregate the empty group cannot answer exactly (collect) too.
+    unsupported(
+        "UNWIND [1] AS x CALL { WITH x MATCH (u:User) WHERE u.user_id > 99 \
+         RETURN collect(u) AS c } RETURN x, c",
+    );
+    // A fresh second MATCH (required or optional) would fan out over
+    // the null-extended row: refused too.
+    unsupported(
+        "UNWIND [1] AS x CALL { WITH x MATCH (u:User) WHERE u.user_id > 99 \
+         OPTIONAL MATCH (w:User) RETURN count(w) AS c } RETURN x, c",
     );
 }
 
 #[test]
-fn a_correlated_call_refuses_a_per_row_limit_over_several_rows() {
-    unsupported("UNWIND [1, 2] AS x CALL { WITH x RETURN x AS y ORDER BY y LIMIT 1 } RETURN y");
+fn a_correlated_call_limits_per_outer_row_over_a_row_number() {
+    let s = ok("UNWIND [1, 2] AS x CALL { WITH x RETURN x AS y ORDER BY y LIMIT 1 } RETURN y");
+    assert!(has_rowid(&s.plan), "{:?}", s.plan);
+    // SKIP with LIMIT is per row too; SKIP alone stays refused (no LIMIT
+    // BY count to spell), as do the free-standing clause forms.
+    ok("UNWIND [1, 2] AS x CALL { WITH x RETURN x AS y ORDER BY y SKIP 1 LIMIT 1 } RETURN y");
+    unsupported("UNWIND [1, 2] AS x CALL { WITH x RETURN x AS y ORDER BY y SKIP 1 } RETURN y");
+}
+
+#[test]
+fn a_correlated_call_union_arm_limits_per_outer_row() {
+    ok(
+        "UNWIND [1, 2, 3] AS x CALL { WITH x RETURN x AS y ORDER BY y DESC LIMIT 1 \
+        UNION ALL WITH x RETURN 0 AS y } RETURN y",
+    );
+}
+
+#[test]
+fn a_correlated_call_plain_union_dedups_per_outer_row() {
+    let s = ok("UNWIND [1, 1] AS x CALL { WITH x RETURN x AS y \
+         UNION WITH x RETURN x + 1 AS y } RETURN y");
+    assert!(has_rowid(&s.plan), "{:?}", s.plan);
 }
 
 #[test]
@@ -312,11 +352,6 @@ fn a_call_subquery_with_union_imports_outer_names() {
 
 #[test]
 fn a_call_subquery_with_union_aggregates_per_outer_row() {
-    // One outer row (a `collect`): the arm may aggregate without returning
-    // an outer name.
-    ok("UNWIND [1, 2] AS x WITH collect(x) AS xs \
-        CALL { WITH xs UNWIND xs AS x RETURN count(*) AS c UNION ALL WITH xs RETURN 0 AS c } \
-        RETURN c");
     // Several: such an arm would fold them together, so it is rebound with
     // a per-row number carried by every arm, which it groups by instead,
     // wherever in the arm the aggregate is.
@@ -332,27 +367,40 @@ fn a_call_subquery_with_union_aggregates_per_outer_row() {
         ));
         assert!(has_rowid(&s.plan), "{arm}: {:?}", s.plan);
     }
-    // With no grouping key an outer row that matches nothing is still one
-    // row (count 0), which grouping by the row number has none of.
-    for arm in ["RETURN count(*) AS c", "WITH count(*) AS c RETURN c"] {
-        unsupported(&format!(
-            "UNWIND [1, 9] AS x CALL {{ WITH x MATCH (u:User) WHERE u.user_id = x {arm} \
-             UNION ALL WITH x RETURN 0 AS c }} RETURN c"
-        ));
+    // An arm aggregating with no written grouping key over a MATCH (one
+    // outer row, or several rebound over a row number) preserves the
+    // outer row through the optionalised match.
+    let s = ok(
+        "UNWIND [1, 2] AS x CALL { WITH x MATCH (u:User) WHERE u.user_id = x \
+         RETURN count(u) AS c UNION ALL WITH x RETURN 0 AS c } RETURN c",
+    );
+    assert!(has_rowid(&s.plan), "{:?}", s.plan);
+    // Over an UNWIND it cannot: an empty list is an empty group an
+    // optionalised match cannot stand in for, so it stays refused.
+    for q in [
+        "UNWIND [1, 2] AS x WITH collect(x) AS xs \
+         CALL { WITH xs UNWIND xs AS x RETURN count(*) AS c UNION ALL WITH xs RETURN 0 AS c } \
+         RETURN c",
+        "UNWIND [1, 2] AS x CALL { WITH x UNWIND [1, 2] AS y RETURN count(*) AS c \
+         UNION ALL WITH x RETURN 0 AS c } RETURN c",
+    ] {
+        assert!(
+            matches!(bind(q), Err(BindError::Unsupported(m))
+                if m.contains("arm aggregates with no grouping key")),
+            "{q}"
+        );
     }
 }
 
 #[test]
 fn a_call_subquery_with_union_distinct_needs_one_outer_row() {
-    // UNION (not ALL) de-duplicates across the rows of every outer row's
-    // evaluation, which this lowering cannot do.
-    assert!(matches!(
-        bind(
-            "UNWIND [1, 2] AS x CALL { WITH x RETURN x AS y UNION WITH x RETURN x AS y } \
-             RETURN y"
-        ),
-        Err(BindError::Unsupported(m)) if m.contains("UNION (not ALL) over several outer rows")
-    ));
+    // UNION (not ALL) de-duplicates per outer row: on the retry each arm
+    // carries the row number as its last column, so the dedup keys by it.
+    let s = ok(
+        "UNWIND [1, 2] AS x CALL { WITH x RETURN x AS y UNION WITH x RETURN x AS y } \
+         RETURN y",
+    );
+    assert!(has_rowid(&s.plan), "{:?}", s.plan);
     // One outer row: no rows to de-duplicate across.
     ok("UNWIND [1, 2] AS x WITH collect(x) AS xs \
         CALL { WITH xs UNWIND xs AS x RETURN x AS y UNION WITH xs UNWIND xs AS x RETURN x AS y } \
@@ -362,25 +410,25 @@ fn a_call_subquery_with_union_distinct_needs_one_outer_row() {
 #[test]
 fn a_call_subquery_with_union_arm_paging_needs_one_outer_row() {
     // A carried row number makes an arm's `DISTINCT` per outer row (the
-    // retry in the CALL arm); `SKIP` and `LIMIT` still see all the outer
-    // rows at once, not one row's rows, and stay refused.
+    // retry in the CALL arm), and its `LIMIT` per outer row (`LIMIT BY`
+    // in the lowering); `SKIP` without `LIMIT` still has no per-row
+    // spelling and stays refused.
     let s = ok(
         "UNWIND [1, 1] AS x CALL { WITH x RETURN DISTINCT 5 AS c UNION ALL WITH x RETURN 6 AS c } \
          RETURN c",
     );
     assert!(has_rowid(&s.plan), "{:?}", s.plan);
-    for q in [
-        "UNWIND [1, 2, 3] AS x \
+    let s = ok("UNWIND [1, 2, 3] AS x \
          CALL { WITH x RETURN x AS y ORDER BY y DESC LIMIT 1 UNION ALL WITH x RETURN 0 AS y } \
-         RETURN y",
-        "UNWIND [1, 2, 3] AS x \
-         CALL { WITH x RETURN x AS y SKIP 1 UNION ALL WITH x RETURN 0 AS y } RETURN y",
-    ] {
-        assert!(
-            matches!(bind(q), Err(BindError::Unsupported(m)) if m.contains("with UNION whose arm")),
-            "{q}"
-        );
-    }
+         RETURN y");
+    assert!(has_rowid(&s.plan), "{:?}", s.plan);
+    assert!(matches!(
+        bind(
+            "UNWIND [1, 2, 3] AS x \
+             CALL { WITH x RETURN x AS y SKIP 1 UNION ALL WITH x RETURN 0 AS y } RETURN y"
+        ),
+        Err(BindError::Unsupported(m)) if m.contains("with UNION whose arm")
+    ));
     // One outer row: its evaluation is one, so the arm's own rows may be
     // de-duplicated and paged.
     ok("UNWIND [1, 2] AS x WITH collect(x) AS xs \

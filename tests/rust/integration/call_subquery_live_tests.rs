@@ -254,3 +254,173 @@ async fn call_subquery_fans_out_and_drops_on_live_clickhouse() {
     assert_eq!(rows.len(), 4, "{rows:?}");
     assert!(rows.iter().all(|r| r["x"].as_u64() == Some(7)), "{rows:?}");
 }
+
+#[tokio::test]
+async fn call_subquery_residual_shapes_on_live_clickhouse() {
+    if std::env::var("CLICKHOUSE_URL").is_err() {
+        println!("skipping: CLICKHOUSE_URL not set (offline suite)");
+        return;
+    }
+    let _guard = super::STANDARD_LIVE_LOCK.lock().await;
+    setup().await;
+    // Empty group: x=99 matches no user, so count(u) is 0 on that outer
+    // row (not a dropped row, not a global count).
+    let rows = run(
+        "UNWIND [1, 99] AS x CALL { WITH x MATCH (u:User) WHERE u.user_id = x \
+         RETURN count(u) AS c } RETURN x, c ORDER BY x ASC",
+    )
+    .await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0]["c"].as_u64(), Some(1), "{rows:?}");
+    assert_eq!(rows[1]["c"].as_u64(), Some(0), "{rows:?}");
+    // count(*) over the empty group is 0 too.
+    let rows = run(
+        "UNWIND [99] AS x CALL { WITH x MATCH (u:User) WHERE u.user_id = x \
+         RETURN count(*) AS c } RETURN x, c",
+    )
+    .await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["c"].as_u64(), Some(0), "{rows:?}");
+    // Per-row ORDER BY + LIMIT: x=1 sees {10,1,2} -> 10,2; x=2 sees
+    // {20,2,3} -> 20,3.
+    let rows = run(
+        "UNWIND [1, 2] AS x CALL { WITH x UNWIND [x * 10, x, x + 1] AS y \
+         RETURN y ORDER BY y DESC LIMIT 2 } RETURN x, y ORDER BY x ASC, y DESC",
+    )
+    .await;
+    let got: Vec<(u64, u64)> = rows
+        .iter()
+        .map(|r| (r["x"].as_u64().unwrap(), r["y"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(got, vec![(1, 10), (1, 2), (2, 20), (2, 3)], "{rows:?}");
+    // Per-row SKIP + LIMIT.
+    let rows = run(
+        "UNWIND [1, 2] AS x CALL { WITH x UNWIND [x * 10, x, x + 1] AS y \
+         RETURN y ORDER BY y DESC SKIP 1 LIMIT 1 } RETURN x, y ORDER BY x ASC",
+    )
+    .await;
+    let got: Vec<(u64, u64)> = rows
+        .iter()
+        .map(|r| (r["x"].as_u64().unwrap(), r["y"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(got, vec![(1, 2), (2, 3)], "{rows:?}");
+    // A UNION arm's per-row LIMIT.
+    let rows = run(
+        "UNWIND [1, 2, 3] AS x CALL { WITH x RETURN x AS y ORDER BY y DESC LIMIT 1 \
+         UNION ALL WITH x RETURN 0 AS y } RETURN y",
+    )
+    .await;
+    let mut got: Vec<u64> = rows.iter().map(|r| r["y"].as_u64().unwrap()).collect();
+    got.sort_unstable();
+    assert_eq!(got, vec![0, 0, 0, 1, 2, 3], "{rows:?}");
+    // Plain UNION dedups per outer row: each of the two x=1 rows gives
+    // {1, 2}; the arms returning the same x dedup to one row per outer row.
+    let rows = run(
+        "UNWIND [1, 1] AS x CALL { WITH x RETURN x AS y UNION WITH x RETURN x + 1 AS y } \
+         RETURN y",
+    )
+    .await;
+    let mut got: Vec<u64> = rows.iter().map(|r| r["y"].as_u64().unwrap()).collect();
+    got.sort_unstable();
+    assert_eq!(got, vec![1, 1, 2, 2], "{rows:?}");
+    let rows = run(
+        "UNWIND [1, 1] AS x CALL { WITH x RETURN x AS y UNION WITH x RETURN x AS y } \
+         RETURN y",
+    )
+    .await;
+    let mut got: Vec<u64> = rows.iter().map(|r| r["y"].as_u64().unwrap()).collect();
+    got.sort_unstable();
+    assert_eq!(got, vec![1, 1], "{rows:?}");
+}
+
+#[tokio::test]
+async fn call_subquery_residual_refusals_stay_loud_on_live_clickhouse() {
+    if std::env::var("CLICKHOUSE_URL").is_err() {
+        println!("skipping: CLICKHOUSE_URL not set (offline suite)");
+        return;
+    }
+    // Bool/number UNION column: the CALL body's arms keep their common
+    // type (the enclosing plan may aggregate it); ClickHouse's common
+    // type of Bool and a number is Bool, which would read 5 as true.
+    let err = clickgraph::clickhouse_query_generator::cypher_to_sql(
+        "UNWIND [1] AS x CALL { WITH x RETURN true AS v UNION ALL WITH x RETURN 5 AS v } \
+         RETURN v",
+        &social(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("mixes a boolean and a number"), "{err}");
+    // A non-deterministic prefix is drawn once per arm, not once per query.
+    let err = clickgraph::clickhouse_query_generator::cypher_to_sql(
+        "UNWIND range(1, 3) AS i WITH i, rand() AS r \
+         CALL { WITH r RETURN r AS v UNION ALL WITH r RETURN r AS v } \
+         RETURN count(DISTINCT v) AS d",
+        &social(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("each arm would evaluate it again"), "{err}");
+}
+
+#[tokio::test]
+async fn call_subquery_residual_edge_shapes_on_live_clickhouse() {
+    if std::env::var("CLICKHOUSE_URL").is_err() {
+        println!("skipping: CLICKHOUSE_URL not set (offline suite)");
+        return;
+    }
+    let _guard = super::STANDARD_LIVE_LOCK.lock().await;
+    setup().await;
+    // sum over the empty group is 0; a tied second MATCH fans the
+    // null-extended row out to nothing (count(v): Alice follows 2).
+    let rows = run(
+        "UNWIND [1, 99] AS x CALL { WITH x MATCH (u:User) WHERE u.user_id = x \
+         RETURN sum(u.age) AS s } RETURN x, s ORDER BY x ASC",
+    )
+    .await;
+    assert_eq!(rows[0]["s"].as_u64(), Some(28), "{rows:?}");
+    assert_eq!(rows[1]["s"].as_u64(), Some(0), "{rows:?}");
+    let rows = run(
+        "UNWIND [1, 99] AS x CALL { WITH x MATCH (u:User) WHERE u.user_id = x \
+         MATCH (u)-[:FOLLOWS]->(v:User) RETURN count(v) AS c } \
+         RETURN x, c ORDER BY x ASC",
+    )
+    .await;
+    assert_eq!(rows[0]["c"].as_u64(), Some(2), "{rows:?}");
+    assert_eq!(rows[1]["c"].as_u64(), Some(0), "{rows:?}");
+    // An already-optional MATCH (nothing to flip) and a plain WITH
+    // between the MATCH and the aggregate.
+    let rows = run(
+        "UNWIND [99] AS x CALL { WITH x OPTIONAL MATCH (u:User) WHERE u.user_id = x \
+         RETURN count(u) AS c } RETURN x, c",
+    )
+    .await;
+    assert_eq!(rows[0]["c"].as_u64(), Some(0), "{rows:?}");
+    let rows = run(
+        "UNWIND [99] AS x CALL { WITH x MATCH (u:User) WHERE u.user_id = x \
+         WITH u RETURN count(u) AS c } RETURN x, c",
+    )
+    .await;
+    assert_eq!(rows[0]["c"].as_u64(), Some(0), "{rows:?}");
+    // A mid-body WITH's limit is per outer row.
+    let rows = run("UNWIND [1, 2] AS x CALL { WITH x UNWIND [x * 10, x] AS y \
+         WITH y ORDER BY y DESC LIMIT 1 RETURN y } RETURN x, y ORDER BY x ASC")
+    .await;
+    let got: Vec<(u64, u64)> = rows
+        .iter()
+        .map(|r| (r["x"].as_u64().unwrap(), r["y"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(got, vec![(1, 10), (2, 20)], "{rows:?}");
+    // The outer query's own LIMIT stays global.
+    let rows = run(
+        "UNWIND [1, 2, 3] AS x CALL { WITH x RETURN x AS y ORDER BY y LIMIT 1 } \
+         RETURN y LIMIT 2",
+    )
+    .await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    // Plain UNION over MATCH outer rows: one row per user, not two.
+    let rows = run("MATCH (u:User) CALL { WITH u RETURN u.user_id AS y \
+         UNION WITH u RETURN u.user_id AS y } RETURN y ORDER BY y ASC")
+    .await;
+    let got: Vec<u64> = rows.iter().map(|r| r["y"].as_u64().unwrap()).collect();
+    assert_eq!(got, vec![1, 2, 3, 4], "{rows:?}");
+}

@@ -16142,10 +16142,67 @@ fn a_correlated_call_over_duplicate_rows_lowers_with_a_row_number() {
 }
 
 #[test]
+fn a_correlated_call_per_row_limit_lowers_limit_by_the_row_number() {
+    // ClickHouse applies ORDER BY, then LIMIT BY: the limit is per outer
+    // row (the row number), not global.
+    has(
+        "UNWIND [1, 2, 3] AS x CALL { WITH x RETURN x AS y ORDER BY y DESC LIMIT 1 } \
+         RETURN x, y",
+        &["ORDER BY", "LIMIT 1 BY"],
+    );
+    has(
+        "UNWIND [1, 2] AS x CALL { WITH x RETURN x AS y ORDER BY y SKIP 1 LIMIT 1 } RETURN y",
+        &["LIMIT 1 OFFSET 1 BY"],
+    );
+    // A UNION arm's limit is per outer row the same way.
+    has(
+        "UNWIND [1, 2, 3] AS x CALL { WITH x RETURN x AS y ORDER BY y DESC LIMIT 1 \
+         UNION ALL WITH x RETURN 0 AS y } RETURN y",
+        &["LIMIT 1 BY"],
+    );
+}
+
+#[test]
+fn a_correlated_call_empty_group_lowers_a_left_join_grouped_by_the_row_number() {
+    let q = "UNWIND [1, 99] AS x CALL { WITH x MATCH (u:User) WHERE u.user_id = x \
+             RETURN count(u) AS c } RETURN x, c";
+    has(q, &["LEFT JOIN", "GROUP BY"]);
+    let got = squash(&sql(q));
+    assert!(got.contains("row_number() OVER ()"), "{got}");
+}
+
+#[test]
+fn a_correlated_call_per_row_limit_variants() {
+    // A mid-body WITH's limit is per outer row too.
+    has(
+        "UNWIND [1, 2] AS x CALL { WITH x UNWIND [x * 10, x] AS y \
+         WITH y ORDER BY y DESC LIMIT 1 RETURN y } RETURN y",
+        &["LIMIT 1 BY"],
+    );
+    // The outer query's own LIMIT after the CALL stays global.
+    let got = squash(&sql(
+        "UNWIND [1, 2, 3] AS x CALL { WITH x RETURN x AS y ORDER BY y LIMIT 1 } \
+         RETURN y LIMIT 2",
+    ));
+    assert!(got.contains("LIMIT 1 BY"), "{got}");
+    assert!(!got.contains("LIMIT 2 BY"), "{got}");
+    // Databricks has no LIMIT BY spelling: loud, never a global limit.
+    let err = databricks_sql(
+        "UNWIND [1, 2, 3] AS x CALL { WITH x RETURN x AS y ORDER BY y DESC LIMIT 1 } \
+         RETURN x, y",
+        &social(),
+    )
+    .unwrap_err();
+    assert!(err.contains("no LIMIT BY spelling"), "{err}");
+}
+
+#[test]
 fn a_call_subquery_with_union_refuses_what_it_cannot_lower() {
-    not_lowered(
-        "UNWIND [1, 2] AS x CALL { WITH x RETURN x AS y UNION WITH x RETURN x AS y } RETURN y",
-        "UNION (not ALL) over several outer rows",
+    // A plain UNION over several outer rows dedups per outer row: the
+    // retry's row number is a UNION column, so the dedup keys by it.
+    sql(
+        "UNWIND [1, 1] AS x CALL { WITH x RETURN x AS y UNION WITH x RETURN x + 1 AS y } \
+         RETURN y",
     );
     // The arms keep their common type (the enclosing plan aggregates it), so
     // ClickHouse's `Bool` supertype would read the number as `true`.
