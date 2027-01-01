@@ -16288,6 +16288,90 @@ fn unproved_subscript_map_key_reads_fall_back_1607() {
     assert!(!got.contains("ifNull("), "proved read guarded\n{got}");
 }
 
+/// #1695: the #1607 guard follows a WITH binding: a filter equality (or
+/// pattern-map property) over a carried variable whose defining read is
+/// an unproved subscript map-key — directly, or through a renamed WITH
+/// chain — takes the same null-safe guard as the inline read, instead
+/// of joining on the `Dynamic` key (no rows on ClickHouse 25.8).
+#[test]
+fn with_aliased_unproved_subscript_key_guarded_1695() {
+    for q in [
+        // The reviewer shape (#1623 review).
+        "UNWIND [1, 2] AS x WITH collect({k: x}) AS ms WITH ms[1].k AS k \
+         MATCH (u:User) WHERE u.user_id = k RETURN u.name",
+        "WITH [{k: 1}, {k: 'a'}] AS ms WITH ms[0].k AS k \
+         MATCH (u:User) WHERE u.user_id = k RETURN u.name",
+        // A renamed WITH chain.
+        "UNWIND [1, 2] AS x WITH collect({k: x}) AS ms WITH ms[1].k AS k WITH k AS kk \
+         MATCH (u:User) WHERE u.user_id = kk RETURN u.name",
+        // Reversed equality, and `IN` over the carried variable.
+        "UNWIND [1, 2] AS x WITH collect({k: x}) AS ms WITH ms[1].k AS k \
+         MATCH (u:User) WHERE k = u.user_id RETURN u.name",
+        "UNWIND [1, 2] AS x WITH collect({k: x}) AS ms WITH ms[1].k AS k \
+         MATCH (u:User) WHERE u.user_id IN [k] RETURN u.name",
+        // A parameter list's element read is unproved, carried or not.
+        "WITH $ms AS ms WITH ms[0].k AS k \
+         MATCH (u:User) WHERE u.user_id = k RETURN u.name",
+        // The pattern-map form, direct and renamed.
+        "UNWIND [1, 2] AS x WITH collect({k: x}) AS ms WITH ms[1].k AS k \
+         MATCH (u:User {user_id: k}) RETURN u.name",
+        "UNWIND [1, 2] AS x WITH collect({k: x}) AS ms WITH ms[1].k AS k WITH k AS kk \
+         MATCH (u:User {user_id: kk}) RETURN u.name",
+    ] {
+        let got = squash(&sql(q));
+        assert!(
+            got.contains("ifNull("),
+            "{q}\naliased join key not guarded\n{got}"
+        );
+        assert!(
+            got.contains("false)"),
+            "{q}\nguard not false-on-NULL\n{got}"
+        );
+    }
+    // A proved key keeps today's plain (typed-cast) spelling through the
+    // alias, in WHERE and pattern-map positions alike: no guard.
+    for q in [
+        "WITH [{id: 2}] AS ms WITH ms[0].id AS k \
+         MATCH (u:User) WHERE u.user_id = k RETURN u.name",
+        "WITH [{id: 2}] AS ms WITH ms[0].id AS k MATCH (u:User {user_id: k}) RETURN u.name",
+        "WITH [{id: 2}] AS ms WITH ms[0].id AS k WITH k AS kk \
+         MATCH (u:User) WHERE u.user_id = kk RETURN u.name",
+    ] {
+        let got = squash(&sql(q));
+        assert!(
+            got.contains("['id'] AS Nullable(Int64)"),
+            "{q}\nproved cast lost\n{got}"
+        );
+        assert!(
+            !got.contains("ifNull("),
+            "{q}\nproved aliased read guarded\n{got}"
+        );
+    }
+    // A key no map has reads NULL through the alias: plain, no guard.
+    let got = squash(&sql("WITH [{id: 2}] AS ms WITH ms[0].missing AS k \
+         MATCH (u:User) WHERE u.user_id = k RETURN u.name"));
+    assert!(
+        !got.contains("ifNull("),
+        "missing-key aliased read guarded\n{got}"
+    );
+    // A carried non-subscript value is no join key: plain.
+    let got = squash(&sql(
+        "WITH 2 AS k MATCH (u:User) WHERE u.user_id = k RETURN u.name",
+    ));
+    assert!(
+        !got.contains("ifNull("),
+        "plain carried value guarded\n{got}"
+    );
+    // A projection equality over the aliased read keeps plain semantics.
+    let got = squash(&sql(
+        "WITH [{k: 1}, {k: 'a'}] AS ms WITH ms[0].k AS k RETURN k = 1 AS e",
+    ));
+    assert!(
+        !got.contains("ifNull("),
+        "projection equality guarded\n{got}"
+    );
+}
+
 /// #1640 review: an index into a list of lists of nodes keeps their kind,
 /// so what it gives is returned as nodes (it was the columns' values), NULL
 /// out of range; a list of nodes that can be NULL is no element of a list

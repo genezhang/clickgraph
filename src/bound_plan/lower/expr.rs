@@ -353,31 +353,55 @@ impl Lowerer<'_> {
     /// Whether `e` reads a key off a list element whose type the list does
     /// not prove ([`Self::subscript_map_key`]): the read lowers as a plain
     /// `Dynamic` read. A proved read (typed, NULL-valued, or a key no map
-    /// has, which reads NULL) is not one.
+    /// has, which reads NULL) is not one. A carried variable is followed
+    /// to the expression its WITH projected it from (#1695), through
+    /// renamed WITH chains, so `WITH ms[1].k AS k` guards exactly as the
+    /// inline `ms[1].k` does; the alias is judged by the read it defines.
     pub(super) fn reads_unproved_subscript_key(&self, e: &LogicalExpr) -> bool {
+        self.reads_unproved_subscript_key_at(e, 8)
+    }
+
+    fn reads_unproved_subscript_key_at(&self, e: &LogicalExpr, depth: usize) -> bool {
         let mut found = false;
         crate::bound_plan::expr::visit(e, &mut |x| {
             if found {
                 return;
             }
-            let LogicalExpr::ArraySubscript { array, index } = x else {
-                return;
-            };
-            let (
-                LogicalExpr::ArraySubscript { array: list, .. },
-                LogicalExpr::Literal(lx::Literal::String(k)),
-            ) = (array.as_ref(), index.as_ref())
-            else {
-                return;
-            };
-            if matches!(self.kind(list), Kind::List(inner) if !matches!(*inner, Kind::Map(_))) {
-                return;
+            match x {
+                // A WITH item: what it was projected from.
+                LogicalExpr::TableAlias(lx::TableAlias(n)) if depth > 0 => {
+                    let Some(v) = parse_var(n) else {
+                        return;
+                    };
+                    let Some(source) = self.projected.get(&v) else {
+                        return;
+                    };
+                    // A projection of the variable itself says nothing more.
+                    if matches!(source, LogicalExpr::TableAlias(lx::TableAlias(m)) if m == n) {
+                        return;
+                    }
+                    found = self.reads_unproved_subscript_key_at(source, depth - 1);
+                }
+                LogicalExpr::ArraySubscript { array, index } => {
+                    let (
+                        LogicalExpr::ArraySubscript { array: list, .. },
+                        LogicalExpr::Literal(lx::Literal::String(k)),
+                    ) = (array.as_ref(), index.as_ref())
+                    else {
+                        return;
+                    };
+                    if matches!(self.kind(list), Kind::List(inner) if !matches!(*inner, Kind::Map(_)))
+                    {
+                        return;
+                    }
+                    let key = crate::utils::sql_literal::cypher_string_value(k);
+                    found = match self.map_key_values(list) {
+                        None => true,
+                        Some(values) => values.iter().any(|(name, v)| name == &key && v.is_none()),
+                    };
+                }
+                _ => {}
             }
-            let key = crate::utils::sql_literal::cypher_string_value(k);
-            found = match self.map_key_values(list) {
-                None => true,
-                Some(values) => values.iter().any(|(name, v)| name == &key && v.is_none()),
-            };
         });
         found
     }
