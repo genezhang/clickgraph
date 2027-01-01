@@ -1,4 +1,8 @@
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use axum::{
     extract::{Request, State},
@@ -355,24 +359,51 @@ pub async fn health_check(State(app_state): State<Arc<AppState>>) -> impl IntoRe
     Json(body)
 }
 
-/// `GET /ready` — readiness for background boot replay: 503 with progress
-/// counts while restoring, 200 once complete (degraded endings included).
-/// Flag off (or replay unnecessary) the phase never enters `in_progress`,
-/// so this is always 200.
+/// Bound on the `/ready` backend ping: a wedged or unreachable
+/// ClickHouse must fail readiness fast, never hang the probe.
+pub const READY_PING_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// `GET /ready` — whether this server should get traffic: 503 while the
+/// stored schemas are being restored (with progress counts) or when the
+/// backend does not answer `SELECT 1` in time, 200 otherwise. The ping runs
+/// on every request (a cached answer would hide the outage the probe looks
+/// for), except on a backend that should not be pinged
+/// ([`QueryExecutor::can_ping`]), where the body has no `clickhouse` field.
+/// `/health` stays a pure liveness check.
 pub async fn ready_check(State(app_state): State<Arc<AppState>>) -> Response {
-    if app_state.schema_restore.is_in_progress() {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
-                "status": "restoring",
-                "restored": app_state.schema_restore.restored(),
-                "total": app_state.schema_restore.total(),
-            })),
+    let ping = if app_state.executor.can_ping() {
+        let answer = tokio::time::timeout(
+            READY_PING_TIMEOUT,
+            app_state.executor.execute_json("SELECT 1", None),
         )
-            .into_response()
+        .await;
+        Some(matches!(answer, Ok(Ok(_))))
     } else {
-        Json(serde_json::json!({ "status": "ready" })).into_response()
+        None
+    };
+    let restoring = app_state.schema_restore.is_in_progress();
+    let available = ping != Some(false);
+
+    let mut body = serde_json::json!({
+        "status": match (restoring, available) {
+            (true, _) => "restoring",
+            (false, true) => "ready",
+            (false, false) => "unavailable",
+        },
+    });
+    if let Some(ok) = ping {
+        body["clickhouse"] = serde_json::json!(if ok { "ok" } else { "error" });
     }
+    if restoring || app_state.config.schema_replay_background {
+        body["restored"] = serde_json::json!(app_state.schema_restore.restored());
+        body["total"] = serde_json::json!(app_state.schema_restore.total());
+    }
+    let status = if !restoring && available {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, Json(body)).into_response()
 }
 
 /// The 503 a named-schema request gets while background replay is still

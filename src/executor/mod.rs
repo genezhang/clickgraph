@@ -56,6 +56,13 @@ pub trait QueryExecutor: Send + Sync {
         role: Option<&str>,
     ) -> Result<String, ExecutorError>;
 
+    /// Whether a readiness probe may send this backend a `SELECT 1` every few
+    /// seconds. Backends where that costs money or waits behind a running
+    /// query say no.
+    fn can_ping(&self) -> bool {
+        true
+    }
+
     /// Downcast hook for callers that need a backend's concrete capabilities
     /// beyond this trait — currently only the Databricks executor, whose
     /// concrete type schema introspection (`DatabricksProbe`) drives directly.
