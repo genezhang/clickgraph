@@ -2994,10 +2994,11 @@ impl BoltHandler {
                                     ));
                                 }
                             };
-                            crate::procedures::vector_search::parse_vector_search_args(&expressions)
-                                .map_err(|e| {
-                                    BoltError::query(QueryErrorKind::ProcedureCallFailed, e)
-                                })?
+                            crate::procedures::vector_search::parse_vector_search_args(
+                                &expressions,
+                                Some(&parameters),
+                            )
+                            .map_err(|e| BoltError::query(QueryErrorKind::ProcedureCallFailed, e))?
                         };
 
                         // Resolve schema and vector index
@@ -3081,6 +3082,7 @@ impl BoltHandler {
                             };
                             crate::procedures::fulltext_search::parse_fulltext_search_args(
                                 &expressions,
+                                Some(&parameters),
                             )
                             .map_err(|e| BoltError::query(QueryErrorKind::ProcedureCallFailed, e))?
                         };
@@ -3103,7 +3105,10 @@ impl BoltHandler {
                             crate::procedures::fulltext_search::build_fulltext_search_sql(
                                 &search_args,
                                 index_config,
-                            );
+                            )
+                            .map_err(|e| {
+                                BoltError::query(QueryErrorKind::ProcedureCallFailed, e)
+                            })?;
 
                         log::debug!(
                             "Bolt fulltext search: index='{}', query='{}'",

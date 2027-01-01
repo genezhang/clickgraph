@@ -141,6 +141,19 @@ impl NodeSchema {
         )
     }
 
+    /// The rows of the table that are nodes of this label: its `filter:`, and
+    /// its label column's value when several labels share the table. `None`:
+    /// all of them. An error when the label's value cannot be written as a
+    /// condition.
+    pub fn row_filter(&self) -> Result<Option<SchemaFilter>, String> {
+        let (Some(column), Some(value)) = (&self.label_column, &self.label_value) else {
+            return Ok(self.filter.clone());
+        };
+        discriminated(self.filter.as_ref(), &[(column, value)])
+            .map(Some)
+            .ok_or_else(|| format!("cannot select the rows of `{column}` = '{value}'"))
+    }
+
     /// Determine if FINAL should be used for this node
     pub fn should_use_final(&self) -> bool {
         // 1. Check explicit override (user choice takes precedence)
@@ -1811,6 +1824,12 @@ pub struct VectorIndexConfig {
     pub column: String,
     /// ClickHouse table (database.table)
     pub table: String,
+    /// The node's id columns
+    #[serde(default)]
+    pub id_columns: Vec<String>,
+    /// The rows of the table the label has ([`NodeSchema::row_filter`])
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<SchemaFilter>,
     /// Vector dimensions (for validation, None = skip validation)
     pub dimensions: Option<u32>,
     /// Similarity metric: "cosine" or "euclidean"
@@ -1830,6 +1849,9 @@ pub struct FulltextIndexConfig {
     pub columns: Vec<String>,
     /// ClickHouse table (database.table)
     pub table: String,
+    /// The rows of the table the label has ([`NodeSchema::row_filter`])
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<SchemaFilter>,
     /// Search analyzer: "standard", "ngram", or "exact"
     pub analyzer: String,
 }

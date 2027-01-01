@@ -1387,9 +1387,11 @@ async fn query_handler_body(
                         ));
                     }
                 };
-                search_args =
-                    crate::procedures::vector_search::parse_vector_search_args(&expressions)
-                        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+                search_args = crate::procedures::vector_search::parse_vector_search_args(
+                    &expressions,
+                    payload.parameters.as_ref(),
+                )
+                .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
             }
 
             let schema_name_for_search = graph_name.clone();
@@ -1496,9 +1498,11 @@ async fn query_handler_body(
                         ));
                     }
                 };
-                search_args =
-                    crate::procedures::fulltext_search::parse_fulltext_search_args(&expressions)
-                        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+                search_args = crate::procedures::fulltext_search::parse_fulltext_search_args(
+                    &expressions,
+                    payload.parameters.as_ref(),
+                )
+                .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
             }
 
             let schema_name_for_search = graph_name.clone();
@@ -1515,7 +1519,8 @@ async fn query_handler_body(
             let search_sql = crate::procedures::fulltext_search::build_fulltext_search_sql(
                 &search_args,
                 index_config,
-            );
+            )
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
             log::debug!(
                 "Fulltext search: index='{}', query='{}', sql_length={}",

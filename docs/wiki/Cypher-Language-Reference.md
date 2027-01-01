@@ -2344,7 +2344,7 @@ CALL db.labels() YIELD label WHERE label STARTS WITH 'P' RETURN label ORDER BY l
 - `ORDER BY`, `SKIP` and `LIMIT` follow the RETURN.
 - `UNION ALL` joins such statements; their columns must have the same names.
 
-What it does not evaluate is an error ("Not supported: …"), never ignored: `WITH`, `RETURN DISTINCT`, `UNION` without `ALL`, a returned column beside an aggregate (a grouping key), other aggregates and functions. A procedure call inside a query that reads the graph (`MATCH … CALL …`) is not supported either. The search and export procedures (`db.index.vector.queryNodes`, `db.index.fulltext.queryNodes`, `apoc.export.*`) return their rows as the CALL yields them: the search procedures yield `node, score` (both), export yields nothing, and nothing may follow. Over Bolt, `db.schema.visualization()` is the same (`nodes, relationships`).
+What it does not evaluate is an error ("Not supported: …"), never ignored: `WITH`, `RETURN DISTINCT`, `UNION` without `ALL`, a returned column beside an aggregate (a grouping key), other aggregates and functions. A procedure call inside a query that reads the graph (`MATCH … CALL …`) is not supported either. The search and export procedures (`db.index.vector.queryNodes`, `db.index.fulltext.queryNodes`, `apoc.export.*`) return their rows as the CALL yields them: the search procedures yield `node, score` (both), export yields nothing, and nothing may follow. Each argument of a search may be written in the call or passed as a parameter: `CALL db.index.vector.queryNodes('article_vectors', $k, $embedding)`. Over Bolt, `db.schema.visualization()` is the same (`nodes, relationships`).
 
 #### db.labels()
 

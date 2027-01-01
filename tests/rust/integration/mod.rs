@@ -27,6 +27,7 @@ mod duration_iso_live_tests;
 mod edge_constraint_live_tests;
 mod flat_walk_live_tests;
 mod id_number_endpoint_tests;
+mod index_search_live_tests;
 mod list_null_equality_live_tests;
 mod metrics_endpoint_tests;
 mod negated_float_live_tests;
