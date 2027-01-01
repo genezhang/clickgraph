@@ -340,13 +340,57 @@ impl QueryPerformanceMetrics {
     }
 }
 
-/// Simple health check endpoint
-pub async fn health_check() -> impl IntoResponse {
-    Json(serde_json::json!({
+/// Simple health check endpoint. With background boot replay enabled the
+/// body gains `schema_restore` (`off` | `in_progress` | `complete`); with
+/// the flag off the body is exactly the pre-feature JSON.
+pub async fn health_check(State(app_state): State<Arc<AppState>>) -> impl IntoResponse {
+    let mut body = serde_json::json!({
         "service": "clickgraph",
         "status": "healthy",
         "version": env!("CARGO_PKG_VERSION")
-    }))
+    });
+    if app_state.config.schema_replay_background {
+        body["schema_restore"] = serde_json::json!(app_state.schema_restore.phase_str());
+    }
+    Json(body)
+}
+
+/// `GET /ready` — readiness for background boot replay: 503 with progress
+/// counts while restoring, 200 once complete (degraded endings included).
+/// Flag off (or replay unnecessary) the phase never enters `in_progress`,
+/// so this is always 200.
+pub async fn ready_check(State(app_state): State<Arc<AppState>>) -> Response {
+    if app_state.schema_restore.is_in_progress() {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "status": "restoring",
+                "restored": app_state.schema_restore.restored(),
+                "total": app_state.schema_restore.total(),
+            })),
+        )
+            .into_response()
+    } else {
+        Json(serde_json::json!({ "status": "ready" })).into_response()
+    }
+}
+
+/// The 503 a named-schema request gets while background replay is still
+/// restoring schemas: `{"error":"schema restore in progress"}` +
+/// `Retry-After: 5` instead of a misleading 404 for a schema that may
+/// simply not have been restored yet. `None` when no restore is running.
+fn schema_restore_in_progress_response(app_state: &AppState) -> Option<Response> {
+    if !app_state.schema_restore.is_in_progress() {
+        return None;
+    }
+    let mut resp = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({ "error": "schema restore in progress" })),
+    )
+        .into_response();
+    resp.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+    Some(resp)
 }
 
 /// Simple test endpoint
@@ -911,12 +955,18 @@ async fn query_handler_body(
             )
         })?;
         let schemas = schema_guard.read().await;
-        let schema = schemas.get(&schema_name).ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                format!("Schema not found: {}", schema_name),
-            )
-        })?;
+        let schema = match schemas.get(&schema_name) {
+            Some(schema) => schema,
+            None => {
+                if let Some(resp) = schema_restore_in_progress_response(&app_state) {
+                    return Ok(resp);
+                }
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    format!("Schema not found: {}", schema_name),
+                ));
+            }
+        };
 
         match crate::procedures::apoc_meta_schema::execute_unwound(schema) {
             Ok(results) => {
@@ -1522,6 +1572,9 @@ async fn query_handler_body(
                 // Map known client-side errors (e.g., unknown schema) to 4xx instead of 500.
                 // This keeps INTERNAL_SERVER_ERROR reserved for genuine server failures.
                 if msg.contains("Schema not found") {
+                    if let Some(resp) = schema_restore_in_progress_response(&app_state) {
+                        return Ok(resp);
+                    }
                     return Err((
                         StatusCode::NOT_FOUND,
                         format!("Procedure execution failed: {}", msg),
@@ -1787,6 +1840,9 @@ async fn query_handler_inner(
         let graph_schema = match graph_catalog::get_graph_schema_by_name(&schema_name).await {
             Ok(schema) => schema,
             Err(e) => {
+                if let Some(resp) = schema_restore_in_progress_response(&app_state) {
+                    return Ok(resp);
+                }
                 let available = graph_catalog::list_available_schemas().await;
                 log::error!(
                     "Schema '{}' not found. Available schemas: {:?}",
@@ -2735,7 +2791,13 @@ pub async fn list_schemas_handler(
     ) {
         return Err(deny);
     }
-    let result = list_schemas_handler_inner().await;
+    let mut result = list_schemas_handler_inner().await;
+    // A list read during a background restore is not the whole list yet.
+    if app_state.schema_restore.is_in_progress() {
+        if let Ok(Json(body)) = &mut result {
+            body["schema_restore"] = serde_json::json!(app_state.schema_restore.phase_str());
+        }
+    }
     audit_schema(
         &app_state,
         security::AuditKind::SchemaRead,
@@ -3011,7 +3073,7 @@ async fn load_schema_handler_inner(
 pub async fn get_schema_handler(
     State(app_state): State<Arc<AppState>>,
     axum::extract::Path(schema_name): axum::extract::Path<String>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<Json<serde_json::Value>, Response> {
     let start = Instant::now();
     let audit_name = schema_name.clone();
     let principal = current_http_principal();
@@ -3024,7 +3086,7 @@ pub async fn get_schema_handler(
         Some(&audit_name),
         start,
     ) {
-        return Err(deny);
+        return Err(deny.into_response());
     }
     let result = match graph_catalog::get_graph_schema_by_name(&schema_name).await {
         Ok(schema) => {
@@ -3039,16 +3101,23 @@ pub async fn get_schema_handler(
                 "relationships": schema.get_relationships_schemas().keys().collect::<Vec<_>>()
             })))
         }
-        Err(e) => Err((
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({
-                "error": e
-            })),
-        )),
+        Err(e) => {
+            if let Some(resp) = schema_restore_in_progress_response(&app_state) {
+                Err(resp)
+            } else {
+                Err((
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({
+                        "error": e
+                    })),
+                )
+                    .into_response())
+            }
+        }
     };
     let (ok, error_class) = match &result {
         Ok(_) => (true, None),
-        Err((status, _)) => (false, Some(audit_error_class(*status))),
+        Err(resp) => (false, Some(audit_error_class(resp.status()))),
     };
     let schema_hash = if app_state.security.audit.is_some() {
         security::schema_content_hash(&audit_name).await
@@ -3133,15 +3202,16 @@ fn request_id_mapper(
 /// change, so the two halves can no longer interleave into `memory = A,
 /// store = B` — one call completes its whole lifecycle before the other
 /// starts, at the cost of queuing behind it (admin-endpoint rates, so the
-/// queue is empty in practice). Boot replay needs no turn: it runs before
-/// the listener binds. Within the store-only path the `exists` probe still
+/// queue is empty in practice). Inline boot replay needs no turn (it runs
+/// before the listener binds); background replay takes the gate once per
+/// row. Within the store-only path the `exists` probe still
 /// answers before the delete: a probe that says "no row" ends the request
 /// (the pre-feature 404) without a DELETE statement.
 pub async fn delete_schema_handler(
     State(app_state): State<Arc<AppState>>,
     axum::extract::Path(schema_name): axum::extract::Path<String>,
     axum::extract::Query(mut params): axum::extract::Query<DeleteSchemaParams>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<Json<serde_json::Value>, Response> {
     let start = Instant::now();
     let audit_name = schema_name.clone();
     let principal = current_http_principal();
@@ -3157,7 +3227,7 @@ pub async fn delete_schema_handler(
         Some(&audit_name),
         start,
     ) {
-        return Err(deny);
+        return Err(deny.into_response());
     }
     if app_state.security.rbac_on() {
         params.role = None;
@@ -3176,7 +3246,7 @@ pub async fn delete_schema_handler(
     .await;
     let (ok, error_class) = match &result {
         Ok(_) => (true, None),
-        Err((status, _)) => (false, Some(audit_error_class(*status))),
+        Err(resp) => (false, Some(audit_error_class(resp.status()))),
     };
     audit_schema(
         &app_state,
@@ -3198,7 +3268,7 @@ async fn delete_schema_handler_inner(
     State(app_state): State<Arc<AppState>>,
     axum::extract::Path(schema_name): axum::extract::Path<String>,
     axum::extract::Query(params): axum::extract::Query<DeleteSchemaParams>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<Json<serde_json::Value>, Response> {
     // Same normalization the POST does: an empty role string is no role.
     let role = params.role.as_deref().filter(|r| !r.is_empty());
     // The POST's at-the-door checks, mirrored: a control character or a
@@ -3208,14 +3278,16 @@ async fn delete_schema_handler_inner(
         return Err((
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": problem })),
-        ));
+        )
+            .into_response());
     }
     if let Some(role) = role {
         if let Some(problem) = schema_registry::role_error_if_any(role) {
             return Err((
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({ "error": problem })),
-            ));
+            )
+                .into_response());
         }
     }
     let registry_gate = registry_gate_if_persisting(&app_state).await;
@@ -3298,14 +3370,19 @@ async fn delete_schema_handler_inner(
                                 schema_registry::log_safe(&schema_name)
                             )
                         })),
-                    ))
+                    )
+                        .into_response())
                 }
             };
+        }
+        if let Some(resp) = schema_restore_in_progress_response(&app_state) {
+            return Err(resp);
         }
         return Err((
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": e })),
-        ));
+        )
+            .into_response());
     }
 
     // Same invalidation the load path performs — stale SQL for a deleted

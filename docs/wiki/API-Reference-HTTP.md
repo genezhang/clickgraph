@@ -649,6 +649,14 @@ Semantics (Kafka Connect's `config.storage.topic` pattern, applied on ClickHouse
   memory is a small multiple of the byte budget, about 3×, not the budget itself), restored
   oldest first; rows left out are counted exactly in a WARN naming
   both knobs.
+- **Background boot replay** (`CLICKGRAPH_SCHEMA_REPLAY_BACKGROUND=true`, default off): the server
+  listens first and restores the schemas afterwards, for installations with so many schemas that a
+  liveness probe gives up before the boot is done. While it runs, `GET /ready` answers 503,
+  `GET /health` answers 200 with `"schema_restore": "in_progress"`, `GET /schemas` carries the same
+  field because its list is not complete yet, and a `/query` or `/schemas/{name}` request for a
+  schema that is not there yet answers 503 with `Retry-After`. A schema registered or deleted in
+  the meantime keeps that state. Bolt and `POST /query/sql` still answer "schema not found", so
+  point the readiness probe at `/ready` to keep traffic away until the restore is done.
 - **Source gate**: the write path only stamps `api-load`; a stored row whose `source` is
   anything else (a hand-edit, another tool) is never restored and never guessed at — skipped
   with a per-name warning, counted in the boot summary. The version check runs first: a row
@@ -825,6 +833,16 @@ clickgraph healthy 0.5.0
 ```bash
 curl http://localhost:7475/health
 ```
+
+### GET /ready
+
+Whether the server should get traffic. `/health` only says that the process is alive.
+
+- `200 {"status": "ready"}`: every stored schema has been processed.
+- `503 {"status": "restoring", "restored": 24, "total": 250}`: a background boot replay is still
+  running (`CLICKGRAPH_SCHEMA_REPLAY_BACKGROUND=true`, see [Persistence](#persistence)).
+
+In Kubernetes, use `/health` for the liveness probe and `/ready` for the readiness probe.
 
 ---
 

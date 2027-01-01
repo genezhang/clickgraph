@@ -1611,6 +1611,44 @@ apGlr17NmpYLvucKsUqjKN130/UH66RGkuyyFB/ufddkYJILmEtGvdOaRAy89Uuw
         unsafe { std::env::remove_var("CLICKGRAPH_SECRET_PROD_TLS_KEY") };
     }
 
+    /// State for the TLS-listener tests' `/health` mounts: `health_check`
+    /// reads `AppState` (background-replay progress), so the bare routers
+    /// below carry a minimal one (flag off ⇒ the pre-feature body).
+    #[cfg(feature = "tls")]
+    fn health_test_state() -> Arc<crate::server::AppState> {
+        use crate::executor::QueryExecutor;
+        struct StubExecutor;
+        #[async_trait::async_trait]
+        impl QueryExecutor for StubExecutor {
+            async fn execute_json(
+                &self,
+                _sql: &str,
+                _role: Option<&str>,
+            ) -> Result<Vec<serde_json::Value>, crate::executor::ExecutorError> {
+                Ok(vec![])
+            }
+            async fn execute_text(
+                &self,
+                _sql: &str,
+                _format: &str,
+                _role: Option<&str>,
+            ) -> Result<String, crate::executor::ExecutorError> {
+                Ok(String::new())
+            }
+        }
+        Arc::new(crate::server::AppState {
+            executor: Arc::new(StubExecutor),
+            clickhouse_client: None,
+            config: ServerConfig::default(),
+            query_semaphore: None,
+            pool: None,
+            schema_store: Arc::new(crate::server::schema_registry::SchemaStore::Off),
+            schema_registry_gate: Arc::new(tokio::sync::Mutex::new(())),
+            schema_restore: Arc::new(crate::server::schema_registry::SchemaRestoreProgress::new()),
+            security: Arc::new(SecurityServices::env_default()),
+        })
+    }
+
     #[cfg(feature = "tls")]
     fn stub_file_tls_config(cert_secret: &str, key_secret: &str) -> FileTlsConfig {
         FileTlsConfig {
@@ -1890,10 +1928,12 @@ apGlr17NmpYLvucKsUqjKN130/UH66RGkuyyFB/ufddkYJILmEtGvdOaRAy89Uuw
             .await
             .expect("bind");
         let addr = listener.local_addr().expect("addr");
-        let router = axum::Router::new().route(
-            "/health",
-            axum::routing::get(crate::server::handlers::health_check),
-        );
+        let router = axum::Router::new()
+            .route(
+                "/health",
+                axum::routing::get(crate::server::handlers::health_check),
+            )
+            .with_state(health_test_state());
         let server_task = tokio::spawn(async move {
             let _ = axum::serve(TlsListener::new(listener, acceptor), router).await;
         });
@@ -2720,10 +2760,12 @@ apGlr17NmpYLvucKsUqjKN130/UH66RGkuyyFB/ufddkYJILmEtGvdOaRAy89Uuw
             .await
             .expect("bind");
         let addr = listener.local_addr().expect("addr");
-        let router = axum::Router::new().route(
-            "/health",
-            axum::routing::get(crate::server::handlers::health_check),
-        );
+        let router = axum::Router::new()
+            .route(
+                "/health",
+                axum::routing::get(crate::server::handlers::health_check),
+            )
+            .with_state(health_test_state());
         let server_task = tokio::spawn(async move {
             let _ = axum::serve(TlsListener::new(listener, acceptor), router).await;
         });
