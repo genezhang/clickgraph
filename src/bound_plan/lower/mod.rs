@@ -3791,6 +3791,24 @@ impl<'s> Lowerer<'s> {
                         self.embed_end(r.var, end, is_from)?;
                     }
                 }
+                // #1698: an array-valued end expands at this scan whatever
+                // the end node's state (elided from an earlier
+                // relationship of the clause, bound before WITH, read from
+                // its relation): the expansion is the scan's, recorded
+                // per (alias, column), so this tie, this relationship's
+                // identity and its uniqueness all read the element.
+                let rs = match self.scans.get(&r.var) {
+                    Some(Scan::Rel {
+                        schema, both: None, ..
+                    }) => Some(*schema),
+                    _ => None,
+                };
+                if let Some(rs) = rs {
+                    let alias = r.var.name();
+                    for (end, is_from) in [(from, true), (to, false)] {
+                        self.expand_rel_end(rs, &alias, end, is_from)?;
+                    }
+                }
                 // #504: `decide_rel` spelled the end columns before an
                 // array-valued end's expansion was recorded; spell them
                 // again so its tie reads the element (and drops, as a
@@ -4508,6 +4526,13 @@ impl<'s> Lowerer<'s> {
         let mut input = Vec::new();
         for (i, arm) in arms.iter().enumerate() {
             let rs = arm.schema;
+            // #1698: an array-valued end expands in this arm (one row per
+            // element), and every read of its column below is the element.
+            let (arm_joins, element_of) = self.array_arm(rs, ROW)?;
+            let col = |c: &str| match element_of.get(c) {
+                Some(alias) => RenderExpr::TableAlias(TableAlias(alias.clone())),
+                None => col_at(ROW, c),
+            };
             let (from, to) = (rs.from_id.columns(), rs.to_id.columns());
             let identity: Vec<&str> = rs.identity_columns();
             let (left, right) = arm.ends();
@@ -4530,21 +4555,19 @@ impl<'s> Lowerer<'s> {
                     .get(i)
                     .map_or(RenderExpr::Literal(Literal::Null), |c| {
                         match (id_label(i), text) {
-                            (Some((label, part)), true) => {
-                                self.part_text(label, part, col_at(ROW, c))
-                            }
+                            (Some((label, part)), true) => self.part_text(label, part, col(c)),
                             (Some((label, part)), false) => {
-                                self.compared_as(label, part, col_at(ROW, c), mixed_labels)
+                                self.compared_as(label, part, col(c), mixed_labels)
                             }
-                            (None, true) => self.any_text(col_at(ROW, c)),
+                            (None, true) => self.any_text(col(c)),
                             // Integers of no common type (`UInt64` and
                             // signed) meet in the one that holds them (I3c).
                             (None, false) => match edge_common.get(i).and_then(Option::as_ref) {
                                 Some(target) => RenderExpr::Cast {
-                                    expr: Box::new(col_at(ROW, c)),
+                                    expr: Box::new(col(c)),
                                     target: target.clone(),
                                 },
-                                None => col_at(ROW, c),
+                                None => col(c),
                             },
                         }
                     });
@@ -4572,7 +4595,7 @@ impl<'s> Lowerer<'s> {
             {
                 for (i, c) in cols.iter().enumerate() {
                     items.push(select(
-                        self.compared_as(label, i, col_at(ROW, c), mixed_labels),
+                        self.compared_as(label, i, col(c), mixed_labels),
                         &indexed_column(side, i),
                     ));
                 }
@@ -4591,7 +4614,7 @@ impl<'s> Lowerer<'s> {
                     .iter()
                     .enumerate()
                     .map(|(i, c)| {
-                        let sql = render_expr_to_sql_plain(&col_at(ROW, c));
+                        let sql = render_expr_to_sql_plain(&col(c));
                         value::cast_key_part(&sql, targets.get(i).and_then(|t| t.as_deref()))
                     })
                     .collect();
@@ -4618,7 +4641,7 @@ impl<'s> Lowerer<'s> {
             if let Some(g) = &g {
                 let ids: Vec<String> = identity
                     .iter()
-                    .map(|c| render_expr_to_sql_plain(&col_at(ROW, c)))
+                    .map(|c| render_expr_to_sql_plain(&col(c)))
                     .collect();
                 items.push(select(
                     RenderExpr::Raw(value::rel_key(
@@ -4638,6 +4661,7 @@ impl<'s> Lowerer<'s> {
                             &arm.rel_type,
                             ROW,
                             &self.end_spellings(rs),
+                            &element_of,
                         )?),
                         ELEMENT_VALUE,
                     ));
@@ -4677,7 +4701,7 @@ impl<'s> Lowerer<'s> {
                 for c in [&from, &to].into_iter().filter(|e| e.len() > 1).flatten() {
                     filters.push(RenderExpr::OperatorApplicationExp(OperatorApplication {
                         operator: Operator::IsNotNull,
-                        operands: vec![col_at(ROW, c)],
+                        operands: vec![col(c)],
                     }));
                 }
             }
@@ -4691,7 +4715,7 @@ impl<'s> Lowerer<'s> {
                     .map(|(f, t)| {
                         RenderExpr::OperatorApplicationExp(OperatorApplication {
                             operator: Operator::NotEqual,
-                            operands: vec![col_at(ROW, f), col_at(ROW, t)],
+                            operands: vec![col(f), col(t)],
                         })
                     })
                     .collect();
@@ -4715,6 +4739,7 @@ impl<'s> Lowerer<'s> {
                 })),
                 joins: JoinItems(joins),
                 filters: FilterItems(and_all(filters)),
+                array_join: ArrayJoinItem(arm_joins),
                 ..empty_plan()
             });
         }
@@ -4965,9 +4990,15 @@ impl<'s> Lowerer<'s> {
             rs.view_parameters.as_deref(),
             self.options.view_parameter_values.as_ref(),
         );
+        // #1698: an array-valued end expands in each arm, so the carried
+        // column of that name holds the element, as its tie reads it.
+        let (arm_joins, element_of) = self.array_arm(rs, ROW)?;
         let arm = |forward: bool| {
-            let mut items: Vec<SelectItem> =
-                carried.iter().map(|c| select(col_at(ROW, c), c)).collect();
+            let col = |c: &str| match element_of.get(c) {
+                Some(alias) => RenderExpr::TableAlias(TableAlias(alias.clone())),
+                None => col_at(ROW, c),
+            };
+            let mut items: Vec<SelectItem> = carried.iter().map(|c| select(col(c), c)).collect();
             let (starts, ends) = if forward { (&from, &to) } else { (&to, &from) };
             let (start_label, end_label) = match forward {
                 true => (rs.from_node.as_str(), rs.to_node.as_str()),
@@ -4981,13 +5012,13 @@ impl<'s> Lowerer<'s> {
             // Each end as its label's ids are compared (I1).
             for (i, c) in starts.iter().enumerate() {
                 items.push(select(
-                    self.comparable(start_label, i, col_at(ROW, c)),
+                    self.comparable(start_label, i, col(c)),
                     &indexed_column(BOTH_START, i),
                 ));
             }
             for (i, c) in ends.iter().enumerate() {
                 items.push(select(
-                    self.comparable(end_label, i, col_at(ROW, c)),
+                    self.comparable(end_label, i, col(c)),
                     &indexed_column(BOTH_END, i),
                 ));
             }
@@ -5000,7 +5031,7 @@ impl<'s> Lowerer<'s> {
                     .map(|(f, t)| {
                         RenderExpr::OperatorApplicationExp(OperatorApplication {
                             operator: Operator::NotEqual,
-                            operands: vec![col_at(ROW, f), col_at(ROW, t)],
+                            operands: vec![col(f), col(t)],
                         })
                     })
                     .collect();
@@ -5017,6 +5048,7 @@ impl<'s> Lowerer<'s> {
                     use_final: rs.should_use_final(),
                 })),
                 filters: FilterItems(and_all(filters)),
+                array_join: ArrayJoinItem(arm_joins.clone()),
                 ..empty_plan()
             }
         };
@@ -5142,6 +5174,14 @@ impl<'s> Lowerer<'s> {
             // match (below), generated over its table.
             None => self.standard_edge(&rel_type, only)?,
         };
+        // #1698: the one-definition walk reads the edge table itself, with
+        // no expansion of an array-valued end: walk its definitions' union
+        // instead, whose arms expand (#1698 shape 4).
+        if !self.array_end_columns(rs, true).is_empty()
+            || !self.array_end_columns(rs, false).is_empty()
+        {
+            return Ok(None);
+        }
         // With another label at either end only the path of none is left: a
         // node to itself.
         let walks = fl == rs.from_node && tl == rs.to_node;

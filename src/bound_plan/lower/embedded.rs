@@ -9,7 +9,7 @@
 //! reads a node table. This module builds that CTE, once per query, when a
 //! node of the label is first read ([`Lowerer::node_table`]).
 
-use crate::graph_catalog::graph_schema::{NodeRelation, NodeSchema};
+use crate::graph_catalog::graph_schema::{NodeRelation, NodeSchema, RelationshipSchema};
 use crate::render_plan::render_expr::{
     Literal, Operator, OperatorApplication, RenderExpr, TableAlias,
 };
@@ -28,7 +28,154 @@ use crate::bound_plan::types::VarId;
 /// The relation's rows, one per row of each source, before grouping.
 const ROWS: &str = "__cg_rows";
 
+fn sanitize1698(s: &str) -> String {
+    s.chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
 impl<'s> Lowerer<'s> {
+    /// The array-valued identity columns of one end of `rs` (#1698): each
+    /// `(property, physical column, element type)` whose end node's
+    /// relation declares the column an `Array(…)` and has `rs`'s table as
+    /// a source at that end (the same source test [`Self::embed_end`]
+    /// elides on). Every read of `rs` at that end expands those columns,
+    /// whatever state the end node is in (elided from another
+    /// relationship, carried through WITH, read from its relation):
+    /// otherwise its tie compares the raw array with an element.
+    pub(super) fn array_end_columns(
+        &self,
+        rs: &RelationshipSchema,
+        from_end: bool,
+    ) -> Vec<(
+        String,
+        String,
+        crate::graph_catalog::schema_types::KeyPartType,
+    )> {
+        let (label, end) = if from_end {
+            (&rs.from_node, rs.from_id.columns())
+        } else {
+            (&rs.to_node, rs.to_id.columns())
+        };
+        let Some(ns) = self.schema.node_schema_opt(label) else {
+            return Vec::new();
+        };
+        let Some(relation) = self.schema.node_relation(&ns.full_table_name()) else {
+            return Vec::new();
+        };
+        let source = relation.sources.iter().find(|s| {
+            s.table == rs.full_table_name()
+                && s.filter.is_none()
+                && s.view_parameters.is_none()
+                && s.use_final == rs.should_use_final()
+                && relation.id.len() == end.len()
+                && relation
+                    .id
+                    .iter()
+                    .zip(&end)
+                    .all(|(p, c)| s.columns.iter().any(|(q, col)| q == p && col == c))
+        });
+        if source.is_none() {
+            return Vec::new();
+        }
+        relation
+            .id
+            .iter()
+            .zip(&end)
+            .filter_map(|(p, c)| {
+                let ty = relation
+                    .column_types
+                    .get(*c)
+                    .or_else(|| ns.column_types.get(*c))
+                    .or_else(|| ns.column_types.get(p.as_str()));
+                ty.and_then(|t| t.array_element())
+                    .map(|e| (p.clone(), (*c).to_string(), e))
+            })
+            .collect()
+    }
+
+    /// Record the expansion of `rs`'s array-valued end at the scan read
+    /// under `alias` (#1698): ARRAY JOINs in this segment's SELECT and
+    /// reads of the column as its element thereafter ([`Self::physical`]).
+    /// Returns whether the end has such a column.
+    pub(super) fn expand_rel_end(
+        &mut self,
+        rs: &RelationshipSchema,
+        alias: &str,
+        v: VarId,
+        from_end: bool,
+    ) -> Result<bool, LowerError> {
+        let cols = self.array_end_columns(rs, from_end);
+        if cols.is_empty() {
+            return Ok(false);
+        }
+        if current_function_mapper().unwind().is_none() {
+            return unsupported("expanding an array-valued embedded end in this SQL dialect");
+        }
+        for (p, c, element) in &cols {
+            let key = (alias.to_string(), c.clone());
+            let element_alias = self
+                .expanded
+                .entry(key)
+                .or_insert_with(|| format!("__cg_{}_{}", sanitize1698(alias), sanitize1698(c)))
+                .clone();
+            if !self
+                .array_joins
+                .iter()
+                .any(|a: &ArrayJoin| a.alias == element_alias)
+            {
+                self.array_joins.push(ArrayJoin {
+                    expression: col_at(alias, c),
+                    alias: element_alias,
+                    position: None,
+                });
+            }
+            self.expanded_types
+                .entry(v)
+                .or_default()
+                .insert(p.clone(), element.clone());
+        }
+        Ok(true)
+    }
+
+    /// The ARRAY JOINs expanding `rs`'s array-valued ends in a CTE arm
+    /// reading its table as `row`, and each expanded column's element
+    /// alias (#1698: a relationships union, a both-directions CTE).
+    pub(super) fn array_arm(
+        &self,
+        rs: &RelationshipSchema,
+        row: &str,
+    ) -> Result<(Vec<ArrayJoin>, std::collections::HashMap<String, String>), LowerError> {
+        let mut joins = Vec::new();
+        let mut element_of: std::collections::HashMap<String, String> = Default::default();
+        for from_end in [true, false] {
+            for (_, c, _) in self.array_end_columns(rs, from_end) {
+                if element_of.contains_key(&c) {
+                    continue;
+                }
+                if current_function_mapper().unwind().is_none() {
+                    return unsupported(
+                        "expanding an array-valued embedded end in this SQL dialect",
+                    );
+                }
+                let alias = format!("__cg_{}_{}", sanitize1698(row), sanitize1698(&c));
+                joins.push(ArrayJoin {
+                    expression: col_at(row, &c),
+                    alias: alias.clone(),
+                    position: None,
+                });
+                element_of.insert(c, alias);
+            }
+        }
+        Ok((joins, element_of))
+    }
+
     /// Read node `v`, an end of relationship `r` (its `from` end when
     /// `from_end`), from `r`'s row when its label is embedded there
     /// (EXPLICIT_SCOPE §4.6 node-scan elision): its identity is the row's

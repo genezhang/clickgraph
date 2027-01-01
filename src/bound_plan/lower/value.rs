@@ -495,10 +495,17 @@ fn table_props(
         crate::graph_catalog::expression_parser::PropertyValue,
     >,
     alias: &str,
+    element_of: &std::collections::HashMap<String, String>,
 ) -> Vec<(String, String)> {
+    use crate::graph_catalog::expression_parser::PropertyValue;
     let mut props: Vec<(String, String)> = mappings
         .iter()
         .map(|(name, pv)| {
+            if let PropertyValue::Column(c) = pv {
+                if let Some(element) = element_of.get(c) {
+                    return (name.clone(), element.clone());
+                }
+            }
             let e = RenderExpr::PropertyAccessExp(PropertyAccess {
                 table_alias: TableAlias(alias.to_string()),
                 column: pv.clone(),
@@ -528,7 +535,7 @@ pub(super) fn table_node_object(
         graph,
         label,
         &element_id_sql(g, &ids),
-        &table_props(&schema.property_mappings, alias),
+        &table_props(&schema.property_mappings, alias, &Default::default()),
     ))
 }
 
@@ -579,16 +586,24 @@ pub(super) fn spelled_end(parts: Vec<String>, spells: &[EndSpell]) -> Vec<String
 }
 
 /// A relationship of `schema`'s table read under `alias`, its ends' ids
-/// spelled as `ends`.
+/// spelled as `ends`. `element_of` names the bare element alias of each
+/// array-valued end column (#1698: the arm ARRAY JOINs it), read as the
+/// element, never the raw array.
 pub(super) fn table_rel_object(
     g: &GraphValues,
     schema: &RelationshipSchema,
     rel_type: &str,
     alias: &str,
     ends: &EndSpellings,
+    element_of: &std::collections::HashMap<String, String>,
 ) -> Result<String, LowerError> {
     let cols = |cols: Vec<&str>| -> Vec<String> {
-        cols.iter().map(|c| sql(&super::col_at(alias, c))).collect()
+        cols.iter()
+            .map(|c| match element_of.get(*c) {
+                Some(element) => element.clone(),
+                None => sql(&super::col_at(alias, c)),
+            })
+            .collect()
     };
     let edge = schema
         .edge_id
@@ -602,7 +617,7 @@ pub(super) fn table_rel_object(
         edge.as_deref(),
         &element_id_sql(g, &spelled_end(cols(schema.from_id.columns()), &ends.0)),
         &element_id_sql(g, &spelled_end(cols(schema.to_id.columns()), &ends.1)),
-        &table_props(&schema.property_mappings, alias),
+        &table_props(&schema.property_mappings, alias, element_of),
     ))
 }
 
