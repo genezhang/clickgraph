@@ -202,11 +202,11 @@ RBAC is opt-in (#1562). Set `CLICKGRAPH_RBAC_ENABLED=true` with
 or two principals that map to the same Bolt password variable — see
 below — is a startup error). With RBAC off (the default) nothing
 changes. With it on there is no anonymous-role knob: an unmapped or
-absent principal is denied everything except `GET /health`.
+absent principal is denied everything except `GET /health` and `GET /ready`.
 
 | Operation | Required role |
 |---|---|
-| `GET /health` | anyone (including anonymous) |
+| `GET /health`, `GET /ready` | anyone (including anonymous) |
 | Read queries, `POST /query/sql`, `GET /schemas`, `GET /schemas/{name}`, `POST /schemas/draft` | `read` |
 | Write queries, `COPY … TO`, `apoc.export.*.query()` (both transports) | `write` |
 | `POST /schemas/introspect`, `POST /schemas/discover-prompt`, `POST /schemas/load`, `DELETE /schemas/{name}`, `GET /metrics`, `GET /stats`, `GET /stats/queries` | `admin` |
@@ -226,8 +226,8 @@ resolved server-side from the principals map, never taken from the
 client. The header is honoured **only** when
 `CLICKGRAPH_RBAC_HTTP_HEADER_TRUST=true` is also set. Without it (the
 default) the header is ignored entirely: every HTTP caller is
-`anonymous`, so only `GET /health` is reachable over HTTP — startup does
-not error either way. **Set the trust variable only behind a
+`anonymous`, so only `GET /health` and `GET /ready` are reachable over HTTP —
+startup does not error either way. **Set the trust variable only behind a
 gateway/proxy that strips any client-supplied header and sets its own,
 or on a trusted network:** v1 has no HTTP credential verification, so
 anyone who can reach the port could otherwise name any principal,
@@ -273,17 +273,22 @@ mode, roughly one bounded read per replica per interval) and converges:
 - a live registration made on *this* replica wins over older or equal
   stored stamps and is never clobbered by a refresh.
 
-Boot replay still runs first (inline before the listener binds, or in
-background mode where that is enabled); refresh is independent of how boot
-replay is timed and never touches boot-replay progress/readiness state.
+Boot replay still runs first, before the listener binds or in the background
+(`CLICKGRAPH_SCHEMA_REPLAY_BACKGROUND=true`); refresh waits until it is done.
 Config-file schemas (`GRAPH_CONFIG_PATH`) always win: refresh neither
 overwrites nor removes them.
 
+A registry with more rows than `CLICKGRAPH_SCHEMA_REPLAY_MAX_ROWS` (default
+500) or `CLICKGRAPH_SCHEMA_REPLAY_MAX_BYTES` does not converge: the newest rows
+are the ones left out, and nothing is removed. Each refresh then logs a WARN;
+raise the budget.
+
 Residuals to know: stamps are wall-clock-derived (`registered_at_ms` from
-the writing replica's clock), so keep replica clocks NTP-synced — under
-clock skew, last-writer-wins follows the stamps, not true event order, and
-a same-millisecond rewrite on another replica can lose to the copy already
-applied. Deletions propagate by absence in a complete re-read, so there are
+the writing replica's clock). A refresh moves a replica's next stamp past
+every stamp it has seen, so an overwrite wins over a row it has already read
+even if the other replica's clock is ahead. Two replicas writing the same name
+within one interval are still ordered by their clocks, so keep those
+NTP-synced; a same-millisecond rewrite can lose to the copy already applied. Deletions propagate by absence in a complete re-read, so there are
 no tombstone rows to clean up in the store; the only retained markers are
 tiny per-process entries for names deleted locally (one per distinct name,
 dropped when the name is later re-applied). Schemas registered locally with

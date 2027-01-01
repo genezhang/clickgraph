@@ -129,6 +129,7 @@ fn clause_canon<'a>(q: &ClauseQuery<'a>) -> Canon<'a> {
             Clause::Unwind(u) => part.unwinds.push(u.clone()),
             Clause::Call(c) => part.calls.push(c.clone()),
             Clause::CallSubquery(_) => part.call_subqueries += 1,
+            Clause::Filter(w) => part.dangling_where = Some(w.clone()),
             Clause::Create(c) => part.creates.push(c.clone()),
             Clause::Set(s) => part.sets.push(s.clone()),
             Clause::Remove(r) => part.removes.push(r.clone()),
@@ -293,6 +294,7 @@ fn kinds(cypher: &str) -> Result<Vec<&'static str>, String> {
             Clause::Set(_) => "SET",
             Clause::Remove(_) => "REMOVE",
             Clause::Delete(_) => "DELETE",
+            Clause::Filter(_) => "WHERE",
         })
         .collect())
 }

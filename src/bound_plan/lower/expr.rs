@@ -186,9 +186,12 @@ impl Lowerer<'_> {
         let alias = match at {
             At::Table(alias) => alias,
             // Read from a CTE: exported by the demand pass.
-            At::Exported { props, .. } => {
+            At::Exported { alias, props, .. } => {
                 return match props.get(prop) {
                     Some(e) => Ok(e.clone()),
+                    None if alias == "__cg_in" => unsupported(format!(
+                        "a property of {v} other than its id, carried across a host segment"
+                    )),
                     None => unsupported(format!("internal: {v}.{prop} is not exported")),
                 }
             }
@@ -476,6 +479,13 @@ impl Lowerer<'_> {
                     (_, Some(Kind::Element(elem))) => {
                         let t = self.variable(&pa.table_alias.0, items)?;
                         self.elem_property(&t, &elem, prop)?
+                    }
+                    // An element of a segment node-id list (#1585 slice
+                    // 2): `.id` is the element.
+                    (_, Some(Kind::Scalar))
+                        if prop == "id" && self.id_list_elems.borrow().contains(&v) =>
+                    {
+                        self.variable(&pa.table_alias.0, items)?
                     }
                     // A map's value: the key's own column where a WITH
                     // projected the map's keys (S11m); otherwise its type is
@@ -4386,6 +4396,20 @@ impl Lowerer<'_> {
                             self.seed_binder_class(x, list);
                         }
                     }
+                }
+            }
+        }
+        // `nodes()` of a host segment's re-exported node-id list (#1585
+        // slice 2) is the list itself.
+        if f.name.eq_ignore_ascii_case("nodes") {
+            if let [arg @ LogicalExpr::TableAlias(lx::TableAlias(n))] = f.args.as_slice() {
+                if parse_var(n).is_some_and(|v| {
+                    self.segment_types.get(&v)
+                        == Some(&crate::bound_plan::types::SegType::List(Box::new(
+                            crate::bound_plan::types::SegType::Int,
+                        )))
+                }) {
+                    return self.expr(arg, items);
                 }
             }
         }

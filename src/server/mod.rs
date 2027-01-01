@@ -14,6 +14,7 @@ use clickhouse::Client;
 use handlers::{
     delete_schema_handler, discover_prompt_handler, draft_handler, get_schema_handler,
     health_check, introspect_handler, list_schemas_handler, load_schema_handler, query_handler,
+    ready_check,
 };
 use sql_generation_handler::sql_generation_handler;
 use tower_http::catch_panic::CatchPanicLayer;
@@ -23,7 +24,7 @@ use dotenvy::dotenv;
 use tokio::net::TcpListener;
 use tokio::sync::{OnceCell, RwLock, Semaphore};
 
-use crate::config::ServerConfig;
+use crate::config::{SchemaPersistenceMode, ServerConfig};
 use crate::executor::{remote::RemoteClickHouseExecutor, QueryExecutor};
 use crate::graph_catalog::graph_schema::GraphSchema;
 use bolt_protocol::{BoltConfig, BoltServer};
@@ -71,10 +72,16 @@ pub struct AppState {
     /// and the store write, so a POST and a DELETE racing the same (or any)
     /// name cannot interleave into `memory = A, store = B` — the 1-in-60
     /// divergence a restart then surfaced. One global async mutex: admin
-    /// rates are tiny, and per-name keyed locking buys nothing here. Boot
-    /// replay takes no turn (it runs before the listener binds). `Arc`-ed
-    /// only because `AppState` derives `Clone` (tokio's mutex does not).
+    /// rates are tiny, and per-name keyed locking buys nothing here. Inline
+    /// boot replay takes no turn (it runs before the listener binds);
+    /// background replay (opt-in) takes it once per row. `Arc`-ed only
+    /// because `AppState` derives `Clone` (tokio's mutex does not).
     pub schema_registry_gate: Arc<tokio::sync::Mutex<()>>,
+    /// Background boot-replay progress (`CLICKGRAPH_SCHEMA_REPLAY_BACKGROUND`):
+    /// written only by the replay task, read by `/health` + `/ready` and the
+    /// named-schema 503-while-restoring path. `Arc` shares it between the
+    /// router state and the spawned replay task.
+    pub schema_restore: Arc<schema_registry::SchemaRestoreProgress>,
     /// Security services bundle (§0.3): audit sink when configured, env
     /// secret provider, placeholders for RBAC/TLS. Built in `run_server`
     /// from config (the file sink opens there, before listeners bind);
@@ -215,6 +222,7 @@ pub async fn run_with_config(config: ServerConfig) {
             // to store into: the store is `Off` however the flag is set.
             schema_store: Arc::new(schema_registry::SchemaStore::Off),
             schema_registry_gate: Arc::new(tokio::sync::Mutex::new(())),
+            schema_restore: Arc::new(schema_registry::SchemaRestoreProgress::new()),
             security: std::sync::Arc::new(crate::server::security::SecurityServices::env_default()),
         };
 
@@ -311,6 +319,7 @@ pub async fn run_with_config(config: ServerConfig) {
             // however the flag is set (same as the embedded branch).
             schema_store: Arc::new(schema_registry::SchemaStore::Off),
             schema_registry_gate: Arc::new(tokio::sync::Mutex::new(())),
+            schema_restore: Arc::new(schema_registry::SchemaRestoreProgress::new()),
             security: std::sync::Arc::new(crate::server::security::SecurityServices::env_default()),
         };
 
@@ -394,6 +403,7 @@ pub async fn run_with_config(config: ServerConfig) {
             pool: Some(connection_pool.clone()),
             schema_store: schema_store.clone(),
             schema_registry_gate: Arc::new(tokio::sync::Mutex::new(())),
+            schema_restore: Arc::new(schema_registry::SchemaRestoreProgress::new()),
             security: std::sync::Arc::new(crate::server::security::SecurityServices::env_default()),
         }
     } else {
@@ -419,6 +429,7 @@ pub async fn run_with_config(config: ServerConfig) {
             pool: Some(connection_pool.clone()),
             schema_store,
             schema_registry_gate: Arc::new(tokio::sync::Mutex::new(())),
+            schema_restore: Arc::new(schema_registry::SchemaRestoreProgress::new()),
             security: std::sync::Arc::new(crate::server::security::SecurityServices::env_default()),
         }
     };
@@ -523,6 +534,7 @@ pub fn build_router(app_state: AppState, config: &ServerConfig) -> Router {
     let state = Arc::new(app_state);
     let mut app = Router::new()
         .route("/health", get(health_check))
+        .route("/ready", get(ready_check))
         .route("/query", post(query_handler))
         .route("/query/sql", post(sql_generation_handler))
         .route("/schemas", get(list_schemas_handler))
@@ -582,7 +594,25 @@ async fn run_server(mut app_state: AppState, config: ServerConfig) {
     // server must answer queries against persisted schemas from the first
     // request after boot. No-ops when persistence is off or this mode has
     // no ClickHouse client.
-    schema_registry::replay(&app_state, &config).await;
+    //
+    // Background mode (`CLICKGRAPH_SCHEMA_REPLAY_BACKGROUND`, opt-in):
+    // listeners bind first and ONE background task replays after them
+    // (spawned below, after the Bolt bind). The phase flips to
+    // `in_progress` here so no served request can miss the window between
+    // the first serve poll and the spawned task's first step; `replay`
+    // re-begins (zeroed counters) when it starts. When replay is
+    // unnecessary (persistence off / no client) nothing changes: inline
+    // replay no-ops and the phase stays `off`.
+    let replay_needed = config.schema_persistence == SchemaPersistenceMode::Clickhouse
+        && app_state.clickhouse_client.is_some();
+    let background_replay = config.schema_replay_background && replay_needed;
+    // The names the config file declared, before a client can add others.
+    let configured_names = graph_catalog::list_available_schemas().await;
+    if background_replay {
+        app_state.schema_restore.begin();
+    } else {
+        schema_registry::replay(&app_state, &config).await;
+    }
 
     // Multi-instance convergence (`CLICKGRAPH_SCHEMA_REFRESH_SECS`, default
     // off): after the initial boot replay above, periodically re-read the
@@ -938,6 +968,18 @@ async fn run_server(mut app_state: AppState, config: ServerConfig) {
                     }
                 }
             }
+        });
+    }
+
+    // Background replay (opt-in): both listeners are bound now (HTTP
+    // above, Bolt in its spawn section); restore from ONE task while the
+    // servers already serve. Security bundle + TLS config above stay
+    // fatal-before-bind exactly as in inline mode.
+    if background_replay {
+        let replay_state = app_state.clone();
+        let replay_config = config.clone();
+        tokio::spawn(async move {
+            schema_registry::replay_over(&replay_state, &replay_config, configured_names).await;
         });
     }
 

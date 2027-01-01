@@ -1,4 +1,8 @@
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use axum::{
     extract::{Request, State},
@@ -340,13 +344,84 @@ impl QueryPerformanceMetrics {
     }
 }
 
-/// Simple health check endpoint
-pub async fn health_check() -> impl IntoResponse {
-    Json(serde_json::json!({
+/// Simple health check endpoint. With background boot replay enabled the
+/// body gains `schema_restore` (`off` | `in_progress` | `complete`); with
+/// the flag off the body is exactly the pre-feature JSON.
+pub async fn health_check(State(app_state): State<Arc<AppState>>) -> impl IntoResponse {
+    let mut body = serde_json::json!({
         "service": "clickgraph",
         "status": "healthy",
         "version": env!("CARGO_PKG_VERSION")
-    }))
+    });
+    if app_state.config.schema_replay_background {
+        body["schema_restore"] = serde_json::json!(app_state.schema_restore.phase_str());
+    }
+    Json(body)
+}
+
+/// Bound on the `/ready` backend ping: a wedged or unreachable
+/// ClickHouse must fail readiness fast, never hang the probe.
+pub const READY_PING_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// `GET /ready` — whether this server should get traffic: 503 while the
+/// stored schemas are being restored (with progress counts) or when the
+/// backend does not answer `SELECT 1` in time, 200 otherwise. The ping runs
+/// on every request (a cached answer would hide the outage the probe looks
+/// for), except on a backend that should not be pinged
+/// ([`QueryExecutor::can_ping`]), where the body has no `clickhouse` field.
+/// `/health` stays a pure liveness check.
+pub async fn ready_check(State(app_state): State<Arc<AppState>>) -> Response {
+    let ping = if app_state.executor.can_ping() {
+        let answer = tokio::time::timeout(
+            READY_PING_TIMEOUT,
+            app_state.executor.execute_json("SELECT 1", None),
+        )
+        .await;
+        Some(matches!(answer, Ok(Ok(_))))
+    } else {
+        None
+    };
+    let restoring = app_state.schema_restore.is_in_progress();
+    let available = ping != Some(false);
+
+    let mut body = serde_json::json!({
+        "status": match (restoring, available) {
+            (true, _) => "restoring",
+            (false, true) => "ready",
+            (false, false) => "unavailable",
+        },
+    });
+    if let Some(ok) = ping {
+        body["clickhouse"] = serde_json::json!(if ok { "ok" } else { "error" });
+    }
+    if restoring || app_state.config.schema_replay_background {
+        body["restored"] = serde_json::json!(app_state.schema_restore.restored());
+        body["total"] = serde_json::json!(app_state.schema_restore.total());
+    }
+    let status = if !restoring && available {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, Json(body)).into_response()
+}
+
+/// The 503 a named-schema request gets while background replay is still
+/// restoring schemas: `{"error":"schema restore in progress"}` +
+/// `Retry-After: 5` instead of a misleading 404 for a schema that may
+/// simply not have been restored yet. `None` when no restore is running.
+fn schema_restore_in_progress_response(app_state: &AppState) -> Option<Response> {
+    if !app_state.schema_restore.is_in_progress() {
+        return None;
+    }
+    let mut resp = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({ "error": "schema restore in progress" })),
+    )
+        .into_response();
+    resp.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+    Some(resp)
 }
 
 /// Simple test endpoint
@@ -911,12 +986,18 @@ async fn query_handler_body(
             )
         })?;
         let schemas = schema_guard.read().await;
-        let schema = schemas.get(&schema_name).ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                format!("Schema not found: {}", schema_name),
-            )
-        })?;
+        let schema = match schemas.get(&schema_name) {
+            Some(schema) => schema,
+            None => {
+                if let Some(resp) = schema_restore_in_progress_response(&app_state) {
+                    return Ok(resp);
+                }
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    format!("Schema not found: {}", schema_name),
+                ));
+            }
+        };
 
         match crate::procedures::apoc_meta_schema::execute_unwound(schema) {
             Ok(results) => {
@@ -1522,6 +1603,9 @@ async fn query_handler_body(
                 // Map known client-side errors (e.g., unknown schema) to 4xx instead of 500.
                 // This keeps INTERNAL_SERVER_ERROR reserved for genuine server failures.
                 if msg.contains("Schema not found") {
+                    if let Some(resp) = schema_restore_in_progress_response(&app_state) {
+                        return Ok(resp);
+                    }
                     return Err((
                         StatusCode::NOT_FOUND,
                         format!("Procedure execution failed: {}", msg),
@@ -1779,11 +1863,17 @@ async fn query_handler_inner(
     // Result columns holding an element id that JSON results return as
     // Bolt's number for it (`id(r)`, P-4c S11l).
     let mut id_number_columns: Vec<String> = Vec::new();
+    // Rows a host segment (#1585 slice 2) already executed, when the read
+    // held one: Phase 5 serves them instead of running SQL.
+    let mut segmented_rows: Option<Vec<Value>> = None;
     let (ch_sql_queries, maybe_schema_elem, is_read, query_type_str, graph_ctx) = {
         // ✅ FAIL LOUDLY: If schema not found, return clear error (no silent fallback)
         let graph_schema = match graph_catalog::get_graph_schema_by_name(&schema_name).await {
             Ok(schema) => schema,
             Err(e) => {
+                if let Some(resp) = schema_restore_in_progress_response(&app_state) {
+                    return Ok(resp);
+                }
                 let available = graph_catalog::list_available_schemas().await;
                 log::error!(
                     "Schema '{}' not found. Available schemas: {:?}",
@@ -1805,6 +1895,69 @@ async fn query_handler_inner(
         // (no-op unless CLICKGRAPH_STATS_ENABLED installed the cache at
         // startup). Must happen before planning so select_anchor can see it.
         crate::server::query_context::attach_current_table_stats(&graph_schema).await;
+
+        // The bound plan reads `id()` values through this mapper. HTTP is
+        // stateless: a temporary IdMapper per request, of its scope.
+        // (Created here, before the legacy parse: a host segment runs
+        // before that parse exists, its AST holding `Rc`s across the
+        // segment's awaits would make this handler's future `!Send`.)
+        let id_mapper = request_id_mapper(&schema_name, &payload);
+
+        // A host segment (#1585 slice 2) executes stage by stage through
+        // the executor; it generates no SQL to translate. SQL-only mode
+        // keeps the translate path, which refuses it by name.
+        let segmented = if sql_only {
+            None
+        } else {
+            match crate::executor::host_segment::plan_if_segmented(&clean_query, &graph_schema) {
+                Some(bound) => {
+                    let params = merge_parameters(&payload.parameters, &payload.view_parameters)
+                        .unwrap_or_default();
+                    let view_parameter_values: Option<HashMap<String, String>> = payload
+                        .view_parameters
+                        .as_ref()
+                        .map(|params: &HashMap<String, serde_json::Value>| {
+                            params
+                                .iter()
+                                .map(|(k, v): (&String, &serde_json::Value)| {
+                                    let string_value = match v {
+                                        serde_json::Value::String(s) => s.clone(),
+                                        serde_json::Value::Number(n) => n.to_string(),
+                                        serde_json::Value::Bool(b) => b.to_string(),
+                                        _ => v.to_string(),
+                                    };
+                                    (k.clone(), string_value)
+                                })
+                                .collect()
+                        });
+                    let options = crate::executor::host_segment::segment_options(
+                        Some(id_mapper.clone()),
+                        view_parameter_values,
+                        payload.tenant_id.as_deref(),
+                    );
+                    match crate::executor::host_segment::execute_statement_with_timeout(
+                        &bound,
+                        &graph_schema,
+                        &*app_state.executor,
+                        &params,
+                        &options,
+                        payload.role.as_deref(),
+                        app_state.config.query_timeout_secs,
+                    )
+                    .await
+                    {
+                        Ok(result) => Some(result),
+                        Err(e) => {
+                            return Err((
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                format!("Host segment execution failed: {e}"),
+                            ))
+                        }
+                    }
+                }
+                None => None,
+            }
+        };
 
         // Phase 1: Parse query with UNION support
         // IMPORTANT: Parse the CLEAN query without CYPHER prefix
@@ -1830,9 +1983,6 @@ async fn query_handler_inner(
                 }
             };
 
-        // The bound plan reads `id()` values through this mapper. HTTP is
-        // stateless: a temporary IdMapper per request, of its scope.
-        let id_mapper = request_id_mapper(&schema_name, &payload);
         let cypher_statement = parsed_stmt;
 
         metrics.parse_time = parse_start.elapsed().as_secs_f64();
@@ -1996,23 +2146,32 @@ async fn query_handler_inner(
                 neo4j_compat: None,
                 check_node_properties: None,
             };
-            let translated = match cypher_statement {
-                Some(statement) => {
-                    crate::translate::translate_read(statement, &graph_schema, read_options)
-                }
-                None => match crate::translate::translate_text_read(
-                    &clean_query,
-                    &graph_schema,
-                    read_options,
-                ) {
-                    Ok(Some(t)) => Ok(t),
-                    Ok(None) => {
-                        metrics.planning_time = planning_start.elapsed().as_secs_f64();
-                        let e = legacy_parse_error.unwrap_or_default();
-                        return Err((StatusCode::BAD_REQUEST, e));
+            let translated = if let Some(seg) = &segmented {
+                Ok(crate::translate::ReadTranslation {
+                    sql: String::new(),
+                    shape: seg.shape.clone(),
+                    timings: Default::default(),
+                    session_ids: false,
+                })
+            } else {
+                match cypher_statement {
+                    Some(statement) => {
+                        crate::translate::translate_read(statement, &graph_schema, read_options)
                     }
-                    Err(e) => Err(e),
-                },
+                    None => match crate::translate::translate_text_read(
+                        &clean_query,
+                        &graph_schema,
+                        read_options,
+                    ) {
+                        Ok(Some(t)) => Ok(t),
+                        Ok(None) => {
+                            metrics.planning_time = planning_start.elapsed().as_secs_f64();
+                            let e = legacy_parse_error.unwrap_or_default();
+                            return Err((StatusCode::BAD_REQUEST, e));
+                        }
+                        Err(e) => Err(e),
+                    },
+                }
             };
             let translation = match translated {
                 Ok(t) => t,
@@ -2057,7 +2216,8 @@ async fn query_handler_inner(
             // reading of `id()` numbers, which holds only now. The
             // statement's classification rides with the template so a later
             // hit is recorded under this type (see `record_cache_hit`).
-            let cacheable = id_number_columns.is_empty() && !translation.session_ids;
+            let cacheable =
+                segmented.is_none() && id_number_columns.is_empty() && !translation.session_ids;
             if let (Some(cache), true) = (GLOBAL_QUERY_CACHE.get(), cacheable) {
                 cache.insert_typed(cache_key.clone(), ch_query.clone(), query_type_str.clone());
                 log::debug!("Stored SQL template in cache");
@@ -2103,6 +2263,7 @@ async fn query_handler_inner(
                 None
             };
 
+            segmented_rows = segmented.map(|seg| seg.rows);
             (vec![ch_query], None, true, query_type_str, graph_ctx)
         } else {
             // DDL operations not supported - ClickGraph is read-only
@@ -2122,13 +2283,18 @@ async fn query_handler_inner(
 
     // Graph format: execute SQL, get rows, transform to nodes/edges
     if let Some((return_metadata, graph_schema)) = graph_ctx {
-        let rows = execute_json_rows(
-            &app_state,
-            &ch_sql_queries,
-            all_params,
-            payload.role.clone(),
-        )
-        .await?;
+        let rows = match &segmented_rows {
+            Some(rows) => rows.clone(),
+            None => {
+                execute_json_rows(
+                    &app_state,
+                    &ch_sql_queries,
+                    all_params.clone(),
+                    payload.role.clone(),
+                )
+                .await?
+            }
+        };
 
         metrics.execution_time = execution_start.elapsed().as_secs_f64();
         metrics.total_time = start_time.elapsed().as_secs_f64();
@@ -2157,15 +2323,51 @@ async fn query_handler_inner(
     }
 
     let response = if is_read {
-        execute_cte_queries(
-            app_state,
-            ch_sql_queries,
-            output_format,
-            all_params,
-            payload.role.clone(),
-            &id_number_columns,
-        )
-        .await
+        if let Some(seg_rows) = &segmented_rows {
+            // A host segment already ran: serve its rows as JSON
+            // results. Text formats render SQL, which it never made.
+            if matches!(
+                output_format,
+                OutputFormat::Pretty
+                    | OutputFormat::PrettyCompact
+                    | OutputFormat::Csv
+                    | OutputFormat::CSVWithNames
+            ) {
+                Err((
+                    StatusCode::NOT_IMPLEMENTED,
+                    "text output formats are not supported for a host segment query".to_string(),
+                ))
+            } else {
+                let mut rows = seg_rows.clone();
+                if !id_number_columns.is_empty() {
+                    for row in rows.iter_mut() {
+                        if let Value::Object(map) = row {
+                            for c in &id_number_columns {
+                                if let Some(v) = map.get_mut(c) {
+                                    *v = crate::server::bolt_protocol::result_transformer::element_id_number(
+                                        v.take(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                let row_count = rows.len();
+                let mut resp = Json(serde_json::json!({ "results": rows })).into_response();
+                resp.extensions_mut().insert(ResultRowCount(row_count));
+                Ok(resp)
+            }
+        } else {
+            execute_cte_queries(
+                app_state,
+                ch_sql_queries,
+                output_format,
+                all_params,
+                payload.role.clone(),
+                &id_number_columns,
+            )
+            .await
+        }
     } else {
         let ch_client = app_state.clickhouse_client.clone().ok_or_else(|| {
             (
@@ -2620,7 +2822,13 @@ pub async fn list_schemas_handler(
     ) {
         return Err(deny);
     }
-    let result = list_schemas_handler_inner().await;
+    let mut result = list_schemas_handler_inner().await;
+    // A list read during a background restore is not the whole list yet.
+    if app_state.schema_restore.is_in_progress() {
+        if let Ok(Json(body)) = &mut result {
+            body["schema_restore"] = serde_json::json!(app_state.schema_restore.phase_str());
+        }
+    }
     audit_schema(
         &app_state,
         security::AuditKind::SchemaRead,
@@ -2896,7 +3104,7 @@ async fn load_schema_handler_inner(
 pub async fn get_schema_handler(
     State(app_state): State<Arc<AppState>>,
     axum::extract::Path(schema_name): axum::extract::Path<String>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<Json<serde_json::Value>, Response> {
     let start = Instant::now();
     let audit_name = schema_name.clone();
     let principal = current_http_principal();
@@ -2909,7 +3117,7 @@ pub async fn get_schema_handler(
         Some(&audit_name),
         start,
     ) {
-        return Err(deny);
+        return Err(deny.into_response());
     }
     let result = match graph_catalog::get_graph_schema_by_name(&schema_name).await {
         Ok(schema) => {
@@ -2924,16 +3132,23 @@ pub async fn get_schema_handler(
                 "relationships": schema.get_relationships_schemas().keys().collect::<Vec<_>>()
             })))
         }
-        Err(e) => Err((
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({
-                "error": e
-            })),
-        )),
+        Err(e) => {
+            if let Some(resp) = schema_restore_in_progress_response(&app_state) {
+                Err(resp)
+            } else {
+                Err((
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({
+                        "error": e
+                    })),
+                )
+                    .into_response())
+            }
+        }
     };
     let (ok, error_class) = match &result {
         Ok(_) => (true, None),
-        Err((status, _)) => (false, Some(audit_error_class(*status))),
+        Err(resp) => (false, Some(audit_error_class(resp.status()))),
     };
     let schema_hash = if app_state.security.audit.is_some() {
         security::schema_content_hash(&audit_name).await
@@ -3018,15 +3233,16 @@ fn request_id_mapper(
 /// change, so the two halves can no longer interleave into `memory = A,
 /// store = B` — one call completes its whole lifecycle before the other
 /// starts, at the cost of queuing behind it (admin-endpoint rates, so the
-/// queue is empty in practice). Boot replay needs no turn: it runs before
-/// the listener binds. Within the store-only path the `exists` probe still
+/// queue is empty in practice). Inline boot replay needs no turn (it runs
+/// before the listener binds); background replay takes the gate once per
+/// row. Within the store-only path the `exists` probe still
 /// answers before the delete: a probe that says "no row" ends the request
 /// (the pre-feature 404) without a DELETE statement.
 pub async fn delete_schema_handler(
     State(app_state): State<Arc<AppState>>,
     axum::extract::Path(schema_name): axum::extract::Path<String>,
     axum::extract::Query(mut params): axum::extract::Query<DeleteSchemaParams>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<Json<serde_json::Value>, Response> {
     let start = Instant::now();
     let audit_name = schema_name.clone();
     let principal = current_http_principal();
@@ -3042,7 +3258,7 @@ pub async fn delete_schema_handler(
         Some(&audit_name),
         start,
     ) {
-        return Err(deny);
+        return Err(deny.into_response());
     }
     if app_state.security.rbac_on() {
         params.role = None;
@@ -3061,7 +3277,7 @@ pub async fn delete_schema_handler(
     .await;
     let (ok, error_class) = match &result {
         Ok(_) => (true, None),
-        Err((status, _)) => (false, Some(audit_error_class(*status))),
+        Err(resp) => (false, Some(audit_error_class(resp.status()))),
     };
     audit_schema(
         &app_state,
@@ -3083,7 +3299,7 @@ async fn delete_schema_handler_inner(
     State(app_state): State<Arc<AppState>>,
     axum::extract::Path(schema_name): axum::extract::Path<String>,
     axum::extract::Query(params): axum::extract::Query<DeleteSchemaParams>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<Json<serde_json::Value>, Response> {
     // Same normalization the POST does: an empty role string is no role.
     let role = params.role.as_deref().filter(|r| !r.is_empty());
     // The POST's at-the-door checks, mirrored: a control character or a
@@ -3093,14 +3309,16 @@ async fn delete_schema_handler_inner(
         return Err((
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": problem })),
-        ));
+        )
+            .into_response());
     }
     if let Some(role) = role {
         if let Some(problem) = schema_registry::role_error_if_any(role) {
             return Err((
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({ "error": problem })),
-            ));
+            )
+                .into_response());
         }
     }
     let registry_gate = registry_gate_if_persisting(&app_state).await;
@@ -3183,14 +3401,19 @@ async fn delete_schema_handler_inner(
                                 schema_registry::log_safe(&schema_name)
                             )
                         })),
-                    ))
+                    )
+                        .into_response())
                 }
             };
+        }
+        if let Some(resp) = schema_restore_in_progress_response(&app_state) {
+            return Err(resp);
         }
         return Err((
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": e })),
-        ));
+        )
+            .into_response());
     }
 
     // Same invalidation the load path performs — stale SQL for a deleted

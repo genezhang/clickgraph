@@ -1,1 +1,1 @@
-parse error: Parsing Failure: OpenCypherParsingError { errors: [("CALL { WITH x MATCH (u:User) WHERE u.user_id > 99 RETURN count(u) AS c } RETURN x, c", "Unexpected tokens after query"), ("CALL { WITH x MATCH (u:User) WHERE u.user_id > 99 RETURN count(u) AS c } RETURN x, c", "Unparsed input")] }
+not supported: a CALL { } subquery that aggregates with no grouping key: over an empty group it returns one row (count 0), an inlined body none

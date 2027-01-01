@@ -22,8 +22,9 @@
 //!   its own (GQL style): it may follow any clause, may repeat, and sees only
 //!   the variables the previous clause produced (`WITH x AS y LIMIT 2 ORDER BY
 //!   x` is "Variable `x` not defined").
-//! * There is no free-standing WHERE: a WHERE belongs to its MATCH, OPTIONAL
-//!   MATCH or WITH.
+//! * A free-standing WHERE (after a `CALL … YIELD`, as bi-20 writes) is a
+//!   filter clause over the current scope; other WHEREs belong to their
+//!   MATCH, OPTIONAL MATCH or WITH.
 //! * RETURN takes ORDER BY, SKIP/OFFSET, LIMIT in that order and ends the
 //!   query; a query ends with RETURN, an updating clause or CALL.
 //! * `CALL { <query> }` whose body opens `WITH <outer names>` reads the outer
@@ -74,6 +75,9 @@ pub enum Clause<'a> {
     Call(CallClause<'a>),
     /// `CALL { <query> }`: an uncorrelated subquery (the first slice).
     CallSubquery(CallSubqueryClause<'a>),
+    /// A free-standing `WHERE` (after a `CALL … YIELD`): a filter over the
+    /// current scope.
+    Filter(WhereClause<'a>),
     With(WithProjection<'a>),
     /// A free-standing ORDER BY (not part of a WITH or RETURN).
     OrderBy(OrderByClause<'a>),
@@ -167,6 +171,13 @@ pub fn parse_clause_query(
     loop {
         match parse_clause(input) {
             Ok((rest, clause)) => {
+                // A free-standing WHERE follows a procedure CALL only
+                // (Neo4j rejects it after WITH's own WHERE, a MATCH, …).
+                if matches!(clause, Clause::Filter(_))
+                    && !matches!(clauses.last(), Some(Clause::Call(_)))
+                {
+                    break;
+                }
                 let is_return = matches!(clause, Clause::Return(_));
                 clauses.push(clause);
                 input = rest;
@@ -217,7 +228,7 @@ type ClauseResult<'a> = IResult<&'a str, Clause<'a>, OpenCypherParsingError<'a>>
 /// parser (`nom::Err::Failure`, from `cut`) propagates; a plain `Error` means
 /// "not this clause" and the next one is tried.
 fn parse_clause(input: &'_ str) -> ClauseResult<'_> {
-    let parsers: [fn(&str) -> ClauseResult<'_>; 14] = [
+    let parsers: [fn(&str) -> ClauseResult<'_>; 15] = [
         // OPTIONAL MATCH before MATCH, as in the legacy parser.
         |i| {
             optional_match_clause::parse_optional_match_clause(i)
@@ -228,6 +239,7 @@ fn parse_clause(input: &'_ str) -> ClauseResult<'_> {
         // Before the procedure CALL, whose name parser would reject `{`.
         parse_call_subquery,
         |i| call_clause::parse_call_clause(i).map(|(r, c)| (r, Clause::Call(c))),
+        |i| where_clause::parse_where_clause(i).map(|(r, c)| (r, Clause::Filter(c))),
         parse_with_projection,
         |i| order_by_clause::parse_order_by_clause(i).map(|(r, c)| (r, Clause::OrderBy(c))),
         |i| skip_clause::parse_skip_or_offset_clause(i).map(|(r, c)| (r, Clause::Skip(c))),

@@ -16702,6 +16702,87 @@ fn an_element_of_a_spread_dynamic_list_is_a_guarded_join_key_1419() {
     assert!(!got.contains("ifNull("), "{q}: {got}");
 }
 
+/// #1585 slice 1: `apoc.path.subgraphNodes` on ClickHouse is the bounded
+/// variable-length walk from the start scan (undirected `FOLLOWS`, levels
+/// 1..=2), seeded at each row's start node.
+#[test]
+fn subgraph_nodes_lowers_to_a_bounded_walk() {
+    let got = squash(&sql("MATCH (a:User) CALL apoc.path.subgraphNodes(a, \
+         {relationshipFilter: \"FOLLOWS\", minLevel: 1, maxLevel: 2}) \
+         YIELD node RETURN count(DISTINCT node) AS c"));
+    for part in ["vlp_v1", "hop_count", "user_follows_test"] {
+        assert!(got.contains(part), "missing `{part}` in\n{got}");
+    }
+    // #1585 review: `minLevel: 1` excludes the start node (v0) from the
+    // walk's endpoint (v2), so a cycle back to it yields no row for it.
+    assert!(
+        got.contains("v2.user_id <> v0.user_id"),
+        "minLevel 1 start exclusion in\n{got}"
+    );
+}
+
+/// #1585 slice 1: the same walk on Databricks, in native Spark spellings
+/// through the existing walk machinery (no new dialect branch).
+#[test]
+fn databricks_subgraph_nodes_walk_spellings() {
+    let got = squash(
+        &databricks_sql(
+            "MATCH (a:User) CALL apoc.path.subgraphNodes(a, \
+             {relationshipFilter: \"FOLLOWS\", minLevel: 1, maxLevel: 2}) \
+             YIELD node RETURN count(DISTINCT node) AS c",
+            &social(),
+        )
+        .unwrap(),
+    );
+    assert!(
+        got.contains("vlp_v1_path"),
+        "missing the walk CTE in\n{got}"
+    );
+    // #1658: the bounded walk is a flat UNION ALL of hops 1..=2, not recursion.
+    assert!(got.contains("1 as hop_count"), "hop 1 arm in\n{got}");
+    assert!(got.contains("2 as hop_count"), "the bounded step in\n{got}");
+    assert!(
+        !got.contains("3 as hop_count"),
+        "no hop past maxLevel in\n{got}"
+    );
+    assert!(
+        got.contains("CAST(array() AS ARRAY<STRING>)"),
+        "Spark empty-list spelling in\n{got}"
+    );
+    assert!(
+        got.contains("NOT (rel.follow_id = rel_2.follow_id)"),
+        "flat-walk trail check in\n{got}"
+    );
+    assert!(
+        !got.contains("UInt64"),
+        "ClickHouse spelling leaked in\n{got}"
+    );
+    assert!(
+        got.contains("v2.user_id <> v0.user_id"),
+        "minLevel 1 start exclusion in\n{got}"
+    );
+}
+
+/// #1585 slice 2: a host segment generates no SQL — a whole-plan
+/// lowering refuses it by name (the segmented executor runs it).
+#[test]
+fn a_host_segment_is_not_lowered_to_sql() {
+    not_lowered(
+        "MATCH (a:User) CALL gds.graph.drop('g', false) YIELD graphName RETURN graphName",
+        "gds.graph.drop (host segment",
+    );
+}
+
+/// #1585 slice 1: `apoc.create.uuidBase64()` is a string literal in the
+/// SQL (drawn once per binding), never a function call the dialect must
+/// resolve.
+#[test]
+fn uuid_base64_lowers_to_a_literal() {
+    let got = squash(&sql("RETURN apoc.create.uuidBase64() AS id"));
+    assert!(!got.contains("uuidBase64"), "{got}");
+    assert!(got.contains("AS \"id\""), "{got}");
+}
+
 /// #1605: a `User` schema whose `user_id` is declared an integer when
 /// `typed`, undeclared otherwise.
 fn user_schema_1605(typed: bool) -> GraphSchema {
