@@ -1515,7 +1515,8 @@ async fn query_handler_body(
             let search_sql = crate::procedures::fulltext_search::build_fulltext_search_sql(
                 &search_args,
                 index_config,
-            );
+            )
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
             log::debug!(
                 "Fulltext search: index='{}', query='{}', sql_length={}",

@@ -1212,7 +1212,8 @@ impl<'db> Connection<'db> {
         let index_config =
             fulltext_search::resolve_fulltext_index(&schema, &search_args.index_name)
                 .map_err(EmbeddedError::Query)?;
-        let search_sql = fulltext_search::build_fulltext_search_sql(&search_args, index_config);
+        let search_sql = fulltext_search::build_fulltext_search_sql(&search_args, index_config)
+            .map_err(EmbeddedError::Query)?;
         let json_rows = executor
             .execute_json(&search_sql, None)
             .await
