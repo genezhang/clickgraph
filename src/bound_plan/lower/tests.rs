@@ -16916,6 +16916,63 @@ fn databricks_subgraph_nodes_walk_spellings() {
     );
 }
 
+/// Minimal schema for the scalar-similarity pins below: an `Article`
+/// node carrying an `embedding` property.
+fn articles() -> GraphSchema {
+    GraphSchemaConfig::from_yaml_str(
+        r#"
+name: search_lowers
+graph_schema:
+  nodes:
+    - label: Article
+      database: db
+      table: article
+      node_id: id
+      property_mappings: { id: id, embedding: embedding }
+"#,
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap()
+}
+
+fn sql_in(q: &str, schema: &GraphSchema) -> String {
+    translate_bound_plan(q, schema, &ReadOptions::default())
+        .unwrap_or_else(|e| panic!("{q}: {e}"))
+        .sql
+}
+
+/// The scalar similarity functions render ONE distance call inside the
+/// similarity formula — never a distance call wrapped around it (#1678
+/// rework: the double wrap reached ClickHouse as Code 42).
+#[test]
+fn scalar_similarity_cosine_is_not_double_wrapped() {
+    let got = squash(&sql_in(
+        "MATCH (a:Article) RETURN gds.similarity.cosine(a.embedding, [1.0, 0.0]) AS s",
+        &articles(),
+    ));
+    assert!(got.contains("1 - cosineDistance("), "{got}");
+    assert!(!got.contains("cosineDistance(1 -"), "{got}");
+    let got = squash(&sql_in(
+        "RETURN gds.similarity.cosine([1.0, 0.0], [0.0, 1.0]) AS s",
+        &articles(),
+    ));
+    assert!(got.contains("1 - cosineDistance("), "{got}");
+    assert!(!got.contains("cosineDistance(1 -"), "{got}");
+    let got = squash(&sql_in(
+        "MATCH (a:Article) RETURN vector.similarity.cosine(a.embedding, [1.0, 0.0]) AS s",
+        &articles(),
+    ));
+    assert!(got.contains("1 - cosineDistance("), "{got}");
+    assert!(!got.contains("cosineDistance(1 -"), "{got}");
+    let got = squash(&sql_in(
+        "MATCH (a:Article) RETURN gds.similarity.euclidean(a.embedding, [1.0, 0.0]) AS s",
+        &articles(),
+    ));
+    assert!(got.contains("1 / (1 + L2Distance("), "{got}");
+    assert!(!got.contains("L2Distance(1 /"), "{got}");
+}
+
 /// #1585 slice 2: a host segment generates no SQL — a whole-plan
 /// lowering refuses it by name (the segmented executor runs it).
 #[test]
