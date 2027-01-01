@@ -492,3 +492,41 @@ async fn the_schema_list_says_when_it_is_not_complete_yet() {
     let (_, _, body) = get_json(app, "GET", "/schemas").await;
     assert!(body.get("schema_restore").is_none(), "{body}");
 }
+
+/// A backend that must not be pinged (a Databricks warehouse, chdb).
+struct NoPingExecutor;
+
+#[async_trait]
+impl QueryExecutor for NoPingExecutor {
+    async fn execute_json(
+        &self,
+        sql: &str,
+        _role: Option<&str>,
+    ) -> Result<Vec<Value>, ExecutorError> {
+        panic!("/ready sent `{sql}` to a backend that must not be pinged");
+    }
+    async fn execute_text(
+        &self,
+        _sql: &str,
+        _format: &str,
+        _role: Option<&str>,
+    ) -> Result<String, ExecutorError> {
+        Ok(String::new())
+    }
+    fn can_ping(&self) -> bool {
+        false
+    }
+}
+
+#[tokio::test]
+async fn ready_does_not_ping_a_backend_that_must_not_be_pinged() {
+    let cfg = ServerConfig::default();
+    let state = test_state_with_executor(
+        cfg.clone(),
+        Arc::new(SchemaRestoreProgress::new()),
+        Arc::new(NoPingExecutor),
+    );
+    let (status, _, body) = get_json(build_router(state, &cfg), "GET", "/ready").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, serde_json::json!({ "status": "ready" }));
+}

@@ -838,9 +838,16 @@ curl http://localhost:7475/health
 
 Whether the server should get traffic. `/health` only says that the process is alive.
 
-- `200 {"status": "ready"}`: every stored schema has been processed.
-- `503 {"status": "restoring", "restored": 24, "total": 250}`: a background boot replay is still
-  running (`CLICKGRAPH_SCHEMA_REPLAY_BACKGROUND=true`, see [Persistence](#persistence)).
+| Answer | Meaning |
+|--------|---------|
+| `200 {"status": "ready", "clickhouse": "ok"}` | ready |
+| `503 {"status": "unavailable", "clickhouse": "error"}` | ClickHouse did not answer `SELECT 1` within a second |
+| `503 {"status": "restoring", "clickhouse": "ok", "restored": 24, "total": 250}` | a background boot replay is still running (`CLICKGRAPH_SCHEMA_REPLAY_BACKGROUND=true`, see [Persistence](#persistence)) |
+
+On Databricks and in embedded mode nothing is pinged, and there is no `clickhouse` field: a probe
+would keep the warehouse running, or wait behind a running embedded query.
+
+When ClickHouse is down, every server that uses it is unready at the same time.
 
 In Kubernetes, use `/health` for the liveness probe and `/ready` for the readiness probe.
 
