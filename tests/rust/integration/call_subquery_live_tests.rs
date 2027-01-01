@@ -14,9 +14,6 @@ use serde_json::Value;
 use clickgraph::graph_catalog::config::GraphSchemaConfig;
 use clickgraph::graph_catalog::graph_schema::GraphSchema;
 
-/// These tests seed the same tables; cargo runs them in parallel.
-static SEED_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 fn social() -> GraphSchema {
     GraphSchemaConfig::from_yaml_str(include_str!(
         "../../../schemas/test/social_integration.yaml"
@@ -87,7 +84,7 @@ async fn call_subquery_bi16_shape_on_live_clickhouse() {
         println!("skipping: CLICKHOUSE_URL not set (offline suite)");
         return;
     }
-    let _guard = SEED_LOCK.lock().await;
+    let _guard = super::STANDARD_LIVE_LOCK.lock().await;
     setup().await;
     // bi-16 shape: scalar imports (paramMinAge, as bi-16's tag/date), inner
     // MATCH + OPTIONAL MATCH + aggregating WITH, outer collect of maps + a
@@ -130,7 +127,7 @@ async fn call_subquery_bi4_shape_on_live_clickhouse() {
         println!("skipping: CLICKHOUSE_URL not set (offline suite)");
         return;
     }
-    let _guard = SEED_LOCK.lock().await;
+    let _guard = super::STANDARD_LIVE_LOCK.lock().await;
     setup().await;
     // bi-4 shape: a list import (topUsers, a collect of nodes) and a
     // UNION ALL body whose arms return a freshly matched person, as the
@@ -168,7 +165,7 @@ async fn call_subquery_over_duplicate_outer_rows_on_live_clickhouse() {
         println!("skipping: CLICKHOUSE_URL not set (offline suite)");
         return;
     }
-    let _guard = SEED_LOCK.lock().await;
+    let _guard = super::STANDARD_LIVE_LOCK.lock().await;
     setup().await;
     // Duplicate outer rows are two body evaluations: the aggregate counts
     // per outer row (4 rows of c=1), not per distinct x (2 rows of c=2).
@@ -205,6 +202,32 @@ async fn call_subquery_over_duplicate_outer_rows_on_live_clickhouse() {
     let mut got: Vec<u64> = rows.iter().map(|r| r["c"].as_u64().unwrap()).collect();
     got.sort_unstable();
     assert_eq!(got, vec![5, 5, 6, 6], "{rows:?}");
+    // So is an aggregate in the middle of an arm: the users above 1 by
+    // country are UK 2 and USA 1, above 2 UK 2.
+    let rows = run("UNWIND [1, 1, 2] AS x \
+         CALL { WITH x MATCH (u:User) WHERE u.user_id > x \
+                WITH u.country AS k, count(*) AS c RETURN k, c \
+                UNION ALL WITH x RETURN 'x' AS k, x AS c } \
+         RETURN k, c ORDER BY k ASC, c ASC")
+    .await;
+    let got: Vec<(&str, u64)> = rows
+        .iter()
+        .map(|r| (r["k"].as_str().unwrap(), r["c"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("UK", 2),
+            ("UK", 2),
+            ("UK", 2),
+            ("USA", 1),
+            ("USA", 1),
+            ("x", 1),
+            ("x", 1),
+            ("x", 2)
+        ],
+        "{rows:?}"
+    );
 }
 
 #[tokio::test]
@@ -213,7 +236,7 @@ async fn call_subquery_fans_out_and_drops_on_live_clickhouse() {
         println!("skipping: CLICKHOUSE_URL not set (offline suite)");
         return;
     }
-    let _guard = SEED_LOCK.lock().await;
+    let _guard = super::STANDARD_LIVE_LOCK.lock().await;
     setup().await;
     // Drop: x=99 matches no user inside, so its outer row is gone.
     let rows = run("UNWIND [1, 99] AS x \

@@ -318,12 +318,28 @@ fn a_call_subquery_with_union_aggregates_per_outer_row() {
         CALL { WITH xs UNWIND xs AS x RETURN count(*) AS c UNION ALL WITH xs RETURN 0 AS c } \
         RETURN c");
     // Several: such an arm would fold them together, so it is rebound with
-    // a per-row number carried by every arm, which it groups by instead.
-    let s = ok(
-        "UNWIND [1, 2] AS x CALL { WITH x UNWIND [1, 2] AS y RETURN count(*) AS c \
-         UNION ALL WITH x RETURN 0 AS c } RETURN c",
-    );
-    assert!(has_rowid(&s.plan), "{:?}", s.plan);
+    // a per-row number carried by every arm, which it groups by instead,
+    // wherever in the arm the aggregate is.
+    for arm in [
+        "RETURN y, count(*) AS c",
+        "RETURN x AS y, count(*) AS c",
+        "WITH y, count(*) AS c RETURN y, c",
+        "WITH x, y, count(*) AS c RETURN y, c",
+    ] {
+        let s = ok(&format!(
+            "UNWIND [1, 2] AS x CALL {{ WITH x UNWIND [1, 2] AS y {arm} \
+             UNION ALL WITH x RETURN 0 AS y, 0 AS c }} RETURN y, c"
+        ));
+        assert!(has_rowid(&s.plan), "{arm}: {:?}", s.plan);
+    }
+    // With no grouping key an outer row that matches nothing is still one
+    // row (count 0), which grouping by the row number has none of.
+    for arm in ["RETURN count(*) AS c", "WITH count(*) AS c RETURN c"] {
+        unsupported(&format!(
+            "UNWIND [1, 9] AS x CALL {{ WITH x MATCH (u:User) WHERE u.user_id = x {arm} \
+             UNION ALL WITH x RETURN 0 AS c }} RETURN c"
+        ));
+    }
 }
 
 #[test]

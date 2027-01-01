@@ -9,6 +9,10 @@ mod audit_config_tests;
 /// two DROP/CREATE rounds on the same tables would race.
 pub static LDBC_LIVE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Likewise for the live tests that seed the standard schema's tables in
+/// `test_integration` (CALL subqueries, union shortest path).
+pub static STANDARD_LIVE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 mod binder_corpus;
 mod bolt_statement_front_end_tests;
 mod bool_number_list_live_tests;

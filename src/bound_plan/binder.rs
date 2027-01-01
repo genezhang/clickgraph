@@ -1481,19 +1481,6 @@ impl Binder {
             // The row number stays a UNION column (each arm's last): the
             // lowering's arm shapes are its RETURN items'. It is dropped
             // by a projection after the UNION, below.
-            if let Some(p) = Self::final_projection(&plan) {
-                let groups_outer = p
-                    .items
-                    .iter()
-                    .any(|i| !i.aggregate && scope.entries().iter().any(|(_, v)| *v == i.var));
-                if p.aggregates() && !groups_outer && !single && rowid.is_none() {
-                    return Err(BindError::Unsupported(
-                        "a CALL { } subquery with UNION whose arm aggregates over several \
-                         outer rows without returning an outer name"
-                            .to_string(),
-                    ));
-                }
-            }
             let Some(names) = &first else {
                 arm_columns.push(cols.iter().map(|(_, v)| *v).collect());
                 first = Some(cols);
@@ -1577,17 +1564,6 @@ impl Binder {
         Ok((union, out))
     }
 
-    /// The RETURN a `CALL { }` arm ends in (under its SKIP / LIMIT).
-    fn final_projection(op: &BoundOp) -> Option<&Projection> {
-        match op {
-            BoundOp::Project { projection, .. } => Some(projection),
-            BoundOp::Sort { input, .. }
-            | BoundOp::Skip { input, .. }
-            | BoundOp::Limit { input, .. } => Self::final_projection(input),
-            _ => None,
-        }
-    }
-
     /// Why a UNION arm's row-shaping clauses are not per outer row, if they
     /// are not: the arm is lowered once over all the outer rows. `body_ops`
     /// stops at the outer plan, which is evaluated once as Neo4j does.
@@ -1611,6 +1587,23 @@ impl Binder {
                          outer rows"
                             .to_string(),
                     );
+                }
+                if !single && projection.aggregates() {
+                    if !projection.items.iter().any(|i| !i.aggregate && !i.carried) {
+                        return Some(
+                            "a CALL { } subquery with UNION whose arm aggregates with no \
+                             grouping key over several outer rows: for a row with no match \
+                             it returns one row (count 0), an inlined arm none"
+                                .to_string(),
+                        );
+                    }
+                    if !rowid {
+                        return Some(
+                            "a CALL { } subquery with UNION whose arm aggregates over several \
+                             outer rows"
+                                .to_string(),
+                        );
+                    }
                 }
                 if !single && (projection.skip.is_some() || projection.limit.is_some()) {
                     return Some(

@@ -110,7 +110,7 @@ See [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for details.
 - ✅ Write operations (CREATE, SET, DELETE, REMOVE) — embedded mode only (v0.6.7+); server / remote / sql_only modes remain read-only
 - ❌ `MERGE` clause — planned for v0.7.x
 - ❌ Relationship `CREATE`, `CREATE … RETURN`, edge-alias `DELETE r`, `SET a += {…}` map-merge, `REMOVE a:Label` — planned
-- ⚠️ CALL subquery: an uncorrelated body, an importing `WITH` body over at most one or distinct outer rows (bi-16), and a `UNION ALL` body (bi-4); a plain `UNION` over several outer rows, `CALL (x)`, unit subqueries and writes are not supported, and a shape the inline or an arm cannot evaluate per row (repeated rows, an empty group, a per-row `DISTINCT` / `LIMIT`) is refused loudly
+- ⚠️ CALL subquery: an uncorrelated body, an importing `WITH` body (bi-16), and a `UNION ALL` body (bi-4); a plain `UNION` over several outer rows, `CALL (x)`, unit subqueries and writes are not supported, and a shape the inline or an arm cannot evaluate per row (an aggregate with no grouping key, a per-row `SKIP` / `LIMIT`) is refused loudly
 - ⚠️ Shortest path may OOM on dense graphs — use bounded ranges `*1..5`
 - ⚠️ Multiple standalone UNWIND without MATCH partially supported (single UNWIND works)
 - ⚠️ Neo4j Desktop/NeoDash: works with `--neo4j-compat-mode`; `startNode`/`endNode` and `WITH *` now implemented for node expansion
