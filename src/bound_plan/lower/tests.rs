@@ -7245,6 +7245,86 @@ graph_schema:
     }
 }
 
+/// #1696: `[n.cnt, n.f, null]` (Int64 and Float64 columns) has no exact
+/// common type, so ClickHouse spells it `Array(Variant(Float64, Int64))`
+/// (live, both versions, `use_variant_as_common_type`): its NULL is a
+/// Variant NULL `count` counts. The unwound element is tracked present-only
+/// like a literal mixed list's. A list meeting in one exact type
+/// (`[n.cnt, n.cnt, null]`, `[1, null]`) keeps plain `count`.
+/// `count(coalesce(e, null))` sees through the coalesce. `e <> 'a'` of a
+/// variant-unwound element is NULL where the element is (25.8 reads the
+/// plain comparison's Variant NULL as a value), never the plain comparison.
+#[test]
+fn unwound_property_numeric_mixed_present_only_1696() {
+    let schema = GraphSchemaConfig::from_yaml_str(
+        r#"
+name: numeric1696
+graph_schema:
+  nodes:
+    - label: N
+      database: db
+      table: n
+      node_id: id
+      property_mappings: {id: id, cnt: cnt, f: f, s: s}
+      column_types: {id: UInt32, cnt: 'Nullable(Int64)', f: 'Nullable(Float64)', s: 'Nullable(String)'}
+  edges: []
+"#,
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap();
+    let has = |q: &str, needles: &[&str]| {
+        let got = sql_of(q, &schema);
+        for n in needles {
+            assert!(got.contains(n), "{q}: missing {n} in\n{got}");
+        }
+    };
+    // Row 1: property-sourced Int+Float list counts present-only.
+    has(
+        "MATCH (n:N) UNWIND [n.cnt, n.f, null] AS e RETURN count(e) AS c, count(*) AS t",
+        &["countIf(NOT isNull(w1.v1))", "count(*)"],
+    );
+    has(
+        "MATCH (n:N) UNWIND [n.cnt, n.f, null] AS e RETURN count(DISTINCT e) AS c",
+        &["uniqExactIf(", ", NOT isNull(w1.v1))"],
+    );
+    // Row 2: through coalesce.
+    has(
+        "MATCH (n:N) UNWIND [n.cnt, n.f, null] AS e RETURN count(coalesce(e, null)) AS c",
+        &["countIf(NOT isNull(coalesce(w1.v1, NULL)))"],
+    );
+    // Row 3 (numeric): the proved-disjoint seam already spells it apart.
+    let got = sql_of(
+        "MATCH (n:N) UNWIND [n.cnt, n.f, null] AS e RETURN e <> 'a' AS ne",
+        &schema,
+    );
+    assert!(
+        got.contains("WHEN w1.v1 IS NULL THEN NULL ELSE true END") && !got.contains("w1.v1 <>"),
+        "numeric e <> 'a' must not spell the plain comparison:\n{got}"
+    );
+    // Row 3 (string+int variant): NULL where the element is, plain otherwise.
+    has(
+        "MATCH (n:N) UNWIND [n.s, n.cnt] AS e RETURN e <> 'a' AS ne",
+        &["WHEN w1.v1 IS NULL THEN NULL ELSE", "w1.v1 <> 'a'"],
+    );
+    has(
+        "MATCH (n:N) UNWIND [n.s, n.cnt] AS e WITH e WHERE e <> 'a' RETURN count(*) AS c",
+        &["WHEN w1.v1 IS NULL THEN NULL ELSE", "w1.v1 <> 'a'"],
+    );
+    // Proved-type lists keep today's plain spelling.
+    for q in [
+        "MATCH (n:N) UNWIND [n.cnt, n.cnt, null] AS e RETURN count(e) AS c",
+        "MATCH (n:N) UNWIND [n.f, n.f, null] AS e RETURN count(e) AS c",
+        "UNWIND [1, null] AS x RETURN count(x) AS c",
+    ] {
+        let got = sql_of(q, &schema);
+        assert!(
+            !got.contains("countIf(NOT isNull"),
+            "{q}: proved-type list must keep plain count:\n{got}"
+        );
+    }
+}
+
 /// S7c: a list of nodes, relationships or paths, and a property of an
 /// element, are lists S7e lowers.
 #[test]

@@ -791,7 +791,15 @@ impl Lowerer<'_> {
                     if self.list_meeting_type(xs).is_some() {
                         return true;
                     }
-                    return xs.iter().all(|x| match self.shape(x, 8) {
+                    // #1696: numeric elements meet only where ClickHouse has
+                    // an exact supertype (live, both versions,
+                    // `use_variant_as_common_type`): a float beside a wide
+                    // integer (`Int64`/`UInt64` columns, integer literals) or
+                    // beside a decimal spells `Array(Variant(...))`, whose
+                    // NULL `count` counts — `[n.cnt, n.f, null]` is such a
+                    // list. A float beside a narrow integer meets in
+                    // `Nullable(Float64)`, as before.
+                    let numeric = xs.iter().all(|x| match self.shape(x, 8) {
                         Shape::Num | Shape::Any => true,
                         Shape::Typed(raw) => {
                             let raw = raw.trim_start_matches("nullable(");
@@ -801,6 +809,35 @@ impl Lowerer<'_> {
                         }
                         _ => false,
                     });
+                    if !numeric {
+                        return false;
+                    }
+                    let (mut float, mut decimal, mut wide) = (false, false, false);
+                    for x in xs {
+                        match x {
+                            LogicalExpr::Literal(lx::Literal::Float(_)) => float = true,
+                            LogicalExpr::Literal(lx::Literal::Integer(_)) => wide = true,
+                            _ => {
+                                if let Shape::Typed(raw) = self.shape(x, 8) {
+                                    let raw =
+                                        raw.trim_start_matches("nullable(").trim_end_matches(')');
+                                    if raw.starts_with("float") || raw.starts_with("bfloat") {
+                                        float = true;
+                                    } else if raw.starts_with("decimal") {
+                                        decimal = true;
+                                    } else {
+                                        let bits = raw
+                                            .strip_prefix("int")
+                                            .or_else(|| raw.strip_prefix("uint"))
+                                            .and_then(|b| b.parse::<u32>().ok())
+                                            .unwrap_or(0);
+                                        wide |= bits >= 64;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return !(float && (wide || decimal));
                 }
                 _ => return false,
             }
@@ -826,6 +863,19 @@ impl Lowerer<'_> {
                 }
                 _ => return false,
             }
+        }
+    }
+
+    /// Whether counting/collecting `e` spells present-only: `e` itself a
+    /// variant-unwound element, or a `coalesce` whose first argument is
+    /// (#1696: `count(coalesce(e, null))` counts the Variant NULL plain).
+    pub(super) fn is_variant_unwound_counted(&self, e: &LogicalExpr) -> bool {
+        match e {
+            LogicalExpr::ScalarFnCall(f) if f.name.eq_ignore_ascii_case("coalesce") => f
+                .args
+                .first()
+                .is_some_and(|a| self.is_variant_unwound_counted(a)),
+            _ => self.is_variant_unwound(e),
         }
     }
 

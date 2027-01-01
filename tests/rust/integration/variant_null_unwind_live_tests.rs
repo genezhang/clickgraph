@@ -23,7 +23,10 @@ fn schema() -> GraphSchema {
          table: nv\n      node_id: id\n      property_mappings: {id: id, s: s, n: n}\n    \
          - label: NV2\n      database: live1574\n      table: nv2\n      node_id: id\n      \
          property_mappings: {id: id, v: v}\n      \
-         column_types: {id: UInt32, v: 'Array(Variant(Int64, String))'}\n  edges: []\n",
+         column_types: {id: UInt32, v: 'Array(Variant(Int64, String))'}\n    \
+         - label: NC\n      database: live1574\n      table: nc\n      node_id: id\n      \
+         property_mappings: {id: id, cnt: cnt, f: f}\n      \
+         column_types: {id: UInt32, cnt: 'Nullable(Int64)', f: 'Nullable(Float64)'}\n  edges: []\n",
     )
     .unwrap()
     .to_graph_schema()
@@ -83,6 +86,10 @@ async fn setup() {
          (1, [CAST(toInt64(1) AS Variant(Int64, String)), CAST('a' AS Variant(Int64, String)), \
              CAST(NULL AS Variant(Int64, String))]), \
          (2, [CAST('b' AS Variant(Int64, String)), CAST(NULL AS Variant(Int64, String))])",
+        "DROP TABLE IF EXISTS live1574.nc",
+        "CREATE TABLE live1574.nc (id UInt32, cnt Nullable(Int64), f Nullable(Float64)) \
+         ENGINE = MergeTree ORDER BY id",
+        "INSERT INTO live1574.nc VALUES (1, 10, 1.5), (2, 20, 2.5), (3, 5, 0.5)",
     ] {
         run_ok(ddl).await;
     }
@@ -255,4 +262,96 @@ async fn unwound_variant_null_reads_as_null_on_live_clickhouse() {
             }
         }
     }
+}
+
+/// #1696: `[n.cnt, n.f, null]` over Int64/Float64 columns has no exact
+/// common type, so ClickHouse spells it `Array(Variant(Float64, Int64))`
+/// (live-proved both versions): the property-sourced element enters the
+/// same present-only tracking as a literal mixed list's. Counted through
+/// `coalesce` present-only too. `e <> 'a'`: NULL where the element is
+/// (on 25.8 the plain comparison read the Variant NULL as a value; on
+/// 26.7 it is refused loudly either way — no silent wrong answer).
+#[tokio::test]
+async fn unwound_property_numeric_mixed_present_only_live() {
+    if std::env::var("CLICKHOUSE_URL").is_err() {
+        println!("skipping: CLICKHOUSE_URL not set (offline suite)");
+        return;
+    }
+    setup().await;
+
+    // Row 1: 3 rows x 2 present (the literal null per row is not counted).
+    let got =
+        rows("MATCH (n:NC) UNWIND [n.cnt, n.f, null] AS e RETURN count(e) AS c, count(*) AS t")
+            .await;
+    assert_eq!(got[0]["c"], 6, "count(e) of [cnt, f, null]: {got:?}");
+    assert_eq!(got[0]["t"], 9, "count(*) of [cnt, f, null]: {got:?}");
+
+    let got =
+        rows("MATCH (n:NC) UNWIND [n.cnt, n.f, null] AS e RETURN count(DISTINCT e) AS c").await;
+    assert_eq!(
+        got[0]["c"], 6,
+        "count(DISTINCT e) of [cnt, f, null]: {got:?}"
+    );
+
+    let got = rows("MATCH (n:NC) UNWIND [n.cnt, n.f, null] AS e RETURN collect(e) AS c").await;
+    let mut collected: Vec<String> = got[0]["c"]
+        .as_array()
+        .unwrap_or_else(|| panic!("collect(e) not a list: {got:?}"))
+        .iter()
+        .map(text)
+        .collect();
+    collected.sort();
+    assert_eq!(
+        collected,
+        ["0.5", "1.5", "10", "2.5", "20", "5"],
+        "collect(e) present-only: {got:?}"
+    );
+
+    // Row 2: through coalesce.
+    let got =
+        rows("MATCH (n:NC) UNWIND [n.cnt, n.f, null] AS e RETURN count(coalesce(e, null)) AS c")
+            .await;
+    assert_eq!(got[0]["c"], 6, "count(coalesce(e, null)): {got:?}");
+
+    // Row 3, numeric list: proved-disjoint; present rows only.
+    let got = rows(
+        "MATCH (n:NC) UNWIND [n.cnt, n.f, null] AS e WITH e WHERE e <> 'a' RETURN count(*) AS c",
+    )
+    .await;
+    assert_eq!(
+        got[0]["c"], 6,
+        "numeric e <> 'a' keeps present rows: {got:?}"
+    );
+
+    // Row 3, string+int variant list: correct on 25.8 (NULL rows dropped,
+    // the 'a' row false); a loud refusal on 26.7 remains acceptable —
+    // never a silent wrong answer.
+    let cypher = "MATCH (x:NV) UNWIND [x.s, x.n] AS e WITH e WHERE e <> 'a' RETURN count(*) AS c";
+    let sql = clickgraph::clickhouse_query_generator::cypher_to_sql(cypher, &schema()).unwrap();
+    match run(&sql).await {
+        Ok(text) => {
+            println!("variant <> 'a' correct: {cypher}");
+            let json: Value = serde_json::from_str(&text).unwrap();
+            let data = json["data"].as_array().unwrap().clone();
+            assert_eq!(data[0]["c"], 2, "{cypher}: {data:?}");
+        }
+        Err(e) => {
+            println!("variant <> 'a' loud: {cypher}");
+            assert!(
+                e.contains("53") || e.contains("386") || e.contains("TYPE_MISMATCH"),
+                "{cypher}: loud refusal expected, got: {e}"
+            );
+        }
+    }
+
+    // Proved-type pin: an all-Int list with a NULL keeps plain counting
+    // (Nullable element; `count` skips its NULLs as before).
+    let got =
+        rows("MATCH (n:NC) UNWIND [n.cnt, n.cnt, null] AS e RETURN count(e) AS c, count(*) AS t")
+            .await;
+    assert_eq!(got[0]["c"], 6, "count(e) of [cnt, cnt, null]: {got:?}");
+    assert_eq!(got[0]["t"], 9, "count(*) of [cnt, cnt, null]: {got:?}");
+    let got = rows("UNWIND [1, null] AS x RETURN count(x) AS c, count(*) AS t").await;
+    assert_eq!(got[0]["c"], 1, "count(x) of [1, null]: {got:?}");
+    assert_eq!(got[0]["t"], 2, "count(*) of [1, null]: {got:?}");
 }
