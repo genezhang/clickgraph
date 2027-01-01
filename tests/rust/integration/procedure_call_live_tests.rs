@@ -560,9 +560,8 @@ async fn gds_aliased_yield_outputs_populate_on_live_clickhouse() {
 }
 
 /// Thousands of start/end pairs in one dijkstra stream: the rows fed
-/// back into the stage after the segment are ONE
-/// `format(JSONEachRow, …)` statement (with that statement's own
-/// `max_query_size` raised), never a per-row UNION ALL — which failed
+/// back into the stage after the segment are ONE literal (with that
+/// statement's own `max_query_size` raised), never a per-row UNION ALL — which failed
 /// with the optimizer limit at ~2,900 pairs. Costs on the seeded
 /// unit-weight chain are the index distance.
 #[tokio::test]
@@ -634,8 +633,8 @@ async fn gds_dijkstra_stream_over_thousands_of_pairs_on_live_clickhouse() {
     assert!(
         fan_in
             .iter()
-            .any(|sql| { sql.contains("format(JSONEachRow,") && !sql.contains("UNION ALL") }),
-        "fan-in is not one format() statement:\n{}",
+            .any(|sql| { sql.contains("arrayJoin(CAST('[(") && !sql.contains("UNION ALL") }),
+        "fan-in is not one literal:\n{}",
         fan_in
             .iter()
             .map(|s| s.as_str())

@@ -2002,10 +2002,9 @@ fn check_carried(v: &Value, ty: &SegType, name: &str) -> Result<(), String> {
 /// The `__cg_in` CTE body: value vars by generated name, typed as
 /// declared; node vars by `{var}__{index}` over their id tuple (the
 /// lowerer's `Input` reads them by that index), each part typed from its
-/// first carried value. ClickHouse carries all rows in ONE
-/// `format(JSONEachRow, '<columns>', '<rows>')` statement (one SELECT
-/// per row UNION ALLed blows the optimizer limit at a few thousand
-/// rows); dialects without that table function keep the per-row
+/// first carried value. ClickHouse reads all rows from one literal
+/// ([`literal_input_cte`]; one SELECT per row UNION ALLed blows the
+/// optimizer limit at a few thousand rows); Databricks keeps the per-row
 /// SELECTs. The empty relation types its columns from the declarations.
 /// Every value is verified against its declared type first.
 fn input_cte(
@@ -2104,7 +2103,7 @@ fn input_cte(
         return Ok(format!("SELECT {} WHERE false", sels.join(", ")));
     }
     if !spark {
-        return format_input_cte(&columns, vars, rows, names);
+        return literal_input_cte(&columns, vars, rows, names);
     }
     let col_ty: HashMap<&str, &str> = columns
         .iter()
@@ -2141,63 +2140,66 @@ fn input_cte(
     Ok(selects.join("\n    UNION ALL\n    "))
 }
 
-/// The ClickHouse `__cg_in` body: one `format(JSONEachRow, …)`
-/// statement over every row, columns/types exactly as `input_cte`
-/// declared them. A NULL cell refuses loudly by variable name instead
-/// of reading back as the type's default (what `format` does with a
-/// JSON null into a non-nullable column) — the old per-row
-/// `CAST(NULL AS …)` failed in ClickHouse, and silence would be worse.
-fn format_input_cte(
+/// The ClickHouse `__cg_in` body: every row in one text literal, cast to
+/// the types `input_cte` declared. `format(JSONEachRow, …)` would read as
+/// well, but a table function that is not `values` needs the grant `CREATE
+/// TEMPORARY TABLE`, which a user that may only read does not have. The
+/// cast refuses a value that is not of its type, but reads a NULL as the
+/// type's default, so a NULL is refused here, by its variable's name.
+fn literal_input_cte(
     columns: &[(String, String)],
     vars: &[(VarId, SegType)],
     rows: &[Row],
     names: &HashMap<VarId, String>,
 ) -> Result<String, String> {
-    fn refuse_null(v: &Value, name: &str) -> Result<(), String> {
+    fn cell(v: Option<&Value>, name: &str) -> Result<String, String> {
+        fn has_null(v: &Value) -> bool {
+            match v {
+                Value::Null => true,
+                Value::Array(items) => items.iter().any(has_null),
+                _ => false,
+            }
+        }
         match v {
-            Value::Null => Err(format!(
+            Some(v) if !has_null(v) => Ok(seg_literal(v)),
+            _ => Err(format!(
                 "variable `{name}` cannot be carried across a host segment: its \
                  value is NULL and cannot be typed as the declared non-nullable type"
             )),
-            Value::Array(items) => items.iter().try_for_each(|i| refuse_null(i, name)),
-            _ => Ok(()),
         }
     }
-    let mut lines = Vec::with_capacity(rows.len());
+    let mut tuples = Vec::with_capacity(rows.len());
     for row in rows {
-        let mut obj = serde_json::Map::new();
+        let mut cells = Vec::with_capacity(columns.len());
         for (var, _) in vars {
             let name = names.get(var).cloned().unwrap_or_else(|| var.name());
             let part_prefix = format!("{}__", var.name());
-            let mut parts = columns
+            let parts = columns
                 .iter()
                 .filter(|(c, _)| c.starts_with(&part_prefix))
-                .peekable();
-            if parts.peek().is_some() {
-                let ids = seg_node(row.get(var)).map(|(_, ids)| ids);
-                for (i, (col, _)) in parts.enumerate() {
-                    let v = ids
-                        .as_ref()
-                        .and_then(|ids| ids.get(i))
-                        .cloned()
-                        .unwrap_or(Value::Null);
-                    refuse_null(&v, &name)?;
-                    obj.insert(col.clone(), v);
-                }
-            } else {
-                let v = row.get(var).cloned().unwrap_or(Value::Null);
-                refuse_null(&v, &name)?;
-                obj.insert(var.name(), v);
+                .count();
+            if parts == 0 {
+                cells.push(cell(row.get(var), &name)?);
+                continue;
+            }
+            let ids = seg_node(row.get(var)).map_or_else(Vec::new, |(_, ids)| ids);
+            for i in 0..parts {
+                cells.push(cell(ids.get(i), &name)?);
             }
         }
-        lines.push(Value::Object(obj).to_string());
+        tuples.push(format!("({})", cells.join(",")));
     }
-    let cols: Vec<String> = columns.iter().map(|(c, t)| format!("{c} {t}")).collect();
-    let lit = crate::utils::sql_literal::string_value_to_sql_literal;
+    let types: Vec<&str> = columns.iter().map(|(_, t)| t.as_str()).collect();
+    let selected: Vec<String> = columns
+        .iter()
+        .enumerate()
+        .map(|(i, (c, _))| format!("__cg_row.{} AS {c}", i + 1))
+        .collect();
     Ok(format!(
-        "SELECT * FROM format(JSONEachRow, {}, {})",
-        lit(&cols.join(", ")),
-        lit(&lines.join("\n"))
+        "SELECT {} FROM (SELECT arrayJoin(CAST({} AS Array(Tuple({})))) AS __cg_row)",
+        selected.join(", "),
+        crate::utils::sql_literal::string_value_to_sql_literal(&format!("[{}]", tuples.join(","))),
+        types.join(", ")
     ))
 }
 
@@ -3690,20 +3692,20 @@ mod tests {
         );
         run_fake(&q, &fake).await.unwrap();
         let sql = recorded_sqls().join("\n");
-        // One format() fan-in typed at each carried scalar's own type,
-        // rows as JSON values — never a guessed Int cast.
+        // One literal typed at each carried scalar's own type, never a
+        // guessed Int cast.
         assert!(
-            sql.contains("format(JSONEachRow,") && !sql.contains("UNION ALL"),
-            "fan-in is not one format() statement in:\n{sql}"
+            sql.contains("arrayJoin(CAST('[(") && !sql.contains("UNION ALL"),
+            "fan-in is not one literal in:\n{sql}"
         );
         for ty in ["Float64", "Bool", "String"] {
             assert!(sql.contains(ty), "missing type `{ty}` in:\n{sql}");
         }
-        for cell in ["\":1.5", "\":true", "\":\"x\""] {
+        for cell in ["1.5", "true", "''x''"] {
             assert!(sql.contains(cell), "missing payload `{cell}` in:\n{sql}");
         }
         assert!(
-            !sql.contains("CAST(1.5 AS Int64)") && !sql.contains("\":2"),
+            !sql.contains("CAST(1.5 AS Int64)"),
             "float read as Int in:\n{sql}"
         );
     }
@@ -3729,7 +3731,7 @@ mod tests {
         run_fake(&q, &fake).await.unwrap();
         let sql = recorded_sqls().join("\n");
         assert!(
-            sql.contains("Array(Int64)") && sql.contains("\":[1,2]"),
+            sql.contains("Array(Int64)") && sql.contains("[1, 2]"),
             "list not carried at its element type in:\n{sql}"
         );
     }
@@ -3907,17 +3909,17 @@ mod tests {
             "aliased totalCost (5.0) never reached the next stage in:\n{sql}"
         );
         assert!(
-            !sql.contains("CAST(NULL") && !sql.contains(":null"),
+            !sql.contains("NULL"),
             "aliased output was filled with NULL in:\n{sql}"
         );
     }
 
-    /// The `__cg_in` fan-in is ONE `format(JSONEachRow, …)` statement
-    /// typed from the segment declarations (node id parts included),
-    /// never one SELECT per row UNION ALLed (the optimizer-limit blowup
-    /// at a few thousand rows).
+    /// The `__cg_in` fan-in is one typed literal (node id parts included),
+    /// never one SELECT per row UNION ALLed (the optimizer-limit blowup at
+    /// a few thousand rows), nor a table function, which needs a grant a
+    /// user that may only read does not have.
     #[test]
-    fn segment_input_is_one_format_statement_not_a_union_all() {
+    fn segment_input_is_one_literal() {
         let node = |id: i64| json!({"__seg_label": "User", "__seg_id": [id], "__seg_props": {}});
         let rows: Vec<Row> = vec![
             HashMap::from([
@@ -3941,15 +3943,15 @@ mod tests {
             &HashMap::new(),
         )
         .unwrap();
-        assert!(
-            got.contains("format(JSONEachRow, 'v1__0 Int64, v2__0 Int64, v3 Float64'"),
-            "columns/types not from the segment declarations:\n{got}"
+        assert_eq!(
+            got,
+            "SELECT __cg_row.1 AS v1__0, __cg_row.2 AS v2__0, __cg_row.3 AS v3 FROM \
+             (SELECT arrayJoin(CAST('[(1,3,5.0),(3,1,5.0)]' AS \
+             Array(Tuple(Int64, Int64, Float64)))) AS __cg_row)"
         );
-        assert!(!got.contains("UNION ALL"), "per-row fan-in:\n{got}");
-        assert!(
-            got.contains("\"v1__0\":1") && got.contains("\"v3\":5.0"),
-            "rows payload missing:\n{got}"
-        );
+        let null = vec![HashMap::from([(VarId(3), Value::Null)])];
+        let err = input_cte(&[(VarId(3), SegType::Float)], &null, &HashMap::new()).unwrap_err();
+        assert!(err.contains("its value is NULL"), "{err}");
     }
 
     /// No path is no row: the stage after the search reads a typed relation
