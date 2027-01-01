@@ -186,10 +186,11 @@ fn filtered_search_sql(
         .map(|f| format!(" AND (length({f}) < {k} OR {id} IN (SELECT arrayJoin({f})))"))
         .unwrap_or_default();
     // Ordered by the score, which no index is for: this part compares exactly
-    // the rows it is given.
+    // the rows it is given. A zero vector's score is NULL/NaN, which
+    // DESC would put first (#1678 rework): NULLS LAST keeps it last.
     format!(
         "WITH {} SELECT *, {score} AS score FROM {from} WHERE {rows}{nearest} \
-         ORDER BY {score} DESC LIMIT {k}",
+         ORDER BY {score} DESC NULLS LAST LIMIT {k}",
         with.join(", "),
     )
 }
@@ -326,7 +327,7 @@ mod tests {
              AND (length(if(length(__cg_near0) < 5, __cg_near1, __cg_near0)) < 5 \
              OR __cg_node.article_id IN \
              (SELECT arrayJoin(if(length(__cg_near0) < 5, __cg_near1, __cg_near0)))) \
-             ORDER BY 1 - cosineDistance(embedding_vec, __cg_vector) DESC LIMIT 5"
+             ORDER BY 1 - cosineDistance(embedding_vec, __cg_vector) DESC NULLS LAST LIMIT 5"
         );
 
         // More rows than a lookup would find: only the lookups that could.

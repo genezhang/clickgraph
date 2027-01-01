@@ -3029,9 +3029,7 @@ impl BoltHandler {
                             &search_args,
                             index_config,
                         )
-                        .map_err(|e| {
-                            BoltError::query(QueryErrorKind::ProcedureCallFailed, e)
-                        })?;
+                        .map_err(|e| BoltError::query(QueryErrorKind::ProcedureCallFailed, e))?;
 
                         log::debug!(
                             "Bolt vector search: index='{}', top_k={}",
@@ -3367,6 +3365,7 @@ impl BoltHandler {
                     tenant_id,
                     view_parameter_values: view_parameters,
                     parameter_kinds: parameter_kinds.clone(),
+                    parameters: parameters.clone(),
                     cypher: query.to_string(),
                     id_mapper: Some(id_mapper_snapshot.clone()),
                     neo4j_compat: None,
@@ -3394,6 +3393,7 @@ impl BoltHandler {
                     tenant_id,
                     view_parameter_values: view_parameters,
                     parameter_kinds,
+                    parameters: parameters.clone(),
                     cypher: query.to_string(),
                     id_mapper: Some(id_mapper_snapshot.clone()),
                     neo4j_compat: None,

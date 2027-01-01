@@ -67,6 +67,7 @@ fn matches(op: &BoundOp) -> Vec<&BoundOp> {
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
             | BoundOp::RowId { input, .. }
+            | BoundOp::Search { input, .. }
             | BoundOp::Dijkstra { input, .. } => cur = input,
             BoundOp::Input { .. } | BoundOp::Union { .. } => break,
         }
@@ -134,6 +135,7 @@ fn has_call(op: &BoundOp) -> bool {
         | BoundOp::ProjectGraph { input, .. }
         | BoundOp::DropGraph { input, .. }
         | BoundOp::RowId { input, .. }
+        | BoundOp::Search { input, .. }
         | BoundOp::Dijkstra { input, .. } => has_call(input),
         BoundOp::Union { arms, .. } => arms.iter().any(has_call),
         BoundOp::Unit | BoundOp::Input { .. } => false,
@@ -177,6 +179,7 @@ fn has_rowid(op: &BoundOp) -> bool {
         | BoundOp::Limit { input, .. }
         | BoundOp::ProjectGraph { input, .. }
         | BoundOp::DropGraph { input, .. }
+        | BoundOp::Search { input, .. }
         | BoundOp::Dijkstra { input, .. } => has_rowid(input),
         BoundOp::Call { input, plan, .. } => has_rowid(input) || has_rowid(plan),
         BoundOp::Union { arms, .. } => arms.iter().any(has_rowid),
@@ -1230,6 +1233,7 @@ fn host_ops(op: &BoundOp) -> Vec<&BoundOp> {
             | BoundOp::Skip { input, .. }
             | BoundOp::Limit { input, .. }
             | BoundOp::Call { input, .. }
+            | BoundOp::Search { input, .. }
             | BoundOp::RowId { input, .. } => cur = input,
             BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
@@ -1572,7 +1576,7 @@ fn in_query_vector_search_yields_a_node_and_a_score() {
 #[test]
 fn in_query_fulltext_search_and_combined_scores_bind() {
     let s = ok_search(
-        "CALL db.index.vector.queryNodes('article-emb', 5, $embedding) \
+        "CALL db.index.vector.queryNodes('article-emb', 5, [1.0, 0.0]) \
          YIELD node, score AS vscore \
          MATCH (node)-[:HAS_TAG]->(t:Tag) \
          WITH node, vscore, collect(t.name) AS tags \
@@ -1621,6 +1625,109 @@ fn in_query_search_refusals_name_the_procedure() {
         match bind_search(q) {
             Err(BindError::Unsupported(m)) | Err(BindError::Invalid(m)) => {
                 assert!(m.contains(needle), "{q}: {m}");
+            }
+            other => panic!("{q}: expected named refusal, got {other:?}"),
+        }
+    }
+}
+
+/// #1678 rework (review ask 4): every search argument may be a
+/// `$parameter`, resolved at bind from the request's parameters —
+/// the forms the standalone procedures accept since #1692.
+#[test]
+fn in_query_search_arguments_may_be_parameters() {
+    let (_, stmt) = parse_clause_statement(
+        "CALL db.index.vector.queryNodes($idx, $k, $embedding) \
+         YIELD node, score RETURN node.title AS title, score AS score",
+    )
+    .unwrap();
+    let params: std::collections::HashMap<String, serde_json::Value> = serde_json::json!({
+        "idx": "article-emb", "k": 2, "embedding": [1.0, 0.0]
+    })
+    .as_object()
+    .unwrap()
+    .iter()
+    .map(|(k, v)| (k.clone(), v.clone()))
+    .collect();
+    let s = bind_statement_with_parameters(&stmt, &search_schema(), &params)
+        .unwrap_or_else(|e| panic!("parameterized vector search: {e}"));
+    assert!(
+        matches!(
+            &named(&s, "node")[0].kind,
+            BindingKind::Node { labels } if labels.contains("Article")
+        ),
+        "parameterized search node: {:?}",
+        named(&s, "node")[0].kind
+    );
+
+    let (_, stmt) = parse_clause_statement(
+        "CALL db.index.fulltext.queryNodes($idx, $text, $limit) \
+         YIELD node, score RETURN node.title AS title",
+    )
+    .unwrap();
+    let params: std::collections::HashMap<String, serde_json::Value> = serde_json::json!({
+        "idx": "article-text", "text": "graph", "limit": 7
+    })
+    .as_object()
+    .unwrap()
+    .iter()
+    .map(|(k, v)| (k.clone(), v.clone()))
+    .collect();
+    bind_statement_with_parameters(&stmt, &search_schema(), &params)
+        .unwrap_or_else(|e| panic!("parameterized fulltext search: {e}"));
+
+    // A parameter the request did not supply is a loud refusal, never a
+    // silent default — and with no parameters bound at all, a `$param`
+    // search refuses the same way.
+    for (q, needle) in [
+        (
+            "CALL db.index.vector.queryNodes('article-emb', 2, $missing) \
+             YIELD node, score RETURN node",
+            "$missing",
+        ),
+        (
+            "CALL db.index.vector.queryNodes($idx, 2, [1.0, 0.0]) \
+             YIELD node, score RETURN node",
+            "$idx",
+        ),
+    ] {
+        match bind_search(q) {
+            Err(BindError::Unsupported(m)) | Err(BindError::Invalid(m)) => {
+                assert!(m.contains(needle), "{q}: {m}");
+            }
+            other => panic!("{q}: expected named refusal, got {other:?}"),
+        }
+    }
+}
+
+/// #1678 rework (review ask 2/4): an argument reading a variable of the
+/// incoming rows would need a per-row top-k the index_usable SQL cannot
+/// express — it is refused loudly, never silently global.
+#[test]
+fn in_query_search_row_varying_arguments_are_refused() {
+    for q in [
+        "UNWIND [[1.0, 0.0]] AS v \
+         CALL db.index.vector.queryNodes('article-emb', 2, v) \
+         YIELD node, score RETURN node",
+        "UNWIND [2] AS k \
+         CALL db.index.vector.queryNodes('article-emb', k, [1.0, 0.0]) \
+         YIELD node, score RETURN node",
+        "UNWIND ['article-emb'] AS idx \
+         CALL db.index.vector.queryNodes(idx, 2, [1.0, 0.0]) \
+         YIELD node, score RETURN node",
+        "WITH 'graph' AS text \
+         CALL db.index.fulltext.queryNodes('article-text', text) \
+         YIELD node, score RETURN node",
+        "WITH 'article-text' AS idx \
+         CALL db.index.fulltext.queryNodes(idx, 'graph') \
+         YIELD node, score RETURN node",
+    ] {
+        match bind_search(q) {
+            Err(BindError::Unsupported(m)) | Err(BindError::Invalid(m)) => {
+                assert!(
+                    m.contains("db.index."),
+                    "{q}: refusal must name the procedure: {m}"
+                );
             }
             other => panic!("{q}: expected named refusal, got {other:?}"),
         }

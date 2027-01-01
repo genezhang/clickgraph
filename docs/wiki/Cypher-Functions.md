@@ -1056,13 +1056,17 @@ ORDER BY combined DESC
 
 Semantics and limits:
 
-- the vector search takes `(index, k, vector)` — `k` a literal
-  (the same `> 0` and dimension checks as the standalone form), the
-  vector a list literal or a `$parameter`;
-- the full-text search takes `(index, query[, limit])` — `limit`
-  defaults to 100;
-- each search is the index's top-k scan of its label's table,
-  ordered by score DESC;
+- the vector search takes `(index, k, vector)`, the full-text
+  search `(index, query[, limit])` (`limit` defaults to 100); every
+  argument may be a literal or a `$parameter`, with the same checks
+  as the standalone form — an argument reading a variable of the
+  incoming rows is refused rather than searched per row;
+- each search is the standalone procedure's top-k SQL over its
+  label's table — ordered by distance, the spelling the vector
+  index answers, with `score` presented similarity-first — cross
+  joined to the incoming rows, so the top-k is taken once per input
+  row (`UNWIND [1, 2] AS x CALL db.index.vector.queryNodes('v', 2, …)`
+  yields four rows);
 - every schema `filter:` applies, on both routes: the search scan
   respects its label's filter exactly as a `MATCH` scan does, and
   nodes/relationships reached by a following `MATCH` respect theirs.

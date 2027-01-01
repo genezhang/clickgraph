@@ -232,6 +232,16 @@ fn merge_parameters(
     }
 }
 
+/// Whether `query` holds an in-query search CALL with a `$parameter`
+/// argument (#1678 rework): the binder resolves those values into the
+/// search CTE's SQL at bind, so the translation is not a template the
+/// cache key (which distinguishes parameter kinds, not values) may
+/// reuse across requests with different values.
+fn has_parameterized_search_call(query: &str) -> bool {
+    let lower = query.to_ascii_lowercase();
+    lower.contains("querynodes") && lower.contains('$')
+}
+
 /// Performance metrics for query execution
 #[derive(Debug, Clone)]
 pub struct QueryPerformanceMetrics {
@@ -1855,6 +1865,10 @@ async fn query_handler_inner(
         log::debug!("Cache BYPASS for Graph format (needs the result shape)");
         cache_status = "BYPASS";
         None
+    } else if has_parameterized_search_call(&clean_query) {
+        log::debug!("Cache BYPASS for a parameterized in-query search CALL (#1678)");
+        cache_status = "BYPASS";
+        None
     } else if replan_option != query_cache::ReplanOption::Force {
         if let Some(cache) = GLOBAL_QUERY_CACHE.get() {
             if let Some((sql, query_type)) = cache.get_with_type(&cache_key) {
@@ -2272,6 +2286,8 @@ async fn query_handler_inner(
                 tenant_id: payload.tenant_id.clone(),
                 view_parameter_values,
                 parameter_kinds: parameter_kinds.clone(),
+                parameters: merge_parameters(&payload.parameters, &payload.view_parameters)
+                    .unwrap_or_default(),
                 cypher: clean_query.clone(),
                 id_mapper: Some(id_mapper.clone()),
                 neo4j_compat: None,
@@ -2347,8 +2363,10 @@ async fn query_handler_inner(
             // reading of `id()` numbers, which holds only now. The
             // statement's classification rides with the template so a later
             // hit is recorded under this type (see `record_cache_hit`).
-            let cacheable =
-                segmented.is_none() && id_number_columns.is_empty() && !translation.session_ids;
+            let cacheable = segmented.is_none()
+                && id_number_columns.is_empty()
+                && !translation.session_ids
+                && !has_parameterized_search_call(&clean_query);
             if let (Some(cache), true) = (GLOBAL_QUERY_CACHE.get(), cacheable) {
                 cache.insert_typed(cache_key.clone(), ch_query.clone(), query_type_str.clone());
                 log::debug!("Stored SQL template in cache");

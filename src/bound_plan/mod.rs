@@ -23,6 +23,6 @@ pub mod write;
 #[cfg(test)]
 mod tests;
 
-pub use binder::{bind_statement, bind_write_statement};
+pub use binder::{bind_statement, bind_statement_with_parameters, bind_write_statement};
 pub(crate) use expr::{bind_edge_constraint, visit};
 pub use types::*;

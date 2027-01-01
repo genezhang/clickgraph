@@ -2382,7 +2382,87 @@ impl<'s> Lowerer<'s> {
                 }
                 Ok(())
             }
+            BoundOp::Search {
+                input,
+                raw_sql,
+                node,
+                score,
+            } => {
+                self.relation(input)?;
+                self.search(*node, *score, raw_sql)
+            }
         }
+    }
+
+    /// An in-query search CALL (#1678 rework): the standalone builder's
+    /// top-k SQL as a CTE, cross joined to the rows so far (or the FROM
+    /// where the CALL opens the query). The yielded node scans as its
+    /// label's node over the CTE — its identity and properties are the
+    /// table's columns there — and `score` reads the CTE's score column.
+    fn search(&mut self, node: VarId, score: VarId, raw_sql: &str) -> Result<(), LowerError> {
+        let n = self.ctes.len() + 1;
+        let name = format!("search_s{n}");
+        let alias = format!("search_{n}");
+        // A RawSql CTE carries its whole `name AS (…)` text (the path
+        // relations' convention, which the plain renderer asserts).
+        self.ctes.push(Cte::new(
+            name.clone(),
+            CteContent::RawSql(format!("{name} AS ({raw_sql})")),
+            false,
+        ));
+        if self.from.is_none() {
+            self.from = Some(table_ref(name, &alias));
+            self.emitted = vec![alias.clone()];
+        } else {
+            self.joins.push(join(name, &alias));
+            self.emitted.push(alias.clone());
+        }
+        // Cross joining other rows leaves the rows in no order (as a MATCH).
+        self.order = RowOrder::Unordered;
+        self.per_row_var = None;
+        self.unwind_count = 0;
+        self.one_row = false;
+        let BindingKind::Node { labels } = &self.binding(node).kind else {
+            return unsupported("internal: a search node that is not a node");
+        };
+        if labels.len() != 1 {
+            return unsupported("a search over a node with several possible labels");
+        }
+        let label = labels.iter().next().unwrap();
+        let Some(schema) = self.schema.node_schema_opt(label) else {
+            return unsupported(format!("label {label} has no node schema"));
+        };
+        // The builder SQL selects the table's rows, so the CTE's columns
+        // are the physical columns themselves.
+        let mut physical = HashMap::new();
+        for c in schema.id_physical_columns() {
+            physical.insert(c.clone(), c.clone());
+        }
+        let mut props = HashMap::new();
+        for (prop, pv) in &schema.property_mappings {
+            match pv {
+                PropertyValue::Column(c) => {
+                    props.insert(prop.clone(), col_at(&alias, c));
+                }
+                PropertyValue::Expression(e) => {
+                    props.insert(prop.clone(), RenderExpr::Raw(e.clone()));
+                }
+            }
+        }
+        self.scans.insert(
+            node,
+            Scan::Node {
+                schema,
+                label: label.clone(),
+                at: At::Exported {
+                    alias: alias.clone(),
+                    physical,
+                    props,
+                },
+            },
+        );
+        self.values.insert(score, col_at(&alias, "score"));
+        Ok(())
     }
 
     /// Materialized rows an executor stage hands this stage (#1585 slice
@@ -11203,6 +11283,7 @@ fn constraint_reads(stmt: &BoundStatement, schema: &GraphSchema) -> Vec<LogicalE
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
             | BoundOp::RowId { input, .. }
+            | BoundOp::Search { input, .. }
             | BoundOp::Dijkstra { input, .. } => walk(input, out),
             BoundOp::Call { input, plan, .. } => {
                 walk(input, out);
@@ -11323,6 +11404,7 @@ pub(crate) fn op_exprs<'a>(op: &'a BoundOp, out: &mut Vec<&'a LogicalExpr>) {
         }
         BoundOp::Skip { input, .. }
         | BoundOp::Limit { input, .. }
+        | BoundOp::Search { input, .. }
         | BoundOp::RowId { input, .. } => op_exprs(input, out),
         BoundOp::Call { input, plan, .. } => {
             op_exprs(input, out);
@@ -11420,6 +11502,7 @@ fn demand(stmt: &BoundStatement, extra: &[LogicalExpr]) -> HashMap<VarId, BTreeS
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
             | BoundOp::RowId { input, .. }
+            | BoundOp::Search { input, .. }
             | BoundOp::Dijkstra { input, .. } => pass_through(input, out),
             BoundOp::Call { input, plan, .. } => {
                 pass_through(input, out);
@@ -11458,6 +11541,7 @@ fn demand(stmt: &BoundStatement, extra: &[LogicalExpr]) -> HashMap<VarId, BTreeS
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
             | BoundOp::RowId { input, .. }
+            | BoundOp::Search { input, .. }
             | BoundOp::Dijkstra { input, .. } => keyed(input, out),
             BoundOp::Call { input, plan, .. } => {
                 keyed(input, out);
@@ -11497,6 +11581,7 @@ fn demand(stmt: &BoundStatement, extra: &[LogicalExpr]) -> HashMap<VarId, BTreeS
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
             | BoundOp::RowId { input, .. }
+            | BoundOp::Search { input, .. }
             | BoundOp::Dijkstra { input, .. } => union_arms(input, out),
             BoundOp::Call { input, plan, .. } => {
                 union_arms(input, out);
@@ -11708,6 +11793,7 @@ fn element_contexts(op: &BoundOp) -> Vec<&LogicalExpr> {
         | BoundOp::ProjectGraph { input, .. }
         | BoundOp::DropGraph { input, .. }
         | BoundOp::RowId { input, .. }
+        | BoundOp::Search { input, .. }
         | BoundOp::Dijkstra { input, .. } => element_contexts(input),
         BoundOp::Input { .. } => Vec::new(),
         BoundOp::Call { input, plan, .. } => element_contexts(input)
@@ -11739,6 +11825,7 @@ fn projected_items(op: &BoundOp) -> HashMap<VarId, &LogicalExpr> {
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
             | BoundOp::RowId { input, .. }
+            | BoundOp::Search { input, .. }
             | BoundOp::Dijkstra { input, .. } => walk(input, out),
             BoundOp::Call { input, plan, .. } => {
                 walk(input, out);
@@ -11768,6 +11855,7 @@ fn union_outputs(op: &BoundOp) -> HashSet<VarId> {
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
             | BoundOp::RowId { input, .. }
+            | BoundOp::Search { input, .. }
             | BoundOp::Dijkstra { input, .. } => walk(input, out),
             BoundOp::Call { input, plan, .. } => {
                 walk(input, out);
@@ -11805,6 +11893,7 @@ fn unwound_lists(op: &BoundOp) -> HashMap<VarId, &LogicalExpr> {
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
             | BoundOp::RowId { input, .. }
+            | BoundOp::Search { input, .. }
             | BoundOp::Dijkstra { input, .. } => walk(input, out),
             BoundOp::Call { input, plan, .. } => {
                 walk(input, out);
@@ -11959,6 +12048,7 @@ fn order_demands(op: &BoundOp, subqueries: &[Subquery]) -> OrderDemands {
             BoundOp::Input { .. } => {}
             // A MATCH leaves its rows in no order (`Lowerer::relation`).
             BoundOp::Match { input, .. } => walk(input, false, out, all, subqueries),
+            BoundOp::Search { input, .. } => walk(input, false, out, all, subqueries),
             BoundOp::Filter { input, .. } => walk(input, relied, out, all, subqueries),
             // Its body is evaluated once per input row; its rows are joined.
             BoundOp::Call { input, plan, .. } => {
@@ -12111,6 +12201,7 @@ fn pattern_parts(op: &BoundOp) -> Vec<&PatternPart> {
         | BoundOp::ProjectGraph { input, .. }
         | BoundOp::DropGraph { input, .. }
         | BoundOp::RowId { input, .. }
+        | BoundOp::Search { input, .. }
         | BoundOp::Dijkstra { input, .. } => pattern_parts(input),
         BoundOp::Input { .. } => Vec::new(),
         BoundOp::Call { input, plan, .. } => pattern_parts(input)
