@@ -139,6 +139,27 @@ impl SchemaRestoreProgress {
     }
 }
 
+/// Ends the restore phase when the replay ends, however it ends: a panic in
+/// the background task would otherwise leave `/ready` at 503 for good, on a
+/// process that is alive and would never be restarted.
+struct FinishRestore<'a>(&'a SchemaRestoreProgress);
+
+impl Drop for FinishRestore<'_> {
+    fn drop(&mut self) {
+        if self.0.is_in_progress() {
+            if std::thread::panicking() {
+                log::error!(
+                    "background replay stopped early after {} of {} schemas; \
+                     the rest are not registered until the next restart",
+                    self.0.restored(),
+                    self.0.total()
+                );
+            }
+            self.0.finish();
+        }
+    }
+}
+
 /// Readers refuse rows written by a newer registry format instead of guessing
 /// at their shape. Bumping this number is the upgrade contract: old servers
 /// skip new rows with a warning, new servers read old rows (`registry_version`
@@ -1417,6 +1438,19 @@ pub(crate) async fn replay_one_row(
 /// the point, silent truncation would be a data-loss bug pretending to be a
 /// cap.
 pub async fn replay(app_state: &super::AppState, config: &ServerConfig) {
+    let configured_names = graph_catalog::list_available_schemas().await;
+    replay_over(app_state, config, configured_names).await;
+}
+
+/// [`replay`] over the names the config file declared. A background replay
+/// gets them from before the listeners bound: read later, they would include
+/// schemas a client has registered since.
+pub async fn replay_over(
+    app_state: &super::AppState,
+    config: &ServerConfig,
+    configured_names: Vec<String>,
+) {
+    let _finish = FinishRestore(&app_state.schema_restore);
     // The boot notice lives here (not on the per-request write paths — they
     // share the hoisted store and never warn about this) so a no-client mode
     // logs it exactly once: `replay` itself runs once per boot.
@@ -1437,8 +1471,8 @@ pub async fn replay(app_state: &super::AppState, config: &ServerConfig) {
     }
     // Background mode: the flag is on and a real store exists (the early
     // return above is the "replay unnecessary" case, phase stays `off`).
-    // Every exit past this point finishes the phase — degraded endings
-    // (fetch failure, failed/skipped rows) end `complete`, never stuck.
+    // `_finish` ends the phase on every exit — degraded endings (fetch
+    // failure, failed/skipped rows, a panic) end `complete`, never stuck.
     let background = config.schema_replay_background;
     if background {
         app_state.schema_restore.begin();
@@ -1463,9 +1497,6 @@ pub async fn replay(app_state: &super::AppState, config: &ServerConfig) {
                 "schema persistence: 0 restored / 0 config-shadowed / 0 failed \
                  (store unreachable at boot)"
             );
-            if background {
-                app_state.schema_restore.finish();
-            }
             return;
         }
     };
@@ -1493,7 +1524,6 @@ pub async fn replay(app_state: &super::AppState, config: &ServerConfig) {
     // Names the config file already satisfied this boot; the replay restores
     // through the *same* load path a live registration uses, so alias and
     // cache semantics are identical by construction.
-    let configured_names = graph_catalog::list_available_schemas().await;
     let (to_restore, shadowed) =
         partition_for_replay(std::mem::take(&mut fetch.restorable), &configured_names);
     for row in &shadowed {
@@ -1625,9 +1655,6 @@ pub async fn replay(app_state: &super::AppState, config: &ServerConfig) {
             failed_names: &failed_names,
         }
     );
-    if background {
-        app_state.schema_restore.finish();
-    }
 }
 
 /// The boot replay's one INFO line: a count per bucket, in a fixed order,
@@ -2152,6 +2179,25 @@ mod mutation_tests {
              \x20 id: id\n\
              \x20 edges: []",
         )
+    }
+
+    #[tokio::test]
+    async fn a_panic_in_the_background_replay_ends_the_restore_phase() {
+        let progress = Arc::new(SchemaRestoreProgress::new());
+        progress.begin();
+        let task = progress.clone();
+        let ended = tokio::spawn(async move {
+            let _finish = FinishRestore(&task);
+            panic!("a row's load panics");
+        })
+        .await;
+        assert!(ended.is_err(), "the task panicked");
+        assert_eq!(progress.phase_str(), "complete", "`/ready` must not hang");
+
+        // A replay that had nothing to do leaves the phase as it was.
+        let idle = SchemaRestoreProgress::new();
+        drop(FinishRestore(&idle));
+        assert_eq!(idle.phase_str(), "off");
     }
 
     #[tokio::test]

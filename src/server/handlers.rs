@@ -2676,7 +2676,13 @@ pub async fn list_schemas_handler(
     ) {
         return Err(deny);
     }
-    let result = list_schemas_handler_inner().await;
+    let mut result = list_schemas_handler_inner().await;
+    // A list read during a background restore is not the whole list yet.
+    if app_state.schema_restore.is_in_progress() {
+        if let Ok(Json(body)) = &mut result {
+            body["schema_restore"] = serde_json::json!(app_state.schema_restore.phase_str());
+        }
+    }
     audit_schema(
         &app_state,
         security::AuditKind::SchemaRead,
