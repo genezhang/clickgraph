@@ -2760,6 +2760,30 @@ impl RenderExpr {
                     return "now64(3)".to_string();
                 }
 
+                // #1678: the GDS/vector similarity functions are also
+                // whole-expression swaps: their registry `arg_transform`
+                // returns `1 - cosineDistance(a, b)` (resp. the euclidean
+                // `1 / (1 + L2Distance(a, b))`) as its lone "arg", so the
+                // generic name-wrap below emitted
+                // `cosineDistance(1 - cosineDistance(a, b))` — a double
+                // wrap ClickHouse rejects (Code 42). Emit the transform's
+                // result unwrapped, like the datetime swap above.
+                if matches!(
+                    fn_name_lower.as_str(),
+                    "gds.similarity.cosine"
+                        | "vector.similarity.cosine"
+                        | "gds.similarity.euclidean"
+                ) && fn_call.args.len() >= 2
+                {
+                    if let Some(mapping) = get_function_mapping(&fn_name_lower) {
+                        if let Some(transform_fn) = mapping.arg_transform {
+                            let args_sql: Vec<String> =
+                                fn_call.args.iter().map(|e| e.to_sql()).collect();
+                            return transform_fn(&args_sql).join(", ");
+                        }
+                    }
+                }
+
                 // Check if we have a Neo4j -> ClickHouse mapping
                 match get_function_mapping(&fn_name_lower) {
                     Some(mapping) => {
