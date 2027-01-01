@@ -3108,6 +3108,7 @@ fn resolve_vector_indexes(
                 property: def.property.clone(),
                 column,
                 table: qualified_table,
+                id_columns: node_schema.id_physical_columns(),
                 filter,
                 dimensions: def.dimensions,
                 similarity,

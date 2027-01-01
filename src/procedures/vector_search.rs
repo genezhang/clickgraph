@@ -18,6 +18,7 @@
 //! ORDER BY cosineDistance(embedding_col, [0.1, 0.2, ...]) ASC
 //! LIMIT k
 //! ```
+//! A label with a `filter:` or a label column: [`filtered_search_sql`].
 
 use crate::graph_catalog::graph_schema::{GraphSchema, VectorIndexConfig};
 use crate::open_cypher_parser::ast::Expression;
@@ -90,34 +91,117 @@ pub fn build_vector_search_sql(
         }
     }
 
-    let distance_expr = build_distance_expression(
-        &index_config.column,
-        &args.query_vector,
-        &index_config.similarity,
-    );
-
-    let score_expr = build_score_expression(
-        &index_config.column,
-        &args.query_vector,
-        &index_config.similarity,
-    );
-
     let (from, rows) = super::searched_rows(&index_config.table, index_config.filter.as_ref())?;
-    let Some(rows) = rows else {
-        return Ok(format!(
-            "SELECT *, {} AS score FROM {} ORDER BY {} ASC LIMIT {}",
-            score_expr, from, distance_expr, args.top_k,
-        ));
-    };
-    // The same order, by the score. Ordered by the distance, ClickHouse takes
-    // the nearest rows from a vector index and only then filters (them and
-    // their granules): rows that should be in the result are missing, or all
-    // of them. It has no index for the score: it filters, then compares every
-    // row that is left.
+    if let Some(rows) = rows {
+        return Ok(filtered_search_sql(args, index_config, &from, &rows));
+    }
+
+    let vector = format_vector_literal(&args.query_vector);
+    let (column, similarity) = (&index_config.column, &index_config.similarity);
     Ok(format!(
-        "SELECT *, {} AS score FROM {} WHERE {} ORDER BY {} DESC LIMIT {}",
-        score_expr, from, rows, score_expr, args.top_k,
+        "SELECT *, {} AS score FROM {} ORDER BY {} ASC LIMIT {}",
+        build_score_expression(column, &vector, similarity),
+        from,
+        build_distance_expression(column, &vector, similarity),
+        args.top_k,
     ))
+}
+
+/// The nearest rows a filtered search takes from a vector index: first the
+/// fewer, then the more.
+const CANDIDATES: [u64; 2] = [1_000, 10_000];
+
+/// The `top_k` nearest of the rows that satisfy `rows`.
+///
+/// ClickHouse has no filter inside a vector index: it takes the nearest rows
+/// and filters those, so a search with a filter can find too few, silently
+/// (and with `SELECT *` it fills up with other rows of the same granules,
+/// which are not the nearest). Here each lookup asks for ids only, which
+/// returns just the filtered candidates, so that finding fewer than `top_k`
+/// shows. Then the next lookup takes more candidates, and when the last finds
+/// too few, every row the filter leaves is compared. Without a vector index
+/// the first lookup compares them all, and is exact.
+///
+/// The ids found are more than `top_k` where there are, and are ordered by the
+/// exact score: an index may hold rounded vectors.
+fn filtered_search_sql(
+    args: &VectorSearchArgs,
+    index: &VectorIndexConfig,
+    from: &str,
+    rows: &str,
+) -> String {
+    const VECTOR: &str = "__cg_vector";
+    const ID: &str = "__cg_id";
+    let k = args.top_k;
+    let distance = build_distance_expression(&index.column, VECTOR, &index.similarity);
+    let score = build_score_expression(&index.column, VECTOR, &index.similarity);
+    let columns: Vec<String> = index
+        .id_columns
+        .iter()
+        .map(|c| {
+            let column = crate::clickhouse_query_generator::quote_identifier(c);
+            format!("{}.{column}", super::NODE)
+        })
+        .collect();
+    // An id with a NULL part is not found by `IN`, so it does not count as
+    // found (`groupArray` itself skips a NULL).
+    let (id, ids) = match columns.as_slice() {
+        [column] => (column.clone(), format!("groupArray({ID})")),
+        _ => {
+            let whole: Vec<String> = (1..=columns.len())
+                .map(|i| format!("tupleElement({ID}, {i}) IS NOT NULL"))
+                .collect();
+            (
+                format!("({})", columns.join(", ")),
+                format!("groupArrayIf({ID}, {})", whole.join(" AND ")),
+            )
+        }
+    };
+
+    // The vector is written once: with thousands of numbers, one copy per use
+    // could exceed ClickHouse's `max_query_size`.
+    let mut with = vec![format!(
+        "{} AS {VECTOR}",
+        format_vector_literal(&args.query_vector)
+    )];
+    let mut found: Option<String> = None;
+    // A lookup that takes few more than `top_k` would seldom find enough.
+    let lookups = CANDIDATES.iter().filter(|n| k.saturating_mul(2) <= **n);
+    for (i, candidates) in lookups.enumerate() {
+        if columns.is_empty() {
+            break;
+        }
+        let wanted = k.saturating_mul(4).clamp(100, *candidates);
+        let only_if = match &found {
+            Some(found) => format!(" AND length({found}) < {k}"),
+            None => String::new(),
+        };
+        // `use_query_condition_cache`: ClickHouse 26.7 would remember the rows
+        // the index did not pick as ones the filter rejects, and later queries
+        // with the same filter would lose them.
+        with.push(format!(
+            "(SELECT {ids} FROM (SELECT {id} AS {ID} FROM {from} WHERE {rows}{only_if} \
+             ORDER BY {distance} ASC LIMIT {wanted} SETTINGS \
+             vector_search_index_fetch_multiplier = {}, \
+             max_limit_for_vector_search_queries = {candidates}, \
+             use_query_condition_cache = 0)) AS __cg_near{i}",
+            candidates / wanted,
+        ));
+        found = Some(match found {
+            Some(found) => format!("if(length({found}) < {k}, __cg_near{i}, {found})"),
+            None => format!("__cg_near{i}"),
+        });
+    }
+    let nearest = found
+        .map(|f| format!(" AND (length({f}) < {k} OR {id} IN (SELECT arrayJoin({f})))"))
+        .unwrap_or_default();
+    // Ordered by the score, which no index is for: this part compares exactly
+    // the rows it is given.
+    format!(
+        "WITH {} SELECT *, {score} AS score FROM {from} WHERE {rows}{nearest} \
+         ORDER BY {score} DESC LIMIT {k}",
+        with.join(", "),
+    )
 }
 
 /// Look up vector index config by name from GraphSchema
@@ -143,20 +227,18 @@ pub fn resolve_vector_index<'a>(
 }
 
 /// Build the raw distance expression (for ORDER BY)
-fn build_distance_expression(column: &str, query_vector: &[f64], similarity: &str) -> String {
-    let vec_literal = format_vector_literal(query_vector);
+fn build_distance_expression(column: &str, vector: &str, similarity: &str) -> String {
     match similarity {
-        "euclidean" => format!("L2Distance({}, {})", column, vec_literal),
-        _ => format!("cosineDistance({}, {})", column, vec_literal),
+        "euclidean" => format!("L2Distance({column}, {vector})"),
+        _ => format!("cosineDistance({column}, {vector})"),
     }
 }
 
 /// Build the score expression (for SELECT — higher = more similar)
-fn build_score_expression(column: &str, query_vector: &[f64], similarity: &str) -> String {
-    let vec_literal = format_vector_literal(query_vector);
+fn build_score_expression(column: &str, vector: &str, similarity: &str) -> String {
     match similarity {
-        "euclidean" => format!("1 / (1 + L2Distance({}, {}))", column, vec_literal),
-        _ => format!("1 - cosineDistance({}, {})", column, vec_literal),
+        "euclidean" => format!("1 / (1 + L2Distance({column}, {vector}))"),
+        _ => format!("1 - cosineDistance({column}, {vector})"),
     }
 }
 
@@ -288,6 +370,7 @@ mod tests {
             property: "embedding".to_string(),
             column: "embedding_vec".to_string(),
             table: "brahmand.articles".to_string(),
+            id_columns: vec!["article_id".to_string()],
             filter: None,
             dimensions: Some(3),
             similarity: "cosine".to_string(),
@@ -330,11 +413,11 @@ mod tests {
         );
     }
 
-    /// #1683: the rows the schema hides are not searched, and a vector index
-    /// (only used when the order is the distance) cannot pick them.
+    /// #1683: the rows the schema hides are not searched. Two lookups in the
+    /// vector index, and every row of the filter when both find too few.
     #[test]
-    fn a_schema_filter_applies_before_the_limit() {
-        let args = VectorSearchArgs {
+    fn a_filtered_search_looks_up_ids_then_falls_back_to_every_row() {
+        let mut args = VectorSearchArgs {
             index_name: "article-embeddings".to_string(),
             top_k: 5,
             query_vector: vec![0.1, 0.2, 0.3],
@@ -343,10 +426,50 @@ mod tests {
         index.filter = Some(SchemaFilter::new("hidden = 0").unwrap());
         assert_eq!(
             build_vector_search_sql(&args, &index).unwrap(),
-            "SELECT *, 1 - cosineDistance(embedding_vec, [0.1, 0.2, 0.3]) AS score \
+            "WITH [0.1, 0.2, 0.3] AS __cg_vector, \
+             (SELECT groupArray(__cg_id) FROM (SELECT __cg_node.article_id AS __cg_id \
              FROM brahmand.articles AS __cg_node WHERE ((__cg_node.hidden = 0)) \
-             ORDER BY 1 - cosineDistance(embedding_vec, [0.1, 0.2, 0.3]) DESC \
-             LIMIT 5"
+             ORDER BY cosineDistance(embedding_vec, __cg_vector) ASC LIMIT 100 SETTINGS \
+             vector_search_index_fetch_multiplier = 10, \
+             max_limit_for_vector_search_queries = 1000, \
+             use_query_condition_cache = 0)) AS __cg_near0, \
+             (SELECT groupArray(__cg_id) FROM (SELECT __cg_node.article_id AS __cg_id \
+             FROM brahmand.articles AS __cg_node WHERE ((__cg_node.hidden = 0)) \
+             AND length(__cg_near0) < 5 \
+             ORDER BY cosineDistance(embedding_vec, __cg_vector) ASC LIMIT 100 SETTINGS \
+             vector_search_index_fetch_multiplier = 100, \
+             max_limit_for_vector_search_queries = 10000, \
+             use_query_condition_cache = 0)) AS __cg_near1 \
+             SELECT *, 1 - cosineDistance(embedding_vec, __cg_vector) AS score \
+             FROM brahmand.articles AS __cg_node WHERE ((__cg_node.hidden = 0)) \
+             AND (length(if(length(__cg_near0) < 5, __cg_near1, __cg_near0)) < 5 \
+             OR __cg_node.article_id IN \
+             (SELECT arrayJoin(if(length(__cg_near0) < 5, __cg_near1, __cg_near0)))) \
+             ORDER BY 1 - cosineDistance(embedding_vec, __cg_vector) DESC LIMIT 5"
+        );
+
+        // More rows than a lookup would find: only the lookups that could.
+        args.top_k = 600;
+        let sql = build_vector_search_sql(&args, &index).unwrap();
+        assert!(
+            sql.contains("__cg_near0") && !sql.contains("__cg_near1"),
+            "{sql}"
+        );
+        assert!(sql.contains("LIMIT 2400 SETTINGS"), "{sql}");
+        args.top_k = 6000;
+        let sql = build_vector_search_sql(&args, &index).unwrap();
+        assert!(!sql.contains("__cg_near"), "{sql}");
+
+        // A composite id, whose NULL part `IN` would not find.
+        args.top_k = 5;
+        index.id_columns = vec!["tenant".to_string(), "id".to_string()];
+        let sql = build_vector_search_sql(&args, &index).unwrap();
+        assert!(
+            sql.contains(
+                "groupArrayIf(__cg_id, tupleElement(__cg_id, 1) IS NOT NULL \
+                 AND tupleElement(__cg_id, 2) IS NOT NULL)"
+            ) && sql.contains("(__cg_node.tenant, __cg_node.id) IN (SELECT"),
+            "{sql}"
         );
     }
 

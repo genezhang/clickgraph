@@ -1824,6 +1824,9 @@ pub struct VectorIndexConfig {
     pub column: String,
     /// ClickHouse table (database.table)
     pub table: String,
+    /// The node's id columns
+    #[serde(default)]
+    pub id_columns: Vec<String>,
     /// The rows of the table the label has ([`NodeSchema::row_filter`])
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<SchemaFilter>,

@@ -57,6 +57,9 @@ pub use executor::{
 };
 pub use return_evaluator::apply_return_clause;
 
+/// The alias of the searched table, where its rows are filtered.
+const NODE: &str = "__cg_node";
+
 /// What an index search reads: the `FROM` of its table, and the condition for
 /// the rows that are nodes of the index's label, which goes before the
 /// `LIMIT` so that no other row takes a place in the result.
@@ -64,7 +67,6 @@ fn searched_rows(
     table: &str,
     filter: Option<&SchemaFilter>,
 ) -> Result<(String, Option<String>), String> {
-    const NODE: &str = "__cg_node";
     Ok(match filter {
         None => (table.to_string(), None),
         Some(f) => (

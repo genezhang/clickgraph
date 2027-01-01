@@ -221,11 +221,15 @@ WHERE is_active = 1 AND deleted_at IS NULL
 - ✅ Create multiple "views" of same table with different filters
 
 **Vector and full-text search**: `db.index.vector.queryNodes` and `db.index.fulltext.queryNodes`
-apply the filter of the index's label too, before they take the top K (#1683). On a node with a
-filter, a vector search compares every row the filter leaves instead of using a ClickHouse
-`vector_similarity` index: the index picks the nearest rows first, and the ones the filter then
-drops would be missing from the result. The same goes for a label that shares its table with others
-(`label_column`).
+apply the filter of the index's label too, before they take the top K (#1683), and so do labels that
+share a table (`label_column`).
+
+A vector search with a filter uses a ClickHouse `vector_similarity` index like one without. ClickHouse
+cannot filter inside the index, so the search takes the 1,000 nearest rows and filters those, then
+10,000 if fewer than K are left, and compares every row the filter leaves if that is still too few.
+It is fastest when the filter keeps at least about 1% of the rows. For a filter that keeps very few,
+make its column the start of the table's `ORDER BY` key (or the partition key), so that ClickHouse
+reads only those rows. Needs ClickHouse 25.8 or later.
 
 ### 4. Edge Properties
 

@@ -111,7 +111,7 @@ jobs:
         CLICKHOUSE_PASSWORD: "test_pass"
 
     # #1683: a filtered vector search looks right as SQL and still finds
-    # nothing once a real vector index picks the rows.
+    # too few rows, or other ones, once a real vector index picks them.
     - name: Index-search live tier (rust)
       run: cargo test --test integration index_search_live --verbose
       env:
