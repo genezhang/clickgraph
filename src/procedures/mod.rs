@@ -46,6 +46,7 @@ pub mod dbms_stubs;
 pub mod executor;
 pub mod fulltext_search;
 pub mod return_evaluator;
+pub mod search_args;
 pub mod show_databases;
 pub mod vector_search;
 

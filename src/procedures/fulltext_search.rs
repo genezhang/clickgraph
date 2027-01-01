@@ -20,6 +20,7 @@
 //! LIMIT 100
 //! ```
 
+use super::search_args::{self, Parameters};
 use crate::graph_catalog::graph_schema::{FulltextIndexConfig, GraphSchema};
 use crate::open_cypher_parser::ast::Expression;
 
@@ -46,7 +47,10 @@ pub struct FulltextSearchArgs {
 ///
 /// Expected: `db.index.fulltext.queryNodes('index-name', 'search text')`
 /// Optional third arg for limit: `db.index.fulltext.queryNodes('index-name', 'search text', 50)`
-pub fn parse_fulltext_search_args(args: &[&Expression<'_>]) -> Result<FulltextSearchArgs, String> {
+pub fn parse_fulltext_search_args(
+    args: &[&Expression<'_>],
+    parameters: Option<&Parameters>,
+) -> Result<FulltextSearchArgs, String> {
     if args.len() < 2 {
         return Err(format!(
             "Fulltext search requires at least 2 arguments (indexName, queryString), got {}",
@@ -54,20 +58,14 @@ pub fn parse_fulltext_search_args(args: &[&Expression<'_>]) -> Result<FulltextSe
         ));
     }
 
-    // Arg 1: index name (string literal)
-    let index_name = extract_string_literal(args[0], "index name")?;
-
-    // Arg 2: query text (string literal)
-    let query_text = extract_string_literal(args[1], "query string")?;
+    let index_name = search_args::string(args[0], parameters, "index name")?;
+    let query_text = search_args::string(args[1], parameters, "query string")?;
     if query_text.trim().is_empty() {
         return Err("queryString must not be empty".to_string());
     }
-
-    // Arg 3 (optional): limit
-    let limit = if args.len() >= 3 {
-        extract_integer_literal(args[2])?
-    } else {
-        DEFAULT_LIMIT
+    let limit = match args.get(2) {
+        Some(limit) => search_args::count(limit, parameters, "limit")?,
+        None => DEFAULT_LIMIT,
     };
 
     Ok(FulltextSearchArgs {
@@ -263,44 +261,6 @@ fn tokenize_query(query: &str) -> Vec<String> {
 /// Escape single quotes and backslashes in a string for SQL embedding
 fn escape_sql_string(s: &str) -> String {
     s.replace('\\', "\\\\").replace('\'', "\\'")
-}
-
-fn extract_string_literal(expr: &Expression<'_>, param_name: &str) -> Result<String, String> {
-    match expr {
-        Expression::Literal(lit) => match lit {
-            crate::open_cypher_parser::ast::Literal::String(s) => Ok(s.to_string()),
-            other => Err(format!(
-                "Expected string literal for {}, got {:?}",
-                param_name, other
-            )),
-        },
-        other => Err(format!(
-            "Expected string literal for {}, got {:?}",
-            param_name, other
-        )),
-    }
-}
-
-fn extract_integer_literal(expr: &Expression<'_>) -> Result<u64, String> {
-    match expr {
-        Expression::Literal(lit) => match lit {
-            crate::open_cypher_parser::ast::Literal::Integer(n) => {
-                if *n <= 0 {
-                    Err(format!("limit must be positive, got {}", n))
-                } else {
-                    Ok(*n as u64)
-                }
-            }
-            other => Err(format!(
-                "Expected integer literal for limit, got {:?}",
-                other
-            )),
-        },
-        other => Err(format!(
-            "Expected integer literal for limit, got {:?}",
-            other
-        )),
-    }
 }
 
 #[cfg(test)]
@@ -525,7 +485,7 @@ mod tests {
         use crate::open_cypher_parser::ast::{Expression, Literal};
         let idx = Expression::Literal(Literal::String("my-index"));
         let query = Expression::Literal(Literal::String("search text"));
-        let args = parse_fulltext_search_args(&[&idx, &query]).unwrap();
+        let args = parse_fulltext_search_args(&[&idx, &query], None).unwrap();
         assert_eq!(args.index_name, "my-index");
         assert_eq!(args.query_text, "search text");
         assert_eq!(args.limit, DEFAULT_LIMIT);
@@ -537,7 +497,7 @@ mod tests {
         let idx = Expression::Literal(Literal::String("my-index"));
         let query = Expression::Literal(Literal::String("search text"));
         let limit = Expression::Literal(Literal::Integer(25));
-        let args = parse_fulltext_search_args(&[&idx, &query, &limit]).unwrap();
+        let args = parse_fulltext_search_args(&[&idx, &query, &limit], None).unwrap();
         assert_eq!(args.index_name, "my-index");
         assert_eq!(args.query_text, "search text");
         assert_eq!(args.limit, 25);
@@ -547,7 +507,7 @@ mod tests {
     fn test_parse_args_too_few() {
         use crate::open_cypher_parser::ast::{Expression, Literal};
         let idx = Expression::Literal(Literal::String("my-index"));
-        let err = parse_fulltext_search_args(&[&idx]).unwrap_err();
+        let err = parse_fulltext_search_args(&[&idx], None).unwrap_err();
         assert!(err.contains("at least 2 arguments"), "Error: {}", err);
     }
 
@@ -556,8 +516,8 @@ mod tests {
         use crate::open_cypher_parser::ast::{Expression, Literal};
         let idx = Expression::Literal(Literal::Integer(42));
         let query = Expression::Literal(Literal::String("text"));
-        let err = parse_fulltext_search_args(&[&idx, &query]).unwrap_err();
-        assert!(err.contains("Expected string literal"), "Error: {}", err);
+        let err = parse_fulltext_search_args(&[&idx, &query], None).unwrap_err();
+        assert!(err.contains("Expected string"), "Error: {}", err);
     }
 
     #[test]
@@ -565,7 +525,7 @@ mod tests {
         use crate::open_cypher_parser::ast::{Expression, Literal};
         let idx = Expression::Literal(Literal::String("idx"));
         let query = Expression::Literal(Literal::String(""));
-        let err = parse_fulltext_search_args(&[&idx, &query]).unwrap_err();
+        let err = parse_fulltext_search_args(&[&idx, &query], None).unwrap_err();
         assert!(err.contains("must not be empty"), "Error: {}", err);
     }
 
@@ -574,7 +534,7 @@ mod tests {
         use crate::open_cypher_parser::ast::{Expression, Literal};
         let idx = Expression::Literal(Literal::String("idx"));
         let query = Expression::Literal(Literal::String("   "));
-        let err = parse_fulltext_search_args(&[&idx, &query]).unwrap_err();
+        let err = parse_fulltext_search_args(&[&idx, &query], None).unwrap_err();
         assert!(err.contains("must not be empty"), "Error: {}", err);
     }
 
@@ -584,7 +544,7 @@ mod tests {
         let idx = Expression::Literal(Literal::String("idx"));
         let query = Expression::Literal(Literal::String("text"));
         let limit = Expression::Literal(Literal::Integer(0));
-        let err = parse_fulltext_search_args(&[&idx, &query, &limit]).unwrap_err();
+        let err = parse_fulltext_search_args(&[&idx, &query, &limit], None).unwrap_err();
         assert!(err.contains("must be positive"), "Error: {}", err);
     }
 
@@ -594,7 +554,7 @@ mod tests {
         let idx = Expression::Literal(Literal::String("idx"));
         let query = Expression::Literal(Literal::String("text"));
         let limit = Expression::Literal(Literal::Integer(-5));
-        let err = parse_fulltext_search_args(&[&idx, &query, &limit]).unwrap_err();
+        let err = parse_fulltext_search_args(&[&idx, &query, &limit], None).unwrap_err();
         assert!(err.contains("must be positive"), "Error: {}", err);
     }
 }

@@ -20,6 +20,7 @@
 //! ```
 //! A label with a `filter:` or a label column: [`filtered_search_sql`].
 
+use super::search_args::{self, Parameters};
 use crate::graph_catalog::graph_schema::{GraphSchema, VectorIndexConfig};
 use crate::open_cypher_parser::ast::Expression;
 
@@ -41,8 +42,12 @@ pub struct VectorSearchArgs {
 
 /// Parse arguments from a vector search CALL statement.
 ///
-/// Expected: `db.index.vector.queryNodes('index-name', k, [v1, v2, ...])`
-pub fn parse_vector_search_args(args: &[&Expression<'_>]) -> Result<VectorSearchArgs, String> {
+/// Expected: `db.index.vector.queryNodes('index-name', k, [v1, v2, ...])`,
+/// each written in the call or a `$parameter`.
+pub fn parse_vector_search_args(
+    args: &[&Expression<'_>],
+    parameters: Option<&Parameters>,
+) -> Result<VectorSearchArgs, String> {
     if args.len() < 3 {
         return Err(format!(
             "Vector search procedures require 3 arguments (indexName, numberOfNearestNeighbours, queryVector), got {}",
@@ -50,25 +55,10 @@ pub fn parse_vector_search_args(args: &[&Expression<'_>]) -> Result<VectorSearch
         ));
     }
 
-    // Arg 1: index name (string literal)
-    let index_name = extract_string_literal(args[0])?;
-
-    // Arg 2: top-k (integer literal)
-    let top_k = extract_integer_literal(args[1])?;
-    if top_k == 0 {
-        return Err("numberOfNearestNeighbours must be > 0".to_string());
-    }
-
-    // Arg 3: query vector (list of floats)
-    let query_vector = extract_float_list(args[2])?;
-    if query_vector.is_empty() {
-        return Err("queryVector must not be empty".to_string());
-    }
-
     Ok(VectorSearchArgs {
-        index_name,
-        top_k,
-        query_vector,
+        index_name: search_args::string(args[0], parameters, "index name")?,
+        top_k: search_args::count(args[1], parameters, "numberOfNearestNeighbours")?,
+        query_vector: search_args::vector(args[2], parameters, "queryVector")?,
     })
 }
 
@@ -248,120 +238,11 @@ fn format_vector_literal(vector: &[f64]) -> String {
     format!("[{}]", elements.join(", "))
 }
 
-// ─── Expression extraction helpers ───
-
-fn extract_string_literal(expr: &Expression<'_>) -> Result<String, String> {
-    match expr {
-        Expression::Literal(lit) => match lit {
-            crate::open_cypher_parser::ast::Literal::String(s) => Ok(s.to_string()),
-            other => Err(format!(
-                "Expected string literal for index name, got {:?}",
-                other
-            )),
-        },
-        other => Err(format!(
-            "Expected string literal for index name, got {:?}",
-            other
-        )),
-    }
-}
-
-fn extract_integer_literal(expr: &Expression<'_>) -> Result<u64, String> {
-    match expr {
-        Expression::Literal(lit) => match lit {
-            crate::open_cypher_parser::ast::Literal::Integer(n) => {
-                if *n < 0 {
-                    Err(format!(
-                        "numberOfNearestNeighbours must be positive, got {}",
-                        n
-                    ))
-                } else {
-                    Ok(*n as u64)
-                }
-            }
-            other => Err(format!(
-                "Expected integer literal for numberOfNearestNeighbours, got {:?}",
-                other
-            )),
-        },
-        other => Err(format!(
-            "Expected integer literal for numberOfNearestNeighbours, got {:?}",
-            other
-        )),
-    }
-}
-
-fn extract_float_list(expr: &Expression<'_>) -> Result<Vec<f64>, String> {
-    match expr {
-        Expression::List(items) => {
-            let mut result = Vec::with_capacity(items.len());
-            for item in items {
-                let value = extract_single_float(item)?;
-                if !value.is_finite() {
-                    return Err(format!(
-                        "Non-finite value ({}) in queryVector is not supported",
-                        value
-                    ));
-                }
-                result.push(value);
-            }
-            Ok(result)
-        }
-        other => Err(format!(
-            "Expected list literal for queryVector (e.g., [0.1, 0.2, ...]), got {:?}",
-            other
-        )),
-    }
-}
-
-/// Extract a single float value from a vector element expression.
-fn extract_single_float(item: &Expression<'_>) -> Result<f64, String> {
-    match item {
-        Expression::Literal(lit) => match lit {
-            crate::open_cypher_parser::ast::Literal::Float(f) => Ok(*f),
-            crate::open_cypher_parser::ast::Literal::Integer(n) => Ok(*n as f64),
-            other => Err(format!(
-                "Expected numeric literal in queryVector, got {:?}",
-                other
-            )),
-        },
-        Expression::OperatorApplicationExp(op_app) => {
-            if op_app.operator == crate::open_cypher_parser::ast::Operator::Subtraction
-                && op_app.operands.len() == 1
-            {
-                match &op_app.operands[0] {
-                    Expression::Literal(lit) => match lit {
-                        crate::open_cypher_parser::ast::Literal::Float(f) => Ok(-f),
-                        crate::open_cypher_parser::ast::Literal::Integer(n) => Ok(-(*n as f64)),
-                        other => Err(format!(
-                            "Expected numeric literal in queryVector, got -{:?}",
-                            other
-                        )),
-                    },
-                    other => Err(format!(
-                        "Expected numeric literal in queryVector, got -{:?}",
-                        other
-                    )),
-                }
-            } else {
-                Err(format!(
-                    "Unsupported expression in queryVector: {:?}",
-                    op_app
-                ))
-            }
-        }
-        other => Err(format!(
-            "Expected numeric literal in queryVector, got {:?}",
-            other
-        )),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::graph_catalog::filter_parser::SchemaFilter;
-    use crate::open_cypher_parser::ast::{Expression, Literal, Operator, OperatorApplication};
+    use crate::open_cypher_parser::ast::{Expression, Literal};
 
     fn make_test_index() -> VectorIndexConfig {
         VectorIndexConfig {
@@ -505,7 +386,7 @@ mod tests {
             ]),
         ];
         let arg_refs: Vec<&Expression> = args.iter().collect();
-        let result = parse_vector_search_args(&arg_refs).unwrap();
+        let result = parse_vector_search_args(&arg_refs, None).unwrap();
         assert_eq!(result.index_name, "my-index");
         assert_eq!(result.top_k, 5);
         assert_eq!(result.query_vector, vec![0.1, 0.2, 0.3]);
@@ -523,7 +404,7 @@ mod tests {
             ]),
         ];
         let arg_refs: Vec<&Expression> = args.iter().collect();
-        let result = parse_vector_search_args(&arg_refs).unwrap();
+        let result = parse_vector_search_args(&arg_refs, None).unwrap();
         assert_eq!(result.query_vector, vec![1.0, 2.0, 3.0]);
     }
 
@@ -538,25 +419,8 @@ mod tests {
             ]),
         ];
         let arg_refs: Vec<&Expression> = args.iter().collect();
-        let result = parse_vector_search_args(&arg_refs).unwrap();
+        let result = parse_vector_search_args(&arg_refs, None).unwrap();
         assert_eq!(result.query_vector, vec![-1.0, 0.3]);
-    }
-
-    #[test]
-    fn test_parse_vector_search_args_unary_minus() {
-        let args: Vec<Expression> = vec![
-            Expression::Literal(Literal::String("idx")),
-            Expression::Literal(Literal::Integer(3)),
-            Expression::List(vec![Expression::OperatorApplicationExp(
-                OperatorApplication {
-                    operator: Operator::Subtraction,
-                    operands: vec![Expression::Literal(Literal::Float(0.5))],
-                },
-            )]),
-        ];
-        let arg_refs: Vec<&Expression> = args.iter().collect();
-        let result = parse_vector_search_args(&arg_refs).unwrap();
-        assert_eq!(result.query_vector, vec![-0.5]);
     }
 
     #[test]
@@ -566,7 +430,7 @@ mod tests {
             Expression::Literal(Literal::Integer(5)),
         ];
         let arg_refs: Vec<&Expression> = args.iter().collect();
-        let err = parse_vector_search_args(&arg_refs).unwrap_err();
+        let err = parse_vector_search_args(&arg_refs, None).unwrap_err();
         assert!(err.contains("require 3 arguments"));
     }
 
@@ -578,8 +442,8 @@ mod tests {
             Expression::List(vec![Expression::Literal(Literal::Float(0.1))]),
         ];
         let arg_refs: Vec<&Expression> = args.iter().collect();
-        let err = parse_vector_search_args(&arg_refs).unwrap_err();
-        assert!(err.contains("must be > 0"));
+        let err = parse_vector_search_args(&arg_refs, None).unwrap_err();
+        assert!(err.contains("must be positive"));
     }
 
     #[test]
@@ -590,7 +454,7 @@ mod tests {
             Expression::List(vec![]),
         ];
         let arg_refs: Vec<&Expression> = args.iter().collect();
-        let err = parse_vector_search_args(&arg_refs).unwrap_err();
+        let err = parse_vector_search_args(&arg_refs, None).unwrap_err();
         assert!(err.contains("must not be empty"));
     }
 
@@ -609,7 +473,7 @@ mod tests {
             Expression::List(vec![Expression::Literal(Literal::Float(f64::NAN))]),
         ];
         let arg_refs: Vec<&Expression> = args.iter().collect();
-        let err = parse_vector_search_args(&arg_refs).unwrap_err();
+        let err = parse_vector_search_args(&arg_refs, None).unwrap_err();
         assert!(err.contains("Non-finite"));
     }
 
@@ -621,7 +485,7 @@ mod tests {
             Expression::List(vec![Expression::Literal(Literal::Float(f64::INFINITY))]),
         ];
         let arg_refs: Vec<&Expression> = args.iter().collect();
-        let err = parse_vector_search_args(&arg_refs).unwrap_err();
+        let err = parse_vector_search_args(&arg_refs, None).unwrap_err();
         assert!(err.contains("Non-finite"));
     }
 

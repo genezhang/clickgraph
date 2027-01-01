@@ -1387,9 +1387,11 @@ async fn query_handler_body(
                         ));
                     }
                 };
-                search_args =
-                    crate::procedures::vector_search::parse_vector_search_args(&expressions)
-                        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+                search_args = crate::procedures::vector_search::parse_vector_search_args(
+                    &expressions,
+                    payload.parameters.as_ref(),
+                )
+                .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
             }
 
             let schema_name_for_search = graph_name.clone();
@@ -1496,9 +1498,11 @@ async fn query_handler_body(
                         ));
                     }
                 };
-                search_args =
-                    crate::procedures::fulltext_search::parse_fulltext_search_args(&expressions)
-                        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+                search_args = crate::procedures::fulltext_search::parse_fulltext_search_args(
+                    &expressions,
+                    payload.parameters.as_ref(),
+                )
+                .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
             }
 
             let schema_name_for_search = graph_name.clone();
