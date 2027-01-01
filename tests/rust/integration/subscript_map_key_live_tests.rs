@@ -92,6 +92,55 @@ async fn subscript_map_key_reads_find_bob_johnson_on_live_clickhouse() {
         [serde_json::json!({"u.name": "Bob Johnson"})],
         "guarded join key: {got:?}"
     );
+    // #1695: the same unproved read carried through a WITH binding (the
+    // #1623 reviewer shape) — and through a renamed WITH chain, and in a
+    // pattern map — takes the same guard and answers user 2, instead of
+    // joining on the `Dynamic` carried column (no rows on 25.8).
+    for q in [
+        "UNWIND [1, 2] AS x WITH collect({k: x}) AS ms WITH ms[1].k AS k \
+         MATCH (u:User) WHERE u.user_id = k RETURN u.name",
+        "UNWIND [1, 2] AS x WITH collect({k: x}) AS ms WITH ms[1].k AS k WITH k AS kk \
+         MATCH (u:User) WHERE u.user_id = kk RETURN u.name",
+        "UNWIND [1, 2] AS x WITH collect({k: x}) AS ms WITH ms[1].k AS k \
+         MATCH (u:User {user_id: k}) RETURN u.name",
+        "UNWIND [1, 2] AS x WITH collect({k: x}) AS ms WITH ms[1].k AS k WITH k AS kk \
+         MATCH (u:User {user_id: kk}) RETURN u.name",
+        "UNWIND [1, 2] AS x WITH collect({k: x}) AS ms WITH ms[1].k AS k \
+         MATCH (u:User) WHERE u.user_id IN [k] RETURN u.name",
+    ] {
+        let got = rows(q).await;
+        assert_eq!(
+            got,
+            [serde_json::json!({"u.name": "Bob Johnson"})],
+            "WITH-aliased guarded join key {q}: {got:?}"
+        );
+    }
+    // A mixed-type literal list's key is likewise unproved through the alias.
+    let got = rows(
+        "WITH [{k: 1}, {k: 'a'}] AS ms WITH ms[0].k AS k \
+         MATCH (u:User) WHERE u.user_id = k RETURN u.name",
+    )
+    .await;
+    assert_eq!(
+        got,
+        [serde_json::json!({"u.name": "Alice Smith"})],
+        "mixed-literal aliased join key: {got:?}"
+    );
+    // A proved key through the alias keeps today's typed spelling and
+    // answers as before, in WHERE and pattern-map positions alike.
+    for q in [
+        "WITH [{id: 2}] AS ms WITH ms[0].id AS k MATCH (u:User) WHERE u.user_id = k RETURN u.name",
+        "WITH [{id: 2}] AS ms WITH ms[0].id AS k MATCH (u:User {user_id: k}) RETURN u.name",
+        "WITH [{id: 2}] AS ms WITH ms[0].id AS k WITH k AS kk \
+         MATCH (u:User) WHERE u.user_id = kk RETURN u.name",
+    ] {
+        let got = rows(q).await;
+        assert_eq!(
+            got,
+            [serde_json::json!({"u.name": "Bob Johnson"})],
+            "proved aliased key {q}: {got:?}"
+        );
+    }
     // Unproved in projection: today's plain read answers each map's value.
     let got = rows("WITH [{id: 1}, {id: 'a'}] AS ms RETURN ms[0].id AS a, ms[1].id AS b").await;
     assert_eq!(got, [serde_json::json!({"a": 1, "b": "a"})], "{got:?}");
