@@ -15984,12 +15984,34 @@ fn a_call_subquery_with_union_returns_a_whole_node() {
 }
 
 #[test]
-fn a_call_subquery_with_union_refuses_what_it_cannot_lower() {
-    not_lowered(
-        "UNWIND [1, 2] AS x CALL { WITH x UNWIND [1, 2] AS y RETURN count(*) AS c \
-         UNION ALL WITH x RETURN 0 AS c } RETURN c",
-        "aggregates over several outer rows",
+fn a_correlated_call_over_duplicate_rows_lowers_with_a_row_number() {
+    // Two identical outer rows are two body evaluations: the row number
+    // is materialised once and carried through the body's projections,
+    // so its aggregate groups by it (four rows of count 1, not two of 2).
+    let q = "UNWIND [1, 1] AS x CALL { WITH x UNWIND [1, 2] AS y \
+             RETURN y, count(*) AS c } RETURN x, y, c";
+    has(
+        q,
+        &[
+            "row_number() OVER () AS \"v6\"",
+            "GROUP BY w5.v9, w5.v7, w5.v8",
+        ],
     );
+    // A UNION arm's DISTINCT is per outer row the same way.
+    has(
+        "UNWIND [1, 1] AS x CALL { WITH x RETURN DISTINCT 5 AS c \
+         UNION ALL WITH x RETURN 6 AS c } RETURN c",
+        &["row_number() OVER ()"],
+    );
+    // And an ordinary DISTINCT body over several outer rows.
+    has(
+        "UNWIND [1, 2] AS x CALL { WITH x RETURN DISTINCT x AS y } RETURN x, y",
+        &["row_number() OVER ()"],
+    );
+}
+
+#[test]
+fn a_call_subquery_with_union_refuses_what_it_cannot_lower() {
     not_lowered(
         "UNWIND [1, 2] AS x CALL { WITH x RETURN x AS y UNION WITH x RETURN x AS y } RETURN y",
         "UNION (not ALL) over several outer rows",

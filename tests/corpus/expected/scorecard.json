@@ -1,7 +1,6 @@
 {
  "social_integration/correlated_call_duplicate_outer_rows": {
-  "verdict": "CG_ERROR",
-  "signature": "24ad7ab42a244fce"
+  "verdict": "MATCH"
  },
  "social_integration/correlated_call_empty_group": {
   "verdict": "CG_ERROR",
@@ -15,8 +14,7 @@
   "verdict": "MATCH"
  },
  "social_integration/correlated_call_union_arm_distinct": {
-  "verdict": "CG_ERROR",
-  "signature": "6b910b7a652dbdfe"
+  "verdict": "MATCH"
  },
  "social_integration/correlated_call_union_arm_limit": {
   "verdict": "CG_ERROR",
