@@ -69,6 +69,7 @@ impl RemoteClickHouseExecutor {
         &self,
         sql: &str,
         role: Option<&str>,
+        settings: &[(String, String)],
     ) -> Result<Vec<Value>, ExecutorError> {
         let (_, ep) = self.pool.get_client_and_endpoint(role).await;
         let query_id = Uuid::new_v4().to_string();
@@ -90,6 +91,9 @@ impl RemoteClickHouseExecutor {
             q.append_pair("query_id", &query_id);
             if self.query_timeout_secs > 0 {
                 q.append_pair("max_execution_time", &self.query_timeout_secs.to_string());
+            }
+            for (name, value) in settings {
+                q.append_pair(name, value);
             }
         }
 
@@ -319,9 +323,18 @@ impl QueryExecutor for RemoteClickHouseExecutor {
         sql: &str,
         role: Option<&str>,
     ) -> Result<Vec<Value>, ExecutorError> {
+        self.execute_json_with_settings(sql, role, &[]).await
+    }
+
+    async fn execute_json_with_settings(
+        &self,
+        sql: &str,
+        role: Option<&str>,
+        settings: &[(String, String)],
+    ) -> Result<Vec<Value>, ExecutorError> {
         // Phase B: capture the ClickHouse summary via a direct HTTP request.
         if self.ch_summary {
-            return self.execute_json_via_http(sql, role).await;
+            return self.execute_json_via_http(sql, role, settings).await;
         }
         let (client, ep) = self.pool.get_client_and_endpoint(role).await;
         let query_id = Uuid::new_v4().to_string();
@@ -330,6 +343,9 @@ impl QueryExecutor for RemoteClickHouseExecutor {
             .with_option("query_id", query_id.as_str());
         if self.query_timeout_secs > 0 {
             query = query.with_option("max_execution_time", self.query_timeout_secs.to_string());
+        }
+        for (name, value) in settings {
+            query = query.with_option(name.as_str(), value.as_str());
         }
         let cursor = query.fetch_bytes("JSONEachRow").map_err(|e| {
             log::error!("ClickHouse query failed. SQL was:\n{}\nError: {}", sql, e);
