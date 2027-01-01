@@ -110,6 +110,15 @@ jobs:
         CLICKHOUSE_USER: "test_user"
         CLICKHOUSE_PASSWORD: "test_pass"
 
+    # #1683: a filtered vector search looks right as SQL and still finds
+    # too few rows, or other ones, once a real vector index picks them.
+    - name: Index-search live tier (rust)
+      run: cargo test --test integration index_search_live --verbose
+      env:
+        CLICKHOUSE_URL: "http://localhost:8123"
+        CLICKHOUSE_USER: "test_user"
+        CLICKHOUSE_PASSWORD: "test_pass"
+
     - name: Setup test data
       run: |
         chmod +x scripts/test/setup_social_integration_data.sh

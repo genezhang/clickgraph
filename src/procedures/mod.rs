@@ -31,6 +31,8 @@
 //! connection database parameters is not currently supported; all procedure
 //! calls are evaluated against the HTTP-selected (or default) schema.
 
+use crate::graph_catalog::filter_parser::SchemaFilter;
+
 pub mod apoc_export;
 pub mod apoc_meta_schema;
 pub mod browser_compat;
@@ -44,6 +46,7 @@ pub mod dbms_stubs;
 pub mod executor;
 pub mod fulltext_search;
 pub mod return_evaluator;
+pub mod search_args;
 pub mod show_databases;
 pub mod vector_search;
 
@@ -54,6 +57,25 @@ pub use executor::{
     is_procedure_union_query,
 };
 pub use return_evaluator::apply_return_clause;
+
+/// The alias of the searched table, where its rows are filtered.
+const NODE: &str = "__cg_node";
+
+/// What an index search reads: the `FROM` of its table, and the condition for
+/// the rows that are nodes of the index's label, which goes before the
+/// `LIMIT` so that no other row takes a place in the result.
+fn searched_rows(
+    table: &str,
+    filter: Option<&SchemaFilter>,
+) -> Result<(String, Option<String>), String> {
+    Ok(match filter {
+        None => (table.to_string(), None),
+        Some(f) => (
+            format!("{table} AS {NODE}"),
+            Some(format!("({})", f.to_sql(NODE)?)),
+        ),
+    })
+}
 
 /// A procedure answered by its own SQL, built from the call's arguments
 /// (vector / fulltext search, export), not by the registry.
