@@ -1137,8 +1137,8 @@ impl<'db> Connection<'db> {
                 ));
             }
         };
-        let search_args =
-            vector_search::parse_vector_search_args(&expressions).map_err(EmbeddedError::Query)?;
+        let search_args = vector_search::parse_vector_search_args(&expressions, None)
+            .map_err(EmbeddedError::Query)?;
         let index_config = vector_search::resolve_vector_index(&schema, &search_args.index_name)
             .map_err(EmbeddedError::Query)?;
         let search_sql = vector_search::build_vector_search_sql(&search_args, index_config)
@@ -1207,7 +1207,7 @@ impl<'db> Connection<'db> {
                 ));
             }
         };
-        let search_args = fulltext_search::parse_fulltext_search_args(&expressions)
+        let search_args = fulltext_search::parse_fulltext_search_args(&expressions, None)
             .map_err(EmbeddedError::Query)?;
         let index_config =
             fulltext_search::resolve_fulltext_index(&schema, &search_args.index_name)
