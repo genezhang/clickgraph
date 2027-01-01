@@ -78,6 +78,7 @@ async fn a_union_shortest_path_with_a_length_condition_counts_on_live_clickhouse
         println!("skipping: CLICKHOUSE_URL not set (offline suite)");
         return;
     }
+    let _guard = super::STANDARD_LIVE_LOCK.lock().await;
     setup().await;
     let sql = clickgraph::clickhouse_query_generator::cypher_to_sql(
         "MATCH p = shortestPath((a:User)-[:FOLLOWS|LIKED*]-(b)) \

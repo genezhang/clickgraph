@@ -319,16 +319,21 @@ impl Binder {
                 .map(|(name, _)| name.clone())
                 .collect()
         });
-        self.bind_clauses_from(q, inline, carry)
+        let body_return = carry.is_some();
+        self.bind_clauses_from(q, inline, carry, body_return)
     }
 
     /// [`Self::bind_clauses`] with the names every projection carries: a
     /// `CALL { }` body's outer names, or none (one arm of a UNION body).
+    /// `body_return` is a correlated body's RETURN (a carrying WITH), as
+    /// opposed to a UNION arm's RETURN (its result columns), whose
+    /// projections may still carry a synthetic row number.
     fn bind_clauses_from(
         &mut self,
         q: &ClauseQuery<'_>,
         inline: Option<(Scope, BoundOp)>,
         carry: Option<Vec<String>>,
+        body_return: bool,
     ) -> Result<BoundClauses, BindError> {
         let (mut scope, mut op) = match inline {
             Some((scope, op)) => (scope, op),
@@ -476,7 +481,7 @@ impl Binder {
                         carry: carry.clone().unwrap_or_default(),
                     };
                     let (mut projection, out_scope, _) = self.bind_projection(&raw, &scope, idx)?;
-                    if carry.is_some() {
+                    if body_return {
                         // The body's RETURN ends inside the enclosing plan:
                         // a carrying WITH the outer clauses continue from.
                         projection.kind = ProjectionKind::With;
@@ -584,8 +589,33 @@ impl Binder {
                             ));
                         }
                         let single = Self::at_most_one_row(&op);
-                        let (body, body_scope) =
-                            self.bind_union_body(&c.query, scope, op, single)?;
+                        let (body, body_scope) = match self.bind_union_body(
+                            &c.query,
+                            scope.clone(),
+                            op.clone(),
+                            single,
+                            None,
+                        ) {
+                            Ok(r) => r,
+                            Err(BindError::Unsupported(first)) => {
+                                // Retry with a per-row number carried by
+                                // every arm (see `bind_correlated_with_rowid`).
+                                let rowid = self.fresh_rowid(&scope);
+                                match self.bind_union_body(
+                                    &c.query,
+                                    scope.clone(),
+                                    op.clone(),
+                                    single,
+                                    Some(rowid),
+                                ) {
+                                    Ok(r) => r,
+                                    Err(_) => {
+                                        return Err(BindError::Unsupported(first));
+                                    }
+                                }
+                            }
+                            Err(e) => return Err(e),
+                        };
                         op = body;
                         scope = body_scope;
                     } else if imports {
@@ -603,15 +633,37 @@ impl Binder {
                         // their LIMIT is applied once, as Neo4j does.
                         let prefix_ops = Self::op_depth(&op);
                         let (body, body_scope, _) =
-                            self.bind_clauses(&c.query.first, Some((scope, op)))?;
+                            self.bind_clauses(&c.query.first, Some((scope.clone(), op.clone())))?;
                         let body_ops = Self::op_depth(&body) - prefix_ops;
                         if let Some(why) =
-                            Self::inexact_correlated_body(&body, body_ops, single, distinct)
+                            Self::inexact_correlated_body(&body, body_ops, single, distinct, false)
                         {
-                            return Err(BindError::Unsupported(why));
+                            // Rebind over a per-row number: the body's
+                            // DISTINCT / aggregation then keys by the outer
+                            // row itself (duplicate rows included), which
+                            // is exact where grouping by the outer values
+                            // was not. LIMIT / ORDER BY / an aggregate with
+                            // no grouping key stay refused (the row number
+                            // is not a grouping key the query wrote).
+                            match self.bind_correlated_with_rowid(
+                                &c.query.first,
+                                scope,
+                                op,
+                                prefix_ops,
+                                single,
+                                distinct,
+                                idx,
+                            ) {
+                                Ok((b, s)) => {
+                                    op = b;
+                                    scope = s;
+                                }
+                                Err(_) => return Err(BindError::Unsupported(why)),
+                            }
+                        } else {
+                            op = body;
+                            scope = body_scope;
                         }
-                        op = body;
-                        scope = body_scope;
                     } else {
                         // A fresh scope: the body reads no outer variable.
                         // A UNION body binds arm by arm on the same
@@ -654,7 +706,7 @@ impl Binder {
         if wrote {
             return Ok((op, scope, Vec::new()));
         }
-        if carry.is_some() {
+        if body_return {
             return Err(BindError::Invalid(
                 "A CALL { } subquery must conclude with RETURN".to_string(),
             ));
@@ -699,8 +751,12 @@ impl Binder {
 
     /// The bindings a `YIELD` produces from `canonical` (name, declared
     /// type) in declaration order: no YIELD binds them all; a YIELD binds
-    /// the named subset, in YIELD order. An unknown output names the
-    /// procedure and the output.
+    /// the named subset, in YIELD order. Each binding keeps BOTH names —
+    /// the canonical output name (what the procedure produces, e.g.
+    /// `totalCost`) and the bound name (`totalCost AS cost` binds
+    /// `cost`) — because the executor fills a row by the canonical name
+    /// while the scope downstream reads the bound one. An unknown output
+    /// names the procedure and the output.
     fn yield_bindings(
         &mut self,
         scope: &Scope,
@@ -708,47 +764,53 @@ impl Binder {
         proc: &str,
         canonical: &[(&str, SegType)],
         clause: usize,
-    ) -> Result<Vec<(String, VarId, SegType)>, BindError> {
-        let wanted: Vec<(&str, SegType)> = match call.yield_items.as_deref() {
-            None => canonical.to_vec(),
+    ) -> Result<Vec<(String, String, VarId, SegType)>, BindError> {
+        let wanted: Vec<(&str, &str, SegType)> = match call.yield_items.as_deref() {
+            None => canonical
+                .iter()
+                .map(|(name, ty)| (*name, *name, ty.clone()))
+                .collect(),
             Some(items) => {
-                let mut out: Vec<(&str, SegType)> = Vec::new();
+                let mut out: Vec<(&str, &str, SegType)> = Vec::new();
                 for item in items {
-                    let Some((_, ty)) = canonical.iter().find(|(n, _)| *n == item.name) else {
+                    let Some((canonical_name, ty)) =
+                        canonical.iter().find(|(n, _)| *n == item.name)
+                    else {
                         return Err(BindError::Invalid(format!(
                             "procedure `{proc}`: unknown output `{}`",
                             item.name
                         )));
                     };
                     let bound = item.output_name();
-                    if out.iter().any(|(n, _)| *n == bound) || scope.lookup(bound).is_some() {
+                    if out.iter().any(|(_, n, _)| *n == bound) || scope.lookup(bound).is_some() {
                         return Err(BindError::AlreadyDeclared(bound.to_string()));
                     }
-                    out.push((bound, ty.clone()));
+                    out.push((canonical_name, bound, ty.clone()));
                 }
                 out
             }
         };
         let mut out = Vec::new();
-        for (name, ty) in wanted {
-            if scope.lookup(name).is_some() {
-                return Err(BindError::AlreadyDeclared(name.to_string()));
+        for (canonical_name, bound, ty) in wanted {
+            if scope.lookup(bound).is_some() {
+                return Err(BindError::AlreadyDeclared(bound.to_string()));
             }
             let var = self.new_binding(
-                Some(name),
+                Some(bound),
                 BindingKind::Value,
                 false,
                 BindingSource::Projection { clause, of: None },
             );
-            out.push((name.to_string(), var, ty));
+            out.push((canonical_name.to_string(), bound.to_string(), var, ty));
         }
         Ok(out)
     }
 
-    /// Insert YIELD outputs into `scope` (their names were checked fresh).
-    fn insert_yielded(scope: &mut Scope, outputs: &[(String, VarId, SegType)]) {
-        for (name, var, _) in outputs {
-            scope.insert(name, *var);
+    /// Insert YIELD outputs into `scope` under their bound names (their
+    /// names were checked fresh).
+    fn insert_yielded(scope: &mut Scope, outputs: &[(String, String, VarId, SegType)]) {
+        for (_, bound, var, _) in outputs {
+            scope.insert(bound, *var);
         }
     }
 
@@ -835,7 +897,7 @@ impl Binder {
         }
         let outputs =
             self.yield_bindings(&scope, call, proc, &[("graphName", SegType::Str)], clause)?;
-        let graph = outputs[0].1;
+        let graph = outputs[0].2;
         if let Some(n) = Self::known_name(&name) {
             self.graph_vars.insert(graph, n);
         }
@@ -884,7 +946,7 @@ impl Binder {
         }
         let outputs =
             self.yield_bindings(&scope, call, proc, &[("graphName", SegType::Str)], clause)?;
-        let graph = outputs[0].1;
+        let graph = outputs[0].2;
         Self::insert_yielded(&mut scope, &outputs);
         Ok((
             BoundOp::DropGraph {
@@ -1240,7 +1302,7 @@ impl Binder {
         let mut arm_columns = Vec::new();
         let mut first: Option<Vec<(String, VarId)>> = None;
         for arm in std::iter::once(&q.first).chain(q.unions.iter().map(|(_, q)| q)) {
-            let (plan, _, cols) = self.bind_clauses_from(arm, None, None)?;
+            let (plan, _, cols) = self.bind_clauses_from(arm, None, None, false)?;
             if cols.is_empty() {
                 return Err(BindError::Invalid(
                     "A CALL { } subquery must conclude with RETURN".to_string(),
@@ -1277,6 +1339,88 @@ impl Binder {
         ))
     }
 
+    /// A fresh synthetic row-number binding, named so no outer name collides.
+    /// shortcut: the name is user-writable in principle; a body naming
+    /// `__cg_call_row` itself would shadow it (and lose it at the drop).
+    fn fresh_rowid(&mut self, scope: &Scope) -> (String, VarId) {
+        let mut name = "__cg_call_row".to_string();
+        let mut n = 0;
+        while scope.lookup(&name).is_some() {
+            n += 1;
+            name = format!("__cg_call_row_{n}");
+        }
+        let var = self.new_binding(Some(&name), BindingKind::Value, false, BindingSource::Local);
+        (name, var)
+    }
+
+    /// Bind a correlated `CALL { }` body over `BoundOp::RowId`, then drop
+    /// the row number: the retry when grouping by the outer values would
+    /// fold duplicate outer rows (the caller's `inexact_correlated_body`).
+    #[allow(clippy::too_many_arguments)]
+    fn bind_correlated_with_rowid(
+        &mut self,
+        q: &ClauseQuery<'_>,
+        scope: Scope,
+        op: BoundOp,
+        prefix_ops: usize,
+        single: bool,
+        distinct: bool,
+        clause: usize,
+    ) -> Result<(BoundOp, Scope), BindError> {
+        let (name, var) = self.fresh_rowid(&scope);
+        let mut scope2 = scope;
+        scope2.insert(&name, var);
+        let op2 = BoundOp::RowId {
+            input: Box::new(op),
+            var,
+        };
+        let (body, body_scope, _) = self.bind_clauses(q, Some((scope2, op2)))?;
+        let body_ops = Self::op_depth(&body) - prefix_ops - 1;
+        if let Some(why) = Self::inexact_correlated_body(&body, body_ops, single, distinct, true) {
+            return Err(BindError::Unsupported(why));
+        }
+        let mut items = Vec::new();
+        let mut out = Scope::default();
+        for (n, v) in body_scope.entries() {
+            if n == &name {
+                continue;
+            }
+            let b = self.binding(*v).clone();
+            let item_var = self.new_binding(
+                Some(n),
+                b.kind.clone(),
+                b.nullable,
+                BindingSource::Projection {
+                    clause,
+                    of: Some(*v),
+                },
+            );
+            items.push(ProjItem {
+                var: item_var,
+                name: n.clone(),
+                expr: LogicalExpr::TableAlias(TableAlias(v.name())),
+                aggregate: false,
+                carried: false,
+            });
+            out.insert(n, item_var);
+        }
+        Ok((
+            BoundOp::Project {
+                input: Box::new(body),
+                projection: Projection {
+                    kind: ProjectionKind::With,
+                    distinct: false,
+                    items,
+                    order_by: Vec::new(),
+                    skip: None,
+                    limit: None,
+                    filter: None,
+                },
+            },
+            out,
+        ))
+    }
+
     /// Bind the arms of a `CALL { }` body's UNION on the outer rows: each arm
     /// reads them and returns its columns. The UNION's columns are the first
     /// arm's, and its rows replace the outer ones: an outer name a later
@@ -1287,6 +1431,7 @@ impl Binder {
         scope: Scope,
         input: BoundOp,
         single: bool,
+        rowid: Option<(String, VarId)>,
     ) -> Result<(BoundOp, Scope), BindError> {
         let all = matches!(q.unions[0].0, UnionType::All);
         if q.unions
@@ -1306,31 +1451,46 @@ impl Binder {
                 "a CALL { } subquery with UNION (not ALL) over several outer rows".to_string(),
             ));
         }
+        // With a row number (the caller's retry after a refusal): each arm
+        // carries it as its last column, so its DISTINCT / aggregation keys
+        // by the outer row; dropped after the UNION, below.
+        let (scope, input, carry) = match &rowid {
+            Some((name, var)) => {
+                let mut s = scope;
+                s.insert(name, *var);
+                (
+                    s,
+                    BoundOp::RowId {
+                        input: Box::new(input),
+                        var: *var,
+                    },
+                    Some(vec![name.clone()]),
+                )
+            }
+            None => (scope, input, None),
+        };
         let prefix_ops = Self::op_depth(&input);
         let mut first: Option<Vec<(String, VarId)>> = None;
         let mut arms = Vec::new();
         let mut arm_columns = Vec::new();
         for arm in std::iter::once(&q.first).chain(q.unions.iter().map(|(_, q)| q)) {
-            let (plan, _, cols) =
-                self.bind_clauses_from(arm, Some((scope.clone(), input.clone())), None)?;
-            if let Some(why) =
-                Self::inexact_union_arm(&plan, Self::op_depth(&plan) - prefix_ops, single)
-            {
+            let (plan, _, cols) = self.bind_clauses_from(
+                arm,
+                Some((scope.clone(), input.clone())),
+                carry.clone(),
+                false,
+            )?;
+            if let Some(why) = Self::inexact_union_arm(
+                &plan,
+                Self::op_depth(&plan) - prefix_ops,
+                single,
+                rowid.is_some(),
+            ) {
                 return Err(BindError::Unsupported(why));
             }
-            if let Some(p) = Self::final_projection(&plan) {
-                let groups_outer = p
-                    .items
-                    .iter()
-                    .any(|i| !i.aggregate && scope.entries().iter().any(|(_, v)| *v == i.var));
-                if p.aggregates() && !groups_outer && !single {
-                    return Err(BindError::Unsupported(
-                        "a CALL { } subquery with UNION whose arm aggregates over several \
-                         outer rows without returning an outer name"
-                            .to_string(),
-                    ));
-                }
-            }
+            // The row number stays a UNION column (each arm's last): the
+            // lowering's arm shapes are its RETURN items'. It is dropped
+            // by a projection after the UNION, below.
             let Some(names) = &first else {
                 arm_columns.push(cols.iter().map(|(_, v)| *v).collect());
                 first = Some(cols);
@@ -1363,43 +1523,97 @@ impl Binder {
         for (name, var) in &columns {
             out.insert(name, *var);
         }
-        Ok((
-            BoundOp::Union {
-                arms,
-                arm_columns,
-                all,
-            },
-            out,
-        ))
-    }
-
-    /// The RETURN a `CALL { }` arm ends in (under its SKIP / LIMIT).
-    fn final_projection(op: &BoundOp) -> Option<&Projection> {
-        match op {
-            BoundOp::Project { projection, .. } => Some(projection),
-            BoundOp::Sort { input, .. }
-            | BoundOp::Skip { input, .. }
-            | BoundOp::Limit { input, .. } => Self::final_projection(input),
-            _ => None,
+        let union = BoundOp::Union {
+            arms,
+            arm_columns,
+            all,
+        };
+        // Drop the row number (a UNION column above) from the scope.
+        if let Some((rowid_name, _)) = &rowid {
+            let mut items = Vec::new();
+            let mut dropped = Scope::default();
+            for (name, var) in &columns {
+                if name == rowid_name {
+                    continue;
+                }
+                let b = self.binding(*var).clone();
+                let item_var = self.new_binding(
+                    Some(name),
+                    b.kind.clone(),
+                    b.nullable,
+                    BindingSource::Projection {
+                        clause: self.clause,
+                        of: Some(*var),
+                    },
+                );
+                items.push(ProjItem {
+                    var: item_var,
+                    name: name.clone(),
+                    expr: LogicalExpr::TableAlias(TableAlias(var.name())),
+                    aggregate: false,
+                    carried: false,
+                });
+                dropped.insert(name, item_var);
+            }
+            return Ok((
+                BoundOp::Project {
+                    input: Box::new(union),
+                    projection: Projection {
+                        kind: ProjectionKind::With,
+                        distinct: false,
+                        items,
+                        order_by: Vec::new(),
+                        skip: None,
+                        limit: None,
+                        filter: None,
+                    },
+                },
+                dropped,
+            ));
         }
+        Ok((union, out))
     }
 
     /// Why a UNION arm's row-shaping clauses are not per outer row, if they
     /// are not: the arm is lowered once over all the outer rows. `body_ops`
     /// stops at the outer plan, which is evaluated once as Neo4j does.
-    fn inexact_union_arm(op: &BoundOp, body_ops: usize, single: bool) -> Option<String> {
+    fn inexact_union_arm(
+        op: &BoundOp,
+        body_ops: usize,
+        single: bool,
+        rowid: bool,
+    ) -> Option<String> {
         if body_ops == 0 {
             return None;
         }
         let rest = body_ops - 1;
         match op {
             BoundOp::Project { input, projection } => {
-                if !single && projection.distinct {
+                // With a carried row number the arm's DISTINCT keys by it:
+                // one evaluation per outer row, duplicates included.
+                if !single && !rowid && projection.distinct {
                     return Some(
                         "a CALL { } subquery with UNION whose arm is DISTINCT over several \
                          outer rows"
                             .to_string(),
                     );
+                }
+                if !single && projection.aggregates() {
+                    if !projection.items.iter().any(|i| !i.aggregate && !i.carried) {
+                        return Some(
+                            "a CALL { } subquery with UNION whose arm aggregates with no \
+                             grouping key over several outer rows: for a row with no match \
+                             it returns one row (count 0), an inlined arm none"
+                                .to_string(),
+                        );
+                    }
+                    if !rowid {
+                        return Some(
+                            "a CALL { } subquery with UNION whose arm aggregates over several \
+                             outer rows"
+                                .to_string(),
+                        );
+                    }
                 }
                 if !single && (projection.skip.is_some() || projection.limit.is_some()) {
                     return Some(
@@ -1408,7 +1622,7 @@ impl Binder {
                             .to_string(),
                     );
                 }
-                Self::inexact_union_arm(input, rest, single)
+                Self::inexact_union_arm(input, rest, single, rowid)
             }
             BoundOp::Skip { input, .. } | BoundOp::Limit { input, .. } => {
                 if !single {
@@ -1418,7 +1632,7 @@ impl Binder {
                             .to_string(),
                     );
                 }
-                Self::inexact_union_arm(input, rest, single)
+                Self::inexact_union_arm(input, rest, single, rowid)
             }
             BoundOp::Match { input, .. }
             | BoundOp::Unwind { input, .. }
@@ -1427,10 +1641,13 @@ impl Binder {
             | BoundOp::Call { input, .. }
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
-            | BoundOp::Dijkstra { input, .. } => Self::inexact_union_arm(input, rest, single),
+            | BoundOp::RowId { input, .. }
+            | BoundOp::Dijkstra { input, .. } => {
+                Self::inexact_union_arm(input, rest, single, rowid)
+            }
             BoundOp::Union { arms, .. } => arms
                 .iter()
-                .find_map(|a| Self::inexact_union_arm(a, rest, single)),
+                .find_map(|a| Self::inexact_union_arm(a, rest, single, rowid)),
             BoundOp::Unit | BoundOp::Input { .. } => None,
         }
     }
@@ -1451,6 +1668,7 @@ impl Binder {
             | BoundOp::Skip { input, .. }
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
+            | BoundOp::RowId { input, .. }
             | BoundOp::Dijkstra { input, .. } => Self::at_most_one_row(input),
             BoundOp::Limit { input, count } => *count <= 1 || Self::at_most_one_row(input),
             // A cross join: one row iff each side has one.
@@ -1478,6 +1696,7 @@ impl Binder {
             | BoundOp::Call { input, .. }
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
+            | BoundOp::RowId { input, .. }
             | BoundOp::Dijkstra { input, .. } => 1 + Self::op_depth(input),
             BoundOp::Input { .. } => 1,
             BoundOp::Union { arms, .. } => 1 + arms.iter().map(Self::op_depth).max().unwrap_or(0),
@@ -1499,6 +1718,7 @@ impl Binder {
         body_ops: usize,
         single: bool,
         outer_distinct: bool,
+        rowid: bool,
     ) -> Option<String> {
         if body_ops == 0 {
             return None;
@@ -1506,7 +1726,10 @@ impl Binder {
         let rest = body_ops - 1;
         match op {
             BoundOp::Project { input, projection } => {
-                if !single && projection.distinct {
+                // With a carried row number DISTINCT keys by it, and an
+                // aggregate groups by it: one evaluation per outer row,
+                // duplicate outer rows included.
+                if !single && !rowid && projection.distinct {
                     return Some(
                         "a CALL { } subquery that is DISTINCT over several outer rows".to_string(),
                     );
@@ -1528,7 +1751,7 @@ impl Binder {
                                 .to_string(),
                         );
                     }
-                    if !single && !outer_distinct {
+                    if !single && !outer_distinct && !rowid {
                         return Some(
                             "a CALL { } subquery that aggregates over several outer rows that \
                              may repeat"
@@ -1536,7 +1759,7 @@ impl Binder {
                         );
                     }
                 }
-                Self::inexact_correlated_body(input, rest, single, outer_distinct)
+                Self::inexact_correlated_body(input, rest, single, outer_distinct, rowid)
             }
             BoundOp::Skip { input, .. } | BoundOp::Limit { input, .. } => {
                 if !single {
@@ -1545,28 +1768,29 @@ impl Binder {
                             .to_string(),
                     );
                 }
-                Self::inexact_correlated_body(input, rest, single, outer_distinct)
+                Self::inexact_correlated_body(input, rest, single, outer_distinct, rowid)
             }
             BoundOp::Sort { input, .. } => {
                 if !single {
                     return Some(ORDER_BY_OVER_SEVERAL_ROWS.to_string());
                 }
-                Self::inexact_correlated_body(input, rest, single, outer_distinct)
+                Self::inexact_correlated_body(input, rest, single, outer_distinct, rowid)
             }
             BoundOp::Match { input, .. }
             | BoundOp::Unwind { input, .. }
             | BoundOp::Filter { input, .. }
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
+            | BoundOp::RowId { input, .. }
             | BoundOp::Dijkstra { input, .. } => {
-                Self::inexact_correlated_body(input, rest, single, outer_distinct)
+                Self::inexact_correlated_body(input, rest, single, outer_distinct, rowid)
             }
             BoundOp::Input { .. } => None,
-            BoundOp::Union { arms, .. } => arms
-                .iter()
-                .find_map(|a| Self::inexact_correlated_body(a, rest, single, outer_distinct)),
+            BoundOp::Union { arms, .. } => arms.iter().find_map(|a| {
+                Self::inexact_correlated_body(a, rest, single, outer_distinct, rowid)
+            }),
             BoundOp::Call { input, .. } => {
-                Self::inexact_correlated_body(input, rest, single, outer_distinct)
+                Self::inexact_correlated_body(input, rest, single, outer_distinct, rowid)
             }
             BoundOp::Unit => None,
         }

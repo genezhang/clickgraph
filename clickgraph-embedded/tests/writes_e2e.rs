@@ -48,6 +48,17 @@ graph_schema:
         name: full_name
         age: age
         score: score
+        h: h
+        hm: hm
+        f1: f1
+        f2: f2
+        f3: f3
+        b1: b1
+        n1: n1
+        born: born
+        l1: l1
+      property_types:
+        born: date
   edges:
     - type: KNOWS
       database: default
@@ -369,6 +380,301 @@ fn computed_set_values_are_type_checked() {
         .or_else(|| score.as_i64().map(|v| v as f64))
         .expect("score is numeric");
     assert_eq!(score, 41.0);
+}
+
+/// A CREATE in a statement that reads rows takes what the same CREATE of
+/// literals takes (#1681): text that spells a date into a date column,
+/// text that does not is an error, and a list into an undeclared column is
+/// its text and sets no type.
+#[test]
+fn create_from_rows_takes_date_text_and_lists_as_literals_are_taken() {
+    let Some(conn) = conn() else { return };
+    let read = |id: &str, property: &str| {
+        let q = format!("MATCH (a:Person) WHERE a.person_id = '{id}' RETURN a.{property} AS v");
+        let mut result = conn.query(&q).unwrap_or_else(|e| panic!("{q}: {e}"));
+        format!("{:?}", result.next().expect("one row").get("v").unwrap())
+    };
+    conn.query("CREATE (:Person {person_id: 'rowdate0', born: '2024-03-15', l1: [1, 2]})")
+        .expect("literals");
+    for (id, rows, value) in [
+        ("rowdate1", "UNWIND ['2024-03-15'] AS s", "s"),
+        ("rowdate2", "UNWIND [1] AS x", "'2024-03-15'"),
+        ("rowdate3", "UNWIND ['2024-03-15'] AS s", "date(s)"),
+    ] {
+        let create = format!("{rows} CREATE (:Person {{person_id: '{id}', born: {value}}})");
+        conn.query(&create)
+            .unwrap_or_else(|e| panic!("{create}: {e}"));
+        assert_eq!(read(id, "born"), read("rowdate0", "born"), "{create}");
+    }
+    conn.query("UNWIND [1] AS x CREATE (:Person {person_id: 'rowdate4', l1: [x, 2]})")
+        .expect("a list into an undeclared column");
+    assert_eq!(read("rowdate4", "l1"), read("rowdate0", "l1"));
+    let err = conn
+        .query(
+            "UNWIND ['2024-03-15', 'soon'] AS s CREATE (:Person {person_id: 'rowdate_' + s, born: s})",
+        )
+        .expect_err("text that is no date into a date column");
+    assert!(err.to_string().contains("property type mismatch"), "{err}");
+    assert_eq!(
+        count(
+            &conn,
+            "MATCH (a:Person) WHERE a.person_id STARTS WITH 'rowdate_' RETURN count(a) AS c"
+        ),
+        0,
+        "nothing written"
+    );
+}
+
+/// #1665b: CREATE values sourced from a variable or a column are typed
+/// before writing, per record, with whole-statement atomicity (the
+/// statement validates before any INSERT runs, as every other write):
+/// a string unwound or read off another node into the integer `age`
+/// is an error and writes nothing; integers unwound into the
+/// undeclared `h` set its type on the first row (read back as
+/// integers, a later string mismatches by the existing rule); a
+/// mixed unwound list into the undeclared `hm` errors on the later
+/// row with nothing written; NULL stays allowed; a same-type
+/// cross-node CREATE runs. (`h`/`hm` are written only here.)
+#[test]
+fn create_values_from_variables_and_columns_are_type_checked() {
+    let Some(conn) = conn() else { return };
+    person(&conn, "cv1", 30);
+
+    // Row 1: UNWIND strings into the integer age.
+    let err = conn
+        .query("UNWIND ['a', 'b'] AS s CREATE (:Person {person_id: 'cv_r1_' + s, age: s})")
+        .expect_err("a string unwound into the integer age column");
+    assert!(err.to_string().contains("property type mismatch"), "{err}");
+    assert!(err.to_string().contains("has string"), "{err}");
+    assert_eq!(
+        count(
+            &conn,
+            "MATCH (a:Person) WHERE a.person_id STARTS WITH 'cv_r1_' RETURN count(a) AS c"
+        ),
+        0,
+        "nothing written"
+    );
+
+    // Row 2: a cross-node string into the integer age.
+    let err = conn
+        .query(
+            "MATCH (p:Person) WHERE p.person_id = 'cv1' \
+             CREATE (:Person {person_id: 'cv2', age: p.name})",
+        )
+        .expect_err("a computed string into the integer age column");
+    assert!(err.to_string().contains("property type mismatch"), "{err}");
+    assert_eq!(
+        count(
+            &conn,
+            "MATCH (a:Person) WHERE a.person_id = 'cv2' RETURN count(a) AS c"
+        ),
+        0,
+        "nothing written"
+    );
+
+    // Same-type cross-node CREATE runs.
+    conn.query(
+        "MATCH (p:Person) WHERE p.person_id = 'cv1' \
+         CREATE (:Person {person_id: 'cv3', age: p.age})",
+    )
+    .expect("an integer read off a node into the integer age column");
+    let mut result = conn
+        .query("MATCH (a:Person) WHERE a.person_id = 'cv3' RETURN a.age AS v")
+        .expect("read back");
+    assert_eq!(result.next().unwrap().get("v").unwrap().as_i64(), Some(30));
+
+    // NULL read off a node into the integer age stays allowed.
+    conn.query("CREATE (a:Person {person_id: 'cv_null', name: 'cv_null'})")
+        .expect("CREATE with no age");
+    conn.query(
+        "MATCH (p:Person) WHERE p.person_id = 'cv_null' \
+         CREATE (:Person {person_id: 'cv_n1', age: p.age})",
+    )
+    .expect("NULL into the integer age column");
+    assert_eq!(
+        count(
+            &conn,
+            "MATCH (a:Person) WHERE a.person_id = 'cv_n1' RETURN count(a) AS c"
+        ),
+        1
+    );
+
+    // Row 3: unwound integers set the undeclared `h` on the first row.
+    conn.query("UNWIND [3, 4] AS i CREATE (:Person {person_id: 'cv_u' + toString(i), h: i})")
+        .expect("integers unwound into the undeclared h");
+    let mut result = conn
+        .query(
+            "MATCH (a:Person) WHERE a.person_id IN ['cv_u3', 'cv_u4'] \
+             RETURN a.h AS v ORDER BY a.person_id",
+        )
+        .expect("read back h");
+    assert_eq!(result.next().unwrap().get("v").unwrap().as_i64(), Some(3));
+    assert_eq!(result.next().unwrap().get("v").unwrap().as_i64(), Some(4));
+    // A later string into the now-integer h mismatches (existing rule).
+    let err = conn
+        .query("CREATE (a:Person {person_id: 'cv_u9', h: 'x'})")
+        .expect_err("a string into the integer h column");
+    assert!(err.to_string().contains("property type mismatch"), "{err}");
+
+    // Mixed unwound list into the undeclared `hm`: the later string
+    // errors, and the whole statement writes nothing.
+    let err = conn
+        .query("UNWIND [5, 'x'] AS i CREATE (:Person {person_id: 'cv_m' + toString(i), hm: i})")
+        .expect_err("a mixed list into an undeclared column");
+    assert!(err.to_string().contains("property type mismatch"), "{err}");
+    assert_eq!(
+        count(
+            &conn,
+            "MATCH (a:Person) WHERE a.person_id STARTS WITH 'cv_m' RETURN count(a) AS c"
+        ),
+        0,
+        "nothing written (whole statement)"
+    );
+}
+
+/// #1681 review rows: CREATE…SELECT values are typed by
+/// `DESCRIBE TABLE (<select>)`, never by reading the rows back as
+/// JSON (which turned `30.0` into an integer, `inf` into NULL and a
+/// Bool into 0/1, and cost seconds per large write). Each row uses
+/// its own undeclared column (`f1`/`f2`/`f3`/`b1`/`n1`), written
+/// only here. The 200k row asserts completion under a loose 60 s
+/// bound (the INSERT…SELECT itself is sub-second on the review
+/// machine; this bound only catches a read-back regression, it is
+/// not a perf gate) plus the exact row count.
+#[test]
+fn create_select_values_take_describe_types() {
+    let Some(conn) = conn() else { return };
+    let numeric = |v: &clickgraph_embedded::Value| -> f64 {
+        v.as_f64()
+            .or_else(|| v.as_i64().map(|i| i as f64))
+            .unwrap_or_else(|| panic!("{v:?} is not numeric"))
+    };
+
+    // UNWIND [1.0, 2.5] into the undeclared f1: DESCRIBE says
+    // Float64, so both are stored (a JSON-read first value 1 would
+    // have set an integer column and refused the 2.5).
+    conn.query(
+        "UNWIND [1.0, 2.5] AS f CREATE (:Person {person_id: 'dt_f1_' + toString(f), f1: f})",
+    )
+    .expect("floats unwound into undeclared f1");
+    let mut result = conn
+        .query(
+            "MATCH (a:Person) WHERE a.person_id IN ['dt_f1_1', 'dt_f1_2.5'] \
+             RETURN a.f1 AS v ORDER BY a.person_id",
+        )
+        .expect("read back f1");
+    assert_eq!(numeric(result.next().unwrap().get("v").unwrap()), 1.0);
+    assert_eq!(numeric(result.next().unwrap().get("v").unwrap()), 2.5);
+
+    // A source score of 30.0 copied into the undeclared f2: DESCRIBE
+    // of the select is Float64 (the column's type), so f2 becomes a
+    // float column even though the value spells `30` in JSON — and
+    // a later literal 2.5 is stored, not refused. The source is
+    // seeded by an unwound float computation (30.5 - 0.5), not a
+    // bare `score: 30.0` literal: a whole-number float literal's
+    // first-value classification follows its SQL spelling (`30` →
+    // integer, the pre-existing literal path), which would race
+    // `computed_set_values_are_type_checked`'s 1.5 for which type
+    // `score` takes. Either order now sets/checks Float64, and the
+    // stored value is exactly 30.0.
+    conn.query(
+        "UNWIND [30.5] AS s \
+         CREATE (:Person {person_id: 'dt_src', name: 'dt_src', age: 30, score: s - 0.5})",
+    )
+    .expect("source node with a whole-number float score");
+    conn.query(
+        "MATCH (p:Person) WHERE p.person_id = 'dt_src' \
+         CREATE (:Person {person_id: 'dt_copy', f2: p.score})",
+    )
+    .expect("30.0 copied into undeclared f2");
+    conn.query("CREATE (a:Person {person_id: 'dt_half', f2: 2.5})")
+        .expect("2.5 into the float f2 column");
+    let mut result = conn
+        .query("MATCH (a:Person) WHERE a.person_id = 'dt_half' RETURN a.f2 AS v")
+        .expect("read back f2");
+    assert_eq!(numeric(result.next().unwrap().get("v").unwrap()), 2.5);
+
+    // p.score / 0.0 stored into the undeclared f3 is inf, not NULL:
+    // the value never crosses JSON on the way in.
+    conn.query(
+        "MATCH (p:Person) WHERE p.person_id = 'dt_src' \
+         CREATE (:Person {person_id: 'dt_inf', f3: p.score / 0.0})",
+    )
+    .expect("inf into undeclared f3");
+    assert_eq!(
+        count(
+            &conn,
+            "MATCH (a:Person) WHERE a.person_id = 'dt_inf' AND a.f3 > 1e307 RETURN count(a) AS c"
+        ),
+        1,
+        "f3 holds a huge non-NULL value"
+    );
+    // Read back through toString: a bare float read-back crosses
+    // the executor's JSONEachRow read path, which spells inf as
+    // Null for every read (pre-existing, unrelated to this write
+    // path — the predicate above already proves the stored value).
+    let mut result = conn
+        .query("MATCH (a:Person) WHERE a.person_id = 'dt_inf' RETURN toString(a.f3) AS v")
+        .expect("read back f3");
+    let inf = result.next().unwrap().get("v").unwrap().clone();
+    assert!(
+        matches!(inf.as_str(), Some("inf" | "Infinity" | "+inf")),
+        "f3 read back as inf, got {inf:?}"
+    );
+
+    // p.age > 7 into the undeclared b1: DESCRIBE says Nullable(Bool),
+    // so the column is Bool and the values read back true/false,
+    // not 0/1.
+    conn.query("CREATE (a:Person {person_id: 'dt_young', name: 'dt_young', age: 5})")
+        .expect("young source node");
+    conn.query(
+        "MATCH (p:Person) WHERE p.person_id = 'dt_src' \
+         CREATE (:Person {person_id: 'dt_b1', b1: p.age > 7})",
+    )
+    .expect("true into undeclared b1");
+    conn.query(
+        "MATCH (p:Person) WHERE p.person_id = 'dt_young' \
+         CREATE (:Person {person_id: 'dt_b0', b1: p.age > 7})",
+    )
+    .expect("false into undeclared b1");
+    let bool_of = |id: &str| -> bool {
+        let mut result = conn
+            .query(&format!(
+                "MATCH (a:Person) WHERE a.person_id = '{id}' RETURN a.b1 AS v"
+            ))
+            .expect("read back b1");
+        let v = result.next().unwrap().get("v").unwrap().clone();
+        v.as_bool()
+            .or_else(|| match v.as_str() {
+                Some("true") => Some(true),
+                Some("false") => Some(false),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("b1 read back neither Bool nor bool text: {v:?}"))
+    };
+    assert!(bool_of("dt_b1"), "age 30 > 7 reads back true");
+    assert!(!bool_of("dt_b0"), "age 5 > 7 reads back false");
+
+    // 200,000 unwound rows in one CREATE…SELECT: completes (bound
+    // above) with every row inserted; no row is materialized in Rust.
+    let start = std::time::Instant::now();
+    conn.query(
+        "UNWIND range(0, 199999) AS i \
+         CREATE (:Person {person_id: 'dt_p_' + toString(i), n1: i})",
+    )
+    .expect("200k unwound CREATE");
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(60),
+        "200k CREATE…SELECT took {elapsed:?}"
+    );
+    assert_eq!(
+        count(
+            &conn,
+            "MATCH (a:Person) WHERE a.person_id STARTS WITH 'dt_p_' RETURN count(a) AS c"
+        ),
+        200_000
+    );
 }
 
 /// A node with relationships is not deleted without DETACH (Neo4j's rule):

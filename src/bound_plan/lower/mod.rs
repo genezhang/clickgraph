@@ -2293,6 +2293,10 @@ impl<'s> Lowerer<'s> {
             BoundOp::Dijkstra { .. } => {
                 unsupported("gds.shortestPath.dijkstra.stream (host segment, #1585 slice 2)")
             }
+            BoundOp::RowId { input, var } => {
+                self.relation(input)?;
+                self.row_id(*var)
+            }
             BoundOp::Input { vars } => self.input_rows(vars),
             BoundOp::Union {
                 arms,
@@ -10113,6 +10117,36 @@ impl<'s> Lowerer<'s> {
         self.close_segment(body, exports, alias)
     }
 
+    /// `BoundOp::RowId`: the rows so far become a CTE exporting the scope
+    /// unchanged plus `var` = `row_number() OVER ()`, unique per row (its
+    /// value is never read, only grouped / made distinct by). The rows'
+    /// order travels as in [`Self::page`].
+    fn row_id(&mut self, var: VarId) -> Result<(), LowerError> {
+        self.finish_relation()?;
+        let alias = self.next_cte_alias();
+        let order_by =
+            match &self.order {
+                RowOrder::Keys(keys) => keys.clone(),
+                RowOrder::Unordered => Vec::new(),
+                RowOrder::Lost => return unsupported(
+                    "a CALL { } subquery over ordered rows after DISTINCT, aggregation or UNWIND",
+                ),
+            };
+        let mut body = Body {
+            order_by,
+            ..Body::default()
+        };
+        let mut exports = Exports::default();
+        self.export_scope(&alias, &mut body, &mut exports)?;
+        body.select.push(select(
+            RenderExpr::Raw("row_number() OVER ()".to_string()),
+            &var.name(),
+        ));
+        exports.values.push((var, col_at(&alias, &var.name())));
+        self.grouped_with = None;
+        self.close_segment(body, exports, alias)
+    }
+
     /// A free-standing SKIP / LIMIT: the rows so far, in their order, become
     /// a CTE exporting the scope unchanged.
     fn page(&mut self, skip: Option<i64>, limit: Option<i64>) -> Result<(), LowerError> {
@@ -11168,6 +11202,7 @@ fn constraint_reads(stmt: &BoundStatement, schema: &GraphSchema) -> Vec<LogicalE
             | BoundOp::Limit { input, .. }
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
+            | BoundOp::RowId { input, .. }
             | BoundOp::Dijkstra { input, .. } => walk(input, out),
             BoundOp::Call { input, plan, .. } => {
                 walk(input, out);
@@ -11286,7 +11321,9 @@ pub(crate) fn op_exprs<'a>(op: &'a BoundOp, out: &mut Vec<&'a LogicalExpr>) {
             op_exprs(input, out);
             out.push(predicate);
         }
-        BoundOp::Skip { input, .. } | BoundOp::Limit { input, .. } => op_exprs(input, out),
+        BoundOp::Skip { input, .. }
+        | BoundOp::Limit { input, .. }
+        | BoundOp::RowId { input, .. } => op_exprs(input, out),
         BoundOp::Call { input, plan, .. } => {
             op_exprs(input, out);
             op_exprs(plan, out);
@@ -11382,6 +11419,7 @@ fn demand(stmt: &BoundStatement, extra: &[LogicalExpr]) -> HashMap<VarId, BTreeS
             | BoundOp::Limit { input, .. }
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
+            | BoundOp::RowId { input, .. }
             | BoundOp::Dijkstra { input, .. } => pass_through(input, out),
             BoundOp::Call { input, plan, .. } => {
                 pass_through(input, out);
@@ -11419,6 +11457,7 @@ fn demand(stmt: &BoundStatement, extra: &[LogicalExpr]) -> HashMap<VarId, BTreeS
             | BoundOp::Limit { input, .. }
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
+            | BoundOp::RowId { input, .. }
             | BoundOp::Dijkstra { input, .. } => keyed(input, out),
             BoundOp::Call { input, plan, .. } => {
                 keyed(input, out);
@@ -11457,6 +11496,7 @@ fn demand(stmt: &BoundStatement, extra: &[LogicalExpr]) -> HashMap<VarId, BTreeS
             | BoundOp::Limit { input, .. }
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
+            | BoundOp::RowId { input, .. }
             | BoundOp::Dijkstra { input, .. } => union_arms(input, out),
             BoundOp::Call { input, plan, .. } => {
                 union_arms(input, out);
@@ -11667,6 +11707,7 @@ fn element_contexts(op: &BoundOp) -> Vec<&LogicalExpr> {
         | BoundOp::Limit { input, .. }
         | BoundOp::ProjectGraph { input, .. }
         | BoundOp::DropGraph { input, .. }
+        | BoundOp::RowId { input, .. }
         | BoundOp::Dijkstra { input, .. } => element_contexts(input),
         BoundOp::Input { .. } => Vec::new(),
         BoundOp::Call { input, plan, .. } => element_contexts(input)
@@ -11697,6 +11738,7 @@ fn projected_items(op: &BoundOp) -> HashMap<VarId, &LogicalExpr> {
             | BoundOp::Limit { input, .. }
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
+            | BoundOp::RowId { input, .. }
             | BoundOp::Dijkstra { input, .. } => walk(input, out),
             BoundOp::Call { input, plan, .. } => {
                 walk(input, out);
@@ -11725,6 +11767,7 @@ fn union_outputs(op: &BoundOp) -> HashSet<VarId> {
             | BoundOp::Limit { input, .. }
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
+            | BoundOp::RowId { input, .. }
             | BoundOp::Dijkstra { input, .. } => walk(input, out),
             BoundOp::Call { input, plan, .. } => {
                 walk(input, out);
@@ -11761,6 +11804,7 @@ fn unwound_lists(op: &BoundOp) -> HashMap<VarId, &LogicalExpr> {
             | BoundOp::Limit { input, .. }
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
+            | BoundOp::RowId { input, .. }
             | BoundOp::Dijkstra { input, .. } => walk(input, out),
             BoundOp::Call { input, plan, .. } => {
                 walk(input, out);
@@ -11910,6 +11954,7 @@ fn order_demands(op: &BoundOp, subqueries: &[Subquery]) -> OrderDemands {
             }
             BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
+            | BoundOp::RowId { input, .. }
             | BoundOp::Dijkstra { input, .. } => walk(input, relied, out, all, subqueries),
             BoundOp::Input { .. } => {}
             // A MATCH leaves its rows in no order (`Lowerer::relation`).
@@ -12065,6 +12110,7 @@ fn pattern_parts(op: &BoundOp) -> Vec<&PatternPart> {
         | BoundOp::Limit { input, .. }
         | BoundOp::ProjectGraph { input, .. }
         | BoundOp::DropGraph { input, .. }
+        | BoundOp::RowId { input, .. }
         | BoundOp::Dijkstra { input, .. } => pattern_parts(input),
         BoundOp::Input { .. } => Vec::new(),
         BoundOp::Call { input, plan, .. } => pattern_parts(input)

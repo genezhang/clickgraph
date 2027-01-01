@@ -45,6 +45,22 @@ pub trait QueryExecutor: Send + Sync {
         role: Option<&str>,
     ) -> Result<Vec<Value>, ExecutorError>;
 
+    /// [`Self::execute_json`] with per-statement settings applied to
+    /// this one statement only (e.g. a raised `max_query_size` for a
+    /// large spliced fan-in payload — a trailing SQL `SETTINGS` clause
+    /// reaches it too late, as the parser enforces the limit while
+    /// scanning). Backends that cannot apply settings per statement
+    /// ignore them (the default).
+    async fn execute_json_with_settings(
+        &self,
+        sql: &str,
+        role: Option<&str>,
+        settings: &[(String, String)],
+    ) -> Result<Vec<Value>, ExecutorError> {
+        let _ = settings;
+        self.execute_json(sql, role).await
+    }
+
     /// Execute SQL and return output as a plain-text string.
     ///
     /// `format` is the ClickHouse output format name, e.g. `"Pretty"`, `"CSV"`,

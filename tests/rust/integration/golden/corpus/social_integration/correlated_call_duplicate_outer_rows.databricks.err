@@ -1,1 +1,0 @@
-not supported: a CALL { } subquery that aggregates over several outer rows that may repeat

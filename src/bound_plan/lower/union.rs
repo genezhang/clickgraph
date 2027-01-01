@@ -521,6 +521,7 @@ fn arm_bindings(arm: &BoundOp) -> (HashMap<VarId, &LogicalExpr>, HashMap<VarId, 
             | BoundOp::Limit { input, .. }
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
+            | BoundOp::RowId { input, .. }
             | BoundOp::Dijkstra { input, .. }
             | BoundOp::Filter { input, .. } => op = Some(input.as_ref()),
             BoundOp::Unit | BoundOp::Union { .. } | BoundOp::Input { .. } => op = None,

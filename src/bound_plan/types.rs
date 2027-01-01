@@ -262,6 +262,12 @@ pub enum BoundOp {
         expr: LogicalExpr,
         var: VarId,
     },
+    /// A synthetic per-row number over the input rows (`row_number() OVER
+    /// ()`), bound to `var`: inserted by the binder before a correlated
+    /// `CALL { }` body whose DISTINCT / aggregation would otherwise fold
+    /// duplicate outer rows together, so the body groups by the row, not
+    /// by the outer values. Dropped by the projection after the body.
+    RowId { input: Box<BoundOp>, var: VarId },
     /// `CALL { <query> }`: the body `plan` (ending in RETURN) is evaluated
     /// once per input row; its `outputs` (name, binding) join the scope.
     /// This slice's body reads no outer variable.
@@ -294,14 +300,17 @@ pub enum BoundOp {
     /// `CALL gds.shortestPath.dijkstra.stream(graph, config)` (#1585
     /// slice 2): a per-row host segment over the projection's CSR, with
     /// declared typed outputs (`index` BIGINT, `totalCost` DOUBLE, …) the
-    /// next stage's typing reads (`SegType`).
+    /// next stage's typing reads (`SegType`). Each output keeps the
+    /// canonical name the procedure produces beside the bound name a
+    /// `YIELD … AS …` alias introduced: the executor fills rows by the
+    /// canonical name, downstream clauses read the bound one.
     Dijkstra {
         input: Box<BoundOp>,
         graph: LogicalExpr,
         source: LogicalExpr,
         target: LogicalExpr,
         weight_property: Option<String>,
-        outputs: Vec<(String, VarId, SegType)>,
+        outputs: Vec<(String, String, VarId, SegType)>,
     },
     /// Materialized rows an executor stage hands the next SQL stage
     /// (#1585 slice 2): the executor splices their values into the stage
