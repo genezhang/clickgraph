@@ -36,6 +36,16 @@ struct Cli {
     #[arg(long, env = "CG_SCHEMA", global = true)]
     schema: Option<String>,
 
+    /// ClickGraph server URL for schema export/import (e.g. http://localhost:7475)
+    #[arg(long, env = "CG_SERVER", global = true)]
+    server: Option<String>,
+
+    /// Principal name sent to the server as the X-ClickGraph-Principal
+    /// header (required by schema export/import when the server has
+    /// RBAC on — export needs admin, import needs admin)
+    #[arg(long, env = "CG_PRINCIPAL", global = true)]
+    principal: Option<String>,
+
     /// ClickHouse URL for query execution (e.g. http://localhost:8123)
     #[arg(long, env = "CG_CLICKHOUSE_URL", global = true)]
     clickhouse: Option<String>,
@@ -207,6 +217,46 @@ enum SchemaCommands {
         out: Option<String>,
     },
 
+    /// Export every schema registered on the server (--server) into ONE
+    /// JSON bundle file ({format_version, schemas:[{name, config}]},
+    /// sorted by name; hard caps: 1000 schemas, 16 MiB — past them the
+    /// export fails loudly, never truncated).
+    ///
+    /// Drift note: the bundle contains schema TEXT only. It carries no
+    /// graph data — backing up the data stays ClickHouse's job.
+    Export {
+        /// Bundle file to write
+        file: String,
+
+        /// Also bundle the `default` schema (an alias of the server's
+        /// config-file schema; excluded by default so a bundle cannot
+        /// silently retarget the import server's unqualified queries)
+        #[arg(long)]
+        include_default: bool,
+    },
+
+    /// Import a schema bundle (see `cg schema export`) into the server
+    /// (--server): validates format_version/caps, then POSTs each schema
+    /// to /schemas/load sequentially, reporting ok/fail per schema and
+    /// exiting non-zero if any failed, including a schema the server
+    /// loaded but reported `persisted: false`. Schema text only — no
+    /// data moves.
+    Import {
+        /// Bundle file to load
+        file: String,
+
+        /// Parse and validate every schema locally (full schema parse,
+        /// no server), list what would load, but POST nothing
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Allow a `default` schema in the bundle (an alias of the
+        /// target server's config-file schema — importing it replaces
+        /// what unqualified queries run against; refused by default)
+        #[arg(long)]
+        include_default: bool,
+    },
+
     /// Show the diff between two schema YAML files
     Diff {
         /// First schema file (old)
@@ -225,6 +275,8 @@ async fn main() -> Result<()> {
     clickgraph::server::query_context::set_wide_numbers_as_text(cli.wide_numbers_as_text);
     let cfg = CgConfig::load(
         &cli.schema,
+        &cli.server,
+        &cli.principal,
         &cli.clickhouse,
         cli.ch_user.as_deref(),
         cli.ch_password.as_deref(),
@@ -317,6 +369,19 @@ async fn main() -> Result<()> {
                     &cfg,
                 )
                 .await?;
+            }
+            SchemaCommands::Export {
+                file,
+                include_default,
+            } => {
+                commands::bundle::run_export(&file, include_default, &cfg).await?;
+            }
+            SchemaCommands::Import {
+                file,
+                dry_run,
+                include_default,
+            } => {
+                commands::bundle::run_import(&file, dry_run, include_default, &cfg).await?;
             }
             SchemaCommands::Diff { old, new } => {
                 commands::schema::run_diff(&old, &new)?;

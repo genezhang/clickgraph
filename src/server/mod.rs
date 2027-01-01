@@ -12,9 +12,9 @@ use axum::{
 };
 use clickhouse::Client;
 use handlers::{
-    delete_schema_handler, discover_prompt_handler, draft_handler, get_schema_handler,
-    health_check, introspect_handler, list_schemas_handler, load_schema_handler, query_handler,
-    ready_check,
+    capabilities_handler, delete_schema_handler, discover_prompt_handler, draft_handler,
+    get_schema_handler, health_check, introspect_handler, list_schemas_handler,
+    load_schema_handler, query_handler, ready_check,
 };
 use sql_generation_handler::sql_generation_handler;
 use tower_http::catch_panic::CatchPanicLayer;
@@ -535,6 +535,7 @@ pub fn build_router(app_state: AppState, config: &ServerConfig) -> Router {
     let mut app = Router::new()
         .route("/health", get(health_check))
         .route("/ready", get(ready_check))
+        .route("/capabilities", get(capabilities_handler))
         .route("/query", post(query_handler))
         .route("/query/sql", post(sql_generation_handler))
         .route("/schemas", get(list_schemas_handler))

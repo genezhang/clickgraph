@@ -10,6 +10,11 @@ use crate::DialectArg;
 #[derive(Debug, Default)]
 pub struct CgConfig {
     pub schema_path: Option<String>,
+    pub server_url: Option<String>,
+    /// Principal name presented to an RBAC-enabled server as the
+    /// `X-ClickGraph-Principal` header (schema bundle export/import).
+    /// Unset = anonymous, which an RBAC server rejects.
+    pub principal: Option<String>,
     pub clickhouse_url: Option<String>,
     pub ch_user: String,
     pub ch_password: String,
@@ -65,6 +70,8 @@ struct FileConfig {
     #[serde(default)]
     schema: FileSchemaSection,
     #[serde(default)]
+    server: FileServerSection,
+    #[serde(default)]
     clickhouse: FileClickHouseSection,
     #[serde(default)]
     dialect: Option<String>,
@@ -77,6 +84,12 @@ struct FileConfig {
 #[derive(Debug, Deserialize, Default)]
 struct FileSchemaSection {
     path: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct FileServerSection {
+    url: Option<String>,
+    principal: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -109,8 +122,12 @@ struct FileDatabricksSection {
 }
 
 impl CgConfig {
+    // One parameter per CLI/env source (matches the flag list in main.rs).
+    #[allow(clippy::too_many_arguments)]
     pub fn load(
         schema: &Option<String>,
+        server: &Option<String>,
+        principal: &Option<String>,
         clickhouse: &Option<String>,
         ch_user: Option<&str>,
         ch_password: Option<&str>,
@@ -121,6 +138,18 @@ impl CgConfig {
 
         // Schema path: CLI flag > env (already handled by clap) > config file
         let schema_path = schema.clone().or_else(|| file_cfg.schema.path.clone());
+
+        // ClickGraph server URL (schema export/import): CLI flag > env
+        // (CG_SERVER, already handled by clap) > config file. No default:
+        // bundle commands fail loudly without one.
+        let server_url = server.clone().or_else(|| file_cfg.server.url.clone());
+
+        // Principal (RBAC header): CLI flag > env (CG_PRINCIPAL, already
+        // handled by clap) > config file. An empty value is no principal.
+        let principal = principal
+            .clone()
+            .filter(|p| !p.trim().is_empty())
+            .or_else(|| file_cfg.server.principal.clone());
 
         // ClickHouse URL: CLI flag > env > config file
         let clickhouse_url = clickhouse
@@ -224,6 +253,8 @@ impl CgConfig {
 
         Ok(CgConfig {
             schema_path,
+            server_url,
+            principal,
             clickhouse_url,
             ch_user,
             ch_password,

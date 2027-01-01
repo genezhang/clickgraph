@@ -21,6 +21,9 @@ cg --clickhouse <url> schema validate [<file>] --data [--sample N] [--max-rows M
 cg --check-node-properties query ...                  # fail a read of an embedded node's property whose rows disagree
 cg --datetime-iso8601 query ...                         # DateTime values as ISO-8601 (2024-03-15T10:30:00Z); opt-in, #1068
 cg schema discover --clickhouse <url> --database <db> --out <file>  # LLM-assisted schema gen
+cg --server <url> schema export <bundle.json>         # All server schemas → one sorted JSON bundle (schema text only; caps 1000 schemas / 16 MiB; `default` alias skipped unless --include-default)
+cg --server <url> schema import [--dry-run] [--include-default] <bundle.json>  # POST each bundle schema to /schemas/load, per-schema ok/fail (persisted:false fails); --dry-run fully parses locally, posts nothing
+cg --principal <name> schema export/import            # X-ClickGraph-Principal header for RBAC servers (or CG_PRINCIPAL env)
 cg schema diff <old.yaml> <new.yaml>                  # Node/relationship diff
 ```
 
@@ -182,6 +185,8 @@ max_tokens = 8192
 | Variable | Purpose |
 |---|---|
 | `CG_SCHEMA` | Default schema YAML path |
+| `CG_SERVER` | ClickGraph server URL (schema export/import; also `--server` / `[server].url` in config.toml) |
+| `CG_PRINCIPAL` | Principal for the `X-ClickGraph-Principal` header on bundle export/import (also `--principal` / `[server].principal`) |
 | `CG_CLICKHOUSE_URL` | ClickHouse URL for `cg query` |
 | `CG_CLICKHOUSE_USER` / `CG_CLICKHOUSE_PASSWORD` | ClickHouse credentials |
 | `CG_CLICKHOUSE_DATABASE` | Target database |
