@@ -276,6 +276,20 @@ pub enum BoundOp {
         plan: Box<BoundOp>,
         outputs: Vec<(String, VarId)>,
     },
+    /// `CALL db.index.vector/fulltext.queryNodes(…) YIELD node, score`
+    /// inside a query (#1678 rework): `raw_sql` is the standalone
+    /// builder's SQL over the index's table (top-k ordered by distance,
+    /// schema filter included), cross joined to the input rows by the
+    /// lowering, so the top-k replicates per input row. `node` is the
+    /// yielded node (a scan over that SQL's rows), `score` its score
+    /// column. The arguments are row-invariant by construction (the
+    /// binder resolves literals and `$parameter`s only).
+    Search {
+        input: Box<BoundOp>,
+        raw_sql: String,
+        node: VarId,
+        score: VarId,
+    },
     /// `CALL gds.graph.project.cypher(name, nodeQuery, relQuery)` (#1585
     /// slice 2): a host segment generating no SQL. The two Cypher strings
     /// are bound against the schema as statements of their own; the

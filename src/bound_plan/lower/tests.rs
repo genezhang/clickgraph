@@ -16916,6 +16916,251 @@ fn databricks_subgraph_nodes_walk_spellings() {
     );
 }
 
+/// #1678 rework schema: `Article`/`Tag`/`HAS_TAG` all carry a
+/// `hidden`-family `filter:`; a cosine vector index and a standard
+/// full-text index sit on `Article`.
+fn articles() -> GraphSchema {
+    GraphSchemaConfig::from_yaml_str(
+        r#"
+name: search_lowers
+graph_schema:
+  nodes:
+    - label: Article
+      database: db
+      table: article
+      node_id: id
+      filter: "hidden = 0"
+      property_mappings: { id: id, title: title, hidden: hidden, embedding: embedding }
+    - label: Tag
+      database: db
+      table: tag
+      node_id: id
+      filter: "hidden = 0"
+      property_mappings: { id: id, name: name, hidden: hidden }
+  edges:
+    - type: HAS_TAG
+      database: db
+      table: article_has_tag
+      from_id: article_id
+      to_id: tag_id
+      from_node: Article
+      to_node: Tag
+      filter: "rel_hidden = 0"
+      property_mappings: {}
+  vector_indexes:
+    - name: article-emb
+      label: Article
+      property: embedding
+      dimensions: 2
+      similarity: cosine
+  fulltext_indexes:
+    - name: article-text
+      label: Article
+      properties: [title]
+      analyzer: standard
+"#,
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap()
+}
+
+fn sql_in(q: &str, schema: &GraphSchema) -> String {
+    translate_bound_plan(q, schema, &ReadOptions::default())
+        .unwrap_or_else(|e| panic!("{q}: {e}"))
+        .sql
+}
+
+/// #1678 rework: an in-query vector search CALL lowers to a top-k scan
+/// of the index's table (schema `filter:` applied), yielding the node
+/// for the following MATCH, whose own node and relationship filters
+/// also apply.
+#[test]
+fn in_query_vector_search_lowers_with_schema_filters() {
+    let got = squash(&sql_in(
+        "CALL db.index.vector.queryNodes('article-emb', 2, [1.0, 0.0]) \
+         YIELD node, score MATCH (node)-[:HAS_TAG]->(t:Tag) \
+         RETURN node.title AS title, t.name AS tag, score AS score",
+        &articles(),
+    ));
+    for part in ["cosineDistance(", "LIMIT 2", "rel_hidden = 0"] {
+        assert!(got.contains(part), "missing `{part}` in\n{got}");
+    }
+    // The Article scan's and the Tag scan's `hidden = 0` filters.
+    assert!(
+        got.matches("hidden = 0").count() >= 2,
+        "node schema filters in\n{got}"
+    );
+}
+
+/// #1678 rework: the full-text search takes the same route (ngram
+/// score over the indexed properties, text pre-filter, schema filter).
+#[test]
+fn in_query_fulltext_search_lowers_with_schema_filter() {
+    let got = squash(&sql_in(
+        "CALL db.index.fulltext.queryNodes('article-text', 'graph database') \
+         YIELD node, score RETURN node.title AS title, score AS score",
+        &articles(),
+    ));
+    for part in [
+        "ngramDistance(",
+        "multiSearchAnyCaseInsensitive(",
+        "hidden = 0",
+        "LIMIT 100",
+    ] {
+        assert!(got.contains(part), "missing `{part}` in\n{got}");
+    }
+}
+
+/// #1678 rework: vector + text scores fused in ordinary Cypher.
+#[test]
+fn combined_vector_and_text_scores_lower() {
+    let got = squash(&sql_in(
+        "CALL db.index.vector.queryNodes('article-emb', 5, [1.0, 0.0]) \
+         YIELD node, score AS vscore \
+         MATCH (node)-[:HAS_TAG]->(t:Tag) \
+         WITH node, vscore, collect(t.name) AS tags \
+         CALL db.index.fulltext.queryNodes('article-text', 'graph database') \
+         YIELD node AS tnode, score AS tscore \
+         WITH node, vscore, tags, tnode, tscore WHERE id(node) = id(tnode) \
+         RETURN node.title AS title, vscore + tscore AS combined, tags AS tags \
+         ORDER BY combined DESC",
+        &articles(),
+    ));
+    for part in ["cosineDistance(", "ngramDistance("] {
+        assert!(got.contains(part), "missing `{part}` in\n{got}");
+    }
+}
+
+/// #1678 rework (review asks 1-2): the same schema without `filter:`,
+/// so the builder's plain index-usable spelling is the whole search SQL.
+fn articles_unfiltered() -> GraphSchema {
+    GraphSchemaConfig::from_yaml_str(
+        r#"
+name: search_lowers_unfiltered
+graph_schema:
+  nodes:
+    - label: Article
+      database: db
+      table: article
+      node_id: id
+      property_mappings: { id: id, title: title, hidden: hidden, embedding: embedding }
+  edges: []
+  vector_indexes:
+    - name: article-emb
+      label: Article
+      property: embedding
+      dimensions: 2
+      similarity: cosine
+  fulltext_indexes:
+    - name: article-text
+      label: Article
+      properties: [title]
+      analyzer: standard
+"#,
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap()
+}
+
+fn sql_in_params(q: &str, schema: &GraphSchema, params: serde_json::Value) -> String {
+    let parameters: std::collections::HashMap<String, serde_json::Value> = params
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let options = ReadOptions {
+        parameters,
+        ..Default::default()
+    };
+    translate_bound_plan(q, schema, &options)
+        .unwrap_or_else(|e| panic!("{q}: {e}"))
+        .sql
+}
+
+/// #1678 rework (review asks 1-2): an in-query vector search is the
+/// standalone builder's index-usable SQL (`ORDER BY cosineDistance(…)
+/// ASC LIMIT k`, score presented as `1 - cosineDistance`) in a CTE,
+/// cross joined to the incoming rows — so the top-k replicates per
+/// input row instead of being taken over all rows together.
+#[test]
+fn in_query_vector_search_is_a_cross_joined_builder_cte() {
+    let got = squash(&sql_in(
+        "UNWIND [1, 2] AS x \
+         CALL db.index.vector.queryNodes('article-emb', 2, [1.0, 0.0]) \
+         YIELD node, score RETURN x AS x, node.title AS title, score AS score",
+        &articles_unfiltered(),
+    ));
+    let cte = "AS (SELECT *, 1 - cosineDistance(embedding, [1, 0]) AS score \
+               FROM db.article ORDER BY cosineDistance(embedding, [1, 0]) ASC LIMIT 2)";
+    assert!(got.contains(cte), "builder CTE missing in\n{got}");
+    // The CTE is read (cross joined), not only defined, and the search's
+    // own ordering is never the score-DESC form ClickHouse cannot index.
+    assert!(got.matches("search_s").count() >= 2, "CTE joined in\n{got}");
+    assert!(
+        !got.contains("ORDER BY 1 - cosineDistance"),
+        "score-DESC search ordering in\n{got}"
+    );
+}
+
+/// #1678 rework (review ask 2): a text search after a vector search
+/// cross joins its own builder CTE, so the counts multiply (2×3).
+#[test]
+fn in_query_text_after_vector_search_is_a_second_builder_cte() {
+    let got = squash(&sql_in(
+        "CALL db.index.vector.queryNodes('article-emb', 2, [1.0, 0.0]) \
+         YIELD node, score AS vs \
+         CALL db.index.fulltext.queryNodes('article-text', 'graph', 3) \
+         YIELD node AS tn, score AS ts \
+         RETURN node.title AS title, tn.title AS ttitle, vs AS vs, ts AS ts",
+        &articles_unfiltered(),
+    ));
+    assert!(
+        got.contains("search_s1 AS (SELECT *, 1 - cosineDistance(embedding, [1, 0]) AS score"),
+        "vector CTE missing in\n{got}"
+    );
+    assert!(
+        got.contains("search_s2 AS (SELECT *, 1 - ngramDistance(title, 'graph') AS score"),
+        "text CTE missing in\n{got}"
+    );
+    assert!(got.contains("LIMIT 3"), "text top-k in its CTE\n{got}");
+    assert!(
+        got.matches("search_s2").count() >= 2,
+        "text CTE joined in\n{got}"
+    );
+}
+
+/// #1678 rework (review ask 4): index name, K and query args as
+/// `$parameter`s lower to the same builder SQL with the values inlined.
+#[test]
+fn in_query_search_parameters_lower_to_builder_sql() {
+    let got = squash(&sql_in_params(
+        "CALL db.index.vector.queryNodes($idx, $k, $embedding) \
+         YIELD node, score RETURN node.title AS title, score AS score",
+        &articles_unfiltered(),
+        serde_json::json!({"idx": "article-emb", "k": 7, "embedding": [0.0, 1.0]}),
+    ));
+    assert!(
+        got.contains(
+            "search_s1 AS (SELECT *, 1 - cosineDistance(embedding, [0, 1]) AS score \
+             FROM db.article ORDER BY cosineDistance(embedding, [0, 1]) ASC LIMIT 7)"
+        ),
+        "parameterized builder CTE missing in\n{got}"
+    );
+    let got = squash(&sql_in_params(
+        "CALL db.index.fulltext.queryNodes($idx, $text, $limit) \
+         YIELD node, score RETURN node.title AS title, score AS score",
+        &articles_unfiltered(),
+        serde_json::json!({"idx": "article-text", "text": "graph", "limit": 9}),
+    ));
+    assert!(
+        got.contains("ngramDistance(title, 'graph')") && got.contains("LIMIT 9"),
+        "parameterized text builder missing in\n{got}"
+    );
+}
+
 /// #1585 slice 2: a host segment generates no SQL — a whole-plan
 /// lowering refuses it by name (the segmented executor runs it).
 #[test]

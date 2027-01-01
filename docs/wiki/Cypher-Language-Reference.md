@@ -2344,7 +2344,21 @@ CALL db.labels() YIELD label WHERE label STARTS WITH 'P' RETURN label ORDER BY l
 - `ORDER BY`, `SKIP` and `LIMIT` follow the RETURN.
 - `UNION ALL` joins such statements; their columns must have the same names.
 
-What it does not evaluate is an error ("Not supported: …"), never ignored: `WITH`, `RETURN DISTINCT`, `UNION` without `ALL`, a returned column beside an aggregate (a grouping key), other aggregates and functions. A procedure call inside a query that reads the graph (`MATCH … CALL …`) is not supported either. The search and export procedures (`db.index.vector.queryNodes`, `db.index.fulltext.queryNodes`, `apoc.export.*`) return their rows as the CALL yields them: the search procedures yield `node, score` (both), export yields nothing, and nothing may follow. Each argument of a search may be written in the call or passed as a parameter: `CALL db.index.vector.queryNodes('article_vectors', $k, $embedding)`. Over Bolt, `db.schema.visualization()` is the same (`nodes, relationships`).
+What it does not evaluate is an error ("Not supported: …"), never ignored: `WITH`, `RETURN DISTINCT`, `UNION` without `ALL`, a returned column beside an aggregate (a grouping key), other aggregates and functions. A procedure call inside a query that reads the graph (`MATCH … CALL …`) is not supported either, except the search procedures below. The search and export procedures (`db.index.vector.queryNodes`, `db.index.fulltext.queryNodes`, `apoc.export.*`) return their rows as the CALL yields them: the search procedures yield `node, score` (both), export yields nothing, and nothing may follow. Each argument of a search may be written in the call or passed as a parameter: `CALL db.index.vector.queryNodes('article_vectors', $k, $embedding)`. Over Bolt, `db.schema.visualization()` is the same (`nodes, relationships`).
+
+**Search procedures inside a query.** `db.index.vector.queryNodes(index, k, vector)` and `db.index.fulltext.queryNodes(index, query[, limit])` yield `node, score` and may open a query or follow other clauses: the yielded `node` is a real node binding — properties read and a following `MATCH` expands it — and `score` is an ordinary float usable in `RETURN`, `WHERE` and `ORDER BY`. Each search is the index's top-k scan (the full-text limit defaults to 100) over its label's table, with that label's schema `filter:` applied exactly as a `MATCH` scan applies it; the following clauses' own node and relationship filters apply as usual. The top-k is taken once per incoming row, so `UNWIND [1, 2] AS x CALL db.index.vector.queryNodes('v', 2, …)` yields four rows. Each argument may be a literal or a `$parameter`; an argument reading a variable of the incoming rows is refused. Combining searches is ordinary Cypher — fuse the scores with `WITH`:
+
+```cypher
+CALL db.index.vector.queryNodes('article-emb', 5, $embedding) YIELD node, score AS vscore
+MATCH (node)-[:HAS_TAG]->(t:Tag)
+WITH node, vscore, collect(t.name) AS tags
+CALL db.index.fulltext.queryNodes('article-text', 'graph database') YIELD node AS tnode, score AS tscore
+WITH node, vscore, tags, tnode, tscore WHERE id(node) = id(tnode)
+RETURN node.title, tags, vscore + tscore AS combined
+ORDER BY combined DESC
+```
+
+A bare search `CALL … YIELD node, score` with nothing after it keeps its standalone form (rows are the table's columns plus `score`).
 
 #### db.labels()
 

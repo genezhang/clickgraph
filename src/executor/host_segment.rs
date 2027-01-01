@@ -69,6 +69,7 @@ pub fn contains_host_segment(stmt: &BoundStatement) -> bool {
             | BoundOp::Filter { input, .. }
             | BoundOp::Skip { input, .. }
             | BoundOp::Limit { input, .. }
+            | BoundOp::Search { input, .. }
             | BoundOp::RowId { input, .. } => walk(input),
             BoundOp::Call { input, plan, .. } => walk(input) || walk(plan),
             BoundOp::Union { arms, .. } => arms.iter().any(walk),
@@ -503,6 +504,7 @@ impl Ctx<'_> {
                 | BoundOp::ProjectGraph { input, .. }
                 | BoundOp::DropGraph { input, .. }
                 | BoundOp::RowId { input, .. }
+                | BoundOp::Search { input, .. }
                 | BoundOp::Dijkstra { input, .. } => {
                     chain.push(cur);
                     cur = input;
@@ -1221,6 +1223,13 @@ fn apply_scope(scope: &mut Vec<(String, VarId)>, op: &BoundOp, stmt: &BoundState
                 insert(scope, name.clone(), *var);
             }
         }
+        BoundOp::Search { node, score, .. } => {
+            for var in [node, score] {
+                if let Some(name) = &stmt.bindings[var.0 as usize].name {
+                    insert(scope, name.clone(), *var);
+                }
+            }
+        }
         BoundOp::ProjectGraph { graph, .. } | BoundOp::DropGraph { graph, .. } => {
             if let Some(name) = &stmt.bindings[graph.0 as usize].name {
                 insert(scope, name.clone(), *graph);
@@ -1278,6 +1287,7 @@ fn collect_defs<'a>(op: &'a BoundOp, out: &mut HashMap<VarId, &'a LogicalExpr>) 
         | BoundOp::ProjectGraph { input, .. }
         | BoundOp::DropGraph { input, .. }
         | BoundOp::RowId { input, .. }
+        | BoundOp::Search { input, .. }
         | BoundOp::Dijkstra { input, .. } => collect_defs(input, out),
         BoundOp::Call { input, plan, .. } => {
             collect_defs(input, out);

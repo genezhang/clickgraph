@@ -37,6 +37,12 @@ pub struct ReadOptions {
     /// Bolt RUN parameters). Empty (the library, SQL-only output, an
     /// unbound parameter): a list comparison keeps its plain spelling.
     pub parameter_kinds: HashMap<String, crate::bound_plan::lower::ParamKind>,
+    /// The bound parameters' values, for the clauses that read values
+    /// at bind (in-query search CALL arguments, #1678 rework): the
+    /// caller that substitutes them after translation (HTTP `parameters`,
+    /// Bolt RUN parameters) passes them here too. Empty (the library,
+    /// SQL-only output): such a `$parameter` refuses at bind.
+    pub parameters: HashMap<String, serde_json::Value>,
     /// The query text `statement` was parsed from (comments stripped): the
     /// bound plan (P-4c) parses it with the clause-list parser.
     pub cypher: String,
@@ -660,11 +666,17 @@ fn bound_plan_or_reason(
             near(rest)
         )));
     }
-    let bound = crate::bound_plan::bind_statement(&stmt, schema).map_err(|e| match e {
-        crate::bound_plan::BindError::Unsupported(_) => BoundPlanError::Fallback(e.to_string()),
-        crate::bound_plan::BindError::NotARead(_) => BoundPlanError::NotARead(e.to_string()),
-        _ => BoundPlanError::Invalid(e.to_string()),
-    })?;
+    let bound =
+        crate::bound_plan::bind_statement_with_parameters(&stmt, schema, &options.parameters)
+            .map_err(|e| match e {
+                crate::bound_plan::BindError::Unsupported(_) => {
+                    BoundPlanError::Fallback(e.to_string())
+                }
+                crate::bound_plan::BindError::NotARead(_) => {
+                    BoundPlanError::NotARead(e.to_string())
+                }
+                _ => BoundPlanError::Invalid(e.to_string()),
+            })?;
     // Whether the lowering read the server's `id()` numbers.
     let consulted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let lowered = lower_statement(

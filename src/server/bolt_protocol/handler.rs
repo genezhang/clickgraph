@@ -2737,7 +2737,17 @@ impl BoltHandler {
                     )));
                 }
             };
-            let is_procedure = crate::procedures::is_procedure_only_statement(&parsed_stmt);
+            let mut is_procedure = crate::procedures::is_procedure_only_statement(&parsed_stmt);
+            // #1678 rework: a search CALL with anything after its YIELD
+            // is planned by the bound plan, not the procedure route.
+            if is_procedure
+                && crate::procedures::executor::called(&parsed_stmt).is_some_and(|(n, _)| {
+                    crate::procedures::is_search_procedure(n)
+                        && !crate::procedures::executor::is_standalone_search_call(&parsed_stmt)
+                })
+            {
+                is_procedure = false;
+            }
             let is_union = crate::procedures::is_procedure_union_query(&parsed_stmt);
             if is_procedure
                 && crate::procedures::executor::called(&parsed_stmt)
@@ -3013,7 +3023,8 @@ impl BoltHandler {
                         )
                         .map_err(|e| BoltError::query(QueryErrorKind::ProcedureCallFailed, e))?;
 
-                        // Generate and execute SQL
+                        // Generate and execute SQL (the index config
+                        // carries the label's row filter, #1685).
                         let search_sql = crate::procedures::vector_search::build_vector_search_sql(
                             &search_args,
                             index_config,
@@ -3354,6 +3365,7 @@ impl BoltHandler {
                     tenant_id,
                     view_parameter_values: view_parameters,
                     parameter_kinds: parameter_kinds.clone(),
+                    parameters: parameters.clone(),
                     cypher: query.to_string(),
                     id_mapper: Some(id_mapper_snapshot.clone()),
                     neo4j_compat: None,
@@ -3381,6 +3393,7 @@ impl BoltHandler {
                     tenant_id,
                     view_parameter_values: view_parameters,
                     parameter_kinds,
+                    parameters: parameters.clone(),
                     cypher: query.to_string(),
                     id_mapper: Some(id_mapper_snapshot.clone()),
                     neo4j_compat: None,

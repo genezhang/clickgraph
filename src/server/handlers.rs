@@ -232,6 +232,16 @@ fn merge_parameters(
     }
 }
 
+/// Whether `query` holds an in-query search CALL with a `$parameter`
+/// argument (#1678 rework): the binder resolves those values into the
+/// search CTE's SQL at bind, so the translation is not a template the
+/// cache key (which distinguishes parameter kinds, not values) may
+/// reuse across requests with different values.
+fn has_parameterized_search_call(query: &str) -> bool {
+    let lower = query.to_ascii_lowercase();
+    lower.contains("querynodes") && lower.contains('$')
+}
+
 /// Performance metrics for query execution
 #[derive(Debug, Clone)]
 pub struct QueryPerformanceMetrics {
@@ -1262,7 +1272,10 @@ async fn query_handler_body(
                 union_check
             );
 
-            // Extract procedure name for standalone procedures (non-UNION)
+            // Extract procedure name for standalone procedures (non-UNION).
+            // #1678 rework: a search CALL with anything after its YIELD is
+            // not the standalone shape — it falls through to the bound
+            // plan, which desugars it and applies the tail for real.
             let proc_name = if proc_check && !union_check {
                 match &parsed_stmt {
                     CypherStatement::ProcedureCall(proc_call) => {
@@ -1277,6 +1290,10 @@ async fn query_handler_body(
             } else {
                 None
             };
+            let proc_name = proc_name.filter(|name| {
+                !crate::procedures::is_search_procedure(name)
+                    || crate::procedures::executor::is_standalone_search_call(&parsed_stmt)
+            });
 
             (proc_check, union_check, proc_name)
         } else {
@@ -1523,7 +1540,8 @@ async fn query_handler_body(
             )
             .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
-            // Generate SQL
+            // Generate SQL (the index config carries the label's row
+            // filter, #1685, so the builder applies it).
             let search_sql = crate::procedures::vector_search::build_vector_search_sql(
                 &search_args,
                 index_config,
@@ -1845,6 +1863,10 @@ async fn query_handler_inner(
     // Try cache lookup (unless replan=force or Graph format, which needs the result shape)
     let cached_sql = if output_format == OutputFormat::Graph {
         log::debug!("Cache BYPASS for Graph format (needs the result shape)");
+        cache_status = "BYPASS";
+        None
+    } else if has_parameterized_search_call(&clean_query) {
+        log::debug!("Cache BYPASS for a parameterized in-query search CALL (#1678)");
         cache_status = "BYPASS";
         None
     } else if replan_option != query_cache::ReplanOption::Force {
@@ -2264,6 +2286,8 @@ async fn query_handler_inner(
                 tenant_id: payload.tenant_id.clone(),
                 view_parameter_values,
                 parameter_kinds: parameter_kinds.clone(),
+                parameters: merge_parameters(&payload.parameters, &payload.view_parameters)
+                    .unwrap_or_default(),
                 cypher: clean_query.clone(),
                 id_mapper: Some(id_mapper.clone()),
                 neo4j_compat: None,
@@ -2339,8 +2363,10 @@ async fn query_handler_inner(
             // reading of `id()` numbers, which holds only now. The
             // statement's classification rides with the template so a later
             // hit is recorded under this type (see `record_cache_hit`).
-            let cacheable =
-                segmented.is_none() && id_number_columns.is_empty() && !translation.session_ids;
+            let cacheable = segmented.is_none()
+                && id_number_columns.is_empty()
+                && !translation.session_ids
+                && !has_parameterized_search_call(&clean_query);
             if let (Some(cache), true) = (GLOBAL_QUERY_CACHE.get(), cacheable) {
                 cache.insert_typed(cache_key.clone(), ch_query.clone(), query_type_str.clone());
                 log::debug!("Stored SQL template in cache");

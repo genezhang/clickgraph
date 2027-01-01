@@ -1035,6 +1035,45 @@ ORDER BY relevance DESC
 LIMIT 5
 ```
 
+#### Search Procedures Inside a Query (`db.index.vector.queryNodes`, `db.index.fulltext.queryNodes`)
+
+Both searches can run **inside** a query, not only standalone: each
+yields a real `node` binding and a float `score`, so anything after
+the `YIELD` — a `MATCH` expansion, `WITH` score arithmetic, `WHERE`,
+`ORDER BY` — applies as ordinary Cypher. There is no separate hybrid
+procedure; combining a vector and a text ranking is two search CALLs
+whose scores you fuse yourself:
+
+```cypher
+CALL db.index.vector.queryNodes('article-emb', 5, $embedding) YIELD node, score AS vscore
+MATCH (node)-[:HAS_TAG]->(t:Tag)
+WITH node, vscore, collect(t.name) AS tags
+CALL db.index.fulltext.queryNodes('article-text', 'graph database') YIELD node AS tnode, score AS tscore
+WITH node, vscore, tags, tnode, tscore WHERE id(node) = id(tnode)
+RETURN node.title, tags, vscore + tscore AS combined
+ORDER BY combined DESC
+```
+
+Semantics and limits:
+
+- the vector search takes `(index, k, vector)`, the full-text
+  search `(index, query[, limit])` (`limit` defaults to 100); every
+  argument may be a literal or a `$parameter`, with the same checks
+  as the standalone form — an argument reading a variable of the
+  incoming rows is refused rather than searched per row;
+- each search is the standalone procedure's top-k SQL over its
+  label's table — ordered by distance, the spelling the vector
+  index answers, with `score` presented similarity-first — cross
+  joined to the incoming rows, so the top-k is taken once per input
+  row (`UNWIND [1, 2] AS x CALL db.index.vector.queryNodes('v', 2, …)`
+  yields four rows);
+- every schema `filter:` applies, on both routes: the search scan
+  respects its label's filter exactly as a `MATCH` scan does, and
+  nodes/relationships reached by a following `MATCH` respect theirs.
+
+A bare `CALL … YIELD node, score` with nothing after it keeps the
+standalone form (the table's columns plus `score`).
+
 ---
 
 ## ClickHouse Function Pass-Through

@@ -1632,8 +1632,12 @@ pub fn render_plan_parts_plain(mut plan: RenderPlan) -> (Vec<PlainCte>, String) 
                 format!("{} AS (\n{})", cte.cte_name, plain_body_sql(*body))
             }
             CteContent::RawSql(text) => {
+                // A path relation (`vlp_…`), or an in-query search's
+                // builder SQL (`search_s…`, #1678 rework): either way the
+                // text carries its own `name AS (…)` header.
                 assert!(
-                    cte.cte_name.starts_with("vlp_") && text.starts_with(&cte.cte_name),
+                    (cte.cte_name.starts_with("vlp_") || cte.cte_name.starts_with("search_s"))
+                        && text.starts_with(&cte.cte_name),
                     "render_plan_to_sql_plain: a raw-SQL CTE is a path relation"
                 );
                 text

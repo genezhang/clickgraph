@@ -36,8 +36,10 @@
 //!
 //! A standalone CALL and updating clauses are `BindError::NotARead`. An
 //! in-query procedure CALL binds as a plan segment (#1585):
-//! `apoc.path.subgraphNodes` as its bounded walk, every other procedure a
-//! loud `Unsupported` naming it (the `gds.*` host segment is slice 2).
+//! `apoc.path.subgraphNodes` as its bounded walk, the search procedures
+//! (`db.index.vector/fulltext.queryNodes`, #1678 rework) as a top-k scan
+//! yielding a node and a score, every other procedure a loud
+//! `Unsupported` naming it (the `gds.*` host segment is slice 2).
 //! Not bound
 //! yet (`BindError::Unsupported`): property-map parameters, re-matching a bound
 //! variable-length relationship list, the same relationship variable twice in
@@ -75,6 +77,17 @@ pub fn bind_statement(
     stmt: &ClauseStatement<'_>,
     schema: &GraphSchema,
 ) -> Result<BoundStatement, BindError> {
+    bind_statement_with_parameters(stmt, schema, &HashMap::new())
+}
+
+/// Bind a parsed statement, resolving `$parameter`s from `parameters`
+/// where a clause reads values at bind (the in-query search CALLs'
+/// arguments, #1678 rework — as the standalone procedures read theirs).
+pub fn bind_statement_with_parameters(
+    stmt: &ClauseStatement<'_>,
+    schema: &GraphSchema,
+    parameters: &HashMap<String, serde_json::Value>,
+) -> Result<BoundStatement, BindError> {
     let mut b = Binder {
         bindings: Vec::new(),
         feasibility: Feasibility::from_schema(schema),
@@ -85,6 +98,7 @@ pub fn bind_statement(
         schema: schema.clone(),
         graphs: HashMap::new(),
         graph_vars: HashMap::new(),
+        parameters: parameters.clone(),
     };
     let (first_plan, first_cols) = b.bind_query(&stmt.first)?;
     if first_cols.is_empty() {
@@ -177,6 +191,10 @@ struct Binder {
     /// A YIELDed graph-name binding -> the graph it names, when the name
     /// is known at bind.
     graph_vars: HashMap<VarId, String>,
+    /// The request's `$parameter` values, for the clauses that read
+    /// values at bind (in-query search CALL arguments, #1678 rework).
+    /// Empty where no transport bound them: a `$param` there refuses.
+    parameters: HashMap<String, serde_json::Value>,
 }
 
 /// Bind a statement of updating clauses (SET / REMOVE / DELETE) after a
@@ -202,6 +220,7 @@ pub fn bind_write_statement(
         schema: schema.clone(),
         graphs: HashMap::new(),
         graph_vars: HashMap::new(),
+        parameters: HashMap::new(),
     };
     let (plan, columns) = b.bind_query(&stmt.first)?;
     let writes = b.writes.take().unwrap_or_default();
@@ -737,6 +756,12 @@ impl Binder {
         }
         match name {
             "apoc.path.subgraphNodes" => self.bind_subgraph_nodes(input, scope, call, clause),
+            n if n.eq_ignore_ascii_case("db.index.vector.queryNodes") => {
+                self.bind_vector_search(input, scope, call, clause)
+            }
+            n if n.eq_ignore_ascii_case("db.index.fulltext.queryNodes") => {
+                self.bind_fulltext_search(input, scope, call, clause)
+            }
             "gds.graph.project.cypher" => self.bind_project_graph(input, scope, call, clause),
             "gds.graph.drop" => self.bind_drop_graph(input, scope, call, clause),
             "gds.shortestPath.dijkstra.stream" => self.bind_dijkstra(input, scope, call, clause),
@@ -1282,6 +1307,148 @@ impl Binder {
         ))
     }
 
+    /// `db.index.vector.queryNodes(index, k, vector) YIELD node, score`
+    /// (#1678 rework): bound to a [`BoundOp::Search`] carrying the
+    /// standalone builder's SQL over the index's table — its top-k
+    /// ordered by distance (`ORDER BY cosineDistance(…) ASC LIMIT k`,
+    /// the only spelling ClickHouse's vector index answers), its label
+    /// row filter applied by the builder — which the lowering puts in
+    /// a CTE cross joined to the input rows, so the top-k replicates
+    /// per input row. The yielded `node` is a real node binding a
+    /// following MATCH expands; `score` is an ordinary float.
+    ///
+    /// Every argument is row-invariant (a literal or a `$parameter`
+    /// resolved here from the request's values, as the standalone
+    /// procedure's `search_args` reading does): an argument reading a
+    /// variable of the incoming rows would need a per-row top-k the
+    /// index-usable SQL cannot express, and is refused loudly.
+    fn bind_vector_search(
+        &mut self,
+        input: BoundOp,
+        scope: Scope,
+        call: &CallClause<'_>,
+        clause: usize,
+    ) -> Result<(BoundOp, Scope), BindError> {
+        let proc = "db.index.vector.queryNodes";
+        let unsupported =
+            |why: String| BindError::Unsupported(format!("procedure `{proc}`: {why}"));
+        if call.arguments.len() != 3 {
+            return Err(unsupported(format!(
+                "expected (indexName, numberOfNearestNeighbours, queryVector), got {} argument(s)",
+                call.arguments.len()
+            )));
+        }
+        let arg_refs: Vec<&Expression<'_>> = call.arguments.iter().map(|a| &a.value).collect();
+        let args = crate::procedures::vector_search::parse_vector_search_args(
+            &arg_refs,
+            Some(&self.parameters),
+        )
+        .map_err(unsupported)?;
+        let Some(cfg) = self.schema.get_vector_index(&args.index_name).cloned() else {
+            return Err(BindError::Invalid(format!(
+                "procedure `{proc}`: vector index '{}' not found",
+                args.index_name
+            )));
+        };
+        let raw_sql = crate::procedures::vector_search::build_vector_search_sql(&args, &cfg)
+            .map_err(|e| BindError::Invalid(format!("procedure `{proc}`: {e}")))?;
+        self.finish_search(input, scope, call, clause, proc, cfg.label, raw_sql)
+    }
+
+    /// `db.index.fulltext.queryNodes(index, query[, limit]) YIELD node,
+    /// score` (#1678 rework): the same [`BoundOp::Search`] route with
+    /// the standalone full-text builder's SQL (its analyzer's score
+    /// and pre-filter, its label row filter, its default limit of
+    /// 100). Arguments are literals or `$parameter`s, as above.
+    fn bind_fulltext_search(
+        &mut self,
+        input: BoundOp,
+        scope: Scope,
+        call: &CallClause<'_>,
+        clause: usize,
+    ) -> Result<(BoundOp, Scope), BindError> {
+        let proc = "db.index.fulltext.queryNodes";
+        let unsupported =
+            |why: String| BindError::Unsupported(format!("procedure `{proc}`: {why}"));
+        if !(2..=3).contains(&call.arguments.len()) {
+            return Err(unsupported(format!(
+                "expected (indexName, queryString[, limit]), got {} argument(s)",
+                call.arguments.len()
+            )));
+        }
+        let arg_refs: Vec<&Expression<'_>> = call.arguments.iter().map(|a| &a.value).collect();
+        let args = crate::procedures::fulltext_search::parse_fulltext_search_args(
+            &arg_refs,
+            Some(&self.parameters),
+        )
+        .map_err(&unsupported)?;
+        let Some(cfg) = self.schema.get_fulltext_index(&args.index_name).cloned() else {
+            return Err(BindError::Invalid(format!(
+                "procedure `{proc}`: fulltext index '{}' not found",
+                args.index_name
+            )));
+        };
+        if cfg.columns.is_empty() {
+            return Err(unsupported(format!(
+                "fulltext index '{}' has no properties",
+                args.index_name
+            )));
+        }
+        let raw_sql = crate::procedures::fulltext_search::build_fulltext_search_sql(&args, &cfg)
+            .map_err(|e| BindError::Invalid(format!("procedure `{proc}`: {e}")))?;
+        self.finish_search(input, scope, call, clause, proc, cfg.label, raw_sql)
+    }
+
+    /// The shared tail of an in-query search CALL: the `Search` op over
+    /// `input`, yielding the index label's node and its `score` into
+    /// the input scope (which otherwise carries through unchanged, as
+    /// a `CALL { }` body's outputs join it).
+    #[allow(clippy::too_many_arguments)]
+    fn finish_search(
+        &mut self,
+        input: BoundOp,
+        mut scope: Scope,
+        call: &CallClause<'_>,
+        clause: usize,
+        proc: &str,
+        label: String,
+        raw_sql: String,
+    ) -> Result<(BoundOp, Scope), BindError> {
+        let (node_out, score_out, want_node, want_score) = search_yield_names(&scope, call, proc)?;
+        // Named only where the YIELD asks for them: an unasked output's
+        // binding stays anonymous, so nothing downstream picks it up
+        // under its canonical name.
+        let node_var = self.new_binding(
+            want_node.then_some(node_out.as_str()),
+            BindingKind::Node {
+                labels: BTreeSet::from([label]),
+            },
+            false,
+            BindingSource::Pattern { clause },
+        );
+        let score_var = self.new_binding(
+            want_score.then_some(score_out.as_str()),
+            BindingKind::Value,
+            false,
+            BindingSource::Projection { clause, of: None },
+        );
+        if want_node {
+            scope.insert(&node_out, node_var);
+        }
+        if want_score {
+            scope.insert(&score_out, score_var);
+        }
+        Ok((
+            BoundOp::Search {
+                input: Box::new(input),
+                raw_sql,
+                node: node_var,
+                score: score_var,
+            },
+            scope,
+        ))
+    }
+
     /// Bind the arms of an uncorrelated `CALL { }` body's UNION, each on a
     /// fresh scope: the UNION's columns are the first arm's, matched by
     /// name in its order (as a statement's UNION).
@@ -1642,6 +1809,7 @@ impl Binder {
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
             | BoundOp::RowId { input, .. }
+            | BoundOp::Search { input, .. }
             | BoundOp::Dijkstra { input, .. } => {
                 Self::inexact_union_arm(input, rest, single, rowid)
             }
@@ -1678,6 +1846,7 @@ impl Binder {
             BoundOp::Match { .. }
             | BoundOp::Unwind { .. }
             | BoundOp::Union { .. }
+            | BoundOp::Search { .. }
             | BoundOp::Input { .. } => false,
         }
     }
@@ -1697,6 +1866,7 @@ impl Binder {
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
             | BoundOp::RowId { input, .. }
+            | BoundOp::Search { input, .. }
             | BoundOp::Dijkstra { input, .. } => 1 + Self::op_depth(input),
             BoundOp::Input { .. } => 1,
             BoundOp::Union { arms, .. } => 1 + arms.iter().map(Self::op_depth).max().unwrap_or(0),
@@ -1782,6 +1952,7 @@ impl Binder {
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
             | BoundOp::RowId { input, .. }
+            | BoundOp::Search { input, .. }
             | BoundOp::Dijkstra { input, .. } => {
                 Self::inexact_correlated_body(input, rest, single, outer_distinct, rowid)
             }
@@ -2851,6 +3022,45 @@ fn bind_props(
         }
     }
     Ok(out)
+}
+
+/// The names an in-query search CALL's YIELD binds: `(node, score)`
+/// output names and whether each was asked for (no YIELD: both, under
+/// their canonical names). An unknown output names the procedure; a
+/// name already in scope or bound twice is `AlreadyDeclared`.
+fn search_yield_names(
+    scope: &Scope,
+    call: &CallClause<'_>,
+    proc: &str,
+) -> Result<(String, String, bool, bool), BindError> {
+    let (mut node_out, mut score_out) = ("node".to_string(), "score".to_string());
+    let (mut want_node, mut want_score) = (false, false);
+    if let Some(items) = call.yield_items.as_deref() {
+        for item in items {
+            let slot = match item.name {
+                "node" => (&mut node_out, &mut want_node),
+                "score" => (&mut score_out, &mut want_score),
+                other => {
+                    return Err(BindError::Invalid(format!(
+                        "procedure `{proc}`: unknown output `{other}`"
+                    )))
+                }
+            };
+            if *slot.1 || scope.lookup(item.output_name()).is_some() {
+                return Err(BindError::AlreadyDeclared(item.output_name().to_string()));
+            }
+            *slot.0 = item.output_name().to_string();
+            *slot.1 = true;
+        }
+    } else {
+        want_node = true;
+        want_score = true;
+    }
+    // Both outputs bound under one name (`YIELD node, score AS node`).
+    if want_node && want_score && node_out == score_out {
+        return Err(BindError::AlreadyDeclared(node_out));
+    }
+    Ok((node_out, score_out, want_node, want_score))
 }
 
 /// A `subgraphNodes` level: a constant-folded non-negative integer
