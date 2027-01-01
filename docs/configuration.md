@@ -304,7 +304,9 @@ export/import fails loudly, never truncated). `cg schema import
 <file>` validates the bundle and POSTs each schema to `/schemas/load`
 sequentially, reporting ok/fail per schema and exiting non-zero if any
 failed. The bundle holds schema **text only** — backing up the graph
-data stays ClickHouse's job (the tables the schemas point at).
+data stays ClickHouse's job (the tables the schemas point at). A schema's
+`source:` can hold credentials, so a new bundle file is readable by its
+owner only (0600).
 
 ```bash
 cg --server http://localhost:7475 schema export bundle.json

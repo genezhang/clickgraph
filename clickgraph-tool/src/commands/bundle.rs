@@ -248,7 +248,7 @@ pub async fn run_export(out_path: &str, include_default: bool, cfg: &CgConfig) -
     };
     validate_bundle(&bundle)?;
     let text = serialize_bundle(&bundle)?;
-    std::fs::write(out_path, text)
+    write_private(out_path, &text)
         .map_err(|e| anyhow!("failed to write bundle '{out_path}': {e}"))?;
     println!(
         "Exported {} schema(s) from {base} to {out_path}.",
@@ -368,6 +368,21 @@ pub async fn run_import(
             failed.join(", ")
         ))
     }
+}
+
+/// Write the bundle readable by its owner only, as the audit file is: a
+/// schema's `source:` can hold credentials. A file already there keeps its
+/// own permissions.
+fn write_private(path: &str, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(path)?.write_all(text.as_bytes())
 }
 
 /// Read a bundle file under the byte cap (checked on metadata before the

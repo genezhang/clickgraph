@@ -96,6 +96,25 @@ async fn export_writes_sorted_bundle() {
     assert_eq!(schemas[1]["config"], json!(BETA_YAML));
 }
 
+/// A schema's `source:` can hold credentials: a new bundle is its owner's.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_bundle_is_readable_by_its_owner_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let server = MockServer::start().await;
+    mock_two_schemas(&server).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out_path = dir.path().join("bundle.json");
+
+    cg().args(["--server", &server.uri(), "schema", "export"])
+        .arg(&out_path)
+        .assert()
+        .success();
+
+    let mode = std::fs::metadata(&out_path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn export_without_config_content_fails_loudly_and_writes_nothing() {
     let server = MockServer::start().await;
