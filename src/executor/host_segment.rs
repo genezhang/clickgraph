@@ -58,9 +58,10 @@ pub struct SegmentedResult {
 pub fn contains_host_segment(stmt: &BoundStatement) -> bool {
     fn walk(op: &BoundOp) -> bool {
         match op {
-            BoundOp::ProjectGraph { .. } | BoundOp::DropGraph { .. } | BoundOp::Dijkstra { .. } => {
-                true
-            }
+            BoundOp::ProjectGraph { .. }
+            | BoundOp::DropGraph { .. }
+            | BoundOp::Dijkstra { .. }
+            | BoundOp::Wcc { .. } => true,
             BoundOp::Unit | BoundOp::Input { .. } => false,
             BoundOp::Match { input, .. }
             | BoundOp::Unwind { input, .. }
@@ -97,6 +98,11 @@ struct SegmentLimits {
     max_nodes: usize,
     max_edges: usize,
     small_graph_nodes: usize,
+    /// WCC rounds (#1688): each round is min-propagation plus a pointer
+    /// jump in ClickHouse; pointer jumping makes the count logarithmic
+    /// in path length, so 256 is far past any converging graph and a
+    /// loud cap exists only to refuse a pathological non-convergence.
+    max_wcc_rounds: usize,
 }
 
 impl Default for SegmentLimits {
@@ -105,6 +111,7 @@ impl Default for SegmentLimits {
             max_nodes: MAX_NODES_HELD,
             max_edges: MAX_EDGES_HELD,
             small_graph_nodes: SMALL_GRAPH_NODES,
+            max_wcc_rounds: 256,
         }
     }
 }
@@ -125,12 +132,23 @@ fn env_deadline() -> Option<Instant> {
 /// between rows, so a timed-out search stops near on time instead of
 /// after an unbounded local loop.
 fn check_deadline(deadline: Option<Instant>) -> Result<(), String> {
+    check_deadline_named(
+        deadline,
+        "gds.shortestPath.dijkstra.stream",
+        "the search was aborted between rounds",
+    )
+}
+
+fn check_deadline_named(
+    deadline: Option<Instant>,
+    proc_name: &str,
+    what: &str,
+) -> Result<(), String> {
     match deadline {
-        Some(d) if Instant::now() >= d => Err(
-            "procedure `gds.shortestPath.dijkstra.stream`: host segment timed out \
-             (query timeout reached; the search was aborted between rounds)"
-                .to_string(),
-        ),
+        Some(d) if Instant::now() >= d => Err(format!(
+            "procedure `{proc_name}`: host segment timed out \
+             (query timeout reached; {what})"
+        )),
         _ => Ok(()),
     }
 }
@@ -204,6 +222,11 @@ fn csr_row<'a>(
 struct Graph {
     nodes: NodeIndex,
     edges: GraphEdges,
+    /// The projection's own queries (#1688): WCC rounds splice their SQL
+    /// into ClickHouse as subqueries, so the labels never leave the
+    /// server store; dijkstra reads only `nodes`/`edges`.
+    node_query: Arc<BoundStatement>,
+    rel_query: Arc<BoundStatement>,
 }
 
 enum GraphEdges {
@@ -277,6 +300,19 @@ struct Ctx<'a> {
     /// between search rounds and between rows.
     deadline: Option<Instant>,
     limits: SegmentLimits,
+    /// The `CLICKGRAPH_SCRATCH_DATABASE` in effect for this statement
+    /// (empty = off); resolved once at entry from the lowering options,
+    /// else the process-wide setting / environment.
+    scratch_database: String,
+    /// Final WCC labels per graph (#1688), computed once per statement:
+    /// later input rows cross with the same table instead of re-running
+    /// the scratch rounds. The labels themselves stay in ClickHouse
+    /// during iteration; only the finished output rows are held, as
+    /// every host segment's output rows are.
+    wcc_cache: HashMap<String, Arc<Vec<(Value, Value)>>>,
+    /// The id type WCC discovered for the current statement's outputs,
+    /// re-declared for the next SQL stage (the binder's is a hint).
+    wcc_output_ty: Option<SegType>,
 }
 
 struct ChainResult {
@@ -343,6 +379,7 @@ pub fn segment_options(
             }
         }),
         dialect: query_context::get_current_dialect(),
+        scratch_database: query_context::scratch_database(),
         ..LowerOptions::default()
     }
 }
@@ -373,6 +410,7 @@ pub async fn execute_statement(
     options: &crate::bound_plan::lower::LowerOptions,
     role: Option<&str>,
 ) -> Result<SegmentedResult, String> {
+    let scratch = resolve_scratch_database(options);
     execute_statement_inner(
         stmt,
         schema,
@@ -381,8 +419,19 @@ pub async fn execute_statement(
         options,
         env_deadline(),
         SegmentLimits::default(),
+        scratch,
     )
     .await
+}
+
+/// The scratch database in effect: the caller's lowering options win,
+/// else the process-wide setting / `CLICKGRAPH_SCRATCH_DATABASE`.
+fn resolve_scratch_database(options: &crate::bound_plan::lower::LowerOptions) -> String {
+    if !options.scratch_database.trim().is_empty() {
+        options.scratch_database.trim().to_string()
+    } else {
+        crate::server::query_context::scratch_database()
+    }
 }
 
 /// [`execute_statement`] with the server-configured query timeout
@@ -398,6 +447,7 @@ pub async fn execute_statement_with_timeout(
     timeout_secs: u64,
 ) -> Result<SegmentedResult, String> {
     let deadline = (timeout_secs > 0).then(|| Instant::now() + Duration::from_secs(timeout_secs));
+    let scratch = resolve_scratch_database(options);
     execute_statement_inner(
         stmt,
         schema,
@@ -406,10 +456,12 @@ pub async fn execute_statement_with_timeout(
         options,
         deadline,
         SegmentLimits::default(),
+        scratch,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_statement_inner(
     stmt: &BoundStatement,
     schema: &GraphSchema,
@@ -418,6 +470,7 @@ async fn execute_statement_inner(
     options: &crate::bound_plan::lower::LowerOptions,
     deadline: Option<Instant>,
     limits: SegmentLimits,
+    scratch_database: String,
 ) -> Result<SegmentedResult, String> {
     // The parameters' kinds (#1664), as the read path passes them.
     let options = &crate::bound_plan::lower::LowerOptions {
@@ -434,6 +487,9 @@ async fn execute_statement_inner(
         declared: HashMap::new(),
         deadline,
         limits,
+        scratch_database,
+        wcc_cache: HashMap::new(),
+        wcc_output_ty: None,
     };
     let result = ctx.execute(stmt).await?;
     let rows = match result.json_rows {
@@ -503,7 +559,8 @@ impl Ctx<'_> {
                 | BoundOp::ProjectGraph { input, .. }
                 | BoundOp::DropGraph { input, .. }
                 | BoundOp::RowId { input, .. }
-                | BoundOp::Dijkstra { input, .. } => {
+                | BoundOp::Dijkstra { input, .. }
+                | BoundOp::Wcc { input, .. } => {
                     chain.push(cur);
                     cur = input;
                 }
@@ -526,7 +583,8 @@ impl Ctx<'_> {
             match op {
                 BoundOp::ProjectGraph { .. }
                 | BoundOp::DropGraph { .. }
-                | BoundOp::Dijkstra { .. } => {
+                | BoundOp::Dijkstra { .. }
+                | BoundOp::Wcc { .. } => {
                     json_rows = None;
                     rows = self.host_op(op, rows, declared).await?;
                     // Outputs' declared types for the next stage's Input.
@@ -537,6 +595,15 @@ impl Ctx<'_> {
                         BoundOp::Dijkstra { outputs, .. } => {
                             for (_, _, var, ty) in outputs {
                                 declared.insert(*var, ty.clone());
+                            }
+                        }
+                        BoundOp::Wcc { outputs, .. } => {
+                            // The discovered id type wins (the binder's
+                            // is a hint): UInt64 ids stay exact (#1688).
+                            let ty = self.wcc_output_ty.clone();
+                            for (_, _, var, bound_ty) in outputs {
+                                declared
+                                    .insert(*var, ty.clone().unwrap_or_else(|| bound_ty.clone()));
                             }
                         }
                         _ => {}
@@ -607,6 +674,7 @@ impl Ctx<'_> {
                             BoundOp::ProjectGraph { .. }
                             | BoundOp::DropGraph { .. }
                             | BoundOp::Dijkstra { .. }
+                            | BoundOp::Wcc { .. }
                             | BoundOp::Call { .. }
                             | BoundOp::Union { .. } => break,
                             _ => i += 1,
@@ -1008,8 +1076,306 @@ impl Ctx<'_> {
                 }
                 Ok(out)
             }
+            BoundOp::Wcc { graph, outputs, .. } => {
+                let mut out = Vec::new();
+                for row in rows {
+                    check_deadline_named(
+                        self.deadline,
+                        "gds.wcc.stream",
+                        "the WCC rounds were aborted between rounds",
+                    )?;
+                    let gname = eval_string(graph, &row, self.schema, self.params, self.bindings)
+                        .ok_or_else(|| {
+                        "procedure `gds.wcc.stream`: graph name is not a string".to_string()
+                    })?;
+                    let g = self.graphs.get(&gname).cloned().ok_or_else(|| {
+                        format!(
+                            "procedure `gds.wcc.stream`: unknown graph `{gname}` \
+                             (projections are statement-scoped)"
+                        )
+                    })?;
+                    let labels = self.wcc_labels(&gname, &g).await?;
+                    for (node_id, component_id) in labels.iter() {
+                        let mut row = row.clone();
+                        for (canonical, _, var, _) in outputs {
+                            let v = match canonical.as_str() {
+                                "nodeId" => node_id.clone(),
+                                "componentId" => component_id.clone(),
+                                _ => Value::Null,
+                            };
+                            row.insert(*var, v);
+                        }
+                        out.push(row);
+                    }
+                }
+                Ok(out)
+            }
             _ => unreachable!("host_op on a non-host op"),
         }
+    }
+
+    /// Weakly connected components of a registered projection (#1688):
+    /// labels live in per-statement ClickHouse scratch tables — never
+    /// the user's own tables — and iterate there (min-propagation +
+    /// pointer jump per round) while this server only collects each
+    /// round's changed count and enforces deadline/cap between rounds.
+    /// The scratch tables are dropped on every exit this code controls
+    /// (success, error, deadline); a panic mid-rounds cannot run an
+    /// async drop, so the tables' 1-hour TTL reaps those leftovers.
+    /// Results are cached per graph for the statement (later input
+    /// rows cross with the same component table).
+    async fn wcc_labels(
+        &mut self,
+        gname: &str,
+        g: &Arc<Graph>,
+    ) -> Result<Arc<Vec<(Value, Value)>>, String> {
+        let proc = "gds.wcc.stream";
+        if matches!(dialect(), SqlDialect::Databricks) {
+            return Err(format!(
+                "procedure `{proc}`: not supported on Databricks (its scratch \
+                 tables would be Delta tables, a different storage story; \
+                 run WCC on ClickHouse)"
+            ));
+        }
+        let scratch = validate_scratch_database(&self.scratch_database)?;
+        if let Some(cached) = self.wcc_cache.get(gname) {
+            return Ok(cached.clone());
+        }
+        let (node_sql, node_shape) =
+            projection_sql(self.schema, self.params, self.options, &g.node_query)?;
+        let node_col = single_id_column(&node_shape, "node query")?;
+        let (rel_sql, rel_shape) =
+            projection_sql(self.schema, self.params, self.options, &g.rel_query)?;
+        let (src_col, dst_col) = rel_endpoint_columns(&rel_shape)?;
+        // The scratch type is the projection's own discovered id type,
+        // never a guess: DESCRIBE both projection queries in ClickHouse
+        // (a multi-label UNION's columns DESCRIBE as `Dynamic`; those
+        // resolve to their single runtime type — see
+        // `resolve_column_type`).
+        let node_type = resolve_column_type(self.executor, &node_sql, &node_col).await?;
+        let id_ty = match &node_type {
+            // An empty Dynamic column has no values to mis-cast; any
+            // supported type would do, so the empty graph picks UInt64.
+            None => ScratchIdType {
+                raw: "UInt64".to_string(),
+                seg: SegType::UInt,
+            },
+            Some(t) => scratch_id_type(t)?,
+        };
+        self.wcc_output_ty = Some(id_ty.seg_type());
+        let mut rel_types: Vec<String> = Vec::new();
+        for col in [&src_col, &dst_col] {
+            if let Some(t) = resolve_column_type(self.executor, &rel_sql, col).await? {
+                rel_types.push(t);
+            }
+        }
+        if !rel_types.iter().all(|t| rel_type_compatible(&id_ty.raw, t)) {
+            return Err(format!(
+                "procedure `{proc}`: relationship endpoint types {:?} do not \
+                 match the node id type `{}` (both directions must join \
+                 against the node ids; refusing instead of guessing a cast)",
+                rel_types, id_ty.raw
+            ));
+        }
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let tables = [
+            format!("labels_{suffix}"),
+            format!("labels_{suffix}_p"),
+            format!("labels_{suffix}_s"),
+        ];
+        let qualified: Vec<String> = tables
+            .iter()
+            .map(|t| format!("{}.{}", quote_ident(&scratch), quote_ident(t)))
+            .collect();
+        // Endpoints are cast to the scratch id type here: a
+        // multi-label UNION's endpoints are `Dynamic`, which cannot
+        // GROUP BY or join typed columns. `accurateCastOrNull` reads
+        // NULL for a value the cast cannot represent (an endpoint
+        // outside the projection's id range), and the rounds' joins
+        // then ignore that edge instead of erroring the statement.
+        let src_cast = format!(
+            "accurateCastOrNull({}, '{}')",
+            quote_ident(&src_col),
+            id_ty.raw
+        );
+        let dst_cast = format!(
+            "accurateCastOrNull({}, '{}')",
+            quote_ident(&dst_col),
+            id_ty.raw
+        );
+        let edges = format!(
+            "(SELECT {src_cast} AS src, {dst_cast} AS dst FROM ({rel_sql}) \
+             UNION ALL \
+             SELECT {dst_cast} AS src, {src_cast} AS dst FROM ({rel_sql}))",
+            src_cast = src_cast,
+            dst_cast = dst_cast,
+            rel_sql = rel_sql,
+        );
+        let outcome = self
+            .wcc_run_scratch(
+                &scratch, &qualified, &id_ty.raw, &node_sql, &node_col, &edges,
+            )
+            .await;
+        // Drop-guard: every exit path above (success, SQL error,
+        // deadline, cap) drops all three tables before returning.
+        let mut cleanup_err: Option<String> = None;
+        for table in &qualified {
+            let sql = format!("DROP TABLE IF EXISTS {table}");
+            if let Err(e) = self.executor.execute_json(&sql, None).await {
+                if cleanup_err.is_none() {
+                    cleanup_err = Some(e.to_string());
+                }
+            }
+        }
+        let labels = match (outcome, cleanup_err) {
+            (Ok(labels), None) => labels,
+            (Ok(_), Some(e)) => {
+                return Err(format!(
+                    "procedure `{proc}`: scratch cleanup failed ({e}); \
+                     leftovers carry a 1-hour TTL and are reaped by ClickHouse"
+                ));
+            }
+            (Err(e), _) => return Err(e),
+        };
+        let labels = Arc::new(labels);
+        self.wcc_cache.insert(gname.to_string(), labels.clone());
+        Ok(labels)
+    }
+
+    /// One scratch execution: create the database and label tables,
+    /// initialise label = id, then rounds of min-propagation and
+    /// pointer jumping until a round changes nothing. The caller owns
+    /// dropping the tables; this fn only writes inside them.
+    async fn wcc_run_scratch(
+        &self,
+        scratch: &str,
+        tables: &[String],
+        id_type: &str,
+        node_sql: &str,
+        node_col: &str,
+        edges: &str,
+    ) -> Result<Vec<(Value, Value)>, String> {
+        let proc = "gds.wcc.stream";
+        let (cur, prop, stage) = (&tables[0], &tables[1], &tables[2]);
+        let exec = |sql: String| {
+            let executor = self.executor;
+            async move {
+                executor
+                    .execute_json(&sql, None)
+                    .await
+                    .map_err(|e: ExecutorError| e.to_string())
+            }
+        };
+        exec(format!(
+            "CREATE DATABASE IF NOT EXISTS {}",
+            quote_ident(scratch)
+        ))
+        .await?;
+        for table in tables {
+            exec(format!(
+                "CREATE TABLE {table} (node_id {id_type}, label_id {id_type}, \
+                 created_at DateTime DEFAULT now()) \
+                 ENGINE = MergeTree ORDER BY node_id \
+                 TTL created_at + INTERVAL 1 HOUR DELETE"
+            ))
+            .await?;
+        }
+        let col = quote_ident(node_col);
+        exec(format!(
+            "INSERT INTO {cur} (node_id, label_id) /* wcc:init */ \
+             SELECT DISTINCT {col} AS node_id, {col} AS label_id \
+             FROM ({node_sql}) WHERE {col} IS NOT NULL"
+        ))
+        .await?;
+        let cap = self.limits.max_wcc_rounds;
+        let mut rounds = 0usize;
+        let mut last_changed: i64 = 0;
+        loop {
+            check_deadline_named(
+                self.deadline,
+                proc,
+                "the WCC rounds were aborted between rounds; scratch tables are dropped",
+            )?;
+            if rounds >= cap {
+                return Err(format!(
+                    "procedure `{proc}`: iteration cap of {cap} rounds reached \
+                     after {rounds} rounds without converging \
+                     (last round changed {last_changed} labels; scratch \
+                     tables are dropped)"
+                ));
+            }
+            rounds += 1;
+            // (1) Min-propagation: a node's label becomes the smallest
+            // label among itself and its (both-direction) neighbours.
+            exec(format!("TRUNCATE TABLE {prop}")).await?;
+            exec(format!(
+                "INSERT INTO {prop} (node_id, label_id) /* wcc:min-propagation */ \
+                 SELECT c.node_id AS node_id, \
+                   CASE WHEN nb.l IS NULL OR c.label_id <= nb.l \
+                     THEN c.label_id ELSE nb.l END AS label_id \
+                 FROM {cur} AS c \
+                 LEFT JOIN (\
+                   SELECT e.src AS node_id, min(c2.label_id) AS l \
+                   FROM {edges} AS e \
+                   JOIN {cur} AS c2 ON c2.node_id = e.dst \
+                   GROUP BY e.src) AS nb ON nb.node_id = c.node_id"
+            ))
+            .await?;
+            // (2) Pointer jump: label := label[label], a self-join on
+            // the label value in the one unified label table — it
+            // resolves across source labels because every node's label
+            // row lives in that same table, whatever label the node
+            // came from. This is the shortcut that collapses chains
+            // from O(length) rounds to O(log length).
+            exec(format!("TRUNCATE TABLE {stage}")).await?;
+            exec(format!(
+                "INSERT INTO {stage} (node_id, label_id) /* wcc:pointer-jump */ \
+                 SELECT a.node_id AS node_id, \
+                   coalesce(b.label_id, a.label_id) AS label_id \
+                 FROM {prop} AS a \
+                 LEFT JOIN {prop} AS b ON b.node_id = a.label_id"
+            ))
+            .await?;
+            let changed_rows = exec(format!(
+                "SELECT /* wcc:changed */ count() AS changed \
+                 FROM {cur} AS c JOIN {stage} AS s ON s.node_id = c.node_id \
+                 WHERE c.label_id != s.label_id"
+            ))
+            .await?;
+            let changed = changed_rows
+                .first()
+                .and_then(|row| match row {
+                    Value::Object(obj) => obj
+                        .values()
+                        .find_map(|v| v.as_i64().or_else(|| v.as_u64().map(|u| u as i64))),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            last_changed = changed;
+            exec(format!("TRUNCATE TABLE {cur}")).await?;
+            exec(format!(
+                "INSERT INTO {cur} (node_id, label_id) \
+                 SELECT node_id, label_id FROM {stage}"
+            ))
+            .await?;
+            if changed == 0 {
+                break;
+            }
+        }
+        let rows = exec(format!(
+            "SELECT /* wcc:final */ node_id AS nodeId, label_id AS componentId \
+             FROM {cur} ORDER BY node_id"
+        ))
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let Value::Object(obj) = row else { continue };
+            out.push((
+                obj.get("nodeId").cloned().unwrap_or(Value::Null),
+                obj.get("componentId").cloned().unwrap_or(Value::Null),
+            ));
+        }
+        Ok(out)
     }
 
     /// Register a projection: fetch its node ids once (bounded), then
@@ -1062,7 +1428,12 @@ impl Ctx<'_> {
                 target_expr,
             }))
         };
-        Ok(Graph { nodes, edges })
+        Ok(Graph {
+            nodes,
+            edges,
+            node_query: Arc::new(node_query.clone()),
+            rel_query: Arc::new(rel_query.clone()),
+        })
     }
 
     /// One dijkstra search over a registered graph, in rounds. A lazy
@@ -1132,6 +1503,8 @@ impl Ctx<'_> {
                         Arc::new(Graph {
                             nodes: g.nodes.clone(),
                             edges: GraphEdges::Loaded(loaded),
+                            node_query: g.node_query.clone(),
+                            rel_query: g.rel_query.clone(),
                         }),
                     );
                 }
@@ -1226,7 +1599,7 @@ fn apply_scope(scope: &mut Vec<(String, VarId)>, op: &BoundOp, stmt: &BoundState
                 insert(scope, name.clone(), *graph);
             }
         }
-        BoundOp::Dijkstra { outputs, .. } => {
+        BoundOp::Dijkstra { outputs, .. } | BoundOp::Wcc { outputs, .. } => {
             for (_, bound, var, _) in outputs {
                 insert(scope, bound.clone(), *var);
             }
@@ -1278,7 +1651,8 @@ fn collect_defs<'a>(op: &'a BoundOp, out: &mut HashMap<VarId, &'a LogicalExpr>) 
         | BoundOp::ProjectGraph { input, .. }
         | BoundOp::DropGraph { input, .. }
         | BoundOp::RowId { input, .. }
-        | BoundOp::Dijkstra { input, .. } => collect_defs(input, out),
+        | BoundOp::Dijkstra { input, .. }
+        | BoundOp::Wcc { input, .. } => collect_defs(input, out),
         BoundOp::Call { input, plan, .. } => {
             collect_defs(input, out);
             collect_defs(plan, out);
@@ -1915,6 +2289,7 @@ fn seg_sql_type(ty: &SegType) -> String {
     let spark = matches!(dialect(), SqlDialect::Databricks);
     match ty {
         SegType::Int => if spark { "BIGINT" } else { "Int64" }.to_string(),
+        SegType::UInt => if spark { "BIGINT" } else { "UInt64" }.to_string(),
         SegType::Float => if spark { "DOUBLE" } else { "Float64" }.to_string(),
         SegType::Str => if spark { "STRING" } else { "String" }.to_string(),
         SegType::Bool => if spark { "BOOLEAN" } else { "Bool" }.to_string(),
@@ -1972,6 +2347,16 @@ fn check_carried(v: &Value, ty: &SegType, name: &str) -> Result<(), String> {
             Some(f) if f.fract() == 0.0 => Ok(()),
             _ => refuse("an integer"),
         },
+        SegType::UInt => {
+            if v.as_u64().is_some()
+                || v.as_i64().is_some_and(|i| i >= 0)
+                || v.as_f64().is_some_and(|f| f.fract() == 0.0 && f >= 0.0)
+            {
+                Ok(())
+            } else {
+                refuse("an unsigned integer")
+            }
+        }
         SegType::Float => match v.as_f64() {
             Some(_) => Ok(()),
             None => refuse("a number"),
@@ -2227,6 +2612,284 @@ fn cmp_id(a: &Value, b: &Value) -> Ordering {
             (Some(x), Some(y)) => x.cmp(y),
             _ => a.to_string().cmp(&b.to_string()),
         },
+    }
+}
+
+/// Validate the `CLICKGRAPH_SCRATCH_DATABASE` value before it is ever
+/// interpolated into DDL: a plain (single-segment) identifier only —
+/// the operator's env var is still never trusted with the statement
+/// text. Empty names the setting as the refusal's cause.
+fn validate_scratch_database(name: &str) -> Result<String, String> {
+    let t = name.trim();
+    if t.is_empty() {
+        return Err(
+            "procedure `gds.wcc.stream`: CLICKGRAPH_SCRATCH_DATABASE is not set \
+             (WCC labels live in ClickHouse scratch tables, which need a \
+             dedicated database the server user may CREATE/INSERT/DROP in; \
+             set CLICKGRAPH_SCRATCH_DATABASE to enable it)"
+                .to_string(),
+        );
+    }
+    let mut chars = t.chars();
+    let first = chars.next().expect("non-empty checked above");
+    if !(first.is_ascii_alphabetic() || first == '_')
+        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err(format!(
+            "procedure `gds.wcc.stream`: CLICKGRAPH_SCRATCH_DATABASE value \
+             `{t}` is not a plain database identifier \
+             ([A-Za-z_][A-Za-z0-9_]*); refusing to interpolate it"
+        ));
+    }
+    Ok(t.to_string())
+}
+
+fn quote_ident(name: &str) -> String {
+    crate::clickhouse_query_generator::quote_identifier(name)
+}
+
+/// Lower a projection subquery to its SQL text and result shape (the
+/// `run_query` lowering, without executing it): WCC splices this SQL
+/// into ClickHouse as a subquery instead of fetching its rows here.
+fn projection_sql(
+    schema: &GraphSchema,
+    params: &HashMap<String, Value>,
+    options: &crate::bound_plan::lower::LowerOptions,
+    stmt: &BoundStatement,
+) -> Result<(String, Vec<ResultColumn>), String> {
+    let lowered = lower_statement(stmt, schema, options)
+        .map_err(|e| format!("{e} [projection subquery: {:?}]", stmt.plan))?;
+    let sql = crate::clickhouse_query_generator::to_sql_query::render_plan_to_sql_plain(
+        lowered.plan.clone(),
+    );
+    let sql = substitute(&sql, params)?;
+    Ok((sql, lowered.shape))
+}
+
+/// The one physical column a projection id query returns: a plain
+/// value or an `id(n)` column. A whole-node or multi-column shape is
+/// a multi-part identity WCC cannot order — refused by name.
+fn single_id_column(shape: &[ResultColumn], what: &str) -> Result<String, String> {
+    let proc = "gds.wcc.stream";
+    if shape.len() != 1 {
+        return Err(format!(
+            "procedure `{proc}`: {what} must return exactly one id column, \
+             got {} column(s)",
+            shape.len()
+        ));
+    }
+    let col = &shape[0];
+    match &col.kind {
+        // `ElementIdNumber` is id() over several labels (#1383): the
+        // column holds the same element-id number the user reads back
+        // from id() itself, in the same space on both projection
+        // queries, so it rounds and outputs consistently.
+        ResultKind::Value | ResultKind::NodeId { .. } | ResultKind::ElementIdNumber => {}
+        other => {
+            return Err(format!(
+                "procedure `{proc}`: {what} returns a {other:?}, not a plain \
+                 node id; composite (multi-part) node ids are not supported \
+                 by gds.wcc.stream"
+            ));
+        }
+    }
+    if col.columns.len() != 1 {
+        return Err(format!(
+            "procedure `{proc}`: {what} returns a multi-part node id \
+             ({} columns); composite ids are not supported by gds.wcc.stream",
+            col.columns.len()
+        ));
+    }
+    Ok(col.columns[0].1.clone())
+}
+
+/// A relationship query's source/target physical columns, each a plain
+/// value column like the node query's id.
+fn rel_endpoint_columns(shape: &[ResultColumn]) -> Result<(String, String), String> {
+    let proc = "gds.wcc.stream";
+    if !(2..=3).contains(&shape.len()) {
+        return Err(format!(
+            "procedure `{proc}`: relationship query must return source and \
+             target (and optionally a weight)"
+        ));
+    }
+    Ok((
+        single_id_column(&shape[0..1], "relationship query")?,
+        single_id_column(&shape[1..2], "relationship query")?,
+    ))
+}
+
+/// `DESCRIBE (<sql>)` through the executor: `[{name, type, …}]` rows.
+/// Types are matched by output column name, falling back to position.
+async fn describe_column_types(
+    executor: &dyn QueryExecutor,
+    sql: &str,
+    columns: &[String],
+) -> Result<Vec<String>, String> {
+    let rows = executor
+        .execute_json(&format!("DESCRIBE ({sql})"), None)
+        .await
+        .map_err(|e: ExecutorError| e.to_string())?;
+    let mut out = Vec::with_capacity(columns.len());
+    for (i, col) in columns.iter().enumerate() {
+        let ty = rows.iter().find_map(|row| {
+            let Value::Object(obj) = row else { return None };
+            let by_name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|n| *n == col.as_str())
+                .and_then(|_| obj.get("type").and_then(Value::as_str));
+            by_name.or_else(|| {
+                rows.get(i).and_then(|r| {
+                    let Value::Object(o) = r else { return None };
+                    o.get("type").and_then(Value::as_str)
+                })
+            })
+        });
+        out.push(
+            ty.ok_or_else(|| {
+                format!(
+                    "procedure `gds.wcc.stream`: ClickHouse DESCRIBE returned \
+                     no type for column `{col}`"
+                )
+            })?
+            .to_string(),
+        );
+    }
+    Ok(out)
+}
+
+async fn describe_column_type(
+    executor: &dyn QueryExecutor,
+    sql: &str,
+    column: &str,
+) -> Result<String, String> {
+    Ok(describe_column_types(executor, sql, &[column.to_string()])
+        .await?
+        .into_iter()
+        .next()
+        .expect("one column asked"))
+}
+
+/// A projection column's concrete ClickHouse type: its `DESCRIBE`
+/// type, except `Dynamic` (what a multi-label UNION's id column
+/// DESCRIBEs as in ClickHouse 25.8, its arms CAST to Dynamic),
+/// which resolves to the column's single runtime type via
+/// `dynamicType`. Several runtime types refuse loudly (ids of
+/// mixed types have no minimum), and an empty Dynamic column —
+/// an empty projection — resolves to `None` (no values exist to
+/// type).
+async fn resolve_column_type(
+    executor: &dyn QueryExecutor,
+    sql: &str,
+    column: &str,
+) -> Result<Option<String>, String> {
+    let described = describe_column_type(executor, sql, column).await?;
+    if described != "Dynamic" {
+        return Ok(Some(described));
+    }
+    let col = quote_ident(column);
+    let rows = executor
+        .execute_json(
+            &format!(
+                "SELECT DISTINCT dynamicType({col}) AS t FROM ({sql}) \
+                 WHERE {col} IS NOT NULL"
+            ),
+            None,
+        )
+        .await
+        .map_err(|e: ExecutorError| e.to_string())?;
+    let mut types: Vec<String> = Vec::new();
+    for row in &rows {
+        if let Value::Object(obj) = row {
+            if let Some(t) = obj.get("t").and_then(Value::as_str) {
+                if !types.iter().any(|x| x == t) {
+                    types.push(t.to_string());
+                }
+            }
+        }
+    }
+    match types.len() {
+        0 => Ok(None),
+        1 => Ok(Some(types.into_iter().next().expect("one type"))),
+        _ => Err(format!(
+            "procedure `gds.wcc.stream`: column `{column}` holds several \
+             runtime types {types:?}; node ids of mixed types have no \
+             minimum, so WCC refuses instead of ordering across types"
+        )),
+    }
+}
+
+/// A promotable scratch id type: the discovered ClickHouse type of
+/// the projection's node column, unwrapped, when `gds.wcc.stream`
+/// can order and output it exactly. Anything else (Float, Date,
+/// Decimal, Tuple/composite, wide ints whose JSON form loses digits)
+/// refuses loudly by type name.
+struct ScratchIdType {
+    raw: String,
+    seg: SegType,
+}
+
+impl ScratchIdType {
+    fn seg_type(&self) -> SegType {
+        self.seg.clone()
+    }
+}
+
+fn scratch_id_type(discovered: &str) -> Result<ScratchIdType, String> {
+    let raw = unwrap_wrapper(discovered);
+    let seg = match raw.as_str() {
+        "UInt8" | "UInt16" | "UInt32" | "UInt64" => SegType::UInt,
+        "Int8" | "Int16" | "Int32" | "Int64" => SegType::Int,
+        "String" => SegType::Str,
+        _ => {
+            return Err(format!(
+                "procedure `gds.wcc.stream`: node id type `{discovered}` is \
+                 not supported (supported: Int8/16/32/64, UInt8/16/32/64, \
+                 String; composite/multi-part and other id types refuse \
+                 loudly instead of being ordered by guesswork)"
+            ));
+        }
+    };
+    Ok(ScratchIdType { raw, seg })
+}
+
+/// Strip one `Nullable(…)` / `LowCardinality(…)` wrapper, if present.
+fn unwrap_wrapper(ty: &str) -> String {
+    let t = ty.trim();
+    for prefix in ["Nullable(", "LowCardinality("] {
+        if let Some(inner) = t.strip_prefix(prefix).and_then(|s| s.strip_suffix(')')) {
+            return inner.trim().to_string();
+        }
+    }
+    t.to_string()
+}
+
+/// Whether a relationship endpoint type can join against scratch ids
+/// of the given node type without a guessing cast: integer families
+/// join each other in ClickHouse, text joins text.
+fn rel_type_compatible(node_type: &str, rel_type: &str) -> bool {
+    let rel = unwrap_wrapper(rel_type);
+    let integer = |t: &str| {
+        matches!(
+            t,
+            "Int8"
+                | "Int16"
+                | "Int32"
+                | "Int64"
+                | "Int128"
+                | "Int256"
+                | "UInt8"
+                | "UInt16"
+                | "UInt32"
+                | "UInt64"
+                | "UInt128"
+                | "UInt256"
+        )
+    };
+    match node_type {
+        "String" => rel == "String" || rel.starts_with("FixedString("),
+        _ => integer(node_type) && integer(&rel),
     }
 }
 
@@ -3499,6 +4162,7 @@ mod tests {
             max_nodes: 2,
             max_edges: 1,
             small_graph_nodes: 0,
+            max_wcc_rounds: 256,
         };
         let rows: Vec<Value> = [1, 2, 3].iter().map(|i| json!({"0": i})).collect();
         match build_node_index(&rows, limits) {
@@ -3803,6 +4467,7 @@ mod tests {
             &options,
             deadline,
             limits,
+            resolve_scratch_database(&options),
         )
         .await
     }
@@ -4009,5 +4674,339 @@ mod tests {
             }
             other => panic!("expected a timed-out refusal, got {other:?}"),
         }
+    }
+
+    // ---- #1688: gds.wcc.stream over ClickHouse scratch tables ----
+
+    const WCC_PROJECT: &str = "CALL gds.graph.project.cypher('g', \
+        'MATCH (p:User) RETURN id(p) AS id', \
+        'MATCH (x:User)-[:FOLLOWS]->(y:User) RETURN id(x) AS source, id(y) AS target, 1.0 AS weight') \
+        YIELD graphName \
+        CALL gds.wcc.stream(graphName) YIELD nodeId, componentId \
+        RETURN nodeId AS nodeId, componentId AS componentId";
+
+    /// Stub executor for the scratch rounds: DESCRIBE answers by table,
+    /// changed-counts come from a queue, scratch DDL/DML is recorded,
+    /// and an injected marker fails mid-rounds.
+    struct WccFake {
+        node_type: String,
+        rel_type: String,
+        dynamic_types: Vec<String>,
+        changed: std::sync::Mutex<std::collections::VecDeque<i64>>,
+        final_rows: Vec<Value>,
+        fail_marker: Option<String>,
+    }
+
+    impl WccFake {
+        fn new(changed: &[i64], final_rows: Vec<Value>) -> Self {
+            Self {
+                node_type: "UInt64".to_string(),
+                rel_type: "UInt64".to_string(),
+                dynamic_types: vec!["UInt64".to_string()],
+                changed: std::sync::Mutex::new(changed.iter().copied().collect()),
+                final_rows,
+                fail_marker: None,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl QueryExecutor for WccFake {
+        async fn execute_json(
+            &self,
+            sql: &str,
+            _role: Option<&str>,
+        ) -> Result<Vec<Value>, ExecutorError> {
+            RECORDED.with_borrow_mut(|sqls| sqls.push(sql.to_string()));
+            if let Some(marker) = &self.fail_marker {
+                if sql.contains(marker.as_str()) {
+                    return Err(ExecutorError::QueryFailed("injected wcc failure".into()));
+                }
+            }
+            let trimmed = sql.trim_start();
+            if trimmed.starts_with("DESCRIBE") {
+                if sql.contains("user_follows_test") {
+                    return Ok(vec![
+                        json!({"name": "source", "type": self.rel_type}),
+                        json!({"name": "target", "type": self.rel_type}),
+                    ]);
+                }
+                return Ok(vec![json!({"name": "id", "type": self.node_type})]);
+            }
+            if sql.contains("dynamicType") {
+                return Ok(self.dynamic_types.iter().map(|t| json!({"t": t})).collect());
+            }
+            if sql.contains("__cg_in") {
+                return Ok(self.final_rows.clone());
+            }
+            if sql.contains("wcc:changed") {
+                let n = self.changed.lock().unwrap().pop_front().unwrap_or_default();
+                return Ok(vec![json!({"changed": n})]);
+            }
+            if sql.contains("wcc:final") {
+                return Ok(self.final_rows.clone());
+            }
+            if sql.contains("user_follows_test") {
+                return Ok(vec![
+                    json!({"source": 1, "target": 2, "weight": 1.0}),
+                    json!({"source": 2, "target": 3, "weight": 1.0}),
+                ]);
+            }
+            if sql.contains("users_test")
+                && (sql.contains("AS \"id\"") || sql.contains("AS `id`"))
+                && !sql.contains("wcc:")
+            {
+                return Ok(vec![json!({"id": 1}), json!({"id": 2}), json!({"id": 3})]);
+            }
+            Ok(vec![])
+        }
+
+        async fn execute_text(
+            &self,
+            _sql: &str,
+            _format: &str,
+            _role: Option<&str>,
+        ) -> Result<String, ExecutorError> {
+            Ok(String::new())
+        }
+    }
+
+    async fn run_wcc(
+        fake: &WccFake,
+        scratch: &str,
+        limits: SegmentLimits,
+    ) -> Result<SegmentedResult, String> {
+        let schema = social();
+        let (_, stmt) =
+            crate::open_cypher_parser::clause_list::parse_clause_statement(WCC_PROJECT).unwrap();
+        let bound = bind_statement(&stmt, &schema).unwrap();
+        execute_statement_inner(
+            &bound,
+            &schema,
+            fake,
+            &HashMap::new(),
+            &crate::bound_plan::lower::LowerOptions::default(),
+            None,
+            limits,
+            scratch.to_string(),
+        )
+        .await
+    }
+
+    fn count_sql(sqls: &[String], needle: &str) -> usize {
+        sqls.iter().filter(|s| s.contains(needle)).count()
+    }
+
+    #[tokio::test]
+    async fn wcc_rounds_in_scratch_stop_at_zero_changed_and_drop_every_table() {
+        RECORDED.with_borrow_mut(Vec::clear);
+        let fake = WccFake::new(
+            &[2, 0],
+            vec![
+                json!({"nodeId": 1, "componentId": 1}),
+                json!({"nodeId": 2, "componentId": 1}),
+                json!({"nodeId": 3, "componentId": 3}),
+            ],
+        );
+        let result = run_wcc(&fake, "cg_scratch", SegmentLimits::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            result.rows,
+            vec![
+                json!({"nodeId": 1, "componentId": 1}),
+                json!({"nodeId": 2, "componentId": 1}),
+                json!({"nodeId": 3, "componentId": 3}),
+            ],
+            "{result:?}"
+        );
+        let sqls = recorded_sqls();
+        let joined = sqls.join("\n");
+        assert!(
+            joined.contains("CREATE DATABASE IF NOT EXISTS") && joined.contains("cg_scratch"),
+            "no scratch database create:\n{joined}"
+        );
+        let creates: Vec<&String> = sqls
+            .iter()
+            .filter(|s| s.trim_start().starts_with("CREATE TABLE"))
+            .collect();
+        assert_eq!(creates.len(), 3, "creates:\n{joined}");
+        for create in &creates {
+            assert!(
+                create.contains("TTL created_at + INTERVAL 1 HOUR DELETE"),
+                "no TTL:\n{create}"
+            );
+            assert!(
+                create.contains("created_at DateTime DEFAULT now()"),
+                "no created_at:\n{create}"
+            );
+            assert!(create.contains("UInt64"), "untyped scratch:\n{create}");
+        }
+        // Two rounds ran (changed 2, then 0), each with both steps.
+        assert_eq!(count_sql(&sqls, "wcc:min-propagation"), 2, "\n{joined}");
+        assert_eq!(count_sql(&sqls, "wcc:pointer-jump"), 2, "\n{joined}");
+        assert_eq!(count_sql(&sqls, "wcc:changed"), 2, "\n{joined}");
+        assert_eq!(count_sql(&sqls, "wcc:final"), 1, "\n{joined}");
+        assert_eq!(count_sql(&sqls, "DROP TABLE"), 3, "\n{joined}");
+    }
+
+    #[tokio::test]
+    async fn wcc_failure_mid_rounds_still_drops_scratch_tables() {
+        RECORDED.with_borrow_mut(Vec::clear);
+        let mut fake = WccFake::new(&[1, 1], vec![]);
+        fake.fail_marker = Some("wcc:pointer-jump".to_string());
+        match run_wcc(&fake, "cg_scratch", SegmentLimits::default()).await {
+            Err(e) if e.contains("injected wcc failure") => {}
+            other => panic!("expected injected failure, got {other:?}"),
+        }
+        let sqls = recorded_sqls();
+        assert_eq!(
+            count_sql(&sqls, "DROP TABLE"),
+            3,
+            "cleanup drops missing:\n{}",
+            sqls.join("\n")
+        );
+        assert_eq!(count_sql(&sqls, "wcc:final"), 0);
+    }
+
+    #[tokio::test]
+    async fn wcc_refuses_loudly_when_scratch_database_setting_is_off() {
+        RECORDED.with_borrow_mut(Vec::clear);
+        let fake = WccFake::new(&[0], vec![]);
+        match run_wcc(&fake, "", SegmentLimits::default()).await {
+            Err(e) if e.contains("CLICKGRAPH_SCRATCH_DATABASE") => {}
+            other => panic!("expected setting refusal, got {other:?}"),
+        }
+        let sqls = recorded_sqls();
+        assert_eq!(
+            count_sql(&sqls, "CREATE TABLE"),
+            0,
+            "scratch written while off:\n{}",
+            sqls.join("\n")
+        );
+        assert_eq!(count_sql(&sqls, "CREATE DATABASE"), 0);
+    }
+
+    #[tokio::test]
+    async fn wcc_refuses_on_databricks_before_any_scratch_write() {
+        RECORDED.with_borrow_mut(Vec::clear);
+        let fake = WccFake::new(&[0], vec![]);
+        let schema = social();
+        let (_, stmt) =
+            crate::open_cypher_parser::clause_list::parse_clause_statement(WCC_PROJECT).unwrap();
+        let bound = bind_statement(&stmt, &schema).unwrap();
+        let ctx = crate::server::query_context::QueryContext::new(None);
+        let result = crate::server::query_context::with_query_context(ctx, async {
+            crate::server::query_context::set_current_dialect(SqlDialect::Databricks);
+            execute_statement_inner(
+                &bound,
+                &schema,
+                &fake,
+                &HashMap::new(),
+                &crate::bound_plan::lower::LowerOptions::default(),
+                None,
+                SegmentLimits::default(),
+                "cg_scratch".to_string(),
+            )
+            .await
+        })
+        .await;
+        match result {
+            Err(e) if e.contains("Databricks") => {}
+            other => panic!("expected Databricks refusal, got {other:?}"),
+        }
+        assert_eq!(count_sql(&recorded_sqls(), "CREATE TABLE"), 0);
+        assert_eq!(count_sql(&recorded_sqls(), "CREATE DATABASE"), 0);
+    }
+
+    #[tokio::test]
+    async fn wcc_round_cap_is_loud_and_still_drops_tables() {
+        RECORDED.with_borrow_mut(Vec::clear);
+        let fake = WccFake::new(&[1, 1, 1], vec![]);
+        let limits = SegmentLimits {
+            max_wcc_rounds: 1,
+            ..SegmentLimits::default()
+        };
+        match run_wcc(&fake, "cg_scratch", limits).await {
+            Err(e) if e.contains("cap of 1 rounds") && e.contains("gds.wcc.stream") => {}
+            other => panic!("expected loud round-cap refusal, got {other:?}"),
+        }
+        assert_eq!(count_sql(&recorded_sqls(), "DROP TABLE"), 3);
+    }
+
+    #[tokio::test]
+    async fn wcc_uint64_ids_above_i64_are_exact_through_the_segment() {
+        RECORDED.with_borrow_mut(Vec::clear);
+        let big: u64 = 18_446_744_073_709_551_001;
+        let fake = WccFake::new(&[0], vec![json!({"nodeId": big, "componentId": big})]);
+        let result = run_wcc(&fake, "cg_scratch", SegmentLimits::default())
+            .await
+            .unwrap();
+        assert_eq!(result.rows.len(), 1, "{result:?}");
+        assert_eq!(result.rows[0]["nodeId"].as_u64(), Some(big), "{result:?}");
+        assert_eq!(
+            result.rows[0]["componentId"].as_u64(),
+            Some(big),
+            "{result:?}"
+        );
+        let sqls = recorded_sqls();
+        let fan_in: Vec<&String> = sqls.iter().filter(|s| s.contains("__cg_in")).collect();
+        assert!(
+            fan_in
+                .iter()
+                .any(|s| s.contains("18446744073709551001") && s.contains("UInt64")),
+            "big id lost or mistyped in fan-in:\n{}",
+            sqls.join("\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn wcc_refuses_unsupported_id_types_and_bad_scratch_names() {
+        RECORDED.with_borrow_mut(Vec::clear);
+        let mut fake = WccFake::new(&[0], vec![]);
+        fake.node_type = "Tuple(UInt64, String)".to_string();
+        match run_wcc(&fake, "cg_scratch", SegmentLimits::default()).await {
+            Err(e) if e.contains("Tuple(UInt64, String)") => {}
+            other => panic!("expected tuple refusal, got {other:?}"),
+        }
+        assert_eq!(count_sql(&recorded_sqls(), "CREATE TABLE"), 0);
+
+        RECORDED.with_borrow_mut(Vec::clear);
+        let fake = WccFake::new(&[0], vec![]);
+        match run_wcc(&fake, "bad;name DROP TABLE x", SegmentLimits::default()).await {
+            Err(e) if e.contains("CLICKGRAPH_SCRATCH_DATABASE") => {}
+            other => panic!("expected name refusal, got {other:?}"),
+        }
+        assert_eq!(count_sql(&recorded_sqls(), "CREATE TABLE"), 0);
+        assert_eq!(count_sql(&recorded_sqls(), "CREATE DATABASE"), 0);
+    }
+
+    #[tokio::test]
+    async fn wcc_dynamic_id_columns_resolve_to_their_single_runtime_type() {
+        // A multi-label UNION's id column DESCRIBEs as Dynamic
+        // (ClickHouse 25.8): one runtime type resolves and runs;
+        // several runtime types have no minimum and refuse loudly.
+        RECORDED.with_borrow_mut(Vec::clear);
+        let mut fake = WccFake::new(&[0], vec![json!({"nodeId": 1, "componentId": 1})]);
+        fake.node_type = "Dynamic".to_string();
+        fake.rel_type = "Dynamic".to_string();
+        let result = run_wcc(&fake, "cg_scratch", SegmentLimits::default())
+            .await
+            .unwrap();
+        assert_eq!(result.rows.len(), 1, "{result:?}");
+        assert!(
+            recorded_sqls().iter().any(|s| s.contains("dynamicType")),
+            "runtime type was never probed"
+        );
+
+        RECORDED.with_borrow_mut(Vec::clear);
+        let mut fake = WccFake::new(&[0], vec![]);
+        fake.node_type = "Dynamic".to_string();
+        fake.dynamic_types = vec!["UInt64".to_string(), "String".to_string()];
+        match run_wcc(&fake, "cg_scratch", SegmentLimits::default()).await {
+            Err(e) if e.contains("several runtime types") => {}
+            other => panic!("expected mixed-type refusal, got {other:?}"),
+        }
+        assert_eq!(count_sql(&recorded_sqls(), "CREATE TABLE"), 0);
     }
 }

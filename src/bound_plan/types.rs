@@ -214,6 +214,9 @@ impl Projection {
 #[derive(Debug, Clone, PartialEq)]
 pub enum SegType {
     Int,
+    /// An unsigned integer (`UInt64` in a splice): ids wider than `i64`
+    /// stay exact instead of wrapping through a signed cast (#1688).
+    UInt,
     Float,
     Str,
     Bool,
@@ -232,7 +235,8 @@ impl SegType {
             return SegType::from_plain_column(inner).map(|t| SegType::List(Box::new(t)));
         }
         let t = match l.as_str() {
-            s if s.starts_with("int") || s.starts_with("uint") => SegType::Int,
+            s if s.starts_with("uint") => SegType::UInt,
+            s if s.starts_with("int") => SegType::Int,
             s if s.starts_with("float") || s == "double" => SegType::Float,
             "string" | "text" => SegType::Str,
             "bool" | "boolean" => SegType::Bool,
@@ -310,6 +314,17 @@ pub enum BoundOp {
         source: LogicalExpr,
         target: LogicalExpr,
         weight_property: Option<String>,
+        outputs: Vec<(String, String, VarId, SegType)>,
+    },
+    /// `CALL gds.wcc.stream(graph)` (#1688): a per-row host segment whose
+    /// labels live in ClickHouse scratch tables (min-propagation +
+    /// pointer-jump rounds in SQL), not in server memory. `outputs` are
+    /// `(canonical, bound, var, declared type)` like dijkstra's; the
+    /// executor re-declares them from the projection's discovered id
+    /// type, so `UInt64` ids stay exact.
+    Wcc {
+        input: Box<BoundOp>,
+        graph: LogicalExpr,
         outputs: Vec<(String, String, VarId, SegType)>,
     },
     /// Materialized rows an executor stage hands the next SQL stage

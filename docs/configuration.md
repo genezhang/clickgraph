@@ -109,6 +109,7 @@ Every server option except `--disable-bolt` (use `CLICKGRAPH_BOLT_ENABLED=false`
 | `CLICKGRAPH_RBAC_ENABLED` | — (env only) | `false` |
 | `CLICKGRAPH_RBAC_HTTP_HEADER_TRUST` | — | `false` |
 | `CLICKGRAPH_RBAC_PRINCIPALS` | — | unset |
+| `CLICKGRAPH_SCRATCH_DATABASE` | — (env only) | unset (empty = `gds.wcc.stream` off) |
 | `CLICKGRAPH_MAX_CTE_DEPTH` | `--max-cte-depth` | `100` |
 | `CLICKGRAPH_VALIDATE_SCHEMA` | `--validate-schema` | `false` |
 | `CLICKGRAPH_NEO4J_COMPAT_MODE` | `--neo4j-compat-mode` | `false` |

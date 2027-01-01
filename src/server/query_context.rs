@@ -250,6 +250,31 @@ pub fn with_wide_numbers_as_text<R>(on: bool, f: impl FnOnce() -> R) -> R {
     result
 }
 
+/// Process-wide scratch database for `gds.wcc.stream`
+/// (`CLICKGRAPH_SCRATCH_DATABASE`, #1688). Set once at server startup from
+/// `ServerConfig::scratch_database`; where nothing sets it (embedded,
+/// tests) the environment variable is read at use. Empty = off: the
+/// procedure refuses loudly and writes nothing anywhere.
+static SCRATCH_DATABASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Name the scratch database process-wide. Idempotent (first write wins);
+/// call once before serving requests.
+pub fn set_scratch_database(database: String) {
+    let _ = SCRATCH_DATABASE.set(database);
+}
+
+/// The scratch database in effect (empty = off). A startup-set value
+/// wins; otherwise the environment is read fresh, so a test or embedded
+/// caller that exports `CLICKGRAPH_SCRATCH_DATABASE` is honored.
+pub fn scratch_database() -> String {
+    if let Some(db) = SCRATCH_DATABASE.get() {
+        return db.clone();
+    }
+    std::env::var("CLICKGRAPH_SCRATCH_DATABASE")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
 impl QueryContext {
     /// Create a new query context with schema name.
     ///

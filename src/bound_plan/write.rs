@@ -165,7 +165,8 @@ fn return_sql(
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
             | BoundOp::RowId { input, .. }
-            | BoundOp::Dijkstra { input, .. } => pages(input),
+            | BoundOp::Dijkstra { input, .. }
+            | BoundOp::Wcc { input, .. } => pages(input),
             BoundOp::Call { input, plan, .. } => pages(input) || pages(plan),
             BoundOp::Union { arms, .. } => arms.iter().any(pages),
             BoundOp::Unit | BoundOp::Input { .. } => false,
@@ -494,7 +495,8 @@ fn definitions<'e>(
         | BoundOp::ProjectGraph { input, .. }
         | BoundOp::DropGraph { input, .. }
         | BoundOp::RowId { input, .. }
-        | BoundOp::Dijkstra { input, .. } => definitions(input, out),
+        | BoundOp::Dijkstra { input, .. }
+        | BoundOp::Wcc { input, .. } => definitions(input, out),
         BoundOp::Call { input, plan, .. } => {
             definitions(input, out);
             definitions(plan, out);

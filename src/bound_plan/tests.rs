@@ -67,7 +67,8 @@ fn matches(op: &BoundOp) -> Vec<&BoundOp> {
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
             | BoundOp::RowId { input, .. }
-            | BoundOp::Dijkstra { input, .. } => cur = input,
+            | BoundOp::Dijkstra { input, .. }
+            | BoundOp::Wcc { input, .. } => cur = input,
             BoundOp::Input { .. } | BoundOp::Union { .. } => break,
         }
     }
@@ -134,7 +135,8 @@ fn has_call(op: &BoundOp) -> bool {
         | BoundOp::ProjectGraph { input, .. }
         | BoundOp::DropGraph { input, .. }
         | BoundOp::RowId { input, .. }
-        | BoundOp::Dijkstra { input, .. } => has_call(input),
+        | BoundOp::Dijkstra { input, .. }
+        | BoundOp::Wcc { input, .. } => has_call(input),
         BoundOp::Union { arms, .. } => arms.iter().any(has_call),
         BoundOp::Unit | BoundOp::Input { .. } => false,
     }
@@ -177,7 +179,8 @@ fn has_rowid(op: &BoundOp) -> bool {
         | BoundOp::Limit { input, .. }
         | BoundOp::ProjectGraph { input, .. }
         | BoundOp::DropGraph { input, .. }
-        | BoundOp::Dijkstra { input, .. } => has_rowid(input),
+        | BoundOp::Dijkstra { input, .. }
+        | BoundOp::Wcc { input, .. } => has_rowid(input),
         BoundOp::Call { input, plan, .. } => has_rowid(input) || has_rowid(plan),
         BoundOp::Union { arms, .. } => arms.iter().any(has_rowid),
         BoundOp::Unit | BoundOp::Input { .. } => false,
@@ -1233,7 +1236,8 @@ fn host_ops(op: &BoundOp) -> Vec<&BoundOp> {
             | BoundOp::RowId { input, .. } => cur = input,
             BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
-            | BoundOp::Dijkstra { input, .. } => {
+            | BoundOp::Dijkstra { input, .. }
+            | BoundOp::Wcc { input, .. } => {
                 out.push(cur);
                 cur = input;
             }
@@ -1377,6 +1381,69 @@ fn gds_host_segments_refuse_loudly_by_name() {
         Err(BindError::Invalid(m))
             if m.contains("gds.shortestPath.dijkstra.stream") && m.contains("bogus") => {}
         other => panic!("expected Invalid naming output, got {other:?}"),
+    }
+}
+
+#[test]
+fn gds_wcc_binds_as_host_segment() {
+    // #1688: `gds.wcc.stream(graph)` binds like dijkstra's segment, with
+    // the #1680 contract outputs (nodeId, componentId).
+    let s = ok(&format!(
+        "{GDS_PROJECT} \
+         CALL gds.wcc.stream(graphName) YIELD nodeId, componentId \
+         RETURN nodeId, componentId"
+    ));
+    let ops = host_ops(&s.plan);
+    assert_eq!(ops.len(), 2, "{:?}", s.plan);
+    let BoundOp::Wcc { outputs, .. } = ops[1] else {
+        panic!("{:?}", ops[1])
+    };
+    let pairs: Vec<(&str, &str)> = outputs
+        .iter()
+        .map(|(canonical, bound, _, _)| (canonical.as_str(), bound.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        [("nodeId", "nodeId"), ("componentId", "componentId")]
+    );
+    // A UInt64-declared id type stays unsigned (#1688 type-faithful ids).
+    assert_eq!(
+        SegType::from_plain_column("UInt64"),
+        Some(SegType::UInt),
+        "unsigned ids must not collapse to a signed segment type"
+    );
+    // Aliased YIELD keeps canonical beside bound, like dijkstra (#1689).
+    let s2 = ok(&format!(
+        "{GDS_PROJECT} \
+         CALL gds.wcc.stream('g') YIELD nodeId AS n, componentId AS c RETURN n, c"
+    ));
+    let ops2 = host_ops(&s2.plan);
+    let BoundOp::Wcc { outputs, .. } = ops2[1] else {
+        panic!("{:?}", ops2[1])
+    };
+    let pairs2: Vec<(&str, &str)> = outputs
+        .iter()
+        .map(|(canonical, bound, _, _)| (canonical.as_str(), bound.as_str()))
+        .collect();
+    assert_eq!(pairs2, [("nodeId", "n"), ("componentId", "c")]);
+    // Unknown graph / bogus output / extra argument refuse loudly by name.
+    match bind(&format!(
+        "{GDS_PROJECT} CALL gds.wcc.stream('nope') YIELD nodeId RETURN nodeId"
+    )) {
+        Err(BindError::Invalid(m)) if m.contains("gds.wcc.stream") && m.contains("nope") => {}
+        other => panic!("expected Invalid naming graph, got {other:?}"),
+    }
+    match bind(&format!(
+        "{GDS_PROJECT} CALL gds.wcc.stream(graphName) YIELD bogus RETURN bogus"
+    )) {
+        Err(BindError::Invalid(m)) if m.contains("gds.wcc.stream") && m.contains("bogus") => {}
+        other => panic!("expected Invalid naming output, got {other:?}"),
+    }
+    match bind(&format!(
+        "{GDS_PROJECT} CALL gds.wcc.stream(graphName, {{}}) YIELD nodeId RETURN nodeId"
+    )) {
+        Err(BindError::Unsupported(m)) if m.contains("gds.wcc.stream") => {}
+        other => panic!("expected Unsupported naming arity, got {other:?}"),
     }
 }
 

@@ -144,6 +144,7 @@ async fn capabilities_echoes_live_config_and_registry() {
         "gds.graph.project.cypher",
         "gds.graph.drop",
         "gds.shortestPath.dijkstra.stream",
+        "gds.wcc.stream",
     ] {
         assert!(
             !expected.iter().any(|n| n == extra),
