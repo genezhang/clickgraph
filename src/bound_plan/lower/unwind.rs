@@ -22,7 +22,8 @@
 //!
 //! A node, relationship or path in the list is `Unsupported` (S7e lists);
 //! a map's keys are carried where the list says what each key's value is
-//! (literals, or properties of a plain column type), so `m.k` reads its
+//! (literals, aggregates and arithmetic of proven values, or properties
+//! of a plain column type), so `m.k` reads its
 //! value as that type; a list that does not (a parameter, a mix of types
 //! under one key) leaves `m.k` refused, as a `Dynamic` read joins on no rows
 //! on ClickHouse 25.8 and has no order, group or sum anywhere.
@@ -1538,6 +1539,26 @@ impl KeyValue {
     }
 }
 
+/// The numeric family of a proven type (#1585 item 3), where `sum` and
+/// arithmetic over it are typed: a signed or unsigned integer of up to 64
+/// bits, or a float. Anything else (a string, a boolean, a wide integer)
+/// has no such proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NumFam {
+    Signed,
+    Unsigned,
+    Float,
+}
+
+fn num_family(t: &KeyPartType) -> Option<NumFam> {
+    match t.raw.to_ascii_lowercase().as_str() {
+        "int8" | "int16" | "int32" | "int64" => Some(NumFam::Signed),
+        "uint8" | "uint16" | "uint32" | "uint64" => Some(NumFam::Unsigned),
+        "float32" | "float64" => Some(NumFam::Float),
+        _ => None,
+    }
+}
+
 /// A list comprehension's part: `[x IN l WHERE p]` keeps elements, `[x IN l
 /// | e]` maps them (`[x IN l WHERE p | e]` is a map of a filter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2577,9 +2598,11 @@ impl<'s> Lowerer<'s> {
     /// ([`Self::listed_maps`]), in key order; a key some maps lack is NULL
     /// there. The outer `None` unless the list is written out. A key's value
     /// is `Some` where it is a literal, a WITH item's source, an unwound
-    /// map's key, a `count()`, or a property of a plain column type, and
-    /// every map agrees on it; `None` where it is not, or where their types
-    /// differ (a mix has no one type to read it as).
+    /// map's key, a `count()` or another aggregate of a proven value,
+    /// arithmetic, `coalesce`, `CASE` or `head` / `last` of proven parts
+    /// (#1585 item 3), or a property of a plain column type, and every map
+    /// agrees on it; `None` where it is not, or where their types differ
+    /// (a mix has no one type to read it as).
     pub(super) fn map_key_values(
         &self,
         e: &LogicalExpr,
@@ -2647,7 +2670,11 @@ impl<'s> Lowerer<'s> {
     /// whose column is one of the plain types a `Dynamic` hands back as they
     /// went in (an integer of up to 64 bits, a float, a string, a `Bool`: no
     /// wide integer, date, decimal, `Enum` or list). A WITH item is followed
-    /// to what it was projected from.
+    /// to what it was projected from. An aggregate (`sum` / `avg` / `min` /
+    /// `max`), arithmetic, `coalesce`, `CASE` or `head` / `last` of values
+    /// proven here is what those parts prove (#1585 item 3), under the same
+    /// agreement `map_key_values` holds: parts that meet in no one type
+    /// prove nothing, and are never guessed at.
     fn key_value_at(&self, e: &LogicalExpr, depth: usize) -> Option<KeyValue> {
         use lx::{Literal as L, Operator as O};
         if depth == 0 {
@@ -2663,6 +2690,33 @@ impl<'s> Lowerer<'s> {
             // `count()` is an integer in every dialect.
             LogicalExpr::AggregateFnCall(f) if f.name.eq_ignore_ascii_case("count") => {
                 typed("Int64")
+            }
+            // `sum` / `avg` / `min` / `max` of a proven value (#1585 item
+            // 3): the aggregate's return type of its argument's, as the
+            // dialect spells it (`sum` widens an integer to the 64 bits of
+            // its sign, `avg` is a float, `min` / `max` the argument's).
+            LogicalExpr::AggregateFnCall(f)
+                if matches!(
+                    f.name.to_ascii_lowercase().as_str(),
+                    "sum" | "avg" | "min" | "max"
+                ) =>
+            {
+                let value = self.key_value_at(f.args.first()?, depth - 1)?;
+                match f.name.to_ascii_lowercase().as_str() {
+                    "min" | "max" => Some(value),
+                    "avg" => match value {
+                        KeyValue::Typed(t) => num_family(&t).map(|_| typed("Float64"))?,
+                        KeyValue::Null => None,
+                    },
+                    _ => match value {
+                        KeyValue::Typed(t) => match num_family(&t)? {
+                            NumFam::Signed => typed("Int64"),
+                            NumFam::Unsigned => typed("UInt64"),
+                            NumFam::Float => typed("Float64"),
+                        },
+                        KeyValue::Null => None,
+                    },
+                }
             }
             // A WITH item: what it was projected from.
             LogicalExpr::TableAlias(lx::TableAlias(n)) => {
@@ -2702,6 +2756,100 @@ impl<'s> Lowerer<'s> {
                     .iter()
                     .any(|o| matches!(o, LogicalExpr::Literal(L::Float(_))));
                 typed(if float { "Float64" } else { "Int64" })
+            }
+            // Arithmetic of proven values (#1585 item 3): a float operand
+            // makes a float, two signed make a signed 64, two unsigned an
+            // unsigned 64 (their difference a signed one), two strings (added) a string; a signed beside
+            // an unsigned proves nothing. Integer division is typed only
+            // where the renderer spells it as one (`operand_class`, #1605).
+            LogicalExpr::Operator(op) | LogicalExpr::OperatorApplicationExp(op)
+                if matches!(
+                    op.operator,
+                    O::Addition
+                        | O::Subtraction
+                        | O::Multiplication
+                        | O::Division
+                        | O::ModuloDivision
+                ) && op.operands.len() == 2 =>
+            {
+                let [a, b] = op.operands.as_slice() else {
+                    return None;
+                };
+                let int_like = |e: &LogicalExpr| {
+                    matches!(self.operand_class(e), Some(Class::Int | Class::UInt8))
+                };
+                // The renderer spells integer division only where both
+                // operands are proved integers (#1605, above); a plain `/`
+                // of integers is a float there, never typed an integer here.
+                let plain_division = op.operator == O::Division && !(int_like(a) && int_like(b));
+                match (
+                    self.key_value_at(a, depth - 1)?,
+                    self.key_value_at(b, depth - 1)?,
+                ) {
+                    (KeyValue::Null, v @ KeyValue::Typed(_))
+                    | (v @ KeyValue::Typed(_), KeyValue::Null) => Some(v),
+                    (KeyValue::Typed(t), KeyValue::Typed(u)) => {
+                        if op.operator == O::Addition
+                            && t.raw.eq_ignore_ascii_case("String")
+                            && u.raw.eq_ignore_ascii_case("String")
+                        {
+                            return typed("String");
+                        }
+                        match (num_family(&t)?, num_family(&u)?) {
+                            (NumFam::Float, _) | (_, NumFam::Float) => typed("Float64"),
+                            (NumFam::Signed, NumFam::Signed) => match plain_division {
+                                true => None,
+                                false => typed("Int64"),
+                            },
+                            (NumFam::Unsigned, NumFam::Unsigned) => match plain_division {
+                                true => None,
+                                // `3 - 5` of two unsigned columns is -2.
+                                false if op.operator == O::Subtraction => typed("Int64"),
+                                false => typed("UInt64"),
+                            },
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            // `x IS NOT DISTINCT FROM`'s operand form: its operand's type.
+            LogicalExpr::Operator(op) | LogicalExpr::OperatorApplicationExp(op)
+                if op.operator == O::Distinct && op.operands.len() == 1 =>
+            {
+                self.key_value_at(&op.operands[0], depth - 1)
+            }
+            // `coalesce(a, b, …)` and a `CASE`: what every branch proves,
+            // met (#1585 item 3); a branch that proves nothing proves
+            // nothing for the whole.
+            LogicalExpr::ScalarFnCall(f)
+                if f.name.eq_ignore_ascii_case("coalesce") && !f.args.is_empty() =>
+            {
+                let mut value = KeyValue::Null;
+                for a in &f.args {
+                    value = value.meet(self.key_value_at(a, depth - 1)?)?;
+                }
+                Some(value)
+            }
+            LogicalExpr::Case(c) => {
+                let mut value = KeyValue::Null;
+                for (_, t) in &c.when_then {
+                    value = value.meet(self.key_value_at(t, depth - 1)?)?;
+                }
+                let else_value = c
+                    .else_expr
+                    .as_ref()
+                    .map_or(Some(KeyValue::Null), |e| self.key_value_at(e, depth - 1))?;
+                value.meet(else_value)
+            }
+            // `head(l)` / `last(l)` of a list whose elements are proven.
+            LogicalExpr::ScalarFnCall(f)
+                if f.name.eq_ignore_ascii_case("head") || f.name.eq_ignore_ascii_case("last") =>
+            {
+                match f.args.first() {
+                    Some(list) => self.list_element_key_value_at(list, depth - 1),
+                    None => None,
+                }
             }
             LogicalExpr::PropertyAccessExp(pa) => {
                 let (PropertyValue::Column(p), Some(v)) =
@@ -2797,6 +2945,40 @@ impl<'s> Lowerer<'s> {
                     true => Some(KeyValue::Typed(first.clone())),
                     false => None,
                 }
+            }
+            _ => None,
+        }
+    }
+
+    /// What every element of list `e` is ([`Self::key_value_at`]), where
+    /// `e` is written out: a list literal's met elements, a `collect()`'s
+    /// argument, or a WITH item followed to one of those (#1585 item 3,
+    /// for `head` / `last` of it). `None` for any other list.
+    fn list_element_key_value_at(&self, e: &LogicalExpr, depth: usize) -> Option<KeyValue> {
+        if depth == 0 {
+            return None;
+        }
+        match e {
+            LogicalExpr::List(xs) => {
+                let mut value = KeyValue::Null;
+                for x in xs {
+                    value = value.meet(self.key_value_at(x, depth - 1)?)?;
+                }
+                Some(value)
+            }
+            LogicalExpr::AggregateFnCall(f) if f.name.eq_ignore_ascii_case("collect") => {
+                f.args.first().and_then(|a| self.key_value_at(a, depth - 1))
+            }
+            LogicalExpr::TableAlias(lx::TableAlias(n)) => {
+                let v = parse_var(n)?;
+                if self.union_outputs.contains(&v) {
+                    return None;
+                }
+                let source = self.projected.get(&v)?;
+                if matches!(source, LogicalExpr::TableAlias(lx::TableAlias(m)) if m == n) {
+                    return None;
+                }
+                self.list_element_key_value_at(source, depth - 1)
             }
             _ => None,
         }
