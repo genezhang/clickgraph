@@ -317,6 +317,7 @@ fn value_str(v: &Value) -> String {
         Value::Null => "NULL".to_string(),
         Value::Bool(b) => b.to_string(),
         Value::Int64(n) => n.to_string(),
+        Value::UInt64(n) => n.to_string(),
         Value::Float64(f) => f.to_string(),
         Value::String(s) | Value::Date(s) | Value::Timestamp(s) | Value::UUID(s) => s.clone(),
         Value::List(items) => format!(
@@ -339,6 +340,7 @@ fn value_to_json(v: &Value) -> serde_json::Value {
         Value::Null => serde_json::Value::Null,
         Value::Bool(b) => serde_json::Value::Bool(*b),
         Value::Int64(n) => serde_json::Value::Number((*n).into()),
+        Value::UInt64(n) => serde_json::Value::Number((*n).into()),
         Value::Float64(f) => serde_json::json!(f),
         Value::String(s) | Value::Date(s) | Value::Timestamp(s) | Value::UUID(s) => {
             serde_json::Value::String(s.clone())

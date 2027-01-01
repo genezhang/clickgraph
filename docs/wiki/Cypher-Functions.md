@@ -1037,6 +1037,30 @@ LIMIT 5
 
 ---
 
+## Graph Data Science Procedures (GDS)
+
+Projections are statement-scoped: project a graph in the same statement, then run a stream algorithm over it.
+
+```cypher
+CALL gds.graph.project.cypher('g',
+  'MATCH (p:Person) RETURN id(p) AS id',
+  'MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN id(a) AS source, id(b) AS target')
+YIELD graphName
+CALL gds.wcc.stream(graphName)
+YIELD nodeId, componentId
+RETURN nodeId, componentId
+```
+
+### `gds.wcc.stream(graph)`
+
+Weakly connected components: `nodeId, componentId` per projected node, where `componentId` is the minimum node id in the node's component (isolated nodes are their own component; an empty projection returns no rows). Edges count in both directions.
+
+**Setting requirement (scratch writes).** WCC iteration runs inside ClickHouse, in statement-scoped scratch tables (`labels_<random>` in one dedicated database), so the server stays O(1) in graph size between rounds. That needs an explicit opt-in: set **`CLICKGRAPH_SCRATCH_DATABASE`** to a database the ClickHouse user may `CREATE`, `INSERT` and `DROP` in. Empty/unset (the default) refuses loudly, naming the setting. ClickGraph **never writes to the user's own tables** — the only writes are those scratch tables, created per statement (with a `created_at` column and `TTL created_at + INTERVAL 1 HOUR DELETE`), and dropped on every exit path (success, error, deadline, iteration cap); the TTL reaps leftovers if the server process dies mid-statement. Rounds are min-propagation plus a pointer-jump shortcut (`label := label[label]`) in SQL, stopping when a round changes 0 labels (hard cap 256 rounds, loud error naming the cap). Node ids keep their ClickHouse type (`Int8`–`Int64`, `UInt8`–`UInt64`, `String`): a `UInt64` id above 2^63 stays exact. Composite (multi-part) ids and other id types refuse loudly.
+
+**Databricks:** `gds.wcc.stream` refuses loudly on Databricks (no scratch-table equivalent) — run WCC on ClickHouse.
+
+---
+
 ## ClickHouse Function Pass-Through
 
 ClickGraph provides direct access to **any ClickHouse function** using the `ch.` and `chagg.` prefixes.

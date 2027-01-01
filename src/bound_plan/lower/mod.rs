@@ -230,6 +230,11 @@ pub struct LowerOptions {
     /// #1536): supplied by the caller, as [`Self::dialect`] is. Off: the
     /// numbers are as they were.
     pub wide_numbers_as_text: bool,
+    /// Scratch database for `gds.wcc.stream` (`CLICKGRAPH_SCRATCH_DATABASE`,
+    /// #1688): empty = off (the procedure refuses loudly). Supplied by
+    /// the caller, as [`Self::dialect`] is; `segment_options` fills it
+    /// from the process-wide setting.
+    pub scratch_database: String,
 }
 
 /// What an integer `id()` value names on the server.
@@ -2293,6 +2298,7 @@ impl<'s> Lowerer<'s> {
             BoundOp::Dijkstra { .. } => {
                 unsupported("gds.shortestPath.dijkstra.stream (host segment, #1585 slice 2)")
             }
+            BoundOp::Wcc { .. } => unsupported("gds.wcc.stream (host segment, #1688)"),
             BoundOp::RowId { input, var } => {
                 self.relation(input)?;
                 self.row_id(*var)
@@ -11203,7 +11209,8 @@ fn constraint_reads(stmt: &BoundStatement, schema: &GraphSchema) -> Vec<LogicalE
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
             | BoundOp::RowId { input, .. }
-            | BoundOp::Dijkstra { input, .. } => walk(input, out),
+            | BoundOp::Dijkstra { input, .. }
+            | BoundOp::Wcc { input, .. } => walk(input, out),
             BoundOp::Call { input, plan, .. } => {
                 walk(input, out);
                 walk(plan, out);
@@ -11357,6 +11364,10 @@ pub(crate) fn op_exprs<'a>(op: &'a BoundOp, out: &mut Vec<&'a LogicalExpr>) {
             out.push(source);
             out.push(target);
         }
+        BoundOp::Wcc { input, graph, .. } => {
+            op_exprs(input, out);
+            out.push(graph);
+        }
         BoundOp::Input { .. } => {}
         BoundOp::Union { arms, .. } => arms.iter().for_each(|a| op_exprs(a, out)),
     }
@@ -11420,7 +11431,8 @@ fn demand(stmt: &BoundStatement, extra: &[LogicalExpr]) -> HashMap<VarId, BTreeS
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
             | BoundOp::RowId { input, .. }
-            | BoundOp::Dijkstra { input, .. } => pass_through(input, out),
+            | BoundOp::Dijkstra { input, .. }
+            | BoundOp::Wcc { input, .. } => pass_through(input, out),
             BoundOp::Call { input, plan, .. } => {
                 pass_through(input, out);
                 pass_through(plan, out);
@@ -11458,7 +11470,8 @@ fn demand(stmt: &BoundStatement, extra: &[LogicalExpr]) -> HashMap<VarId, BTreeS
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
             | BoundOp::RowId { input, .. }
-            | BoundOp::Dijkstra { input, .. } => keyed(input, out),
+            | BoundOp::Dijkstra { input, .. }
+            | BoundOp::Wcc { input, .. } => keyed(input, out),
             BoundOp::Call { input, plan, .. } => {
                 keyed(input, out);
                 keyed(plan, out);
@@ -11497,7 +11510,8 @@ fn demand(stmt: &BoundStatement, extra: &[LogicalExpr]) -> HashMap<VarId, BTreeS
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
             | BoundOp::RowId { input, .. }
-            | BoundOp::Dijkstra { input, .. } => union_arms(input, out),
+            | BoundOp::Dijkstra { input, .. }
+            | BoundOp::Wcc { input, .. } => union_arms(input, out),
             BoundOp::Call { input, plan, .. } => {
                 union_arms(input, out);
                 union_arms(plan, out);
@@ -11708,7 +11722,8 @@ fn element_contexts(op: &BoundOp) -> Vec<&LogicalExpr> {
         | BoundOp::ProjectGraph { input, .. }
         | BoundOp::DropGraph { input, .. }
         | BoundOp::RowId { input, .. }
-        | BoundOp::Dijkstra { input, .. } => element_contexts(input),
+        | BoundOp::Dijkstra { input, .. }
+        | BoundOp::Wcc { input, .. } => element_contexts(input),
         BoundOp::Input { .. } => Vec::new(),
         BoundOp::Call { input, plan, .. } => element_contexts(input)
             .into_iter()
@@ -11739,7 +11754,8 @@ fn projected_items(op: &BoundOp) -> HashMap<VarId, &LogicalExpr> {
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
             | BoundOp::RowId { input, .. }
-            | BoundOp::Dijkstra { input, .. } => walk(input, out),
+            | BoundOp::Dijkstra { input, .. }
+            | BoundOp::Wcc { input, .. } => walk(input, out),
             BoundOp::Call { input, plan, .. } => {
                 walk(input, out);
                 walk(plan, out);
@@ -11768,7 +11784,8 @@ fn union_outputs(op: &BoundOp) -> HashSet<VarId> {
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
             | BoundOp::RowId { input, .. }
-            | BoundOp::Dijkstra { input, .. } => walk(input, out),
+            | BoundOp::Dijkstra { input, .. }
+            | BoundOp::Wcc { input, .. } => walk(input, out),
             BoundOp::Call { input, plan, .. } => {
                 walk(input, out);
                 walk(plan, out);
@@ -11805,7 +11822,8 @@ fn unwound_lists(op: &BoundOp) -> HashMap<VarId, &LogicalExpr> {
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
             | BoundOp::RowId { input, .. }
-            | BoundOp::Dijkstra { input, .. } => walk(input, out),
+            | BoundOp::Dijkstra { input, .. }
+            | BoundOp::Wcc { input, .. } => walk(input, out),
             BoundOp::Call { input, plan, .. } => {
                 walk(input, out);
                 walk(plan, out);
@@ -11955,7 +11973,8 @@ fn order_demands(op: &BoundOp, subqueries: &[Subquery]) -> OrderDemands {
             BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
             | BoundOp::RowId { input, .. }
-            | BoundOp::Dijkstra { input, .. } => walk(input, relied, out, all, subqueries),
+            | BoundOp::Dijkstra { input, .. }
+            | BoundOp::Wcc { input, .. } => walk(input, relied, out, all, subqueries),
             BoundOp::Input { .. } => {}
             // A MATCH leaves its rows in no order (`Lowerer::relation`).
             BoundOp::Match { input, .. } => walk(input, false, out, all, subqueries),
@@ -12111,7 +12130,8 @@ fn pattern_parts(op: &BoundOp) -> Vec<&PatternPart> {
         | BoundOp::ProjectGraph { input, .. }
         | BoundOp::DropGraph { input, .. }
         | BoundOp::RowId { input, .. }
-        | BoundOp::Dijkstra { input, .. } => pattern_parts(input),
+        | BoundOp::Dijkstra { input, .. }
+        | BoundOp::Wcc { input, .. } => pattern_parts(input),
         BoundOp::Input { .. } => Vec::new(),
         BoundOp::Call { input, plan, .. } => pattern_parts(input)
             .into_iter()
@@ -12198,6 +12218,7 @@ fn seg_kind(ty: &SegType) -> unwind::Kind {
 fn seg_key_part(ty: &SegType) -> Option<KeyPartType> {
     let t = match ty {
         SegType::Int => "Int64",
+        SegType::UInt => "UInt64",
         SegType::Float => "Float64",
         SegType::Str => "String",
         SegType::Bool => "Bool",

@@ -163,6 +163,7 @@ pub async fn run_with_config(config: ServerConfig) {
     query_context::set_check_node_properties(config.check_node_properties);
     query_context::set_datetime_iso8601(config.datetime_iso8601);
     query_context::set_wide_numbers_as_text(config.wide_numbers_as_text);
+    query_context::set_scratch_database(config.scratch_database.clone());
 
     // Test that logging is working
     log::debug!("=== SERVER STARTING (debug log test) ===");

@@ -85,6 +85,7 @@ pub fn bind_statement(
         schema: schema.clone(),
         graphs: HashMap::new(),
         graph_vars: HashMap::new(),
+        graph_node_types: HashMap::new(),
     };
     let (first_plan, first_cols) = b.bind_query(&stmt.first)?;
     if first_cols.is_empty() {
@@ -177,6 +178,11 @@ struct Binder {
     /// A YIELDed graph-name binding -> the graph it names, when the name
     /// is known at bind.
     graph_vars: HashMap<VarId, String>,
+    /// Statement-scoped projections (#1688): graph name -> the declared
+    /// segment type of its node ids, proved at project time from the
+    /// node query's `id(n)` over the schema (the executor re-proves it
+    /// from ClickHouse `DESCRIBE` before any scratch table is typed).
+    graph_node_types: HashMap<String, SegType>,
 }
 
 /// Bind a statement of updating clauses (SET / REMOVE / DELETE) after a
@@ -202,6 +208,7 @@ pub fn bind_write_statement(
         schema: schema.clone(),
         graphs: HashMap::new(),
         graph_vars: HashMap::new(),
+        graph_node_types: HashMap::new(),
     };
     let (plan, columns) = b.bind_query(&stmt.first)?;
     let writes = b.writes.take().unwrap_or_default();
@@ -740,6 +747,7 @@ impl Binder {
             "gds.graph.project.cypher" => self.bind_project_graph(input, scope, call, clause),
             "gds.graph.drop" => self.bind_drop_graph(input, scope, call, clause),
             "gds.shortestPath.dijkstra.stream" => self.bind_dijkstra(input, scope, call, clause),
+            "gds.wcc.stream" => self.bind_wcc(input, scope, call, clause),
             _ if matches!(input, BoundOp::Unit) && scope.entries().is_empty() => {
                 Err(BindError::NotARead("CALL"))
             }
@@ -893,7 +901,9 @@ impl Binder {
                     "procedure `{proc}`: graph `{n}` already exists"
                 )));
             }
-            self.graphs.insert(n, weight);
+            self.graphs.insert(n.clone(), weight);
+            let ty = Self::projection_id_seg_type(&node_query, &self.schema);
+            self.graph_node_types.insert(n, ty);
         }
         let outputs =
             self.yield_bindings(&scope, call, proc, &[("graphName", SegType::Str)], clause)?;
@@ -942,6 +952,7 @@ impl Binder {
         }
         if let Some(n) = Self::known_name(&name) {
             self.graphs.remove(&n);
+            self.graph_node_types.remove(&n);
             self.graph_vars.retain(|_, g| *g != n);
         }
         let outputs =
@@ -957,6 +968,99 @@ impl Binder {
             },
             scope,
         ))
+    }
+
+    /// The graph a `gds.*` segment argument names: a string literal in
+    /// this statement's projection registry, or a YIELDed `graphName`
+    /// binding that names one. Anything else refuses loudly by name.
+    fn graph_arg_name(
+        &self,
+        scope: &Scope,
+        value: &Expression<'_>,
+        proc: &str,
+    ) -> Result<String, BindError> {
+        let graph_name = match value {
+            Expression::Literal(AstLiteral::String(n)) => n.to_string(),
+            Expression::Variable(v) => {
+                let Some(var) = scope.lookup(v) else {
+                    return Err(BindError::UndefinedVariable(v.to_string()));
+                };
+                match self.graph_vars.get(&var) {
+                    Some(n) => n.clone(),
+                    None => {
+                        return Err(BindError::Invalid(format!(
+                            "procedure `{proc}`: `{v}` names no graph this statement projected"
+                        )))
+                    }
+                }
+            }
+            _ => {
+                return Err(BindError::Unsupported(format!(
+                    "procedure `{proc}`: graph must be a name or a projected graphName"
+                )))
+            }
+        };
+        if self.graphs.contains_key(&graph_name) {
+            Ok(graph_name)
+        } else {
+            Err(BindError::Invalid(format!(
+                "procedure `{proc}`: unknown graph `{graph_name}` \
+                 (projections are statement-scoped)"
+            )))
+        }
+    }
+
+    /// The declared segment type of a projection's node ids, when the
+    /// node query is `RETURN id(n) …` over labels whose single-part id
+    /// types all agree in the schema (#1688). Anything unprovable reads
+    /// as `Int`: the executor re-proves the type from ClickHouse
+    /// `DESCRIBE` and re-declares the outputs before any scratch table
+    /// is typed, so this is a typing hint, never the scratch type.
+    fn projection_id_seg_type(node_query: &BoundStatement, schema: &GraphSchema) -> SegType {
+        let BoundOp::Project { projection, .. } = &node_query.plan else {
+            return SegType::Int;
+        };
+        let Some(item) = projection.items.first() else {
+            return SegType::Int;
+        };
+        let LogicalExpr::ScalarFnCall(f) = &item.expr else {
+            return SegType::Int;
+        };
+        if !f.name.eq_ignore_ascii_case("id") {
+            return SegType::Int;
+        }
+        let Some(LogicalExpr::TableAlias(TableAlias(name))) = f.args.first() else {
+            return SegType::Int;
+        };
+        let Some(var) = crate::bound_plan::lower::parse_var(name) else {
+            return SegType::Int;
+        };
+        let BindingKind::Node { labels } = &node_query.bindings[var.0 as usize].kind else {
+            return SegType::Int;
+        };
+        let mut out: Option<SegType> = None;
+        for label in labels {
+            let Some(ns) = schema.node_schema_opt(label) else {
+                return SegType::Int;
+            };
+            if ns.id_physical_columns().len() != 1 {
+                return SegType::Str;
+            }
+            let Some(ty) = ns
+                .node_id
+                .part_types
+                .first()
+                .and_then(|t| SegType::from_plain_column(&t.raw))
+            else {
+                return SegType::Int;
+            };
+            match &out {
+                None => out = Some(ty),
+                Some(prev) if *prev != ty => return SegType::Int,
+                _ => {}
+            }
+        }
+        out.unwrap_or(SegType::Int)
     }
 
     /// The outputs `gds.shortestPath.dijkstra.stream` yields, with their
@@ -1023,33 +1127,8 @@ impl Binder {
         };
         // The graph must be one this statement projected: a literal name
         // in the registry, or a YIELDed name binding that names one.
-        let graph_name = match &call.arguments[0].value {
-            Expression::Literal(AstLiteral::String(n)) => n.to_string(),
-            Expression::Variable(v) => {
-                let Some(var) = scope.lookup(v) else {
-                    return Err(BindError::UndefinedVariable(v.to_string()));
-                };
-                match self.graph_vars.get(&var) {
-                    Some(n) => n.clone(),
-                    None => {
-                        return Err(BindError::Invalid(format!(
-                            "procedure `{proc}`: `{v}` names no graph this statement projected"
-                        )))
-                    }
-                }
-            }
-            _ => {
-                return Err(BindError::Unsupported(format!(
-                    "procedure `{proc}`: graph must be a name or a projected graphName"
-                )))
-            }
-        };
-        let Some(declared_weight) = self.graphs.get(&graph_name).cloned() else {
-            return Err(BindError::Invalid(format!(
-                "procedure `{proc}`: unknown graph `{graph_name}` \
-                 (projections are statement-scoped)"
-            )));
-        };
+        let graph_name = self.graph_arg_name(&scope, &call.arguments[0].value, proc)?;
+        let declared_weight = self.graphs.get(&graph_name).cloned().unwrap_or_default();
         if let Some(w) = &weight_property {
             if declared_weight.as_ref() != Some(w) {
                 return Err(BindError::Invalid(format!(
@@ -1071,6 +1150,44 @@ impl Binder {
                 source,
                 target,
                 weight_property,
+                outputs,
+            },
+            scope,
+        ))
+    }
+
+    /// `gds.wcc.stream(graph) YIELD nodeId, componentId` (#1688):
+    /// weakly connected components over a projection this statement
+    /// registered, a per-row host segment like dijkstra's (every input
+    /// row crosses with the whole component table). `componentId` is
+    /// the minimum node id of the component. Stream only.
+    fn bind_wcc(
+        &mut self,
+        input: BoundOp,
+        mut scope: Scope,
+        call: &CallClause<'_>,
+        clause: usize,
+    ) -> Result<(BoundOp, Scope), BindError> {
+        let proc = "gds.wcc.stream";
+        if call.arguments.len() != 1 {
+            return Err(BindError::Unsupported(format!(
+                "procedure `{proc}`: expected (graph)"
+            )));
+        }
+        let graph_name = self.graph_arg_name(&scope, &call.arguments[0].value, proc)?;
+        let ty = self
+            .graph_node_types
+            .get(&graph_name)
+            .cloned()
+            .unwrap_or(SegType::Int);
+        let graph = self.expr(&call.arguments[0].value, &[&scope])?;
+        let canonical = [("nodeId", ty.clone()), ("componentId", ty)];
+        let outputs = self.yield_bindings(&scope, call, proc, &canonical, clause)?;
+        Self::insert_yielded(&mut scope, &outputs);
+        Ok((
+            BoundOp::Wcc {
+                input: Box::new(input),
+                graph,
                 outputs,
             },
             scope,
@@ -1642,9 +1759,8 @@ impl Binder {
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
             | BoundOp::RowId { input, .. }
-            | BoundOp::Dijkstra { input, .. } => {
-                Self::inexact_union_arm(input, rest, single, rowid)
-            }
+            | BoundOp::Dijkstra { input, .. }
+            | BoundOp::Wcc { input, .. } => Self::inexact_union_arm(input, rest, single, rowid),
             BoundOp::Union { arms, .. } => arms
                 .iter()
                 .find_map(|a| Self::inexact_union_arm(a, rest, single, rowid)),
@@ -1669,7 +1785,8 @@ impl Binder {
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
             | BoundOp::RowId { input, .. }
-            | BoundOp::Dijkstra { input, .. } => Self::at_most_one_row(input),
+            | BoundOp::Dijkstra { input, .. }
+            | BoundOp::Wcc { input, .. } => Self::at_most_one_row(input),
             BoundOp::Limit { input, count } => *count <= 1 || Self::at_most_one_row(input),
             // A cross join: one row iff each side has one.
             BoundOp::Call { input, plan, .. } => {
@@ -1697,7 +1814,8 @@ impl Binder {
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
             | BoundOp::RowId { input, .. }
-            | BoundOp::Dijkstra { input, .. } => 1 + Self::op_depth(input),
+            | BoundOp::Dijkstra { input, .. }
+            | BoundOp::Wcc { input, .. } => 1 + Self::op_depth(input),
             BoundOp::Input { .. } => 1,
             BoundOp::Union { arms, .. } => 1 + arms.iter().map(Self::op_depth).max().unwrap_or(0),
         }
@@ -1782,7 +1900,8 @@ impl Binder {
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
             | BoundOp::RowId { input, .. }
-            | BoundOp::Dijkstra { input, .. } => {
+            | BoundOp::Dijkstra { input, .. }
+            | BoundOp::Wcc { input, .. } => {
                 Self::inexact_correlated_body(input, rest, single, outer_distinct, rowid)
             }
             BoundOp::Input { .. } => None,

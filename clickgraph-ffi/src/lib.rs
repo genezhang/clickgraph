@@ -93,6 +93,12 @@ impl From<RustValue> for Value {
             RustValue::Null => Value::Null,
             RustValue::Bool(b) => Value::Bool { v: b },
             RustValue::Int64(n) => Value::Int64 { v: n },
+            // shortcut: the FFI enum has no UInt64 (adding one needs
+            // regenerated Python/Go bindings); saturate above i64::MAX
+            // instead of wrapping. Upgrade when the bindings grow UInt64.
+            RustValue::UInt64(n) => Value::Int64 {
+                v: i64::try_from(n).unwrap_or(i64::MAX),
+            },
             RustValue::Float64(f) => Value::Float64 { v: f },
             RustValue::String(s) => Value::String { v: s },
             RustValue::Date(s) => Value::Date { v: s },

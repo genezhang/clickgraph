@@ -428,8 +428,8 @@ fn schema_restore_in_progress_response(app_state: &AppState) -> Option<Response>
 /// the SQL-routed ones answer by building SQL from the call's arguments
 /// ([`is_sql_procedure`](crate::procedures::is_sql_procedure): vector /
 /// fulltext search, APOC export) plus the in-query `apoc.path.subgraphNodes`
-/// walk the bound-plan binder accepts; the `gds.*` three are host
-/// segments (project/drop/dijkstra) the binder binds and the executor
+/// walk the bound-plan binder accepts; the `gds.*` host segments
+/// (project/drop/dijkstra/wcc) the binder binds and the executor
 /// runs without SQL. Names are the predicates'/binder's own spellings.
 const SQL_ROUTED_PROCEDURES: &[&str] = &[
     "db.index.vector.queryNodes",
@@ -447,6 +447,7 @@ const HOST_SEGMENT_PROCEDURES: &[&str] = &[
     "gds.graph.project.cypher",
     "gds.graph.drop",
     "gds.shortestPath.dijkstra.stream",
+    "gds.wcc.stream",
 ];
 
 /// `GET /capabilities` — what this build/process actually supports, derived

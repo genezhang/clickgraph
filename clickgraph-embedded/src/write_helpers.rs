@@ -18,6 +18,7 @@ pub fn value_category(value: &Value) -> Option<(PropertyCategory, &'static str)>
         Value::Null | Value::List(_) | Value::Map(_) => None,
         Value::Bool(_) => Some((PropertyCategory::Boolean, "UInt8")),
         Value::Int64(_) => Some((PropertyCategory::Integer, "Int64")),
+        Value::UInt64(_) => Some((PropertyCategory::Integer, "UInt64")),
         Value::Float64(_) => Some((PropertyCategory::Float, "Float64")),
         // UUID values arrive as text; they share the string category.
         Value::String(s) => Some((text_category(s), "String")),

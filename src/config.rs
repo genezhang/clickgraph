@@ -318,6 +318,15 @@ pub struct ServerConfig {
     /// Ignored while RBAC is disabled.
     #[serde(default)]
     pub rbac_principals: Option<String>,
+
+    /// Scratch database for `gds.wcc.stream` (`CLICKGRAPH_SCRATCH_DATABASE`,
+    /// #1688): empty (default) = off and the procedure refuses loudly.
+    /// When set, it names the one ClickHouse database the procedure may
+    /// write (statement-scoped label tables, dropped after); it never
+    /// writes to the user's own tables. The named user needs CREATE,
+    /// INSERT and DROP rights in that database only.
+    #[serde(default)]
+    pub scratch_database: String,
 }
 
 impl Default for ServerConfig {
@@ -370,6 +379,7 @@ impl Default for ServerConfig {
             rbac_enabled: false,
             rbac_http_header_trust: false,
             rbac_principals: None,
+            scratch_database: String::new(),
         }
     }
 }
@@ -438,6 +448,10 @@ impl ServerConfig {
             rbac_enabled: parse_env_flag("CLICKGRAPH_RBAC_ENABLED", false)?,
             rbac_http_header_trust: parse_env_flag("CLICKGRAPH_RBAC_HTTP_HEADER_TRUST", false)?,
             rbac_principals: parse_env_opt("CLICKGRAPH_RBAC_PRINCIPALS"),
+            // Scratch database is operational and env-only, like the RBAC knobs.
+            scratch_database: env::var("CLICKGRAPH_SCRATCH_DATABASE")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default(),
         };
 
         config.validate()?;
@@ -515,6 +529,10 @@ impl ServerConfig {
             rbac_enabled: parse_env_flag("CLICKGRAPH_RBAC_ENABLED", false)?,
             rbac_http_header_trust: parse_env_flag("CLICKGRAPH_RBAC_HTTP_HEADER_TRUST", false)?,
             rbac_principals: parse_env_opt("CLICKGRAPH_RBAC_PRINCIPALS"),
+            // Scratch database is operational and env-only, like the RBAC knobs.
+            scratch_database: env::var("CLICKGRAPH_SCRATCH_DATABASE")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default(),
         };
 
         config.validate()?;
@@ -589,6 +607,7 @@ impl ServerConfig {
         self.rbac_enabled = other.rbac_enabled;
         self.rbac_http_header_trust = other.rbac_http_header_trust;
         self.rbac_principals = other.rbac_principals;
+        self.scratch_database = other.scratch_database;
     }
 
     /// TLS material-source rules (SERVER_SECURITY §1.1): a client CA
@@ -1067,6 +1086,51 @@ mod tests {
         let legacy: ServerConfig =
             serde_yaml::from_value(v).expect("legacy YAML without the setting parses");
         assert_eq!(legacy.schema_refresh_secs, 0);
+    }
+
+    #[test]
+    #[serial]
+    fn scratch_database_defaults_off_parses_and_merges() {
+        // #1688: CLICKGRAPH_SCRATCH_DATABASE empty (default) = scratch
+        // writes off; a set value parses on from_env, merge carries it,
+        // and legacy YAML without the key reads as off.
+        // SAFETY: `#[serial]` keeps this test from overlapping another
+        // test that mutates the process environment.
+        unsafe { env::remove_var("CLICKGRAPH_SCRATCH_DATABASE") };
+        assert_eq!(ServerConfig::default().scratch_database, "");
+        assert_eq!(
+            ServerConfig::from_env()
+                .expect("from_env parses")
+                .scratch_database,
+            "",
+            "unset means off"
+        );
+        // SAFETY: still inside the serialized test.
+        unsafe { env::set_var("CLICKGRAPH_SCRATCH_DATABASE", "cg_scratch") };
+        assert_eq!(
+            ServerConfig::from_env()
+                .expect("from_env parses")
+                .scratch_database,
+            "cg_scratch"
+        );
+        // SAFETY: `#[serial]` keeps this test from overlapping another
+        // test that mutates the process environment.
+        unsafe { env::remove_var("CLICKGRAPH_SCRATCH_DATABASE") };
+
+        let mut merged = ServerConfig::default();
+        merged.merge(ServerConfig {
+            scratch_database: "cg_scratch".to_string(),
+            ..ServerConfig::default()
+        });
+        assert_eq!(merged.scratch_database, "cg_scratch", "merge carries it");
+
+        let mut v = serde_yaml::to_value(ServerConfig::default()).expect("serializes");
+        v.as_mapping_mut()
+            .expect("mapping")
+            .remove(serde_yaml::Value::String("scratch_database".to_string()));
+        let legacy: ServerConfig =
+            serde_yaml::from_value(v).expect("legacy YAML without the setting parses");
+        assert_eq!(legacy.scratch_database, "");
     }
 
     #[test]

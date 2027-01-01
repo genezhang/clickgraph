@@ -33,6 +33,62 @@ fn graph_value_cell(schema: &GraphSchema, v: serde_json::Value) -> Value {
     Value::from(v)
 }
 
+/// A host segment's result as a [`QueryResult`]: column order and names
+/// come from the result shape's flattened columns (RETURN order), and
+/// each cell is read by its SQL column, falling back to the shape key
+/// and item name (the shapes host-produced rows are keyed by). An
+/// `id(r)`-number item is converted as on the read path.
+fn segmented_to_query_result(
+    schema: &GraphSchema,
+    segmented: clickgraph::executor::host_segment::SegmentedResult,
+    compile_time_ms: f64,
+    execution_time_ms: f64,
+) -> QueryResult {
+    use clickgraph::bound_plan::lower::ResultKind;
+    use clickgraph::server::bolt_protocol::result_transformer::element_id_number;
+    // (display/SQL column, shape key, item name, is an id() number)
+    let mut cols: Vec<(String, String, String, bool)> = Vec::new();
+    for col in &segmented.shape {
+        let id_number = matches!(col.kind, ResultKind::ElementIdNumber);
+        for (key, sql_col) in &col.columns {
+            cols.push((sql_col.clone(), key.clone(), col.name.clone(), id_number));
+        }
+    }
+    if cols.is_empty() {
+        if let Some(serde_json::Value::Object(obj)) = segmented.rows.first() {
+            for key in obj.keys() {
+                cols.push((key.clone(), key.clone(), key.clone(), false));
+            }
+        }
+    }
+    let column_names: Vec<String> = cols.iter().map(|c| c.0.clone()).collect();
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    for row in segmented.rows {
+        let serde_json::Value::Object(obj) = row else {
+            continue;
+        };
+        let row_vals: Vec<Value> = cols
+            .iter()
+            .map(|(sql_col, key, name, id_number)| {
+                let v = obj
+                    .get(sql_col)
+                    .or_else(|| obj.get(key))
+                    .or_else(|| obj.get(name))
+                    .cloned();
+                match v {
+                    Some(v) => {
+                        let v = if *id_number { element_id_number(v) } else { v };
+                        graph_value_cell(schema, v)
+                    }
+                    None => Value::Null,
+                }
+            })
+            .collect();
+        rows.push(row_vals);
+    }
+    QueryResult::with_timing(column_names, rows, compile_time_ms, execution_time_ms)
+}
+
 /// A connection to an embedded ClickGraph database.
 ///
 /// # Example
@@ -1385,6 +1441,18 @@ impl<'db> Connection<'db> {
         with_query_context(QueryContext::new(None), async move {
             set_current_dialect(dialect);
             set_current_schema(Arc::clone(&schema));
+            // A GDS host segment's rows are stream rows, not a
+            // node/edge graph: refuse by name here (lowering would
+            // refuse it anyway, less clearly) and point at `query()`,
+            // which executes it through the segmented executor.
+            if clickgraph::executor::host_segment::plan_if_segmented(&cypher, &schema).is_some() {
+                return Err(EmbeddedError::Query(
+                    "Not supported: GDS host-segment statements (gds.graph.project / \
+                     gds.*.stream) produce stream rows, not a node/edge graph — \
+                     use query() for GDS stream rows"
+                        .to_string(),
+                ));
+            }
             let (sql, metadata) =
                 cypher_to_sql_with_metadata(&cypher, &schema).map_err(EmbeddedError::Query)?;
             let json_rows = executor
@@ -1464,7 +1532,74 @@ impl<'db> Connection<'db> {
         if prepared.targets.is_write() {
             return self.handle_write_async(text).await;
         }
+        // GDS host segments (`gds.wcc.stream`, dijkstra, in-statement
+        // graph project/drop) generate no SQL: lowering refuses them.
+        // Route a bound host-segment statement through the servers'
+        // segmented executor over this connection's executor. A parse or
+        // bind failure falls through untouched — the read path's own
+        // errors stay canonical; a bound host segment's execution
+        // errors (setting-off, cap refusals) are loud, never a fallback.
+        if let Some(result) = self.query_host_segment_async(text).await? {
+            return Ok(result);
+        }
         self.query_with_executor_async(text, &self.executor).await
+    }
+
+    /// Execute `cypher` through the host-segment executor when its bound
+    /// plan holds a host segment; `None` (the caller falls through to
+    /// the read path) when it does not parse, does not bind, or holds
+    /// none. Projections are statement-scoped — a graph projected in an
+    /// earlier statement is unknown here, exactly as on the servers;
+    /// this slice builds no cross-statement registry.
+    async fn query_host_segment_async(
+        &self,
+        cypher: &str,
+    ) -> Result<Option<QueryResult>, EmbeddedError> {
+        use clickgraph::server::query_context::{
+            set_current_dialect, set_current_schema, with_query_context, QueryContext,
+        };
+        let route_start = Instant::now();
+        let schema = Arc::clone(&self.schema);
+        let executor = Arc::clone(&self.executor);
+        let dialect = self.db.dialect;
+        let cypher = cypher.to_string();
+        with_query_context(QueryContext::new(None), async move {
+            set_current_dialect(dialect);
+            set_current_schema(Arc::clone(&schema));
+            let Ok((_, stmt)) =
+                clickgraph::open_cypher_parser::clause_list::parse_clause_statement(&cypher)
+            else {
+                return Ok(None);
+            };
+            let Ok(bound) = clickgraph::bound_plan::bind_statement(&stmt, &schema) else {
+                return Ok(None);
+            };
+            if !clickgraph::executor::host_segment::contains_host_segment(&bound) {
+                return Ok(None);
+            }
+            let compile_time_ms = route_start.elapsed().as_secs_f64() * 1000.0;
+            let params: HashMap<String, serde_json::Value> = HashMap::new();
+            let options = clickgraph::executor::host_segment::segment_options(None, None, None);
+            let exec_start = Instant::now();
+            let segmented = clickgraph::executor::host_segment::execute_statement(
+                &bound,
+                &schema,
+                executor.as_ref(),
+                &params,
+                &options,
+                None,
+            )
+            .await
+            .map_err(EmbeddedError::Query)?;
+            let execution_time_ms = exec_start.elapsed().as_secs_f64() * 1000.0;
+            Ok(Some(segmented_to_query_result(
+                &schema,
+                segmented,
+                compile_time_ms,
+                execution_time_ms,
+            )))
+        })
+        .await
     }
 
     /// Plan, render, and execute a Cypher write query (CREATE / SET /

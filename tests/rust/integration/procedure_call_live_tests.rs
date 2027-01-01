@@ -221,11 +221,17 @@ async fn setup() {
 }
 
 async fn run(cypher: &str) -> Vec<Value> {
+    run_result(cypher)
+        .await
+        .unwrap_or_else(|e| panic!("execute: {e}"))
+}
+
+async fn run_result(cypher: &str) -> Result<Vec<Value>, String> {
     let schema = schema();
     let (_, stmt) = clickgraph::open_cypher_parser::clause_list::parse_clause_statement(cypher)
-        .unwrap_or_else(|e| panic!("parse: {e:?}"));
-    let bound = clickgraph::bound_plan::bind_statement(&stmt, &schema)
-        .unwrap_or_else(|e| panic!("bind: {e}"));
+        .map_err(|e| format!("parse: {e:?}"))?;
+    let bound =
+        clickgraph::bound_plan::bind_statement(&stmt, &schema).map_err(|e| format!("bind: {e}"))?;
     let executor = HttpExecutor;
     let params: HashMap<String, Value> = HashMap::new();
     let ctx = clickgraph::server::query_context::QueryContext::new(None);
@@ -241,9 +247,8 @@ async fn run(cypher: &str) -> Vec<Value> {
         )
         .await
     })
-    .await
-    .unwrap_or_else(|e| panic!("execute: {e}"));
-    result.rows
+    .await?;
+    Ok(result.rows)
 }
 
 const COMPLEX_14: &str = r#"
@@ -655,4 +660,351 @@ async fn gds_dijkstra_stream_over_thousands_of_pairs_on_live_clickhouse() {
         raised[0].parse::<usize>().unwrap_or(0) > 262_144,
         "raised max_query_size: {raised:?}"
     );
+}
+
+// ---- #1688: gds.wcc.stream over ClickHouse scratch tables ----
+
+const WCC_SCRATCH_DB: &str = "cg_scratch_test";
+
+/// Point the process at the scratch DB for the WCC runs below (the
+/// engine reads it from the environment when no server setting was
+/// installed, exactly as embedded mode does). Caller holds the live
+/// lock; restore with `clear_wcc_scratch_env`.
+fn set_wcc_scratch_env() {
+    // SAFETY: callers hold LDBC_LIVE_LOCK, so no other live test reads
+    // the environment concurrently.
+    unsafe {
+        std::env::set_var("CLICKGRAPH_SCRATCH_DATABASE", WCC_SCRATCH_DB);
+    }
+}
+
+fn clear_wcc_scratch_env() {
+    // SAFETY: see set_wcc_scratch_env.
+    unsafe {
+        std::env::remove_var("CLICKGRAPH_SCRATCH_DATABASE");
+    }
+}
+
+/// Fresh Person/Place/knows/located tables for the WCC fixtures
+/// (under the shared live lock; keeps other tests' rows out).
+async fn setup_wcc(persons: &[u64], knows: &[(u64, u64)], places: &[u64], located: &[(u64, u64)]) {
+    let mut stmts = vec![
+        "CREATE DATABASE IF NOT EXISTS ldbc".to_string(),
+        "DROP TABLE IF EXISTS ldbc.Person".to_string(),
+        "CREATE TABLE ldbc.Person (id UInt64, firstName String, lastName String, gender String, birthday String, creationDate String, locationIP String, browserUsed String, email String, speaks String) ENGINE = MergeTree ORDER BY tuple()".to_string(),
+        "DROP TABLE IF EXISTS ldbc.Place".to_string(),
+        "CREATE TABLE ldbc.Place (id UInt64, name String, url String, type String) ENGINE = MergeTree ORDER BY tuple()".to_string(),
+        "DROP TABLE IF EXISTS ldbc.Person_knows_Person".to_string(),
+        "CREATE TABLE ldbc.Person_knows_Person (Person1Id UInt64, Person2Id UInt64, creationDate String) ENGINE = MergeTree ORDER BY tuple()".to_string(),
+        "DROP TABLE IF EXISTS ldbc.Person_isLocatedIn_Place".to_string(),
+        "CREATE TABLE ldbc.Person_isLocatedIn_Place (PersonId UInt64, CityId UInt64, creationDate String) ENGINE = MergeTree ORDER BY tuple()".to_string(),
+    ];
+    let mut insert_rows = |table: &str, cols: &str, rows: Vec<String>| {
+        stmts.push(format!(
+            "INSERT INTO ldbc.{table} ({cols}) VALUES {}",
+            rows.join(",")
+        ));
+    };
+    if !persons.is_empty() {
+        insert_rows(
+            "Person",
+            "id, firstName, lastName, gender, birthday, creationDate, locationIP, browserUsed, email, speaks",
+            persons
+                .iter()
+                .map(|id| format!("({id},'','','','','','','','','')"))
+                .collect(),
+        );
+    }
+    if !places.is_empty() {
+        insert_rows(
+            "Place",
+            "id, name, url, type",
+            // Place subtypes are selected by `type` ('City' here,
+            // as in the seeded setup above).
+            places
+                .iter()
+                .map(|id| format!("({id},'','','City')"))
+                .collect(),
+        );
+    }
+    if !knows.is_empty() {
+        insert_rows(
+            "Person_knows_Person",
+            "Person1Id, Person2Id, creationDate",
+            knows.iter().map(|(a, b)| format!("({a},{b},'')")).collect(),
+        );
+    }
+    if !located.is_empty() {
+        insert_rows(
+            "Person_isLocatedIn_Place",
+            "PersonId, CityId, creationDate",
+            located
+                .iter()
+                .map(|(a, b)| format!("({a},{b},'')"))
+                .collect(),
+        );
+    }
+    for sql in &stmts {
+        post(sql).await;
+    }
+    // The scratch database starts empty for every fixture.
+    post(&format!("DROP DATABASE IF EXISTS {WCC_SCRATCH_DB}")).await;
+}
+
+async fn assert_scratch_empty() {
+    let shown = post_raw(&format!("SHOW TABLES FROM {WCC_SCRATCH_DB}"))
+        .await
+        .unwrap_or_default();
+    assert!(
+        shown.trim().is_empty(),
+        "scratch tables left behind in {WCC_SCRATCH_DB}:\n{shown}"
+    );
+}
+
+const WCC_PERSON_PROJECT: &str = "CALL gds.graph.project.cypher('wccg', \
+    'MATCH (p:Person) RETURN id(p) AS id', \
+    'MATCH (x:Person)-[:KNOWS]->(y:Person) RETURN id(x) AS source, id(y) AS target') \
+    YIELD graphName \
+    CALL gds.wcc.stream(graphName) YIELD nodeId, componentId \
+    RETURN nodeId AS nodeId, componentId AS componentId ORDER BY nodeId";
+
+fn id_pairs(rows: &[Value]) -> Vec<(u64, u64)> {
+    rows.iter()
+        .map(|r| {
+            (
+                r["nodeId"].as_u64().expect("nodeId u64"),
+                r["componentId"].as_u64().expect("componentId u64"),
+            )
+        })
+        .collect()
+}
+
+/// Hand-computed: triangles 9001-9002-9003 and 9004-9005-9006 bridged
+/// by 9003-9004 form one component (min 9001); 9007 is isolated.
+#[tokio::test]
+async fn gds_wcc_components_on_live_clickhouse() {
+    if std::env::var("CLICKHOUSE_URL").is_err() {
+        println!("skipping: CLICKHOUSE_URL not set (offline suite)");
+        return;
+    }
+    let _guard = crate::LDBC_LIVE_LOCK.lock().await;
+    set_wcc_scratch_env();
+    setup_wcc(
+        &[9001, 9002, 9003, 9004, 9005, 9006, 9007],
+        &[
+            (9001, 9002),
+            (9002, 9003),
+            (9001, 9003),
+            (9004, 9005),
+            (9005, 9006),
+            (9004, 9006),
+            (9003, 9004),
+        ],
+        &[],
+        &[],
+    )
+    .await;
+    let rows = run(WCC_PERSON_PROJECT).await;
+    assert_eq!(
+        id_pairs(&rows),
+        [
+            (9001, 9001),
+            (9002, 9001),
+            (9003, 9001),
+            (9004, 9001),
+            (9005, 9001),
+            (9006, 9001),
+            (9007, 9007),
+        ],
+        "wcc: {rows:?}"
+    );
+    assert_scratch_empty().await;
+
+    // Self-loop + parallel edges change nothing.
+    setup_wcc(
+        &[11, 12],
+        &[(11, 11), (11, 12), (11, 12), (12, 11)],
+        &[],
+        &[],
+    )
+    .await;
+    let rows = run(WCC_PERSON_PROJECT).await;
+    assert_eq!(id_pairs(&rows), [(11, 11), (12, 11)], "wcc loops: {rows:?}");
+    assert_scratch_empty().await;
+
+    // Empty projection: no rows, no error.
+    let rows = run("CALL gds.graph.project.cypher('wccg', \
+           'MATCH (p:Person) WHERE p.id < 0 RETURN id(p) AS id', \
+           'MATCH (x:Person)-[:KNOWS]->(y:Person) WHERE x.id < 0 \
+            RETURN id(x) AS source, id(y) AS target') \
+         YIELD graphName \
+         CALL gds.wcc.stream(graphName) YIELD nodeId, componentId \
+         RETURN nodeId AS nodeId, componentId AS componentId")
+    .await;
+    assert!(rows.is_empty(), "empty wcc: {rows:?}");
+    assert_scratch_empty().await;
+    clear_wcc_scratch_env();
+}
+
+/// Multi-label: Person and Place ids in one projection (node and
+/// relationship queries UNION both labels; both id types UInt64).
+/// Cross-label edges make one component whose minimum is the Person
+/// id 5001 — pointer jumps must resolve Place labels through the
+/// unified label table.
+#[tokio::test]
+async fn gds_wcc_multi_label_on_live_clickhouse() {
+    if std::env::var("CLICKHOUSE_URL").is_err() {
+        println!("skipping: CLICKHOUSE_URL not set (offline suite)");
+        return;
+    }
+    let _guard = crate::LDBC_LIVE_LOCK.lock().await;
+    set_wcc_scratch_env();
+    setup_wcc(
+        &[5001, 5002],
+        &[(5001, 5002)],
+        &[6001, 6002],
+        &[(5001, 6001), (5002, 6002)],
+    )
+    .await;
+    // The projection spells raw ids (`p.id`, one per label): a
+    // multi-label `id(p)` projection carries element-id numbers
+    // instead (#1383), which WCC would round over those numbers.
+    let rows = run("CALL gds.graph.project.cypher('wccg', \
+           'MATCH (p:Person) RETURN p.id AS id \
+            UNION ALL MATCH (p:Place) RETURN p.id AS id', \
+           'MATCH (x:Person)-[:KNOWS]->(y:Person) \
+              RETURN x.id AS source, y.id AS target \
+            UNION ALL MATCH (x:Person)-[:IS_LOCATED_IN]->(y:Place) \
+              RETURN x.id AS source, y.id AS target') \
+         YIELD graphName \
+         CALL gds.wcc.stream(graphName) YIELD nodeId, componentId \
+         RETURN nodeId AS nodeId, componentId AS componentId ORDER BY nodeId")
+    .await;
+    assert_eq!(
+        id_pairs(&rows),
+        [(5001, 5001), (5002, 5001), (6001, 5001), (6002, 5001)],
+        "multi-label wcc: {rows:?}"
+    );
+    assert_scratch_empty().await;
+    clear_wcc_scratch_env();
+}
+
+/// A 2000-node chain needs ~2000 min-propagation-only rounds; with
+/// pointer jumping it converges in a handful. The recorded SQL
+/// counts the rounds actually executed.
+#[tokio::test]
+async fn gds_wcc_chain_converges_in_few_rounds_on_live_clickhouse() {
+    if std::env::var("CLICKHOUSE_URL").is_err() {
+        println!("skipping: CLICKHOUSE_URL not set (offline suite)");
+        return;
+    }
+    let _guard = crate::LDBC_LIVE_LOCK.lock().await;
+    set_wcc_scratch_env();
+    let persons: Vec<u64> = (1..=2000).collect();
+    let knows: Vec<(u64, u64)> = (1..2000u64).map(|i| (i, i + 1)).collect();
+    setup_wcc(&persons, &knows, &[], &[]).await;
+    RECORDED.lock().unwrap().clear();
+    let rows = run(WCC_PERSON_PROJECT).await;
+    assert_eq!(rows.len(), 2000, "chain rows: {}", rows.len());
+    assert!(
+        rows.iter().all(|r| r["componentId"].as_u64() == Some(1)),
+        "chain components: {:?}…",
+        &rows[..rows.len().min(3)]
+    );
+    let recorded = RECORDED.lock().unwrap().clone();
+    let rounds = recorded
+        .iter()
+        .filter(|(sql, _)| sql.contains("wcc:pointer-jump"))
+        .count();
+    println!("wcc chain 2000: {rounds} rounds executed (pointer-jump statements)");
+    assert!(
+        (2..30).contains(&rounds),
+        "chain rounds {rounds} outside [2, 30)"
+    );
+    assert_scratch_empty().await;
+    clear_wcc_scratch_env();
+}
+
+/// UInt64 ids above 2^63 stay exact end to end (a signed splice
+/// would wrap or refuse them).
+#[tokio::test]
+async fn gds_wcc_uint64_ids_stay_exact_on_live_clickhouse() {
+    if std::env::var("CLICKHOUSE_URL").is_err() {
+        println!("skipping: CLICKHOUSE_URL not set (offline suite)");
+        return;
+    }
+    let _guard = crate::LDBC_LIVE_LOCK.lock().await;
+    set_wcc_scratch_env();
+    let big1: u64 = 18_446_744_073_709_551_001;
+    let big2: u64 = 18_446_744_073_709_551_002;
+    setup_wcc(&[big1, big2, 7], &[(big1, big2)], &[], &[]).await;
+    let rows = run(WCC_PERSON_PROJECT).await;
+    assert_eq!(
+        id_pairs(&rows),
+        [(7, 7), (big1, big1), (big2, big1)],
+        "uint64 wcc: {rows:?}"
+    );
+    assert_scratch_empty().await;
+    clear_wcc_scratch_env();
+}
+
+/// Error path live: a scratch user with CREATE/INSERT/DROP but no
+/// TRUNCATE fails at the first round's TRUNCATE — after the tables
+/// were created — and the drop-guard must still leave the scratch
+/// database empty. Skips (loudly, in output) when the container's
+/// default user cannot administer users.
+#[tokio::test]
+async fn gds_wcc_mid_round_error_drops_scratch_on_live_clickhouse() {
+    if std::env::var("CLICKHOUSE_URL").is_err() {
+        println!("skipping: CLICKHOUSE_URL not set (offline suite)");
+        return;
+    }
+    let _guard = crate::LDBC_LIVE_LOCK.lock().await;
+    set_wcc_scratch_env();
+    setup_wcc(&[1, 2, 3], &[(1, 2), (2, 3)], &[], &[]).await;
+    let admin = [
+        format!("CREATE DATABASE IF NOT EXISTS {WCC_SCRATCH_DB}"),
+        "CREATE USER IF NOT EXISTS wcc_test IDENTIFIED WITH plaintext_password BY 'wcc_pass'"
+            .to_string(),
+        "GRANT SELECT ON ldbc.* TO wcc_test".to_string(),
+        format!(
+            "GRANT CREATE DATABASE, CREATE TABLE, INSERT, DROP TABLE, SELECT \
+             ON {WCC_SCRATCH_DB}.* TO wcc_test"
+        ),
+    ];
+    for sql in &admin {
+        if let Err(e) = post_raw(sql).await {
+            println!("skipping mid-round error fixture (admin unavailable): {e}");
+            clear_wcc_scratch_env();
+            return;
+        }
+    }
+    let (orig_user, orig_pass) = (
+        std::env::var("CLICKHOUSE_USER").ok(),
+        std::env::var("CLICKHOUSE_PASSWORD").ok(),
+    );
+    // SAFETY: under LDBC_LIVE_LOCK (see set_wcc_scratch_env).
+    unsafe {
+        std::env::set_var("CLICKHOUSE_USER", "wcc_test");
+        std::env::set_var("CLICKHOUSE_PASSWORD", "wcc_pass");
+    }
+    let result = run_result(WCC_PERSON_PROJECT).await;
+    // SAFETY: still under the lock; restore the container's user.
+    unsafe {
+        match &orig_user {
+            Some(v) => std::env::set_var("CLICKHOUSE_USER", v),
+            None => std::env::remove_var("CLICKHOUSE_USER"),
+        }
+        match &orig_pass {
+            Some(v) => std::env::set_var("CLICKHOUSE_PASSWORD", v),
+            None => std::env::remove_var("CLICKHOUSE_PASSWORD"),
+        }
+    }
+    match &result {
+        Err(e) if e.contains("TRUNCATE") => {}
+        other => panic!("expected TRUNCATE denial mid-rounds, got {other:?}"),
+    }
+    assert_scratch_empty().await;
+    let _ = post_raw("DROP USER IF EXISTS wcc_test").await;
+    clear_wcc_scratch_env();
 }
