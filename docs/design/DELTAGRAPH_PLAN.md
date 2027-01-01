@@ -613,8 +613,15 @@ ordering for non-impossible aggregate-constant terms and any user
 ### #1585 — in-query procedure CALL, GDS/APOC procedures (remainder)
 
 **Status:** merged 2026-12-31 (#1645 `subgraphNodes`, #1646 project / drop /
-Dijkstra). Left: fewer rounds with fractional weights, and reading a node's
-properties after the search.
+Dijkstra). Left, #1682: fewer rounds with fractional weights, and reading a
+node's properties after the search.
+
+**Rule for graph algorithms (user 2026-12-31).** The database does the heavy
+lifting. ClickGraph works in its own memory only where that helps, and that
+memory must not grow with the graph, so an algorithm that first copies the
+graph into the server is not accepted (#1680). Dijkstra's load of a
+relationship query that cannot be filtered (at most 2,000,000 edges, below)
+stays.
 
 **Problem.** From the #1576 reproducible runner: `bi-10`, `bi-15`,
 `bi-19`, `bi-20`, `complex-14` fail on in-query procedure `CALL`
