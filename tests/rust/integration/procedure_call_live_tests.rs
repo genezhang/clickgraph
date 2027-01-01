@@ -29,8 +29,31 @@ fn schema() -> GraphSchema {
 /// frontier-fetch assertions.
 static RECORDED: std::sync::Mutex<Vec<(String, usize)>> = std::sync::Mutex::new(Vec::new());
 
+/// Every per-statement settings list the recording executor was handed.
+static RECORDED_SETTINGS: std::sync::Mutex<Vec<Vec<(String, String)>>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// The test's `QueryExecutor`: ClickHouse over HTTP, `JSONEachRow` out.
 struct HttpExecutor;
+
+impl HttpExecutor {
+    async fn run_json(
+        &self,
+        sql: &str,
+        settings: &[(String, String)],
+    ) -> Result<Vec<Value>, ExecutorError> {
+        let text = post_raw_with(sql, settings)
+            .await
+            .map_err(ExecutorError::QueryFailed)?;
+        let rows: Vec<Value> = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).map_err(|e| ExecutorError::QueryFailed(e.to_string())))
+            .collect::<Result<Vec<Value>, _>>()?;
+        RECORDED.lock().unwrap().push((sql.to_string(), rows.len()));
+        Ok(rows)
+    }
+}
 
 #[async_trait]
 impl QueryExecutor for HttpExecutor {
@@ -39,14 +62,17 @@ impl QueryExecutor for HttpExecutor {
         sql: &str,
         _role: Option<&str>,
     ) -> Result<Vec<Value>, ExecutorError> {
-        let text = post_raw(sql).await.map_err(ExecutorError::QueryFailed)?;
-        let rows: Vec<Value> = text
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| serde_json::from_str(l).map_err(|e| ExecutorError::QueryFailed(e.to_string())))
-            .collect::<Result<Vec<Value>, _>>()?;
-        RECORDED.lock().unwrap().push((sql.to_string(), rows.len()));
-        Ok(rows)
+        self.run_json(sql, &[]).await
+    }
+
+    async fn execute_json_with_settings(
+        &self,
+        sql: &str,
+        _role: Option<&str>,
+        settings: &[(String, String)],
+    ) -> Result<Vec<Value>, ExecutorError> {
+        RECORDED_SETTINGS.lock().unwrap().push(settings.to_vec());
+        self.run_json(sql, settings).await
     }
 
     async fn execute_text(
@@ -60,6 +86,10 @@ impl QueryExecutor for HttpExecutor {
 }
 
 async fn post_raw(sql: &str) -> Result<String, String> {
+    post_raw_with(sql, &[]).await
+}
+
+async fn post_raw_with(sql: &str, settings: &[(String, String)]) -> Result<String, String> {
     let url = std::env::var("CLICKHOUSE_URL").unwrap();
     let mut req = reqwest::Client::new().post(format!("{url}/?default_format=JSONEachRow"));
     if let Ok(user) = std::env::var("CLICKHOUSE_USER") {
@@ -67,6 +97,9 @@ async fn post_raw(sql: &str) -> Result<String, String> {
     }
     if let Ok(password) = std::env::var("CLICKHOUSE_PASSWORD") {
         req = req.query(&[("password", password)]);
+    }
+    for (name, value) in settings {
+        req = req.query(&[(name.as_str(), value.as_str())]);
     }
     let response = req
         .query(&clickgraph::sql_generator::session_settings())
@@ -494,5 +527,133 @@ async fn gds_rounds_fetch_only_frontier_edges_on_live_clickhouse() {
             .map(|(s, _)| s.as_str())
             .collect::<Vec<_>>()
             .join("\n\n")
+    );
+}
+
+/// `YIELD totalCost AS cost`: the alias must be populated with the
+/// canonical output's value (previously filled NULL, which the next
+/// stage refused as `CAST(NULL AS Float64)`).
+#[tokio::test]
+async fn gds_aliased_yield_outputs_populate_on_live_clickhouse() {
+    if std::env::var("CLICKHOUSE_URL").is_err() {
+        println!("skipping: CLICKHOUSE_URL not set (offline suite)");
+        return;
+    }
+    let _guard = crate::LDBC_LIVE_LOCK.lock().await;
+    setup().await;
+    let rows = run(
+        "MATCH (a:Person {id: 14}), (b:Person {id: 27}) \
+         CALL gds.graph.project.cypher('aliasg', \
+           'MATCH (p:Person) RETURN id(p) AS id', \
+           'MATCH (x:Person)-[:KNOWS]->(y:Person) RETURN id(x) AS source, id(y) AS target, 1.0 AS weight') \
+         YIELD graphName \
+         CALL gds.shortestPath.dijkstra.stream(graphName, \
+           {sourceNode: a, targetNode: b, relationshipWeightProperty: 'weight'}) \
+         YIELD totalCost AS cost, sourceNode AS src, targetNode AS dst \
+         RETURN cost AS c, src AS s, dst AS d",
+    )
+    .await;
+    assert_eq!(rows.len(), 1, "aliased yield: {rows:?}");
+    assert_eq!(rows[0]["c"].as_f64(), Some(2.0), "aliased yield: {rows:?}");
+    assert_eq!(rows[0]["s"].as_u64(), Some(14), "aliased yield: {rows:?}");
+    assert_eq!(rows[0]["d"].as_u64(), Some(27), "aliased yield: {rows:?}");
+}
+
+/// Thousands of start/end pairs in one dijkstra stream: the rows fed
+/// back into the stage after the segment are ONE
+/// `format(JSONEachRow, …)` statement (with that statement's own
+/// `max_query_size` raised), never a per-row UNION ALL — which failed
+/// with the optimizer limit at ~2,900 pairs. Costs on the seeded
+/// unit-weight chain are the index distance.
+#[tokio::test]
+async fn gds_dijkstra_stream_over_thousands_of_pairs_on_live_clickhouse() {
+    if std::env::var("CLICKHOUSE_URL").is_err() {
+        println!("skipping: CLICKHOUSE_URL not set (offline suite)");
+        return;
+    }
+    let _guard = crate::LDBC_LIVE_LOCK.lock().await;
+    setup().await;
+    // Two 72-node unit chains (10000..=10071, 20000..=20071) bridged by
+    // 10071-20000: the cross pairs are 72*72 = 5,184 ordered pairs
+    // (a same-range cross would be symmetry-pruned by the lowerer).
+    // Cost(10000+i, 20000+j) = (71-i) + 1 + j.
+    let mut persons = String::from("INSERT INTO ldbc.Person VALUES ");
+    for (i, id) in (10000..10072u64).chain(20000..20072u64).enumerate() {
+        if i > 0 {
+            persons.push(',');
+        }
+        persons.push_str(&format!("({id},'','','','','','','','','')"));
+    }
+    post(&persons).await;
+    let mut knows = String::from("INSERT INTO ldbc.Person_knows_Person VALUES ");
+    let mut first = true;
+    for id in (10000..10071u64).chain(20000..20071u64).chain([10071]) {
+        if !first {
+            knows.push(',');
+        }
+        first = false;
+        let next = if id == 10071 { 20000 } else { id + 1 };
+        knows.push_str(&format!("({id},{next},'')"));
+    }
+    post(&knows).await;
+    RECORDED.lock().unwrap().clear();
+    RECORDED_SETTINGS.lock().unwrap().clear();
+
+    let rows = run(
+        "MATCH (a:Person), (b:Person) \
+         WITH a, b WHERE a.id >= 10000 AND a.id < 20000 \
+           AND b.id >= 20000 AND b.id < 30000 \
+         CALL gds.graph.project.cypher('pairs', \
+           'MATCH (p:Person) RETURN id(p) AS id', \
+           'MATCH (x:Person)-[:KNOWS]->(y:Person) RETURN id(x) AS source, id(y) AS target, 1.0 AS weight') \
+         YIELD graphName \
+         CALL gds.shortestPath.dijkstra.stream(graphName, \
+           {sourceNode: a, targetNode: b, relationshipWeightProperty: 'weight'}) \
+         YIELD totalCost AS cost \
+         RETURN a.id AS s, b.id AS t, cost AS c \
+         ORDER BY s ASC, t ASC",
+    )
+    .await;
+    assert_eq!(rows.len(), 5184, "pair stream rows: {}", rows.len());
+    let cost = |s: u64, t: u64| {
+        rows.iter()
+            .find(|r| r["s"].as_u64() == Some(s) && r["t"].as_u64() == Some(t))
+            .map(|r| r["c"].as_f64())
+    };
+    assert_eq!(cost(10000, 20071), Some(Some(143.0)));
+    assert_eq!(cost(10071, 20000), Some(Some(1.0)));
+    assert_eq!(cost(10071, 20071), Some(Some(72.0)));
+    assert_eq!(cost(10000, 20000), Some(Some(72.0)));
+
+    let recorded = RECORDED.lock().unwrap().clone();
+    let fan_in: Vec<&String> = recorded
+        .iter()
+        .map(|(sql, _)| sql)
+        .filter(|sql| sql.contains("__cg_in"))
+        .collect();
+    assert!(
+        fan_in
+            .iter()
+            .any(|sql| { sql.contains("format(JSONEachRow,") && !sql.contains("UNION ALL") }),
+        "fan-in is not one format() statement:\n{}",
+        fan_in
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    );
+    // Its `max_query_size` raise rode on that one statement (as a query
+    // parameter), sized past ClickHouse's 256KiB default.
+    let settings_guard = RECORDED_SETTINGS.lock().unwrap();
+    let raised: Vec<&String> = settings_guard
+        .iter()
+        .flatten()
+        .filter(|(name, _)| name == "max_query_size")
+        .map(|(_, value)| value)
+        .collect();
+    assert_eq!(raised.len(), 1, "raised settings: {raised:?}");
+    assert!(
+        raised[0].parse::<usize>().unwrap_or(0) > 262_144,
+        "raised max_query_size: {raised:?}"
     );
 }

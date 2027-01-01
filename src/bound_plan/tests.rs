@@ -1224,7 +1224,7 @@ fn gds_project_drop_and_dijkstra_bind_as_host_segments() {
     };
     let declared: Vec<(&str, SegType)> = outputs
         .iter()
-        .map(|(n, _, t)| (n.as_str(), t.clone()))
+        .map(|(n, _, _, t)| (n.as_str(), t.clone()))
         .collect();
     assert_eq!(
         declared,
@@ -1241,6 +1241,24 @@ fn gds_project_drop_and_dijkstra_bind_as_host_segments() {
     for name in ["graphName", "totalCost", "path", "removed"] {
         assert!(!named(&s, name).is_empty(), "no binding named {name}");
     }
+    // An aliased YIELD keeps the canonical output name beside the bound
+    // one: the executor fills rows by `totalCost`, downstream reads `cost`.
+    let s2 = ok(&format!(
+        "MATCH (a:User), (b:User) {GDS_PROJECT} \
+         CALL gds.shortestPath.dijkstra.stream(graphName, \
+           {{sourceNode: a, targetNode: b, relationshipWeightProperty: 'weight'}}) \
+         YIELD totalCost AS cost, path AS p RETURN cost AS c"
+    ));
+    let ops = host_ops(&s2.plan);
+    let BoundOp::Dijkstra { outputs, .. } = ops[1] else {
+        panic!("{:?}", ops[1])
+    };
+    let pairs: Vec<(&str, &str)> = outputs
+        .iter()
+        .map(|(canonical, bound, _, _)| (canonical.as_str(), bound.as_str()))
+        .collect();
+    assert_eq!(pairs, [("totalCost", "cost"), ("path", "p")]);
+    assert!(!named(&s2, "cost").is_empty(), "no binding named cost");
     // A drop first (bi-15 opens with one): statement segments bind from
     // the empty input too; `false` + missing is a no-op row there.
     ok(&format!(
