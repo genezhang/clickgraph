@@ -50,7 +50,17 @@ pub fn transform_to_graph(
                         labels,
                         schema,
                     ) {
-                        Ok(node) => {
+                        Ok(mut node) => {
+                            // #1697: a Float property (declared or
+                            // discovered) is a Float in the graph output
+                            // too, as on the Bolt node arm.
+                            let node_labels = node.labels.clone();
+                            crate::graph_catalog::graph_value_floats::coerce_element_properties_floats(
+                                &mut node.properties,
+                                Some(&node_labels),
+                                None,
+                                schema,
+                            );
                             let gn = node.to_graph_node();
                             if seen_nodes.insert(gn.element_id.clone()) {
                                 nodes.push(gn);
@@ -66,7 +76,12 @@ pub fn transform_to_graph(
                     }
                 }
                 ReturnItemType::Graph(ty) => {
-                    let value = meta.value(&row_map).cloned().unwrap_or(Value::Null);
+                    let mut value = meta.value(&row_map).cloned().unwrap_or(Value::Null);
+                    // #1697: Float properties inside graph values, as
+                    // on the Bolt packstream path.
+                    crate::graph_catalog::graph_value_floats::coerce_graph_value_floats(
+                        &mut value, schema,
+                    );
                     let (mut ns, mut rs) = (Vec::new(), Vec::new());
                     match crate::server::bolt_protocol::graph_values::elements(
                         &value, ty, &mut ns, &mut rs,
@@ -104,7 +119,16 @@ pub fn transform_to_graph(
                         to_label.as_deref(),
                         schema,
                     ) {
-                        Ok(rel) => {
+                        Ok(mut rel) => {
+                            // #1697: a Float property (declared or
+                            // discovered) is a Float, as on the Bolt arm.
+                            let rel_type = rel.rel_type.clone();
+                            crate::graph_catalog::graph_value_floats::coerce_element_properties_floats(
+                                &mut rel.properties,
+                                None,
+                                Some(&rel_type),
+                                schema,
+                            );
                             let ge = rel.to_graph_edge();
                             if seen_edges.insert(ge.element_id.clone()) {
                                 edges.push(ge);
@@ -126,4 +150,79 @@ pub fn transform_to_graph(
     }
 
     (nodes, edges)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph_catalog::column_info::{ColumnInfo, DiscoveredColumns};
+    use crate::server::bolt_protocol::result_transformer::ReturnItemType;
+
+    fn discovered_schema() -> GraphSchema {
+        let mut discovered = DiscoveredColumns::default();
+        discovered.insert(
+            "test",
+            "widgets",
+            vec![
+                ColumnInfo::new("f".into(), "Float64".into()),
+                ColumnInfo::new("n".into(), "Int64".into()),
+            ],
+        );
+        crate::graph_catalog::config::GraphSchemaConfig::from_yaml_str(
+            r#"
+name: t
+graph_schema:
+  nodes:
+    - label: Widget
+      database: test
+      table: widgets
+      node_id: id
+      property_mappings: {id: id, f: f, n: n}
+"#,
+        )
+        .expect("parse schema")
+        .to_graph_schema_with_columns(&discovered)
+        .expect("to graph schema")
+    }
+
+    /// #1697 (HTTP graph format): a discovered Float64 with no
+    /// declared `property_types` is a Float in the graph output, in
+    /// a whole node and inside a graph value alike.
+    #[test]
+    fn graph_output_decodes_discovered_float_properties() {
+        let schema = discovered_schema();
+        let node_meta = ReturnItemMetadata {
+            field_name: "n".to_string(),
+            item_type: ReturnItemType::Node {
+                labels: vec!["Widget".to_string()],
+            },
+            columns: Some(vec![
+                ("id".to_string(), "n.id".to_string()),
+                ("f".to_string(), "n.f".to_string()),
+                ("n".to_string(), "n.n".to_string()),
+            ]),
+            float_property: None,
+        };
+        let rows = vec![serde_json::json!({"n.id": 1, "n.f": 2, "n.n": 7})];
+        let (nodes, _) = transform_to_graph(&rows, &[node_meta], &schema);
+        assert_eq!(nodes.len(), 1);
+        assert!(nodes[0].properties["f"].is_f64(), "{nodes:?}");
+        assert!(nodes[0].properties["n"].is_i64(), "{nodes:?}");
+
+        let graph_meta = ReturnItemMetadata {
+            field_name: "c".to_string(),
+            item_type: ReturnItemType::Graph(crate::bound_plan::lower::GraphType::List(Box::new(
+                crate::bound_plan::lower::GraphType::Node,
+            ))),
+            columns: Some(vec![("c".to_string(), "c".to_string())]),
+            float_property: None,
+        };
+        let rows = vec![serde_json::json!({
+            "c": [{"elementId": "Widget:1-", "labels": ["Widget"], "properties": {"f": 2, "n": 7}}]
+        })];
+        let (nodes, _) = transform_to_graph(&rows, &[graph_meta], &schema);
+        assert_eq!(nodes.len(), 1);
+        assert!(nodes[0].properties["f"].is_f64(), "{nodes:?}");
+        assert!(nodes[0].properties["n"].is_i64(), "{nodes:?}");
+    }
 }

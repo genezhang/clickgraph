@@ -66,6 +66,63 @@ pub fn cypher_to_sql_with_id_columns(
     Ok((t.sql, id_columns))
 }
 
+/// [`cypher_to_sql`], and the result columns a library decodes
+/// specially: those holding an element id it returns as Bolt's
+/// number (`id(r)`, P-4c S11l), and those holding a scalar that
+/// directly reads an element property, with that property's source
+/// (#1697: a whole-number Float reads back as a Float, declared or
+/// discovered; the caller decides with
+/// `graph_value_floats::is_float_property`).
+/// [`cypher_to_sql_with_id_and_float_columns`]'s decode columns: the
+/// id-number columns, and the flat property columns with their source.
+pub type IdAndFloatColumns = (
+    Vec<String>,
+    Vec<(
+        String,
+        crate::graph_catalog::graph_value_floats::FloatPropertySource,
+    )>,
+);
+
+pub fn cypher_to_sql_with_id_and_float_columns(
+    cypher: &str,
+    schema: &crate::graph_catalog::graph_schema::GraphSchema,
+) -> Result<(String, IdAndFloatColumns), String> {
+    let t = translate_text_for_library(cypher, schema)?;
+    let id_columns = t
+        .shape
+        .iter()
+        .filter(|c| {
+            matches!(
+                c.kind,
+                crate::bound_plan::lower::ResultKind::ElementIdNumber
+            )
+        })
+        .map(|c| c.name.clone())
+        .collect();
+    let float_columns = t
+        .shape
+        .iter()
+        .filter(|c| {
+            matches!(c.kind, crate::bound_plan::lower::ResultKind::Value)
+                && c.float_property.is_some()
+        })
+        .map(|c| {
+            let column = c
+                .columns
+                .first()
+                .map(|(_, col)| col.clone())
+                .unwrap_or_else(|| c.name.clone());
+            (
+                column,
+                c.float_property
+                    .clone()
+                    .expect("filtered above: a float property"),
+            )
+        })
+        .collect();
+    Ok((t.sql, (id_columns, float_columns)))
+}
+
 /// Convert a Cypher query string to ClickHouse SQL, also returning what each
 /// RETURN item is (nodes, relationships, scalars) for downstream graph output.
 ///

@@ -117,6 +117,7 @@ fn return_item_metadata(c: &ResultColumn) -> ReturnItemMetadata {
         field_name: c.name.clone(),
         item_type,
         columns: Some(c.columns.clone()),
+        float_property: c.float_property.clone(),
     }
 }
 

@@ -288,6 +288,56 @@ graph_schema:
         );
     }
 
+    /// #1697: a discovered `Float64` property (no `property_types`)
+    /// packs as a Bolt Float in a graph value too, and a declared
+    /// Integer over a discovered Float64 stays Integer.
+    #[test]
+    fn a_discovered_float_property_packs_as_float() {
+        use crate::graph_catalog::column_info::{ColumnInfo, DiscoveredColumns};
+        let mut discovered = DiscoveredColumns::default();
+        discovered.insert(
+            "test",
+            "widgets",
+            vec![
+                ColumnInfo::new("f".into(), "Float64".into()),
+                ColumnInfo::new("g".into(), "Float64".into()),
+            ],
+        );
+        let schema = crate::graph_catalog::config::GraphSchemaConfig::from_yaml_str(
+            r#"
+name: t
+graph_schema:
+  nodes:
+    - label: Widget
+      database: test
+      table: widgets
+      node_id: id
+      property_mappings: {id: id, f: f, g: g}
+      property_types: {g: integer}
+"#,
+        )
+        .expect("parse schema")
+        .to_graph_schema_with_columns(&discovered)
+        .expect("to graph schema");
+        let v =
+            json!({"elementId": "Widget:1-", "labels": ["Widget"], "properties": {"f": 2, "g": 3}});
+        let mut ids = IdMapper::new();
+        let bytes = packstream(&v, &GraphType::Node, &mut ids, &schema).unwrap();
+        let has_float = |f: f64| {
+            let mut needle = vec![0xC1u8];
+            needle.extend_from_slice(&f.to_be_bytes());
+            bytes.windows(needle.len()).any(|w| w == needle.as_slice())
+        };
+        assert!(
+            has_float(2.0),
+            "discovered Float64 packs Float: {bytes:02x?}"
+        );
+        assert!(
+            !has_float(3.0),
+            "declared Integer wins over discovered Float64"
+        );
+    }
+
     #[test]
     fn a_list_collects_its_elements() {
         let (mut nodes, mut rels) = (Vec::new(), Vec::new());

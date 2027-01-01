@@ -316,6 +316,16 @@ fn extract_node_from_row(
         }
     };
 
+    // #1697: a Float property (declared or discovered) is a Float64
+    // here too, as in a graph value (this flat arm, arm-local).
+    let mut properties = properties;
+    clickgraph::graph_catalog::graph_value_floats::coerce_element_properties_floats(
+        &mut properties,
+        Some(std::slice::from_ref(&label)),
+        None,
+        schema,
+    );
+
     // Convert JSON properties to embedded Value properties
     let embedded_properties: HashMap<String, Value> = properties
         .into_iter()
@@ -399,9 +409,18 @@ fn extract_edge_from_row(
     to_label: Option<&str>,
     schema: &GraphSchema,
 ) -> Option<GraphEdge> {
-    let rel = transform_to_relationship(row, var_name, rel_types, from_label, to_label, schema)
+    let mut rel = transform_to_relationship(row, var_name, rel_types, from_label, to_label, schema)
         .map_err(|e| log::debug!("Skipping relationship '{var_name}' in graph output: {e}"))
         .ok()?;
+    // #1697: a Float property (declared or discovered) is a Float64,
+    // as in a graph value (this flat arm, arm-local).
+    let rel_type_name = rel.rel_type.clone();
+    clickgraph::graph_catalog::graph_value_floats::coerce_element_properties_floats(
+        &mut rel.properties,
+        None,
+        Some(&rel_type_name),
+        schema,
+    );
     Some(GraphEdge {
         id: rel.element_id,
         type_name: rel.rel_type,
@@ -452,6 +471,7 @@ mod tests {
             field_name: "p".to_string(),
             item_type: ReturnItemType::Graph(GraphType::Path),
             columns: Some(vec![("p".to_string(), "p".to_string())]),
+            float_property: None,
         }];
         let schema = GraphSchema::build(1, "db".to_string(), HashMap::new(), HashMap::new());
         let result = transform_rows_to_graph(&rows, &meta, &schema);
@@ -501,6 +521,62 @@ graph_schema:
             field_name: "c".to_string(),
             item_type: ReturnItemType::Graph(GraphType::List(Box::new(GraphType::Node))),
             columns: Some(vec![("c".to_string(), "c".to_string())]),
+            float_property: None,
+        }];
+        let result = transform_rows_to_graph(&rows, &meta, &schema);
+        assert_eq!(result.node_count(), 1);
+        assert_eq!(
+            result.nodes()[0].properties.get("f"),
+            Some(&Value::Float64(2.0))
+        );
+        assert_eq!(
+            result.nodes()[0].properties.get("n"),
+            Some(&Value::Int64(7))
+        );
+    }
+
+    /// #1697 (embedded, flat arm): a discovered Float64 property of a
+    /// whole node read from flat columns is `Value::Float64`; an Int64
+    /// stays `Value::Int64`.
+    #[test]
+    fn a_flat_node_carries_discovered_floats_as_float64() {
+        use clickgraph::graph_catalog::column_info::{ColumnInfo, DiscoveredColumns};
+        let mut discovered = DiscoveredColumns::default();
+        discovered.insert(
+            "test",
+            "widgets",
+            vec![
+                ColumnInfo::new("f".into(), "Float64".into()),
+                ColumnInfo::new("n".into(), "Int64".into()),
+            ],
+        );
+        let schema = clickgraph::graph_catalog::config::GraphSchemaConfig::from_yaml_str(
+            r#"
+name: t
+graph_schema:
+  nodes:
+    - label: Widget
+      database: test
+      table: widgets
+      node_id: wid
+      property_mappings: {wid: wid, f: f, n: n}
+"#,
+        )
+        .expect("parse schema")
+        .to_graph_schema_with_columns(&discovered)
+        .expect("to graph schema");
+        let rows = vec![serde_json::json!({"n.wid": 1, "n.f": 2, "n.n": 7})];
+        let meta = vec![ReturnItemMetadata {
+            field_name: "n".to_string(),
+            item_type: ReturnItemType::Node {
+                labels: vec!["Widget".to_string()],
+            },
+            columns: Some(vec![
+                ("wid".to_string(), "n.wid".to_string()),
+                ("f".to_string(), "n.f".to_string()),
+                ("n".to_string(), "n.n".to_string()),
+            ]),
+            float_property: None,
         }];
         let result = transform_rows_to_graph(&rows, &meta, &schema);
         assert_eq!(result.node_count(), 1);
@@ -553,6 +629,7 @@ graph_schema:
                     .map(|k| (k.to_string(), format!("r.{}", k.trim_start_matches('#'))))
                     .collect(),
             ),
+            float_property: None,
         }];
         let row = |fid: u32| {
             serde_json::json!({

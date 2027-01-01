@@ -698,6 +698,7 @@ impl<'s> Lowerer<'s> {
                     name: it.name.clone(),
                     kind: ResultKind::Graph(v.ty),
                     columns: vec![(it.name.clone(), column)],
+                    float_property: None,
                 });
                 Ok(true)
             }
