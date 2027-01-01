@@ -1034,9 +1034,10 @@ fn identity_comparisons_respect_labels_and_types() {
 
 #[test]
 fn a_node_used_as_a_value_is_not_lowered() {
-    // In a list (`[a]`, `collect(a)`) it is a tuple (S7e2a); elsewhere not.
+    // In a list (`[a]`, `collect(a)`) it is a tuple (S7e2a); as a direct
+    // map value since #1378c (`a_map_holding_a_node_directly_1378c`);
+    // elsewhere not.
     for q in [
-        "MATCH (a:User) RETURN {n: a} AS m",
         "MATCH (a:User) RETURN collect(CASE WHEN a.age > 30 THEN a END) AS l",
         "MATCH (a:User), (p:Post) RETURN count(DISTINCT CASE WHEN a.age > 30 THEN a ELSE p END) AS c",
         "MATCH (a:User), (b:User) RETURN coalesce(a, b) AS n",
@@ -8927,10 +8928,8 @@ fn a_list_mixing_labels_or_values_is_not_lowered() {
         "MATCH (a:User), (p:Post) RETURN size(collect(a) + collect(p)) AS n",
         "`+` of lists of nodes or relationships of different labels or types",
     );
-    not_lowered(
-        "MATCH (a:User) WITH collect(a) AS l UNWIND l AS x RETURN x.name AS n ORDER BY x",
-        "ORDER BY a node or relationship of a list",
-    );
+    // (`ORDER BY x` of an unwound node lowers since #1378c:
+    // `order_by_lists_of_nodes_1378c`.)
 }
 
 /// S15a review (#1380): relationships of one type but several definitions
@@ -10240,8 +10239,8 @@ fn count_of_a_case_of_a_list_of_nodes_1378() {
 
 /// S15b (#1378): an index or slice of a list of nodes lowers: the element
 /// (NULL out of range, or of a NULL bound), a list slice, a property of
-/// the element. Grouping, DISTINCT and ORDER BY by an indexed element
-/// stay loud.
+/// the element. Grouping and DISTINCT by an indexed element stay loud;
+/// `ORDER BY` by one lowers since #1378c (`order_by_lists_of_nodes_1378c`).
 #[test]
 fn element_and_slice_of_a_list_of_nodes_1378() {
     for q in [
@@ -10269,11 +10268,6 @@ fn element_and_slice_of_a_list_of_nodes_1378() {
         "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
          RETURN DISTINCT bs[0] AS x",
         "grouping by an element of a list of nodes or relationships",
-    );
-    not_lowered(
-        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs \
-         RETURN bs[0].name AS n ORDER BY bs[0]",
-        "ORDER BY a node or relationship of a list",
     );
 }
 
@@ -10337,8 +10331,9 @@ fn min_and_max_of_lists_of_nodes_1378b() {
     );
     assert!(got.contains("min_by(w1.v4,"), "{got}");
     assert!(got.contains("transform(w1.v4, __cg_e ->"), "{got}");
-    // Mixed labels/types, a nested aggregate, and ORDER BY the result
-    // (its key order is not ClickHouse's tuple order) stay loud.
+    // Mixed labels/types and a nested aggregate stay loud. (`ORDER BY`
+    // the result lowers since #1378c, by this same key:
+    // `order_by_lists_of_nodes_1378c`.)
     not_lowered(
         "MATCH (a:User), (p:Post) RETURN min([a, p]) AS m",
         "several labels or types, or with values",
@@ -10346,10 +10341,6 @@ fn min_and_max_of_lists_of_nodes_1378b() {
     not_lowered(
         "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN min(min(bs)) AS m",
         "nested aggregate",
-    );
-    not_lowered(
-        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN min(bs) AS m ORDER BY m",
-        "ORDER BY a node or relationship of a list",
     );
 }
 
@@ -10379,9 +10370,10 @@ fn reverse_of_lists_of_nodes_1378b() {
 /// map, and a read-back `m.k` is typed as that list (returned as its
 /// elements' values, indexed, sized). Internally the map still holds
 /// tuple lists (grouping, UNWIND); only the final RETURN renders values.
-/// Loud, never silent: a direct node value, a mixed-label list, a list
-/// that may be NULL, and a map inside a map/list holding one (its key's
-/// kind would be lost on read-back).
+/// Loud, never silent: a mixed-label list, a list that may be NULL, and
+/// a map inside a map/list holding one (its key's kind would be lost on
+/// read-back). (A direct node value lowers since #1378c:
+/// `a_map_holding_a_node_directly_1378c`.)
 #[test]
 fn a_map_holding_a_node_list_1378b() {
     for q in [
@@ -10419,10 +10411,6 @@ fn a_map_holding_a_node_list_1378b() {
     );
     for (q, why) in [
         (
-            "MATCH (a:User) RETURN {n: a} AS m",
-            "a node or relationship as a map value",
-        ),
-        (
             "MATCH (a:User), (p:Post) RETURN {bs: [a, p]} AS m",
             "several labels or types, or with values",
         ),
@@ -10441,6 +10429,177 @@ fn a_map_holding_a_node_list_1378b() {
         (
             "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN {bs: [{x: a}]} AS m",
             "a map of nodes or relationships of a list",
+        ),
+    ] {
+        not_lowered(q, why);
+    }
+}
+
+/// #1378c residual: `ORDER BY` a list of nodes or relationships (any
+/// depth, one shape), by `bs[0]` (a list), `bs[0]`'s element, a path's
+/// `nodes()` / `relationships()`, a `min`/`max` result, and a whole node
+/// or relationship: by the same per-element order key `min`/`max` use
+/// (`list_order_key`: identity text, then properties text; lists compare
+/// lexicographically). A list that may be NULL keeps its preceding
+/// NULL flag (`list_null`); a single element that may be NULL (an index
+/// out of range) sorts by its presence flag first, so NULLs are last
+/// ascending / first descending as Neo4j sorts. Mixed labels/types keep
+/// the existing named refusal.
+#[test]
+fn order_by_lists_of_nodes_1378c() {
+    for q in [
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN a.user_id AS id, bs AS l ORDER BY bs",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN a.user_id AS id, bs AS l ORDER BY bs DESC",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN a.user_id AS id ORDER BY bs",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN bs AS l ORDER BY l DESC",
+        "MATCH (a:User)-[r:FOLLOWS]->(b:User) WITH a, collect(r) AS rs RETURN a.user_id AS id, rs AS l ORDER BY rs",
+        "MATCH p = (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(nodes(p)) AS nss RETURN a.user_id AS id, nss AS l ORDER BY nss[0]",
+        "MATCH p = (a:User)-[:FOLLOWS]->(b:User) RETURN a.user_id AS id ORDER BY nodes(p)",
+        "MATCH p = (a:User)-[:FOLLOWS]->(b:User) RETURN a.user_id AS id ORDER BY relationships(p) DESC",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN bs[0].user_id AS id ORDER BY bs[0]",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN min(bs) AS m ORDER BY m",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN a AS n ORDER BY a",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs WITH a, CASE WHEN a.age > 26 THEN bs END AS l RETURN a.user_id AS id, l AS x ORDER BY l",
+        "MATCH (a:User) WITH collect(a) AS l UNWIND l AS x RETURN x.name AS n ORDER BY x",
+        "MATCH (a:User) WITH {n: a} AS m RETURN m.n AS n ORDER BY m.n",
+        "MATCH (a:User) WITH {n: a} AS m RETURN m.n AS n ORDER BY n",
+    ] {
+        sql(q);
+    }
+    // The key is the min/max key, in the ORDER BY: identity text first,
+    // properties text second, per element inside the arrayMap.
+    has(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN a.user_id AS id, bs AS l ORDER BY bs",
+        &["ORDER BY arrayMap(__cg_e -> tuple(concat('User', ':', toString(tupleElement(__cg_e, 1))), toString(tuple(tupleElement(__cg_e, 2)"],
+    );
+    let got = squash(&sql(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN a.user_id AS id, bs AS l ORDER BY bs DESC",
+    ));
+    assert!(
+        got.contains("ORDER BY arrayMap(__cg_e -> tuple(concat('User', ':'")
+            && got.contains("DESC"),
+        "{got}"
+    );
+    // An indexed element: its presence (NULL out of range) orders first,
+    // then its element key.
+    has(
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN bs[0].user_id AS id ORDER BY bs[0]",
+        &["IS NULL ASC, tuple(concat('User', ':',"],
+    );
+    // Databricks: the same key through `transform`.
+    let got = squash(
+        &databricks_sql(
+            "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN a.user_id AS id, bs AS l ORDER BY bs",
+            &social(),
+        )
+        .unwrap(),
+    );
+    assert!(got.contains("ORDER BY transform(w1.v4, __cg_e ->"), "{got}");
+    // Mixed labels/types keep the named refusal, never a native order.
+    not_lowered(
+        "MATCH (a:User), (p:Post) RETURN [a, p] AS l ORDER BY l",
+        "ORDER BY a list of nodes or relationships of several labels or types",
+    );
+    // A path's nodes of several labels, and a walk's nodes (their tuples
+    // are not demanded for a sort key), stay loud as before.
+    for q in [
+        "MATCH p = (a:User)-[:AUTHORED]->(b:Post) RETURN a.name AS n ORDER BY nodes(p)",
+        "MATCH p = (a:User)-[:FOLLOWS*1..2]->(b:User) RETURN a.name AS n ORDER BY nodes(p)",
+    ] {
+        not_lowered(
+            q,
+            "nodes() of a path other than as a RETURN / WITH item or in size()",
+        );
+    }
+}
+
+/// #1378c residual: a direct node or relationship value inside a map
+/// (`{k: a}`): internally the map holds the element's tuple (as a map
+/// holding a node list holds tuple lists); the final RETURN renders
+/// the entry as the element's value, and a read-back `m.k` / `m['k']`
+/// is typed as the element (returned whole, or by its properties).
+/// Loud, never silent tuples: a map inside a list/CASE/comprehension
+/// holding one (no rendering seam there), a nested map holding one,
+/// and a collected map holding one read whole (S11o8, unchanged).
+#[test]
+fn a_map_holding_a_node_directly_1378c() {
+    for q in [
+        "MATCH (a:User) RETURN {n: a} AS m",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN {n: a, x: 1} AS m",
+        "MATCH (a:User)-[r:FOLLOWS]->(b:User) RETURN {r: r, n: b.name} AS m",
+        "MATCH (a:User) WITH {n: a} AS m RETURN m",
+        "MATCH (a:User) WITH {n: a} AS m RETURN m.n AS n",
+        "MATCH (a:User) WITH {n: a} AS m RETURN m['n'] AS n",
+        "MATCH (a:User) WITH {n: a} AS m RETURN m.n.name AS n",
+        "MATCH (a:User) WITH {n: a} AS m RETURN labels(m.n) AS l, m.n.name AS n",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN {n: bs[0]} AS m",
+        "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN {n: head(bs)} AS m",
+        "MATCH (a:User) WITH collect(a) AS l UNWIND l AS x RETURN {n: x} AS m",
+        "MATCH (a:User)-[r:FOLLOWS]->(b:User) WITH {r: r} AS m RETURN m.r AS r, type(m.r) AS t",
+        "MATCH (a:User) OPTIONAL MATCH (a)-[:FOLLOWS]->(b:User) RETURN {n: b} AS m",
+        "MATCH (a:User) OPTIONAL MATCH (a)-[:FOLLOWS]->(b:User) WITH {n: b} AS m RETURN m.n AS n, m.n.name AS name",
+    ] {
+        sql(q);
+    }
+    // The whole map at RETURN: the entry as a node value, not a tuple.
+    has(
+        "MATCH (a:User) RETURN {n: a} AS m",
+        &["map('n', CAST(if(isNull(tupleElement(tuple(", "'elementId'"],
+    );
+    // Read back whole through a WITH: the element's value.
+    has(
+        "MATCH (a:User) WITH {n: a} AS m RETURN m.n AS n",
+        &["if(isNull(tupleElement(w1.v1__k0, 1))", "'elementId'"],
+    );
+    // A property of the read-back node: its tuple slot.
+    has(
+        "MATCH (a:User) WITH {n: a} AS m RETURN m.n.name AS n",
+        &["tupleElement(w1.v1__k0,"],
+    );
+    for (q, why) in [
+        (
+            "MATCH (a:User) RETURN [{n: a}] AS l",
+            "a map of nodes or relationships",
+        ),
+        (
+            "MATCH (a:User) RETURN CASE WHEN a.age > 26 THEN {n: a} ELSE {n: 1} END AS m",
+            "a map of nodes or relationships",
+        ),
+        (
+            "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN [x IN [a, b] | {n: x}] AS l",
+            "a map of nodes or relationships",
+        ),
+        (
+            "MATCH (a:User) RETURN {outer: {n: a}} AS m",
+            "a map of nodes or relationships of a list",
+        ),
+        (
+            "MATCH (u:User)-[:FOLLOWS]->(f:User) WITH u, head(collect({n: f})) AS m RETURN m.n",
+            "a node or relationship a collected map holds, read whole",
+        ),
+        // `elementId()` of any element is the server's, never lowered
+        // here (as for a scan node itself).
+        (
+            "MATCH (a:User) WITH {n: a} AS m RETURN elementId(m.n) AS id",
+            "elementId() of a node or relationship of a list",
+        ),
+        // A collected list of such maps, or one such collected map,
+        // returned whole: no rendering seam (by its keys only, S11o8).
+        (
+            "MATCH (a:User) RETURN collect({n: a}) AS ms",
+            "a map of nodes or relationships",
+        ),
+        (
+            "MATCH (a:User) WITH {n: a} AS m RETURN collect(m) AS ms",
+            "a map of nodes or relationships",
+        ),
+        (
+            "MATCH (a:User) RETURN head(collect({n: a})) AS m",
+            "head() of a map",
+        ),
+        (
+            "MATCH (a:User) UNWIND [{n: a}] AS m RETURN m.n.name AS n",
+            "a map of nodes or relationships",
         ),
     ] {
         not_lowered(q, why);

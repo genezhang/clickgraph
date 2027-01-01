@@ -169,8 +169,11 @@ fn the_corpus_lowers_on_databricks() {
 /// `min_of_list_of_nodes` row flips from refused, +1), `reverse()` of a
 /// node list, and maps holding node lists (whole and read back): six new
 /// `*_1378b` rows and the flip, +7 on both dialects.
-const LOWERED_CLICKHOUSE: usize = 1604;
-const LOWERED_DATABRICKS: usize = 1603;
+/// #1378c: `ORDER BY` node lists (and one element, a whole node) and
+/// direct node values in maps (whole and read back): seven new
+/// `*_1378c` rows, +7 on both dialects.
+const LOWERED_CLICKHOUSE: usize = 1611;
+const LOWERED_DATABRICKS: usize = 1610;
 
 /// The census of the corpus (not of `CENSUS_CORPUS`) lowers its dialect's
 /// count above.

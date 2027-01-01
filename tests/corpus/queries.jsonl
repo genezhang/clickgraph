@@ -1600,6 +1600,13 @@
 {"cypher": "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN reverse(bs) AS r", "name": "reverse_of_list_of_nodes_1378b", "schema": "social_integration"}
 {"cypher": "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN {bs: [a, b]} AS m", "name": "map_holding_node_list_1378b", "schema": "social_integration"}
 {"cypher": "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH {bs: [a, b]} AS m RETURN m.bs AS l, m AS w", "name": "map_node_list_read_back_1378b", "schema": "social_integration"}
+{"cypher": "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN a.user_id AS id, bs AS l ORDER BY bs", "name": "order_by_list_of_nodes_1378c", "schema": "social_integration"}
+{"cypher": "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN a.user_id AS id, bs AS l ORDER BY bs DESC", "name": "order_by_list_of_nodes_desc_1378c", "schema": "social_integration"}
+{"cypher": "MATCH p = (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(nodes(p)) AS nss RETURN a.user_id AS id, nss AS l ORDER BY nss[0]", "name": "order_by_indexed_list_of_nodes_1378c", "schema": "social_integration"}
+{"cypher": "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN bs[0].user_id AS id ORDER BY bs[0]", "name": "order_by_node_of_list_1378c", "schema": "social_integration"}
+{"cypher": "MATCH (a:User) RETURN a AS n ORDER BY a", "name": "order_by_whole_node_1378c", "schema": "social_integration"}
+{"cypher": "MATCH (a:User)-[:FOLLOWS]->(b:User) RETURN {n: a, x: 1} AS m", "name": "map_holding_node_directly_1378c", "schema": "social_integration"}
+{"cypher": "MATCH (a:User) WITH {n: a} AS m RETURN m.n AS n, m.n.name AS name", "name": "map_node_direct_read_back_1378c", "schema": "social_integration"}
 {"cypher": "MATCH (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(b) AS bs RETURN head(bs) AS h, last(bs) AS l, tail(bs) AS t", "name": "head_last_tail_of_list_of_nodes_1378", "schema": "social_integration"}
 {"cypher": "MATCH p = (a:User)-[:FOLLOWS]->(b:User) WITH a, collect(nodes(p)) AS nss RETURN head(nss) AS h, tail(nss) AS t", "name": "head_of_list_of_node_lists_1378", "schema": "social_integration"}
 {"cypher": "MATCH (a:User) RETURN count([[[a]]]) AS c", "name": "count_of_three_levels_of_node_lists_1378", "schema": "social_integration"}

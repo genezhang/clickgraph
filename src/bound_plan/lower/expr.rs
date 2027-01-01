@@ -391,8 +391,9 @@ impl Lowerer<'_> {
         }
     }
 
-    /// `m.k.p` of a collected map `m` (S11o8): the property `p` of the
-    /// node `k` holds, NULL where its row is missing; carried as its own
+    /// `m.k.p` of a collected map `m` (S11o8) or a WITH-carried one
+    /// holding a direct element (#1378c): the property `p` of the node
+    /// `k` holds, NULL where its row is missing; carried as its own
     /// key for a node of several labels.
     fn collected_map_property(
         &self,
@@ -412,17 +413,22 @@ impl Lowerer<'_> {
         if let Some(e) = find(&super::collected_key(k, Some(p))) {
             return Ok(e);
         }
-        let (Some(elem), Some(t), Some(present)) =
-            (element(k), find(k), find(&super::collected_key(k, None)))
-        else {
+        let (Some(elem), Some(t)) = (element(k), find(k)) else {
             return unknown();
         };
         let value = self.elem_property(&t, &elem, p)?;
-        Ok(RenderExpr::Case(RenderCase {
-            expr: None,
-            when_then: vec![(present, value)],
-            else_expr: Some(Box::new(RenderExpr::Literal(Literal::Null))),
-        }))
+        // A collected map's row may be missing (its tuple's slots are
+        // defaults then): NULL there. A WITH-carried map's key column is
+        // the element's tuple itself (NULL-valued where it is NULL):
+        // its slot reads as it is (#1378c, `m.k.p` of `{k: a}`).
+        Ok(match find(&super::collected_key(k, None)) {
+            Some(present) => RenderExpr::Case(RenderCase {
+                expr: None,
+                when_then: vec![(present, value)],
+                else_expr: Some(Box::new(RenderExpr::Literal(Literal::Null))),
+            }),
+            None => value,
+        })
     }
 
     /// Whether `e` is `id(n)` of a node of a composite id, or an item of a
@@ -498,8 +504,18 @@ impl Lowerer<'_> {
                                 _ => None,
                             })
                         };
-                        if element(prop).is_some() {
-                            // Its tuple is no value of its own (S11o8 review).
+                        if element(prop).is_some()
+                            && self.map_keys.get(&v).is_some_and(|ks| {
+                                ks.iter()
+                                    .any(|(key, _)| *key == super::collected_key(prop, None))
+                            })
+                        {
+                            // A collected map's tuple, its row missing,
+                            // is defaults, not the element (S11o8
+                            // review): read whole stays loud there. A
+                            // WITH-carried map's key column is the
+                            // element's tuple itself, read below as
+                            // `m.k` is (#1378c).
                             return unsupported(
                                 "a node or relationship a collected map holds, read whole",
                             );
@@ -609,14 +625,24 @@ impl Lowerer<'_> {
             }
             // A list holding a map that holds a node list (#1378b): the
             // map's rendering at depth has no seam here — loud, never
-            // silent tuples. (A map holding a direct element is refused
-            // at the map itself, as before.)
+            // silent tuples.
             LogicalExpr::List(xs)
                 if xs
                     .iter()
                     .any(|x| self.contains_map_holding_elements(x, false)) =>
             {
                 return unsupported("a map of nodes or relationships of a list");
+            }
+            // A list holding a map that holds a direct node or
+            // relationship (#1378c): likewise no rendering seam for the
+            // maps at depth (a carried list's maps would print their
+            // tuples) — loud, never silent tuples.
+            LogicalExpr::List(xs)
+                if xs
+                    .iter()
+                    .any(|x| self.contains_map_holding_elements(x, true)) =>
+            {
+                return unsupported("a map of nodes or relationships");
             }
             LogicalExpr::List(xs) => {
                 // T4a (#1396): elements of no common type meet in one.
@@ -677,10 +703,10 @@ impl Lowerer<'_> {
                 RenderExpr::List(elements)
             }
             // A map whose values keep their types (S7e3); `{}` stays a map.
-            // A map holding a node list (#1378b) holds its tuples here;
-            // only the refused entries above (`map_entries_refusal`: a
-            // direct element, a list that may be NULL, a nested such map)
-            // stay loud.
+            // A map holding a node list (#1378b) or a direct element
+            // (#1378c) holds its tuples here; only the refused entries
+            // above (`map_entries_refusal`: a list that may be NULL, a
+            // nested such map) stay loud.
             LogicalExpr::MapLiteral(entries) => {
                 if let Some(why) = self.map_entries_refusal(entries, items)? {
                     return unsupported(why);
@@ -708,6 +734,17 @@ impl Lowerer<'_> {
                         .is_some_and(|e| self.contains_map_holding_elements(e, false))
                 {
                     return unsupported("a map of nodes or relationships of a list");
+                }
+                // A CASE of maps holding a direct element (#1378c): no
+                // rendering seam for the whole map either — loud.
+                if c.when_then
+                    .iter()
+                    .any(|(_, t)| self.contains_map_holding_elements(t, true))
+                    || c.else_expr
+                        .as_deref()
+                        .is_some_and(|e| self.contains_map_holding_elements(e, true))
+                {
+                    return unsupported("a map of nodes or relationships");
                 }
                 if c.when_then.iter().any(|(_, t)| self.holds_elements(t))
                     || c.else_expr
@@ -755,6 +792,19 @@ impl Lowerer<'_> {
                          identifier (backticked names with spaces or punctuation \
                          cannot be emitted as SQL lambda parameters)",
                     );
+                }
+                // A map holding elements in the fold or its initial
+                // value (#1378b, #1378c): its rendering at depth has no
+                // seam — loud, as a comprehension's is.
+                if self.contains_map_holding_elements(&r.expression, false)
+                    || self.contains_map_holding_elements(&r.initial_value, false)
+                {
+                    return unsupported("a map of nodes or relationships of a list");
+                }
+                if self.contains_map_holding_elements(&r.expression, true)
+                    || self.contains_map_holding_elements(&r.initial_value, true)
+                {
+                    return unsupported("a map of nodes or relationships");
                 }
                 let mut initial = self.expr(&r.initial_value, items)?;
                 let list = self.held_list(&r.list, items)?;
@@ -1672,6 +1722,11 @@ impl Lowerer<'_> {
                 // such maps is.
                 if self.contains_map_holding_elements(body, false) {
                     return unsupported("a map of nodes or relationships of a list");
+                }
+                // A map holding a direct element as the element
+                // (#1378c): likewise no seam — loud.
+                if self.contains_map_holding_elements(body, true) {
+                    return unsupported("a map of nodes or relationships");
                 }
                 self.no_null_element_list(body, items)?;
                 (spelling.map, self.element(body, items)?)
@@ -3790,6 +3845,32 @@ impl Lowerer<'_> {
         holds(&self.kind(e))
     }
 
+    /// Whether `e` itself is a map, or a list of them (at any list
+    /// depth), one of whose entries holds a node or relationship
+    /// (`Kind::Element` recursion, #1378c): returned whole where no
+    /// rendering seam reaches it (`collect({n: a})`, `ms[0]`,
+    /// `head(collect({n: a}))`: its tuples would print), so the final
+    /// RETURN refuses it loudly. A map nested inside a scalar (a
+    /// `keys()` of it) is not this shape.
+    pub(super) fn is_map_holding_elements_whole(&self, e: &LogicalExpr) -> bool {
+        fn entry(k: &Kind) -> bool {
+            match k {
+                Kind::Element(_) => true,
+                Kind::List(inner) => entry(inner),
+                Kind::Map(entries) => entries.iter().any(|(_, v)| entry(v)),
+                _ => false,
+            }
+        }
+        fn whole(k: &Kind) -> bool {
+            match k {
+                Kind::Map(entries) => entries.iter().any(|(_, v)| entry(v)),
+                Kind::List(inner) => whole(inner),
+                _ => false,
+            }
+        }
+        whole(&self.kind(e))
+    }
+
     /// Whether `e` contains a map holding a node list (#1378b), at any
     /// depth: a map literal, or a carried map, one of whose entries is a
     /// list of nodes or relationships. With `any_element`, a map holding
@@ -3829,13 +3910,15 @@ impl Lowerer<'_> {
         found
     }
 
-    /// Why a map literal's entries must be refused (#1378b), or `None`:
-    /// a direct node or relationship value, a node list that may be NULL
-    /// (its held `[]` would read as the empty list in the map), or a map
-    /// inside the value holding elements (its key read back would lose
-    /// their kind). A node list of one shape, never NULL, is allowed:
-    /// the map holds its tuples internally and renders their values at
-    /// the final RETURN (`lower/mod.rs` `map_rendered_value`).
+    /// Why a map literal's entries must be refused (#1378b, #1378c), or
+    /// `None`: a node list that may be NULL (its held `[]` would read
+    /// as the empty list in the map), or a map inside the value holding
+    /// elements (its key read back would lose their kind). A node list
+    /// of one shape, never NULL, and a direct node or relationship of
+    /// one shape are allowed: the map holds its tuples internally and
+    /// renders their values at the final RETURN (and a read-back
+    /// `m.k` is typed by the entry's kind, `lower/mod.rs`
+    /// `map_rendered_value`).
     pub(super) fn map_entries_refusal(
         &self,
         entries: &[(String, LogicalExpr)],
@@ -3848,9 +3931,6 @@ impl Lowerer<'_> {
                 ));
             }
             match self.kind(v) {
-                Kind::Element(_) => {
-                    return Ok(Some("a node or relationship as a map value".to_string()));
-                }
                 Kind::List(_) if self.holds_elements(v) => {
                     if null_list::null_as_empty() {
                         let may_null = match self.list_null(v, items)? {

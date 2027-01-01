@@ -49,7 +49,8 @@ async fn post(sql: &str) -> String {
 }
 
 async fn rows(cypher: &str) -> Vec<Value> {
-    let sql = clickgraph::clickhouse_query_generator::cypher_to_sql(cypher, &schema()).unwrap();
+    let sql = clickgraph::clickhouse_query_generator::cypher_to_sql(cypher, &schema())
+        .unwrap_or_else(|e| panic!("{cypher}: {e}"));
     let json: Value = serde_json::from_str(&post(&sql).await).unwrap();
     json["data"].as_array().unwrap().clone()
 }
@@ -84,6 +85,10 @@ async fn cleanup() {
     ] {
         post(sql).await;
     }
+}
+
+fn row_ids(rows: &[Value]) -> Vec<i64> {
+    rows.iter().map(|r| r["id"].as_i64().unwrap()).collect()
 }
 
 /// A returned node's elementId and labels, as Neo4j's value spells them.
@@ -470,5 +475,185 @@ async fn node_list_shapes_on_live_clickhouse_1380_1378() {
     let mut ids = element_ids(&got[0]["m"]["bs"]);
     ids.sort();
     assert_eq!(ids, ["Person:2-", "Person:3-"], "{got:?}");
+    // ---- #1378c: `ORDER BY` node lists ----
+    // Ordering (same oracle as `min`/`max` above): lexicographic over
+    // the elements' elementIds. With `b` ordered, `bs` per `a` is
+    // [2, 3], [3], [4], [5].
+    let bs_ordered = "MATCH (a:Person)-[:KNOWS]->(b:Person) WITH a, b ORDER BY b.id \
+         WITH a, collect(b) AS bs RETURN a.id AS id, bs AS l ORDER BY bs";
+    let got = rows(bs_ordered).await;
+    assert_eq!(row_ids(&got), [1, 2, 3, 4], "{got:?}");
+    assert_eq!(
+        element_ids(&got[0]["l"]),
+        ["Person:2-", "Person:3-"],
+        "{got:?}"
+    );
+    assert_eq!(element_ids(&got[1]["l"]), ["Person:3-"], "{got:?}");
+    let got = rows(
+        "MATCH (a:Person)-[:KNOWS]->(b:Person) WITH a, b ORDER BY b.id \
+         WITH a, collect(b) AS bs RETURN a.id AS id, bs AS l ORDER BY bs DESC",
+    )
+    .await;
+    assert_eq!(row_ids(&got), [4, 3, 2, 1], "{got:?}");
+    // An empty list is present and smallest: over every person (a=5
+    // collects none), ascending puts a=5 first, descending last.
+    let got = rows(
+        "MATCH (a:Person) OPTIONAL MATCH (a)-[:KNOWS]->(b:Person) WITH a, b ORDER BY b.id \
+         WITH a, collect(b) AS bs RETURN a.id AS id, bs AS l ORDER BY bs",
+    )
+    .await;
+    assert_eq!(row_ids(&got), [5, 1, 2, 3, 4], "{got:?}");
+    assert_eq!(got[0]["l"], serde_json::json!([]), "{got:?}");
+    let got = rows(
+        "MATCH (a:Person) OPTIONAL MATCH (a)-[:KNOWS]->(b:Person) WITH a, b ORDER BY b.id \
+         WITH a, collect(b) AS bs RETURN a.id AS id, bs AS l ORDER BY bs DESC",
+    )
+    .await;
+    assert_eq!(row_ids(&got), [4, 3, 2, 1, 5], "{got:?}");
+    assert_eq!(got[4]["l"], serde_json::json!([]), "{got:?}");
+    // A NULL list sorts last ascending, first descending.
+    let got = rows(
+        "MATCH (a:Person) WITH a, CASE WHEN a.id <= 2 THEN [a] END AS l \
+         RETURN a.id AS id, l AS x ORDER BY l",
+    )
+    .await;
+    assert_eq!(row_ids(&got)[..2], [1, 2], "{got:?}");
+    assert!(got[2..].iter().all(|r| r["x"] == Value::Null), "{got:?}");
+    let mut null_ids = row_ids(&got[2..]);
+    null_ids.sort_unstable();
+    assert_eq!(null_ids, [3, 4, 5], "{got:?}");
+    let got = rows(
+        "MATCH (a:Person) WITH a, CASE WHEN a.id <= 2 THEN [a] END AS l \
+         RETURN a.id AS id, l AS x ORDER BY l DESC",
+    )
+    .await;
+    assert!(got[..3].iter().all(|r| r["x"] == Value::Null), "{got:?}");
+    let mut null_ids = row_ids(&got[..3]);
+    null_ids.sort_unstable();
+    assert_eq!(null_ids, [3, 4, 5], "{got:?}");
+    assert_eq!(row_ids(&got[3..]), [2, 1], "{got:?}");
+    // `ORDER BY nss[0]`: per `a`, `nss` is [[a, b]...] ordered by `b.id`.
+    let got = rows(
+        "MATCH p = (a:Person)-[:KNOWS]->(b:Person) \
+         WITH a, collect(nodes(p)) AS nss RETURN a.id AS id, nss[0] AS f ORDER BY nss[0]",
+    )
+    .await;
+    assert_eq!(row_ids(&got), [1, 2, 3, 4], "{got:?}");
+    assert_eq!(got[0]["f"][0]["elementId"], "Person:1-", "{got:?}");
+    assert_eq!(got[0]["f"].as_array().unwrap().len(), 2, "{got:?}");
+    assert_eq!(
+        element_ids(&got[3]["f"]),
+        ["Person:4-", "Person:5-"],
+        "{got:?}"
+    );
+    let got = rows(
+        "MATCH p = (a:Person)-[:KNOWS]->(b:Person) \
+         WITH a, collect(nodes(p)) AS nss RETURN a.id AS id, nss[0] AS f ORDER BY nss[0] DESC",
+    )
+    .await;
+    assert_eq!(row_ids(&got), [4, 3, 2, 1], "{got:?}");
+    // `ORDER BY bs[0]` (one element): a=5's is NULL (present flag:
+    // last ascending, first descending).
+    let got = rows(
+        "MATCH (a:Person) OPTIONAL MATCH (a)-[:KNOWS]->(b:Person) WITH a, b ORDER BY b.id \
+         WITH a, collect(b) AS bs RETURN a.id AS id, bs[0] AS f ORDER BY bs[0]",
+    )
+    .await;
+    assert_eq!(row_ids(&got), [1, 2, 3, 4, 5], "{got:?}");
+    assert_eq!(got[0]["f"]["elementId"], "Person:2-", "{got:?}");
+    assert_eq!(got[3]["f"]["elementId"], "Person:5-", "{got:?}");
+    assert_eq!(got[4]["f"], Value::Null, "{got:?}");
+    let got = rows(
+        "MATCH (a:Person) OPTIONAL MATCH (a)-[:KNOWS]->(b:Person) WITH a, b ORDER BY b.id \
+         WITH a, collect(b) AS bs RETURN a.id AS id, bs[0] AS f ORDER BY bs[0] DESC",
+    )
+    .await;
+    assert_eq!(row_ids(&got), [5, 4, 3, 2, 1], "{got:?}");
+    assert_eq!(got[0]["f"], Value::Null, "{got:?}");
+    assert_eq!(got[1]["f"]["elementId"], "Person:5-", "{got:?}");
+    // `ORDER BY` whole node and whole relationship.
+    let got = rows("MATCH (a:Person) RETURN a.id AS id ORDER BY a DESC").await;
+    assert_eq!(row_ids(&got), [5, 4, 3, 2, 1], "{got:?}");
+    let got = rows(
+        "MATCH (a:Person)-[r:KNOWS]->(b:Person) \
+         RETURN a.id AS aid, b.id AS bid ORDER BY r",
+    )
+    .await;
+    let pairs: Vec<(i64, i64)> = got
+        .iter()
+        .map(|r| (r["aid"].as_i64().unwrap(), r["bid"].as_i64().unwrap()))
+        .collect();
+    assert_eq!(pairs, [(1, 2), (1, 3), (2, 3), (3, 4), (4, 5)], "{got:?}");
+    // `ORDER BY` a collected relationship list.
+    let got = rows(
+        "MATCH (a:Person)-[r:KNOWS]->(b:Person) WITH a, r, b ORDER BY b.id \
+         WITH a, collect(r) AS rs RETURN a.id AS id ORDER BY rs DESC",
+    )
+    .await;
+    assert_eq!(row_ids(&got), [4, 3, 2, 1], "{got:?}");
+    // ---- #1378c: a direct node or relationship in a map ----
+    let got = rows("MATCH (a:Person) WHERE a.id = 1 RETURN {n: a, x: 1} AS m").await;
+    assert_eq!(got[0]["m"]["n"]["elementId"], "Person:1-", "{got:?}");
+    assert_eq!(
+        got[0]["m"]["n"]["labels"],
+        serde_json::json!(["Person"]),
+        "{got:?}"
+    );
+    assert_eq!(got[0]["m"]["n"]["properties"]["name"], "Ann", "{got:?}");
+    assert_eq!(got[0]["m"]["n"]["properties"]["age"], 30, "{got:?}");
+    assert_eq!(got[0]["m"]["x"], 1, "{got:?}");
+    // Read back whole and by property through a WITH.
+    let got = rows(
+        "MATCH (a:Person) WHERE a.id = 1 WITH {n: a} AS m \
+         RETURN m AS whole, m.n AS n, m.n.name AS name, m['n'].age AS age, labels(m.n) AS l",
+    )
+    .await;
+    assert_eq!(got[0]["whole"]["n"]["elementId"], "Person:1-", "{got:?}");
+    assert_eq!(got[0]["n"]["elementId"], "Person:1-", "{got:?}");
+    assert_eq!(got[0]["n"]["properties"]["name"], "Ann", "{got:?}");
+    assert_eq!(got[0]["name"], "Ann", "{got:?}");
+    assert_eq!(got[0]["age"], 30, "{got:?}");
+    assert_eq!(got[0]["l"], serde_json::json!(["Person"]), "{got:?}");
+    // A direct relationship in a map, read back whole.
+    let got = rows(
+        "MATCH (a:Person)-[r:KNOWS]->(b:Person) WHERE a.id = 1 AND b.id = 2 \
+         WITH {r: r} AS m RETURN m.r AS r, type(m.r) AS t",
+    )
+    .await;
+    assert_eq!(got[0]["r"]["type"], "KNOWS", "{got:?}");
+    assert_eq!(got[0]["r"]["startNodeElementId"], "Person:1-", "{got:?}");
+    assert_eq!(got[0]["r"]["endNodeElementId"], "Person:2-", "{got:?}");
+    assert_eq!(got[0]["t"], "KNOWS", "{got:?}");
+    // An unmatched optional node as a map value is NULL, read back too.
+    let got = rows(
+        "MATCH (a:Person) WHERE a.id = 5 OPTIONAL MATCH (a)-[:KNOWS]->(b:Person) \
+         WITH {n: b} AS m RETURN m AS whole, m.n AS n",
+    )
+    .await;
+    assert_eq!(got[0]["whole"]["n"], Value::Null, "{got:?}");
+    assert_eq!(got[0]["n"], Value::Null, "{got:?}");
+    let got = rows(
+        "MATCH (a:Person) WHERE a.id = 2 OPTIONAL MATCH (a)-[:KNOWS]->(b:Person) \
+         RETURN {n: b} AS m",
+    )
+    .await;
+    assert_eq!(got[0]["m"]["n"]["elementId"], "Person:3-", "{got:?}");
+    // `bs[0]` as a direct map value, per group.
+    let got = rows(
+        "MATCH (a:Person)-[:KNOWS]->(b:Person) WITH a, b ORDER BY b.id \
+         WITH a, collect(b) AS bs RETURN a.id AS id, {n: bs[0]} AS m ORDER BY id",
+    )
+    .await;
+    assert_eq!(row_ids(&got), [1, 2, 3, 4], "{got:?}");
+    for (row, want) in got
+        .iter()
+        .zip(["Person:2-", "Person:3-", "Person:4-", "Person:5-"])
+    {
+        assert_eq!(row["m"]["n"]["elementId"], want, "{got:?}");
+    }
+    // `ORDER BY m.n` (the read-back node itself).
+    let got =
+        rows("MATCH (a:Person) WITH a, {n: a} AS m RETURN a.id AS id ORDER BY m.n DESC").await;
+    assert_eq!(row_ids(&got), [5, 4, 3, 2, 1], "{got:?}");
     cleanup().await;
 }
