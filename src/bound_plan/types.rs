@@ -214,6 +214,10 @@ impl Projection {
 #[derive(Debug, Clone, PartialEq)]
 pub enum SegType {
     Int,
+    /// A `UInt*` column's type (#1682 review): values above `i64::MAX`
+    /// round-trip exactly only if the splice keeps them unsigned —
+    /// `Int64` would wrap them negative with no error.
+    UInt,
     Float,
     Str,
     Bool,
@@ -232,7 +236,8 @@ impl SegType {
             return SegType::from_plain_column(inner).map(|t| SegType::List(Box::new(t)));
         }
         let t = match l.as_str() {
-            s if s.starts_with("int") || s.starts_with("uint") => SegType::Int,
+            s if s.starts_with("uint") => SegType::UInt,
+            s if s.starts_with("int") => SegType::Int,
             s if s.starts_with("float") || s == "double" => SegType::Float,
             "string" | "text" => SegType::Str,
             "bool" | "boolean" => SegType::Bool,
@@ -314,8 +319,8 @@ pub enum BoundOp {
     },
     /// Materialized rows an executor stage hands the next SQL stage
     /// (#1585 slice 2): the executor splices their values into the stage
-    /// SQL as the `__cg_in` CTE; a node variable's identity columns ride
-    /// it (its other properties do not cross a segment).
+    /// SQL as the `__cg_in` CTE; a node variable's identity columns and
+    /// the properties later stages demand ride it (#1682).
     Input { vars: Vec<(VarId, SegType)> },
     Project {
         input: Box<BoundOp>,
