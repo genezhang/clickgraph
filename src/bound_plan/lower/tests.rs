@@ -1918,6 +1918,79 @@ fn user() -> ResultKind {
     }
 }
 
+/// #1697: a RETURN item directly reading an element property carries
+/// that property's source on its shape (aliased, or through a WITH),
+/// so flat decode rewrites a whole-number Float; expressions over a
+/// property and whole elements carry none.
+#[test]
+fn a_returned_property_read_carries_its_float_source() {
+    use crate::graph_catalog::graph_value_floats::FloatPropertySource;
+    let schema = crate::graph_catalog::config::GraphSchemaConfig::from_yaml_str(
+        r#"
+name: t
+graph_schema:
+  nodes:
+    - label: Widget
+      database: test
+      table: widgets
+      node_id: id
+      property_mappings: {id: id, f: f, n: n}
+      property_types: {f: float, n: integer}
+  edges:
+    - type: LINK
+      database: test
+      table: links
+      from_id: from_id
+      to_id: to_id
+      from_node: Widget
+      to_node: Widget
+      property_mappings: {w: w}
+      property_types: {w: float}
+"#,
+    )
+    .expect("parse schema")
+    .to_graph_schema()
+    .expect("to graph schema");
+    let source_of = |q: &str| shaped(q, &schema).1[0].float_property.clone();
+    let node_f = Some(FloatPropertySource::Node {
+        labels: vec!["Widget".to_string()],
+        property: "f".to_string(),
+    });
+    assert_eq!(
+        source_of("MATCH (n:Widget) RETURN n.f"),
+        node_f,
+        "direct read"
+    );
+    assert_eq!(
+        source_of("MATCH (n:Widget) RETURN n.f AS x"),
+        node_f,
+        "aliased read"
+    );
+    assert_eq!(
+        source_of("MATCH (n:Widget) WITH n.f AS x RETURN x"),
+        node_f,
+        "WITH-carried read"
+    );
+    assert_eq!(
+        source_of("MATCH (n:Widget) RETURN n.n"),
+        Some(FloatPropertySource::Node {
+            labels: vec!["Widget".to_string()],
+            property: "n".to_string(),
+        }),
+        "an integer property's source is carried; decode decides"
+    );
+    assert_eq!(
+        source_of("MATCH (a:Widget)-[r:LINK]->(b:Widget) RETURN r.w"),
+        Some(FloatPropertySource::Relationship {
+            rel_types: vec!["LINK".to_string()],
+            property: "w".to_string(),
+        }),
+        "relationship property read"
+    );
+    assert_eq!(source_of("MATCH (n:Widget) RETURN n.f + 1"), None);
+    assert_eq!(source_of("MATCH (n:Widget) RETURN n"), None);
+}
+
 /// Composite ids, and a relationship identified by an `edge_id` that is not
 /// one of its properties.
 fn shapes_schema() -> GraphSchema {

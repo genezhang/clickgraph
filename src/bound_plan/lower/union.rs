@@ -223,6 +223,17 @@ fn lower_arms(
                 }
             }
         }
+        // #1697: a flat Float decode follows the first arm's shape, so
+        // a column whose arms read different properties (or a property
+        // in only some arms) is not decoded as a Float: no arm's
+        // reading can be told from the merged column.
+        if let Some(first) = &mut first {
+            for (a, b) in first.iter_mut().zip(&shape) {
+                if a.float_property != b.float_property {
+                    a.float_property = None;
+                }
+            }
+        }
         let alias = format!("w{}", first_cte + ctes.len() + 1);
         let mut items: HashMap<String, SelectItem> = HashMap::new();
         for i in std::mem::take(&mut plan.select.items) {

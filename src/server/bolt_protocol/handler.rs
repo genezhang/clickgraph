@@ -3412,7 +3412,13 @@ impl BoltHandler {
                     | super::result_transformer::ReturnItemType::IdFunction { .. }
                     | super::result_transformer::ReturnItemType::ElementIdNumber
                     | super::result_transformer::ReturnItemType::Graph(_)
-            )
+            ) // #1697: a pure flat Float read (`RETURN n.f`) also goes
+              // through the transformer, whose scalar arm decodes it.
+                || m.float_property.as_ref().is_some_and(|source| {
+                    crate::graph_catalog::graph_value_floats::is_float_property(
+                        &graph_schema, source,
+                    )
+                })
         });
 
         // Substitute parameters in SQL (for non-id() parameters like $name, $age, etc.)

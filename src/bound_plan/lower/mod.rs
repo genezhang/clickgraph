@@ -87,6 +87,7 @@ use crate::graph_catalog::expression_parser::PropertyValue;
 use crate::graph_catalog::graph_schema::{
     GraphSchema, IdentityPart, NodeSchema, RelationshipSchema,
 };
+use crate::graph_catalog::graph_value_floats::FloatPropertySource;
 use crate::graph_catalog::schema_types::{KeyPartType, TextSpelling};
 use crate::render_plan::render_expr::{
     is_aggregate_constant, map_render_expr, visit_render_expr_mut, ColumnAlias, Literal, MutVisit,
@@ -273,6 +274,14 @@ pub struct ResultColumn {
     /// unless another item took that name first (then `…_2`, …), so a
     /// reader must not collect columns by prefix.
     pub columns: Vec<(String, String)>,
+    /// #1697: for a scalar item that directly reads one element's
+    /// property (`RETURN n.f`, through a WITH, aliased or not), that
+    /// property's source; `None` otherwise. The decode seams read it
+    /// to rewrite a whole-number Float value as a Float
+    /// (`graph_value_floats`), which the item's alias alone cannot
+    /// say. Whether the property is Float is the schema's call at
+    /// decode time, not recorded here.
+    pub float_property: Option<FloatPropertySource>,
 }
 
 /// What a RETURN item is, and so which columns hold it. Element columns use
@@ -8683,6 +8692,7 @@ impl<'s> Lowerer<'s> {
                         name: it.name.clone(),
                         kind: ResultKind::NodeId { label },
                         columns: vec![(it.name.clone(), column)],
+                        float_property: None,
                     });
                     continue;
                 }
@@ -8724,6 +8734,7 @@ impl<'s> Lowerer<'s> {
                         name: it.name.clone(),
                         kind: ResultKind::ElementIdNumber,
                         columns: vec![(it.name.clone(), column)],
+                        float_property: None,
                     });
                     continue;
                 }
@@ -8739,6 +8750,7 @@ impl<'s> Lowerer<'s> {
                         name: it.name.clone(),
                         kind: ResultKind::NodeId { label },
                         columns: vec![(it.name.clone(), column)],
+                        float_property: None,
                     });
                     continue;
                 }
@@ -8794,6 +8806,7 @@ impl<'s> Lowerer<'s> {
                         name: it.name.clone(),
                         kind: ResultKind::Graph(ty),
                         columns: vec![(it.name.clone(), column)],
+                        float_property: None,
                     });
                     continue;
                 }
@@ -8923,6 +8936,7 @@ impl<'s> Lowerer<'s> {
                         name: it.name.clone(),
                         kind: ResultKind::Graph(ty),
                         columns: vec![(it.name.clone(), column)],
+                        float_property: None,
                     });
                     continue;
                 }
@@ -9054,6 +9068,10 @@ impl<'s> Lowerer<'s> {
                         name: it.name.clone(),
                         kind: ResultKind::Value,
                         columns: vec![(it.name.clone(), column)],
+                        // #1697: a direct property read (`RETURN n.f`):
+                        // decode rewrites a whole-number Float to a
+                        // Float on every path (HTTP JSON, Bolt, embedded).
+                        float_property: self.float_property_item(&it.expr),
                     });
                 }
             }
@@ -9165,6 +9183,45 @@ impl<'s> Lowerer<'s> {
         }
     }
 
+    /// The element property item `e` directly reads (#1697), directly
+    /// or carried by a WITH, as [`FloatPropertySource`]: the labels /
+    /// types its variable can have, and the property. Anything else
+    /// (an expression over a property, an aggregate, a value) is
+    /// `None`: decode rewrites only the property's own value.
+    fn float_property_item(&self, e: &LogicalExpr) -> Option<FloatPropertySource> {
+        let mut e = e;
+        // A WITH's item (`WITH n.f AS x RETURN x`), and a WITH of a WITH.
+        for _ in 0..8 {
+            let LogicalExpr::TableAlias(crate::query_planner::logical_expr::TableAlias(n)) = e
+            else {
+                break;
+            };
+            let source = parse_var(n).and_then(|v| self.projected.get(&v).copied())?;
+            e = source;
+        }
+        let LogicalExpr::PropertyAccessExp(pa) = e else {
+            return None;
+        };
+        let PropertyValue::Column(p) = &pa.column else {
+            return None;
+        };
+        let v = parse_var(&pa.table_alias.0)?;
+        match &self.binding(v).kind {
+            BindingKind::Node { labels } if !labels.is_empty() => Some(FloatPropertySource::Node {
+                labels: labels.iter().cloned().collect(),
+                property: p.clone(),
+            }),
+            BindingKind::Rel {
+                types,
+                length: None,
+            } if !types.is_empty() => Some(FloatPropertySource::Relationship {
+                rel_types: types.iter().cloned().collect(),
+                property: p.clone(),
+            }),
+            _ => None,
+        }
+    }
+
     /// A node or relationship item of the final RETURN: its columns, named
     /// `name.<…>` as on the legacy pipeline. Returns what the item is.
     fn return_element(
@@ -9214,6 +9271,7 @@ impl<'s> Lowerer<'s> {
                 name: name.to_string(),
                 kind: ResultKind::Graph(v.ty),
                 columns: vec![(name.to_string(), column)],
+                float_property: None,
             });
         }
         let Some((columns, kind, spelled)) = self.element_columns(src)? else {
@@ -9223,6 +9281,7 @@ impl<'s> Lowerer<'s> {
                 name: name.to_string(),
                 kind: ResultKind::Value,
                 columns: vec![(name.to_string(), column)],
+                float_property: None,
             });
         };
         let Some(identity) = self.identity(src)? else {
@@ -9271,6 +9330,7 @@ impl<'s> Lowerer<'s> {
             name: name.to_string(),
             kind,
             columns: named,
+            float_property: None,
         })
     }
 

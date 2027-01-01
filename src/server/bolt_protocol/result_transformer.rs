@@ -64,6 +64,12 @@ pub struct ReturnItemMetadata {
     /// entity is every column prefixed `field_name.` (which also collects
     /// another item named `n.name_2` or `n.age + 1`).
     pub columns: Option<Vec<(String, String)>>,
+    /// #1697: for a scalar item directly reading one element's
+    /// property, that property's source (the shape's
+    /// `float_property`): decode rewrites a whole-number Float value
+    /// to a Float. `None` otherwise (and on the legacy metadata
+    /// built by hand in tests).
+    pub float_property: Option<crate::graph_catalog::graph_value_floats::FloatPropertySource>,
 }
 
 impl ReturnItemMetadata {
@@ -521,7 +527,13 @@ pub fn transform_row(
             }
             ReturnItemType::Scalar => {
                 // For scalars, just extract the value and wrap in BoltValue::Json
-                let value = meta.value(&row).cloned().unwrap_or(Value::Null);
+                let mut value = meta.value(&row).cloned().unwrap_or(Value::Null);
+                // #1697: a flat Float property read packs as a Float.
+                if let Some(source) = &meta.float_property {
+                    crate::graph_catalog::graph_value_floats::coerce_float_value(
+                        &mut value, schema, source,
+                    );
+                }
                 result.push(BoltValue::Json(value));
             }
             ReturnItemType::Graph(ty) => {
@@ -2581,7 +2593,13 @@ fn try_transform_multi_label_row(
             // Not a multi-label column set, check for regular handling
             match &meta.item_type {
                 ReturnItemType::Scalar => {
-                    let value = row.get(&meta.field_name).cloned().unwrap_or(Value::Null);
+                    let mut value = row.get(&meta.field_name).cloned().unwrap_or(Value::Null);
+                    // #1697: a flat Float property read packs as a Float.
+                    if let Some(source) = &meta.float_property {
+                        crate::graph_catalog::graph_value_floats::coerce_float_value(
+                            &mut value, schema, source,
+                        );
+                    }
                     result.push(BoltValue::Json(value));
                 }
                 _ => {
@@ -3197,6 +3215,7 @@ graph_schema:
                 field_name: "n.name".to_string(),
                 item_type: ReturnItemType::Scalar,
                 columns: pairs(&[("n.name", "n.name")]),
+                float_property: None,
             },
             ReturnItemMetadata {
                 field_name: "n".to_string(),
@@ -3204,11 +3223,13 @@ graph_schema:
                     labels: vec!["Person".to_string()],
                 },
                 columns: pairs(&[("id", "n.id"), ("name", "n.name_2")]),
+                float_property: None,
             },
             ReturnItemMetadata {
                 field_name: "n.age + 1".to_string(),
                 item_type: ReturnItemType::Scalar,
                 columns: pairs(&[("n.age + 1", "n.age + 1")]),
+                float_property: None,
             },
         ];
         let node_row = metadata[1].entity_row(&row);
@@ -3229,6 +3250,7 @@ graph_schema:
             field_name: "x".to_string(),
             item_type: ReturnItemType::Scalar,
             columns: pairs(&[("x", "n.name_2")]),
+            float_property: None,
         };
         assert_eq!(renamed.value(&row), Some(&Value::from("Alice")));
         let mut ids = super::super::id_mapper::IdMapper::new();
@@ -3248,6 +3270,7 @@ graph_schema:
                 labels: vec!["Person".to_string()],
             },
             columns: pairs(&[("id(n)", "n.id")]),
+            float_property: None,
         };
         assert!(metadata[1].is_null(&unmatched) && id_item.is_null(&unmatched));
         assert!(!metadata[1].is_null(&[("n.id".to_string(), Value::from(7))].into()));
@@ -3317,6 +3340,7 @@ graph_schema:
                 ("f".to_string(), "n.f".to_string()),
                 ("n".to_string(), "n.n".to_string()),
             ]),
+            float_property: None,
         };
         let node_row: HashMap<String, Value> = [
             ("n.id".to_string(), Value::from(1)),
@@ -3355,6 +3379,7 @@ graph_schema:
                 ("#toId".to_string(), "r.to_id".to_string()),
                 ("w".to_string(), "r.w".to_string()),
             ]),
+            float_property: None,
         };
         let rel_row: HashMap<String, Value> = [
             ("r.from_id".to_string(), Value::from(1)),
@@ -3389,6 +3414,7 @@ graph_schema:
                 labels: vec![label.to_string()],
             },
             columns: Some(vec![("i".to_string(), "i".to_string())]),
+            float_property: None,
         };
         let number =
             |ids: &mut super::super::id_mapper::IdMapper, label: &str, key: Value| -> i64 {
@@ -3484,6 +3510,85 @@ graph_schema:
     }
 
     /// ELEMENT_IDENTITY.md I5b: the number of an element id item (`id(r)`, or
+    /// #1697: a flat `RETURN n.f` packs as a Bolt Float, declared or
+    /// discovered, aliased or not; a declared Integer stays Integer.
+    #[test]
+    fn a_flat_property_read_packs_as_float() {
+        use crate::graph_catalog::graph_value_floats::FloatPropertySource;
+        let declared = crate::graph_catalog::config::GraphSchemaConfig::from_yaml_str(
+            r#"
+name: t
+graph_schema:
+  nodes:
+    - label: Widget
+      database: test
+      table: widgets
+      node_id: id
+      property_mappings: {id: id, f: f, n: n}
+      property_types: {f: float, n: integer}
+"#,
+        )
+        .expect("parse schema")
+        .to_graph_schema()
+        .expect("to graph schema");
+        let mut discovered_cols = crate::graph_catalog::column_info::DiscoveredColumns::default();
+        discovered_cols.insert(
+            "test",
+            "widgets",
+            vec![
+                crate::graph_catalog::column_info::ColumnInfo::new("f".into(), "Float64".into()),
+                crate::graph_catalog::column_info::ColumnInfo::new("n".into(), "Int64".into()),
+            ],
+        );
+        let discovered = crate::graph_catalog::config::GraphSchemaConfig::from_yaml_str(
+            r#"
+name: t
+graph_schema:
+  nodes:
+    - label: Widget
+      database: test
+      table: widgets
+      node_id: id
+      property_mappings: {id: id, f: f, n: n}
+"#,
+        )
+        .expect("parse schema")
+        .to_graph_schema_with_columns(&discovered_cols)
+        .expect("to graph schema");
+        let scalar = |field: &str, prop: &str| ReturnItemMetadata {
+            field_name: field.to_string(),
+            item_type: ReturnItemType::Scalar,
+            columns: Some(vec![(field.to_string(), field.to_string())]),
+            float_property: Some(FloatPropertySource::Node {
+                labels: vec!["Widget".to_string()],
+                property: prop.to_string(),
+            }),
+        };
+        let json_of = |out: &[BoltValue]| match &out[0] {
+            BoltValue::Json(v) => v.clone(),
+            other => panic!("expected a JSON scalar, got {other:?}"),
+        };
+        let mut ids = super::super::id_mapper::IdMapper::new();
+        // Declared Float, unaliased and aliased alike.
+        for field in ["n.f", "x"] {
+            let row: HashMap<String, Value> = [(field.to_string(), Value::from(2))].into();
+            let out = transform_row(row, &[scalar(field, "f")], &declared, &mut ids).unwrap();
+            let v = json_of(&out);
+            assert!(v.is_f64() && v.as_f64() == Some(2.0), "{field}: {v}");
+        }
+        // Declared Integer unchanged.
+        let row: HashMap<String, Value> = [("n.n".to_string(), Value::from(7))].into();
+        let out = transform_row(row, &[scalar("n.n", "n")], &declared, &mut ids).unwrap();
+        assert!(json_of(&out).is_i64());
+        // Discovered Float64 (no property_types) is a Float; Int64 is not.
+        let row: HashMap<String, Value> = [("n.f".to_string(), Value::from(2))].into();
+        let out = transform_row(row, &[scalar("n.f", "f")], &discovered, &mut ids).unwrap();
+        assert!(json_of(&out).is_f64(), "discovered Float64: {:?}", out);
+        let row: HashMap<String, Value> = [("n.n".to_string(), Value::from(7))].into();
+        let out = transform_row(row, &[scalar("n.n", "n")], &discovered, &mut ids).unwrap();
+        assert!(json_of(&out).is_i64());
+    }
+
     /// `id(n)` of a node of several labels) is the number of the same element
     /// id returned whole; a node's that holds its key's bits is not kept in
     /// the session, a hash is (as a relationship's always is).
@@ -3494,6 +3599,7 @@ graph_schema:
             field_name: "i".to_string(),
             item_type: ReturnItemType::ElementIdNumber,
             columns: Some(vec![("i".to_string(), "i".to_string())]),
+            float_property: None,
         };
         let number = |ids: &mut super::super::id_mapper::IdMapper, text: Value| -> Value {
             let row: HashMap<String, Value> = [("i".to_string(), text)].into();

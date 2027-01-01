@@ -1827,6 +1827,12 @@ async fn query_handler_inner(
             payload.role.clone(),
             // A query with `id(r)` items is not cached.
             &[],
+            // Nor is one a Float decode shapes (see the cacheable gate).
+            FloatDecode {
+                columns: &[],
+                graph_columns: &Vec::new(),
+                schema: None,
+            },
         )
         .await;
         metrics.execution_time = execution_start.elapsed().as_secs_f64();
@@ -1868,10 +1874,15 @@ async fn query_handler_inner(
     // Result columns holding an element id that JSON results return as
     // Bolt's number for it (`id(r)`, P-4c S11l).
     let mut id_number_columns: Vec<String> = Vec::new();
+    // #1697: columns (sql column, item name, property source) a JSON
+    // result decodes a whole-number Float in, and graph-value columns
+    // it decodes inside; empty on a cache hit or a non-read.
+    let mut float_decode_columns: Vec<FloatDecodeColumn> = Vec::new();
+    let mut graph_decode_columns: GraphDecodeColumns = Vec::new();
     // Rows a host segment (#1585 slice 2) already executed, when the read
     // held one: Phase 5 serves them instead of running SQL.
     let mut segmented_rows: Option<Vec<Value>> = None;
-    let (ch_sql_queries, maybe_schema_elem, is_read, query_type_str, graph_ctx) = {
+    let (ch_sql_queries, maybe_schema_elem, is_read, query_type_str, graph_ctx, decode_schema) = {
         // ✅ FAIL LOUDLY: If schema not found, return clear error (no silent fallback)
         let graph_schema = match graph_catalog::get_graph_schema_by_name(&schema_name).await {
             Ok(schema) => schema,
@@ -1894,7 +1905,8 @@ async fn query_handler_inner(
 
         // Set the resolved schema in task-local context so all downstream
         // code can access it via get_current_schema() without GLOBAL_SCHEMAS lookups
-        crate::server::query_context::set_current_schema(std::sync::Arc::new(graph_schema.clone()));
+        let decode_arc = std::sync::Arc::new(graph_schema.clone());
+        crate::server::query_context::set_current_schema(decode_arc.clone());
 
         // S1 stats-informed planning: attach the current row-count snapshot
         // (no-op unless CLICKGRAPH_STATS_ENABLED installed the cache at
@@ -2107,7 +2119,14 @@ async fn query_handler_inner(
                 ));
             }
 
-            (vec![ch_sql], None, true, query_type_str, None)
+            (
+                vec![ch_sql],
+                None,
+                true,
+                query_type_str,
+                None,
+                Some(decode_arc),
+            )
         } else if is_read {
             // Phase 2: Plan query
             let planning_start = Instant::now();
@@ -2214,6 +2233,11 @@ async fn query_handler_inner(
                 })
                 .map(|c| c.name.clone())
                 .collect();
+            // #1697: the columns JSON results decode a whole-number
+            // Float in (flat reads, whole elements' Float properties,
+            // and graph values), from the same shape.
+            (float_decode_columns, graph_decode_columns) =
+                float_decode_lists(&translation.shape, &graph_schema);
 
             // Store in cache (even in sql_only mode for future use). Not a
             // query whose results need the result shape (a cached query is
@@ -2221,8 +2245,11 @@ async fn query_handler_inner(
             // reading of `id()` numbers, which holds only now. The
             // statement's classification rides with the template so a later
             // hit is recorded under this type (see `record_cache_hit`).
-            let cacheable =
-                segmented.is_none() && id_number_columns.is_empty() && !translation.session_ids;
+            let cacheable = segmented.is_none()
+                && id_number_columns.is_empty()
+                && float_decode_columns.is_empty()
+                && graph_decode_columns.is_empty()
+                && !translation.session_ids;
             if let (Some(cache), true) = (GLOBAL_QUERY_CACHE.get(), cacheable) {
                 cache.insert_typed(cache_key.clone(), ch_query.clone(), query_type_str.clone());
                 log::debug!("Stored SQL template in cache");
@@ -2269,7 +2296,14 @@ async fn query_handler_inner(
             };
 
             segmented_rows = segmented.map(|seg| seg.rows);
-            (vec![ch_query], None, true, query_type_str, graph_ctx)
+            (
+                vec![ch_query],
+                None,
+                true,
+                query_type_str,
+                graph_ctx,
+                Some(decode_arc),
+            )
         } else {
             // DDL operations not supported - ClickGraph is read-only
             return Err((
@@ -2357,6 +2391,15 @@ async fn query_handler_inner(
                         }
                     }
                 }
+                if let Some(schema) = decode_schema.as_deref() {
+                    // #1697: whole-number Floats decode as Floats.
+                    decode_float_rows(
+                        &mut rows,
+                        &float_decode_columns,
+                        &graph_decode_columns,
+                        schema,
+                    );
+                }
                 let row_count = rows.len();
                 let mut resp = Json(serde_json::json!({ "results": rows })).into_response();
                 resp.extensions_mut().insert(ResultRowCount(row_count));
@@ -2370,6 +2413,11 @@ async fn query_handler_inner(
                 all_params,
                 payload.role.clone(),
                 &id_number_columns,
+                FloatDecode {
+                    columns: &float_decode_columns,
+                    graph_columns: &graph_decode_columns,
+                    schema: decode_schema.as_deref(),
+                },
             )
             .await
         }
@@ -2535,6 +2583,113 @@ async fn execute_json_rows(
         })
 }
 
+/// #1697: the decode lists of a result shape over `schema`: the
+/// (sql column, item name, source) of every column holding a Float
+/// property's value (a flat read's own column, or a whole element's
+/// property column), and the (sql column, item name) of every
+/// graph-value column, whose Float properties sit inside it.
+/// One JSON column a Float decode rewrites: its sql column, its
+/// item name, and the property it reads (#1697).
+type FloatDecodeColumn = (
+    String,
+    String,
+    crate::graph_catalog::graph_value_floats::FloatPropertySource,
+);
+/// The graph-value columns a Float decode rewrites inside (#1697):
+/// (sql column, item name) pairs.
+type GraphDecodeColumns = Vec<(String, String)>;
+/// What a JSON result decode needs beyond the rows themselves (#1697).
+struct FloatDecode<'a> {
+    columns: &'a [FloatDecodeColumn],
+    graph_columns: &'a GraphDecodeColumns,
+    schema: Option<&'a GraphSchema>,
+}
+
+fn float_decode_lists(
+    shape: &[crate::bound_plan::lower::ResultColumn],
+    schema: &GraphSchema,
+) -> (Vec<FloatDecodeColumn>, GraphDecodeColumns) {
+    use crate::bound_plan::lower::ResultKind;
+    use crate::graph_catalog::graph_value_floats::{is_float_property, FloatPropertySource};
+    let mut floats = Vec::new();
+    let mut graphs = Vec::new();
+    for c in shape {
+        let column_of = |key: &str| {
+            c.columns
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, col)| col.clone())
+                .unwrap_or_else(|| c.name.clone())
+        };
+        match &c.kind {
+            ResultKind::Value => {
+                if let Some(source) = &c.float_property {
+                    if is_float_property(schema, source) {
+                        floats.push((column_of(&c.name), c.name.clone(), source.clone()));
+                    }
+                }
+            }
+            ResultKind::Node { label } => {
+                for (key, col) in &c.columns {
+                    let source = FloatPropertySource::Node {
+                        labels: vec![label.clone()],
+                        property: key.clone(),
+                    };
+                    if is_float_property(schema, &source) {
+                        floats.push((col.clone(), c.name.clone(), source));
+                    }
+                }
+            }
+            ResultKind::Rel { rel_type, .. } => {
+                for (key, col) in &c.columns {
+                    let source = FloatPropertySource::Relationship {
+                        rel_types: vec![rel_type.clone()],
+                        property: key.clone(),
+                    };
+                    if is_float_property(schema, &source) {
+                        floats.push((col.clone(), c.name.clone(), source));
+                    }
+                }
+            }
+            ResultKind::Graph(_) => {
+                graphs.push((column_of(&c.name), c.name.clone()));
+            }
+            _ => {}
+        }
+    }
+    (floats, graphs)
+}
+
+/// #1697: rewrite whole-number Float values in JSON result rows as
+/// Floats: flat scalars and whole elements' property columns alike,
+/// and Float properties inside graph-value cells.
+fn decode_float_rows(
+    rows: &mut [Value],
+    float_columns: &[FloatDecodeColumn],
+    graph_columns: &GraphDecodeColumns,
+    schema: &GraphSchema,
+) {
+    use crate::graph_catalog::graph_value_floats::{coerce_float_value, coerce_graph_value_floats};
+    if float_columns.is_empty() && graph_columns.is_empty() {
+        return;
+    }
+    for row in rows.iter_mut() {
+        let Value::Object(map) = row else { continue };
+        for (col, name, source) in float_columns {
+            let key = if map.contains_key(col) { col } else { name };
+            if let Some(v) = map.get_mut(key) {
+                coerce_float_value(v, schema, source);
+            }
+        }
+        for (col, name) in graph_columns {
+            let key = if map.contains_key(col) { col } else { name };
+            if let Some(v) = map.get_mut(key) {
+                coerce_graph_value_floats(v, schema);
+            }
+        }
+    }
+}
+
 async fn execute_cte_queries(
     app_state: Arc<AppState>,
     ch_sql_queries: Vec<String>,
@@ -2542,6 +2697,7 @@ async fn execute_cte_queries(
     parameters: Option<std::collections::HashMap<String, Value>>,
     role: Option<String>,
     id_number_columns: &[String],
+    float_decode: FloatDecode<'_>,
 ) -> Result<Response, (StatusCode, String)> {
     let final_sql = prepare_final_sql(&ch_sql_queries, parameters.as_ref())?;
 
@@ -2597,6 +2753,17 @@ async fn execute_cte_queries(
                     }
                 }
             }
+        }
+        // #1697: whole-number Floats decode as Floats (2.0, not 2) in
+        // JSON results, flat and inside graph values alike. Text
+        // formats above keep ClickHouse's own spelling.
+        if let Some(schema) = float_decode.schema {
+            decode_float_rows(
+                &mut rows,
+                float_decode.columns,
+                float_decode.graph_columns,
+                schema,
+            );
         }
         // Wrap results in an object with "results" key for consistency with Neo4j format
         let row_count = rows.len();
@@ -3779,5 +3946,92 @@ mod tests {
         assert_eq!(extract_result_count(&response), None);
         response.extensions_mut().insert(ResultRowCount(3));
         assert_eq!(extract_result_count(&response), Some(3));
+    }
+
+    /// #1697 (HTTP JSON): the shape's decode lists pick exactly the
+    /// Float columns (flat scalar, whole-element property, graph
+    /// value), and decoding writes `2.0`, not `2`, for a discovered
+    /// Float64 with no declared `property_types`.
+    #[test]
+    fn http_json_decodes_flat_and_whole_float_columns() {
+        use crate::bound_plan::lower::{GraphType, ResultColumn, ResultKind};
+        use crate::graph_catalog::column_info::{ColumnInfo, DiscoveredColumns};
+        use crate::graph_catalog::graph_value_floats::FloatPropertySource;
+        let mut discovered = DiscoveredColumns::default();
+        discovered.insert(
+            "test",
+            "widgets",
+            vec![
+                ColumnInfo::new("f".into(), "Float64".into()),
+                ColumnInfo::new("n".into(), "Int64".into()),
+            ],
+        );
+        let schema = crate::graph_catalog::config::GraphSchemaConfig::from_yaml_str(
+            r#"
+name: t
+graph_schema:
+  nodes:
+    - label: Widget
+      database: test
+      table: widgets
+      node_id: id
+      property_mappings: {id: id, f: f, n: n}
+"#,
+        )
+        .expect("parse schema")
+        .to_graph_schema_with_columns(&discovered)
+        .expect("to graph schema");
+        let node_f = FloatPropertySource::Node {
+            labels: vec!["Widget".to_string()],
+            property: "f".to_string(),
+        };
+        let shape = vec![
+            ResultColumn {
+                name: "x".to_string(),
+                kind: ResultKind::Value,
+                columns: vec![("x".to_string(), "x".to_string())],
+                float_property: Some(node_f.clone()),
+            },
+            ResultColumn {
+                name: "n".to_string(),
+                kind: ResultKind::Node {
+                    label: "Widget".to_string(),
+                },
+                columns: vec![
+                    ("id".to_string(), "n.id".to_string()),
+                    ("f".to_string(), "n.f".to_string()),
+                    ("n".to_string(), "n.n".to_string()),
+                ],
+                float_property: None,
+            },
+            ResultColumn {
+                name: "c".to_string(),
+                kind: ResultKind::Graph(GraphType::List(Box::new(GraphType::Node))),
+                columns: vec![("c".to_string(), "c".to_string())],
+                float_property: None,
+            },
+        ];
+        let (floats, graphs) = float_decode_lists(&shape, &schema);
+        assert_eq!(floats.len(), 2, "flat x and whole-node n.f: {floats:?}");
+        assert!(graphs.len() == 1 && graphs[0].1 == "c");
+        let mut rows = vec![serde_json::json!({
+            "x": 2,
+            "n.id": 1, "n.f": 2, "n.n": 7,
+            "c": [{"elementId": "Widget:1-", "labels": ["Widget"], "properties": {"f": 2, "n": 7}}],
+        })];
+        decode_float_rows(&mut rows, &floats, &graphs, &schema);
+        let row = &rows[0];
+        assert!(row["x"].is_f64(), "flat aliased read: {row}");
+        assert!(row["n.f"].is_f64(), "whole-node column: {row}");
+        assert!(row["n.n"].is_i64(), "discovered Int unchanged: {row}");
+        assert!(
+            row["c"][0]["properties"]["f"].is_f64(),
+            "graph value: {row}"
+        );
+        assert!(row["c"][0]["properties"]["n"].is_i64(), "{row}");
+        assert!(
+            row.to_string().contains("\"x\":2.0"),
+            "JSON spelling is 2.0: {row}"
+        );
     }
 }

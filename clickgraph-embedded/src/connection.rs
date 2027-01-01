@@ -26,7 +26,8 @@ type PendingEdge = (String, String, HashMap<String, Value>);
 /// properties inside a graph value (an object with `properties` plus
 /// `labels` or `type`, or a list thereof) are coerced to `f64` first, so
 /// they read back as `Value::Float64` rather than `Value::Int64` (#1474).
-/// Flat scalar columns are untouched (a named follow-up in the spec).
+/// Flat scalar property columns are coerced by the caller (#1697,
+/// `coerce_float_value` over the translated float columns).
 fn graph_value_cell(schema: &GraphSchema, v: serde_json::Value) -> Value {
     let mut v = v;
     clickgraph::graph_catalog::graph_value_floats::coerce_graph_value_floats(&mut v, schema);
@@ -1309,7 +1310,7 @@ impl<'db> Connection<'db> {
         cypher: &str,
         executor: &Arc<dyn QueryExecutor>,
     ) -> Result<QueryResult, EmbeddedError> {
-        use clickgraph::clickhouse_query_generator::cypher_to_sql_with_id_columns;
+        use clickgraph::clickhouse_query_generator::cypher_to_sql_with_id_and_float_columns;
         use clickgraph::server::bolt_protocol::result_transformer::element_id_number;
         use clickgraph::server::query_context::{
             set_current_dialect, set_current_schema, with_query_context, QueryContext,
@@ -1324,8 +1325,9 @@ impl<'db> Connection<'db> {
             let compile_start = Instant::now();
             // `id(r)` columns hold an element id, returned as Bolt's number
             // for it (P-4c S11l).
-            let (final_sql, id_columns) =
-                cypher_to_sql_with_id_columns(&cypher, &schema).map_err(EmbeddedError::Query)?;
+            let (final_sql, (id_columns, float_columns)) =
+                cypher_to_sql_with_id_and_float_columns(&cypher, &schema)
+                    .map_err(EmbeddedError::Query)?;
             let compile_time_ms = compile_start.elapsed().as_secs_f64() * 1000.0;
             let exec_start = Instant::now();
             let json_rows = executor
@@ -1340,6 +1342,15 @@ impl<'db> Connection<'db> {
                     for c in &id_columns {
                         if let Some(v) = obj.get_mut(c) {
                             *v = element_id_number(v.take());
+                        }
+                    }
+                    // #1697: a flat Float property read decodes as a
+                    // Float64 cell, as inside a graph value above.
+                    for (c, source) in &float_columns {
+                        if let Some(v) = obj.get_mut(c) {
+                            clickgraph::graph_catalog::graph_value_floats::coerce_float_value(
+                                v, &schema, source,
+                            );
                         }
                     }
                     if column_names.is_empty() {
@@ -5289,5 +5300,68 @@ graph_schema:
             graph_value_cell(&schema, serde_json::json!(2)),
             Value::Int64(2)
         );
+    }
+
+    /// #1697 (embedded): a discovered `Float64` with no declared
+    /// `property_types` coerces in a graph value, and the flat read's
+    /// column is reported with its source so `query()` decodes it.
+    #[test]
+    fn discovered_floats_coerce_in_graph_values_and_flat_columns() {
+        use clickgraph::graph_catalog::column_info::{ColumnInfo, DiscoveredColumns};
+        let mut discovered = DiscoveredColumns::default();
+        discovered.insert(
+            "test",
+            "widgets",
+            vec![
+                ColumnInfo::new("f".into(), "Float64".into()),
+                ColumnInfo::new("n".into(), "Int64".into()),
+            ],
+        );
+        let schema = clickgraph::graph_catalog::config::GraphSchemaConfig::from_yaml_str(
+            r#"
+name: t
+graph_schema:
+  nodes:
+    - label: Widget
+      database: test
+      table: widgets
+      node_id: id
+      property_mappings: {id: id, f: f, n: n}
+"#,
+        )
+        .expect("parse schema")
+        .to_graph_schema_with_columns(&discovered)
+        .expect("to graph schema");
+        let cell = serde_json::json!({
+            "elementId": "Widget:1-", "labels": ["Widget"],
+            "properties": {"f": 2, "n": 7}
+        });
+        let Value::Map(node) = graph_value_cell(&schema, cell) else {
+            panic!("expected a Map");
+        };
+        let Value::Map(props) = node
+            .iter()
+            .find(|(n, _)| n == "properties")
+            .map(|(_, v)| v.clone())
+            .expect("properties")
+        else {
+            panic!("expected a properties Map");
+        };
+        let get = |k: &str| props.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+        assert_eq!(get("f"), Some(Value::Float64(2.0)), "discovered Float64");
+        assert_eq!(get("n"), Some(Value::Int64(7)), "discovered Int64");
+
+        let (_, (_, floats)) =
+            clickgraph::clickhouse_query_generator::cypher_to_sql_with_id_and_float_columns(
+                "MATCH (n:Widget) RETURN n.f AS x",
+                &schema,
+            )
+            .expect("translate");
+        assert_eq!(floats.len(), 1, "{floats:?}");
+        let (column, source) = &floats[0];
+        assert_eq!(source.property(), "f");
+        let mut v = serde_json::json!(2);
+        clickgraph::graph_catalog::graph_value_floats::coerce_float_value(&mut v, &schema, source);
+        assert_eq!(Value::from(v), Value::Float64(2.0), "column {column}");
     }
 }
