@@ -233,18 +233,34 @@ async fn admin_gets_config_content_only_when_asking() {
         "even admin default GET is config-free (opt-in only): {body}"
     );
 
-    let (status, body) = get_as(
-        security.clone(),
-        fresh_restore(),
-        &format!("/schemas/{name}?config=true"),
-        Some("alice"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "body: {body}");
-    let yaml = body["config_content"]
-        .as_str()
-        .expect("admin ?config=true carries config_content");
-    assert!(yaml.contains("label: Doc"), "{yaml}");
+    for value in ["true", "TRUE", "True", "1"] {
+        let (status, body) = get_as(
+            security.clone(),
+            fresh_restore(),
+            &format!("/schemas/{name}?config={value}"),
+            Some("alice"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "config={value} body: {body}");
+        let yaml = body["config_content"]
+            .as_str()
+            .unwrap_or_else(|| panic!("admin ?config={value} carries config_content: {body}"));
+        assert!(yaml.contains("label: Doc"), "{yaml}");
+    }
+
+    for value in ["garbage", "yes", "false", ""] {
+        let uri = if value.is_empty() {
+            format!("/schemas/{name}?config")
+        } else {
+            format!("/schemas/{name}?config={value}")
+        };
+        let (status, body) = get_as(security.clone(), fresh_restore(), &uri, Some("alice")).await;
+        assert_eq!(status, StatusCode::OK, "config={value} body: {body}");
+        assert!(
+            body.get("config_content").is_none(),
+            "admin ?config={value} must exclude config: {body}"
+        );
+    }
 }
 
 #[tokio::test]

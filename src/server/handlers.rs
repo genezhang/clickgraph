@@ -3237,7 +3237,8 @@ pub struct GetSchemaParams {
 }
 
 fn wants_config(params: &GetSchemaParams) -> bool {
-    matches!(params.config.as_deref(), Some("true" | "1"))
+    // Case-insensitive `true`: `?config=TRUE` was silently ignored.
+    matches!(params.config.as_deref(), Some(v) if v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
 pub async fn get_schema_handler(
