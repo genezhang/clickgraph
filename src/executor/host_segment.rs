@@ -3048,11 +3048,15 @@ mod tests {
             .unwrap()
     }
 
-    /// Every SQL string the fake was handed, for stage assertions.
-    static RECORDED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    thread_local! {
+        /// Every SQL string the fake was handed, for stage assertions. Per
+        /// thread: a `#[tokio::test]` runs on its own, so tests that run at
+        /// the same time don't clear or add to each other's record.
+        static RECORDED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
 
     fn recorded_sqls() -> Vec<String> {
-        RECORDED.lock().unwrap().clone()
+        RECORDED.with_borrow(|sqls| sqls.clone())
     }
 
     /// A fake CH: canned projection relations, canned exported prefix
@@ -3081,7 +3085,7 @@ mod tests {
             sql: &str,
             _role: Option<&str>,
         ) -> Result<Vec<Value>, ExecutorError> {
-            RECORDED.lock().unwrap().push(sql.to_string());
+            RECORDED.with_borrow_mut(|sqls| sqls.push(sql.to_string()));
             if sql.contains("__cg_in") {
                 return Ok(vec![json!({"c": 5.0})]);
             }
@@ -3542,7 +3546,7 @@ mod tests {
     /// a segment at their own types, never cast to a guessed Int.
     #[tokio::test]
     async fn carried_scalars_keep_their_types_across_a_segment() {
-        RECORDED.lock().unwrap().clear();
+        RECORDED.with_borrow_mut(Vec::clear);
         let fake = Fake {
             prefix_row: json!({
                 "v2": 1, "v3": 3,
@@ -3578,7 +3582,7 @@ mod tests {
     /// element type.
     #[tokio::test]
     async fn carried_list_of_ints_survives_a_segment() {
-        RECORDED.lock().unwrap().clear();
+        RECORDED.with_borrow_mut(Vec::clear);
         let fake = Fake {
             prefix_row: json!({"v2": 1, "v3": 3, "v4": [1, 2]}),
             delay: Duration::ZERO,
@@ -3673,7 +3677,7 @@ mod tests {
     /// in their SQL, and no fetch is an unfiltered whole-table scan.
     #[tokio::test]
     async fn rounds_push_the_frontier_filter_into_the_relationship_query() {
-        RECORDED.lock().unwrap().clear();
+        RECORDED.with_borrow_mut(Vec::clear);
         let limits = SegmentLimits {
             small_graph_nodes: 0,
             ..SegmentLimits::default()
@@ -3702,17 +3706,15 @@ mod tests {
         );
         // A one-node frontier renders as a single equality, a wider
         // one as an IN list; either way the filter is in the fetch's
-        // own WHERE on a node id column. (Existence, not all: the
-        // recorded-SQL static is shared with parallel tests whose
-        // load-once fetches are legitimately unfiltered.)
-        let filtered = rel_sqls.iter().any(|sql| {
+        // own WHERE on a node id column.
+        let filtered = rel_sqls.iter().all(|sql| {
             let where_part = sql.split("WHERE").nth(1).unwrap_or_default();
             where_part.contains("user_id")
                 && (where_part.contains(" IN ") || where_part.contains(" = "))
         });
         assert!(
             filtered,
-            "no frontier-filtered relationship fetch in:\n{}",
+            "a relationship fetch without the frontier filter in:\n{}",
             sqls.join("\n")
         );
     }
