@@ -1262,7 +1262,10 @@ async fn query_handler_body(
                 union_check
             );
 
-            // Extract procedure name for standalone procedures (non-UNION)
+            // Extract procedure name for standalone procedures (non-UNION).
+            // #1678 rework: a search CALL with anything after its YIELD is
+            // not the standalone shape — it falls through to the bound
+            // plan, which desugars it and applies the tail for real.
             let proc_name = if proc_check && !union_check {
                 match &parsed_stmt {
                     CypherStatement::ProcedureCall(proc_call) => {
@@ -1277,6 +1280,10 @@ async fn query_handler_body(
             } else {
                 None
             };
+            let proc_name = proc_name.filter(|name| {
+                !crate::procedures::is_search_procedure(name)
+                    || crate::procedures::executor::is_standalone_search_call(&parsed_stmt)
+            });
 
             (proc_check, union_check, proc_name)
         } else {
@@ -1523,7 +1530,8 @@ async fn query_handler_body(
             )
             .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
-            // Generate SQL
+            // Generate SQL (the index config carries the label's row
+            // filter, #1685, so the builder applies it).
             let search_sql = crate::procedures::vector_search::build_vector_search_sql(
                 &search_args,
                 index_config,

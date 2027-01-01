@@ -36,8 +36,10 @@
 //!
 //! A standalone CALL and updating clauses are `BindError::NotARead`. An
 //! in-query procedure CALL binds as a plan segment (#1585):
-//! `apoc.path.subgraphNodes` as its bounded walk, every other procedure a
-//! loud `Unsupported` naming it (the `gds.*` host segment is slice 2).
+//! `apoc.path.subgraphNodes` as its bounded walk, the search procedures
+//! (`db.index.vector/fulltext.queryNodes`, #1678 rework) as a top-k scan
+//! yielding a node and a score, every other procedure a loud
+//! `Unsupported` naming it (the `gds.*` host segment is slice 2).
 //! Not bound
 //! yet (`BindError::Unsupported`): property-map parameters, re-matching a bound
 //! variable-length relationship list, the same relationship variable twice in
@@ -59,8 +61,8 @@ use crate::open_cypher_parser::clause_list::{Clause, ClauseQuery, ClauseStatemen
 type BoundClauses = (BoundOp, Scope, Vec<(String, VarId)>);
 use crate::graph_catalog::expression_parser::PropertyValue;
 use crate::query_planner::logical_expr::{
-    Literal, LogicalExpr, Operator as LogicalOperator, OperatorApplication, ScalarFnCall,
-    TableAlias,
+    Literal, LogicalExpr, Operator as LogicalOperator, OperatorApplication, PropertyAccess,
+    ScalarFnCall, TableAlias,
 };
 
 use super::expr::{
@@ -737,6 +739,12 @@ impl Binder {
         }
         match name {
             "apoc.path.subgraphNodes" => self.bind_subgraph_nodes(input, scope, call, clause),
+            n if n.eq_ignore_ascii_case("db.index.vector.queryNodes") => {
+                self.bind_vector_search(input, scope, call, clause)
+            }
+            n if n.eq_ignore_ascii_case("db.index.fulltext.queryNodes") => {
+                self.bind_fulltext_search(input, scope, call, clause)
+            }
             "gds.graph.project.cypher" => self.bind_project_graph(input, scope, call, clause),
             "gds.graph.drop" => self.bind_drop_graph(input, scope, call, clause),
             "gds.shortestPath.dijkstra.stream" => self.bind_dijkstra(input, scope, call, clause),
@@ -1275,6 +1283,408 @@ impl Binder {
                     order_by: Vec::new(),
                     skip: None,
                     limit: None,
+                    filter: None,
+                },
+            },
+            out,
+        ))
+    }
+
+    /// `db.index.vector.queryNodes(index, k, vector) YIELD node, score`
+    /// (#1678 rework): the index's top-k scan, desugared like
+    /// `subgraphNodes` to a MATCH of the index's label plus a projecting
+    /// WITH ordered by score DESC and limited to k — so the yielded
+    /// `node` is a real node binding a following MATCH expands (the
+    /// scan carries the label's schema `filter:`, as every scan does)
+    /// and `score` a float value for RETURN / WHERE / ORDER BY.
+    /// shortcut: `k` must fold to a constant at bind (a parameter bound
+    /// is a later slice) and the query vector must be a list literal or
+    /// a `$parameter`, never a row variable: the scan runs once over
+    /// the input rows, so a per-row vector would need per-row top-k.
+    fn bind_vector_search(
+        &mut self,
+        input: BoundOp,
+        scope: Scope,
+        call: &CallClause<'_>,
+        clause: usize,
+    ) -> Result<(BoundOp, Scope), BindError> {
+        let proc = "db.index.vector.queryNodes";
+        let unsupported =
+            |why: String| BindError::Unsupported(format!("procedure `{proc}`: {why}"));
+        if call.arguments.len() != 3 {
+            return Err(unsupported(format!(
+                "expected (indexName, numberOfNearestNeighbours, queryVector), got {} argument(s)",
+                call.arguments.len()
+            )));
+        }
+        let index_name = Self::literal_string(&call.arguments[0].value, proc, "index name")?;
+        let Some(cfg) = self.schema.get_vector_index(&index_name).cloned() else {
+            return Err(BindError::Invalid(format!(
+                "procedure `{proc}`: vector index '{index_name}' not found"
+            )));
+        };
+        let k = const_level(&call.arguments[1].value, "numberOfNearestNeighbours", proc)?;
+        if k == 0 {
+            return Err(unsupported(
+                "numberOfNearestNeighbours must be > 0".to_string(),
+            ));
+        }
+        let vector = self.expr(&call.arguments[2].value, &[&scope])?;
+        let dims = match &vector {
+            LogicalExpr::List(items) => Some(items.len()),
+            LogicalExpr::Parameter(_) => None,
+            _ => {
+                return Err(unsupported(
+                    "queryVector must be a list literal or a parameter".to_string(),
+                ))
+            }
+        };
+        if let (Some(want), Some(got)) = (cfg.dimensions, dims) {
+            if want as usize != got {
+                return Err(BindError::Invalid(format!(
+                    "procedure `{proc}`: vector dimension mismatch for index \
+                     '{index_name}': expected {want} dimensions, got {got}"
+                )));
+            }
+        }
+        let (node_out, score_out, want_node, want_score) = search_yield_names(&scope, call, proc)?;
+        let node_var = self.new_binding(
+            Some(&node_out),
+            BindingKind::Node {
+                labels: BTreeSet::from([cfg.label.clone()]),
+            },
+            false,
+            BindingSource::Pattern { clause },
+        );
+        let fn_name = if cfg.similarity == "euclidean" {
+            "gds.similarity.euclidean"
+        } else {
+            "gds.similarity.cosine"
+        };
+        let score_expr = LogicalExpr::ScalarFnCall(ScalarFnCall {
+            name: fn_name.to_string(),
+            args: vec![search_prop(node_var, &cfg.property), vector],
+        });
+        self.finish_search_nodes(
+            input,
+            scope,
+            clause,
+            node_var,
+            &node_out,
+            &score_out,
+            (want_node, want_score),
+            None,
+            score_expr,
+            true,
+            i64::from(k),
+        )
+    }
+
+    /// `db.index.fulltext.queryNodes(index, query[, limit]) YIELD node,
+    /// score` (#1678 rework): the same desugar as the vector search,
+    /// with the analyzer's score and pre-filter spelled as expressions
+    /// over the index's properties (standard: `ngramDistance` score +
+    /// `multiSearchAnyCaseInsensitive` filter; ngram: score only,
+    /// `score > 0`; exact: `hasToken` filter, score 1.0). The limit
+    /// defaults to 100, as the standalone procedure's does.
+    fn bind_fulltext_search(
+        &mut self,
+        input: BoundOp,
+        scope: Scope,
+        call: &CallClause<'_>,
+        clause: usize,
+    ) -> Result<(BoundOp, Scope), BindError> {
+        let proc = "db.index.fulltext.queryNodes";
+        let unsupported =
+            |why: String| BindError::Unsupported(format!("procedure `{proc}`: {why}"));
+        if !(2..=3).contains(&call.arguments.len()) {
+            return Err(unsupported(format!(
+                "expected (indexName, queryString[, limit]), got {} argument(s)",
+                call.arguments.len()
+            )));
+        }
+        let index_name = Self::literal_string(&call.arguments[0].value, proc, "index name")?;
+        let Some(cfg) = self.schema.get_fulltext_index(&index_name).cloned() else {
+            return Err(BindError::Invalid(format!(
+                "procedure `{proc}`: fulltext index '{index_name}' not found"
+            )));
+        };
+        let query_text = Self::literal_string(&call.arguments[1].value, proc, "query string")?;
+        if query_text.trim().is_empty() {
+            return Err(BindError::Invalid(format!(
+                "procedure `{proc}`: queryString must not be empty"
+            )));
+        }
+        let limit = if call.arguments.len() == 3 {
+            let k = const_level(&call.arguments[2].value, "limit", proc)?;
+            if k == 0 {
+                return Err(unsupported("limit must be > 0".to_string()));
+            }
+            i64::from(k)
+        } else {
+            // `fulltext_search::DEFAULT_LIMIT`.
+            100
+        };
+        let (node_out, score_out, want_node, want_score) = search_yield_names(&scope, call, proc)?;
+        let node_var = self.new_binding(
+            Some(&node_out),
+            BindingKind::Node {
+                labels: BTreeSet::from([cfg.label.clone()]),
+            },
+            false,
+            BindingSource::Pattern { clause },
+        );
+        if cfg.properties.is_empty() {
+            return Err(unsupported(format!(
+                "fulltext index '{index_name}' has no properties"
+            )));
+        }
+        let props: Vec<LogicalExpr> = cfg
+            .properties
+            .iter()
+            .map(|p| search_prop(node_var, p))
+            .collect();
+        let quoted = || LogicalExpr::Literal(Literal::String(query_text.clone()));
+        let ngram_score = |p: &LogicalExpr| {
+            LogicalExpr::OperatorApplicationExp(OperatorApplication {
+                operator: LogicalOperator::Subtraction,
+                operands: vec![
+                    LogicalExpr::Literal(Literal::Integer(1)),
+                    LogicalExpr::ScalarFnCall(ScalarFnCall {
+                        name: "ngramDistance".to_string(),
+                        args: vec![p.clone(), quoted()],
+                    }),
+                ],
+            })
+        };
+        let tokens: Vec<&str> = query_text.split_whitespace().collect();
+        let (predicate, score_expr, order_desc) = match cfg.analyzer.as_str() {
+            "exact" => {
+                let token_ok = |tok: &str| {
+                    let per_col: Vec<LogicalExpr> = props
+                        .iter()
+                        .map(|p| {
+                            LogicalExpr::ScalarFnCall(ScalarFnCall {
+                                name: "hasToken".to_string(),
+                                args: vec![
+                                    LogicalExpr::ScalarFnCall(ScalarFnCall {
+                                        name: "lower".to_string(),
+                                        args: vec![p.clone()],
+                                    }),
+                                    LogicalExpr::Literal(Literal::String(tok.to_lowercase())),
+                                ],
+                            })
+                        })
+                        .collect();
+                    if per_col.len() == 1 {
+                        per_col.into_iter().next().unwrap()
+                    } else {
+                        LogicalExpr::OperatorApplicationExp(OperatorApplication {
+                            operator: LogicalOperator::Or,
+                            operands: per_col,
+                        })
+                    }
+                };
+                let predicate = tokens.iter().map(|t| token_ok(t)).reduce(|a, b| {
+                    LogicalExpr::OperatorApplicationExp(OperatorApplication {
+                        operator: LogicalOperator::And,
+                        operands: vec![a, b],
+                    })
+                });
+                (predicate, LogicalExpr::Literal(Literal::Float(1.0)), false)
+            }
+            "ngram" => {
+                let score = if props.len() == 1 {
+                    ngram_score(&props[0])
+                } else {
+                    LogicalExpr::ScalarFnCall(ScalarFnCall {
+                        name: "greatest".to_string(),
+                        args: props.iter().map(&ngram_score).collect(),
+                    })
+                };
+                let predicate = LogicalExpr::OperatorApplicationExp(OperatorApplication {
+                    operator: LogicalOperator::GreaterThan,
+                    operands: vec![score.clone(), LogicalExpr::Literal(Literal::Integer(0))],
+                });
+                (Some(predicate), score, true)
+            }
+            _ => {
+                let haystack = if props.len() == 1 {
+                    props[0].clone()
+                } else {
+                    let mut args: Vec<LogicalExpr> = Vec::new();
+                    for (i, p) in props.iter().enumerate() {
+                        if i > 0 {
+                            args.push(LogicalExpr::Literal(Literal::String(" ".to_string())));
+                        }
+                        args.push(p.clone());
+                    }
+                    LogicalExpr::ScalarFnCall(ScalarFnCall {
+                        name: "concat".to_string(),
+                        args,
+                    })
+                };
+                let predicate = LogicalExpr::ScalarFnCall(ScalarFnCall {
+                    name: "multiSearchAnyCaseInsensitive".to_string(),
+                    args: vec![
+                        haystack,
+                        LogicalExpr::List(
+                            tokens
+                                .iter()
+                                .map(|t| LogicalExpr::Literal(Literal::String((*t).to_string())))
+                                .collect(),
+                        ),
+                    ],
+                });
+                let score = if props.len() == 1 {
+                    ngram_score(&props[0])
+                } else {
+                    LogicalExpr::ScalarFnCall(ScalarFnCall {
+                        name: "greatest".to_string(),
+                        args: props.iter().map(&ngram_score).collect(),
+                    })
+                };
+                (Some(predicate), score, true)
+            }
+        };
+        self.finish_search_nodes(
+            input,
+            scope,
+            clause,
+            node_var,
+            &node_out,
+            &score_out,
+            (want_node, want_score),
+            predicate,
+            score_expr,
+            order_desc,
+            limit,
+        )
+    }
+
+    /// The shared tail of an in-query search CALL: a MATCH of `node_var`
+    /// (already created, carrying the index label) under `predicate`,
+    /// then the projecting WITH that yields it and `score_expr`,
+    /// ordered by score DESC where `order_desc` and limited to `limit`.
+    /// Input-scope variables are carried through, as `subgraphNodes`
+    /// carries them.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_search_nodes(
+        &mut self,
+        input: BoundOp,
+        scope: Scope,
+        clause: usize,
+        node_var: VarId,
+        node_out: &str,
+        score_out: &str,
+        want: (bool, bool),
+        predicate: Option<LogicalExpr>,
+        score_expr: LogicalExpr,
+        order_desc: bool,
+        limit: i64,
+    ) -> Result<(BoundOp, Scope), BindError> {
+        let label = match &self.binding(node_var).kind {
+            BindingKind::Node { labels } => labels.iter().next().cloned().unwrap_or_default(),
+            _ => String::new(),
+        };
+        let mut parts = vec![PatternPart {
+            path_var: None,
+            shortest: None,
+            nodes: vec![PatNode {
+                var: node_var,
+                labels: vec![label],
+                props: Vec::new(),
+                bound_before: false,
+            }],
+            rels: Vec::new(),
+        }];
+        self.infer_labels(&mut parts, &[node_var]);
+        let matched = BoundOp::Match {
+            input: Box::new(input),
+            optional: false,
+            pattern: BoundPattern { parts },
+            predicate,
+            introduces: vec![node_var],
+        };
+        let mut out = Scope::default();
+        let mut items: Vec<ProjItem> = Vec::new();
+        for (name, var) in scope.entries() {
+            let b = self.binding(*var).clone();
+            let item_var = self.new_binding(
+                Some(name),
+                b.kind.clone(),
+                b.nullable,
+                BindingSource::Projection {
+                    clause,
+                    of: Some(*var),
+                },
+            );
+            items.push(ProjItem {
+                var: item_var,
+                name: name.clone(),
+                expr: LogicalExpr::TableAlias(TableAlias(var.name())),
+                aggregate: false,
+                carried: false,
+            });
+            if let Some(g) = self.graph_vars.get(var).cloned() {
+                self.graph_vars.insert(item_var, g);
+            }
+            out.insert(name, item_var);
+        }
+        let node_kind = self.binding(node_var).kind.clone();
+        let node_item = self.new_binding(
+            Some(node_out),
+            node_kind,
+            false,
+            BindingSource::Projection {
+                clause,
+                of: Some(node_var),
+            },
+        );
+        items.push(ProjItem {
+            var: node_item,
+            name: node_out.to_string(),
+            expr: LogicalExpr::TableAlias(TableAlias(node_var.name())),
+            aggregate: false,
+            carried: false,
+        });
+        if want.0 {
+            out.insert(node_out, node_item);
+        }
+        let score_item = self.new_binding(
+            Some(score_out),
+            BindingKind::Value,
+            false,
+            BindingSource::Projection { clause, of: None },
+        );
+        items.push(ProjItem {
+            var: score_item,
+            name: score_out.to_string(),
+            expr: score_expr,
+            aggregate: false,
+            carried: false,
+        });
+        if want.1 {
+            out.insert(score_out, score_item);
+        }
+        let order_by = if order_desc {
+            vec![SortKey {
+                expr: LogicalExpr::TableAlias(TableAlias(score_item.name())),
+                descending: true,
+            }]
+        } else {
+            Vec::new()
+        };
+        Ok((
+            BoundOp::Project {
+                input: Box::new(matched),
+                projection: Projection {
+                    kind: ProjectionKind::With,
+                    distinct: false,
+                    items,
+                    order_by,
+                    skip: None,
+                    limit: Some(limit),
                     filter: None,
                 },
             },
@@ -2851,6 +3261,54 @@ fn bind_props(
         }
     }
     Ok(out)
+}
+
+/// A property read off a search's node binding, by its Cypher name (the
+/// lowering maps it to the physical column, as for any MATCH variable).
+fn search_prop(node: VarId, property: &str) -> LogicalExpr {
+    LogicalExpr::PropertyAccessExp(PropertyAccess {
+        table_alias: TableAlias(node.name()),
+        column: PropertyValue::Column(property.to_string()),
+    })
+}
+
+/// The names an in-query search CALL's YIELD binds: `(node, score)`
+/// output names and whether each was asked for (no YIELD: both, under
+/// their canonical names). An unknown output names the procedure; a
+/// name already in scope or bound twice is `AlreadyDeclared`.
+fn search_yield_names(
+    scope: &Scope,
+    call: &CallClause<'_>,
+    proc: &str,
+) -> Result<(String, String, bool, bool), BindError> {
+    let (mut node_out, mut score_out) = ("node".to_string(), "score".to_string());
+    let (mut want_node, mut want_score) = (false, false);
+    if let Some(items) = call.yield_items.as_deref() {
+        for item in items {
+            let slot = match item.name {
+                "node" => (&mut node_out, &mut want_node),
+                "score" => (&mut score_out, &mut want_score),
+                other => {
+                    return Err(BindError::Invalid(format!(
+                        "procedure `{proc}`: unknown output `{other}`"
+                    )))
+                }
+            };
+            if *slot.1 || scope.lookup(item.output_name()).is_some() {
+                return Err(BindError::AlreadyDeclared(item.output_name().to_string()));
+            }
+            *slot.0 = item.output_name().to_string();
+            *slot.1 = true;
+        }
+    } else {
+        want_node = true;
+        want_score = true;
+    }
+    // Both outputs bound under one name (`YIELD node, score AS node`).
+    if want_node && want_score && node_out == score_out {
+        return Err(BindError::AlreadyDeclared(node_out));
+    }
+    Ok((node_out, score_out, want_node, want_score))
 }
 
 /// A `subgraphNodes` level: a constant-folded non-negative integer

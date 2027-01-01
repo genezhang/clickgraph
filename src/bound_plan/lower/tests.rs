@@ -16916,6 +16916,122 @@ fn databricks_subgraph_nodes_walk_spellings() {
     );
 }
 
+/// #1678 rework schema: `Article`/`Tag`/`HAS_TAG` all carry a
+/// `hidden`-family `filter:`; a cosine vector index and a standard
+/// full-text index sit on `Article`.
+fn articles() -> GraphSchema {
+    GraphSchemaConfig::from_yaml_str(
+        r#"
+name: search_lowers
+graph_schema:
+  nodes:
+    - label: Article
+      database: db
+      table: article
+      node_id: id
+      filter: "hidden = 0"
+      property_mappings: { id: id, title: title, hidden: hidden, embedding: embedding }
+    - label: Tag
+      database: db
+      table: tag
+      node_id: id
+      filter: "hidden = 0"
+      property_mappings: { id: id, name: name, hidden: hidden }
+  edges:
+    - type: HAS_TAG
+      database: db
+      table: article_has_tag
+      from_id: article_id
+      to_id: tag_id
+      from_node: Article
+      to_node: Tag
+      filter: "rel_hidden = 0"
+      property_mappings: {}
+  vector_indexes:
+    - name: article-emb
+      label: Article
+      property: embedding
+      dimensions: 2
+      similarity: cosine
+  fulltext_indexes:
+    - name: article-text
+      label: Article
+      properties: [title]
+      analyzer: standard
+"#,
+    )
+    .unwrap()
+    .to_graph_schema()
+    .unwrap()
+}
+
+fn sql_in(q: &str, schema: &GraphSchema) -> String {
+    translate_bound_plan(q, schema, &ReadOptions::default())
+        .unwrap_or_else(|e| panic!("{q}: {e}"))
+        .sql
+}
+
+/// #1678 rework: an in-query vector search CALL lowers to a top-k scan
+/// of the index's table (schema `filter:` applied), yielding the node
+/// for the following MATCH, whose own node and relationship filters
+/// also apply.
+#[test]
+fn in_query_vector_search_lowers_with_schema_filters() {
+    let got = squash(&sql_in(
+        "CALL db.index.vector.queryNodes('article-emb', 2, [1.0, 0.0]) \
+         YIELD node, score MATCH (node)-[:HAS_TAG]->(t:Tag) \
+         RETURN node.title AS title, t.name AS tag, score AS score",
+        &articles(),
+    ));
+    for part in ["cosineDistance(", "LIMIT 2", "rel_hidden = 0"] {
+        assert!(got.contains(part), "missing `{part}` in\n{got}");
+    }
+    // The Article scan's and the Tag scan's `hidden = 0` filters.
+    assert!(
+        got.matches("hidden = 0").count() >= 2,
+        "node schema filters in\n{got}"
+    );
+}
+
+/// #1678 rework: the full-text search takes the same route (ngram
+/// score over the indexed properties, text pre-filter, schema filter).
+#[test]
+fn in_query_fulltext_search_lowers_with_schema_filter() {
+    let got = squash(&sql_in(
+        "CALL db.index.fulltext.queryNodes('article-text', 'graph database') \
+         YIELD node, score RETURN node.title AS title, score AS score",
+        &articles(),
+    ));
+    for part in [
+        "ngramDistance(",
+        "multiSearchAnyCaseInsensitive(",
+        "hidden = 0",
+        "LIMIT 100",
+    ] {
+        assert!(got.contains(part), "missing `{part}` in\n{got}");
+    }
+}
+
+/// #1678 rework: vector + text scores fused in ordinary Cypher.
+#[test]
+fn combined_vector_and_text_scores_lower() {
+    let got = squash(&sql_in(
+        "CALL db.index.vector.queryNodes('article-emb', 5, $embedding) \
+         YIELD node, score AS vscore \
+         MATCH (node)-[:HAS_TAG]->(t:Tag) \
+         WITH node, vscore, collect(t.name) AS tags \
+         CALL db.index.fulltext.queryNodes('article-text', 'graph database') \
+         YIELD node AS tnode, score AS tscore \
+         WITH node, vscore, tags, tnode, tscore WHERE id(node) = id(tnode) \
+         RETURN node.title AS title, vscore + tscore AS combined, tags AS tags \
+         ORDER BY combined DESC",
+        &articles(),
+    ));
+    for part in ["cosineDistance(", "ngramDistance("] {
+        assert!(got.contains(part), "missing `{part}` in\n{got}");
+    }
+}
+
 /// #1585 slice 2: a host segment generates no SQL — a whole-plan
 /// lowering refuses it by name (the segmented executor runs it).
 #[test]

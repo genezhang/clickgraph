@@ -80,8 +80,15 @@ fn searched_rows(
 /// A procedure answered by its own SQL, built from the call's arguments
 /// (vector / fulltext search, export), not by the registry.
 pub fn is_sql_procedure(name: &str) -> bool {
-    apoc_export::is_export_procedure(name)
-        || vector_search::is_vector_search_procedure(name)
+    apoc_export::is_export_procedure(name) || is_search_procedure(name)
+}
+
+/// The index search procedures (#1678 rework): standalone they keep
+/// their handler-built SQL; inside a query the binder desugars them
+/// (`bound_plan::binder`), so handlers only intercept the standalone
+/// shape.
+pub fn is_search_procedure(name: &str) -> bool {
+    vector_search::is_vector_search_procedure(name)
         || fulltext_search::is_fulltext_search_procedure(name)
 }
 

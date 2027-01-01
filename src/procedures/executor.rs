@@ -338,10 +338,50 @@ pub fn fixed_procedure_tail_refused(
     Ok(())
 }
 
+/// Is `stmt` a standalone search CALL — a vector/fulltext
+/// `db.index.*.queryNodes` with nothing after its YIELD (#1678 rework)?
+/// Only that shape keeps the handler-built SQL route; any clause after
+/// the YIELD (MATCH expansion, RETURN, WITH, …) goes to the bound plan,
+/// which desugars the CALL and applies the tail for real.
+pub fn is_standalone_search_call(stmt: &CypherStatement<'_>) -> bool {
+    let Some((name, _)) = called(stmt) else {
+        return false;
+    };
+    if !crate::procedures::is_search_procedure(name) {
+        return false;
+    }
+    match stmt {
+        CypherStatement::ProcedureCall(_) => true,
+        CypherStatement::Query {
+            query,
+            union_clauses,
+        } => {
+            union_clauses.is_empty()
+                && query.match_clauses.is_empty()
+                && query.optional_match_clauses.is_empty()
+                && query.reading_clauses.is_empty()
+                && query.unwind_clauses.is_empty()
+                && query.with_clause.is_none()
+                && query.where_clause.is_none()
+                && query.create_clause.is_none()
+                && query.set_clause.is_none()
+                && query.remove_clause.is_none()
+                && query.delete_clause.is_none()
+                && query.return_clause.is_none()
+                && query.order_by_clause.is_none()
+                && query.skip_clause.is_none()
+                && query.limit_clause.is_none()
+        }
+        CypherStatement::CopyTo(_) => false,
+    }
+}
+
 /// Refuse what follows the YIELD of a procedure answered by its own SQL
-/// (vector / fulltext search, export): that SQL is built from the call's
-/// arguments alone, so a WHERE, RETURN or UNION after it would be dropped,
-/// and its row is not narrowed to the yielded columns (#1411).
+/// in its standalone shape (vector / fulltext search, export): that SQL
+/// is built from the call's arguments alone, so a WHERE, RETURN or UNION
+/// after it would be dropped, and its row is not narrowed to the yielded
+/// columns (#1411). Search calls with a tail never reach this (handlers
+/// route them to the bound plan, #1678 rework); export calls still do.
 pub fn sql_procedure_tail_refused(stmt: &CypherStatement<'_>) -> Result<(), String> {
     let outputs: Option<&[&str]> = match called(stmt) {
         Some((name, _)) if crate::procedures::apoc_export::is_export_procedure(name) => None,
@@ -1022,15 +1062,41 @@ mod tests {
 
     #[test]
     fn a_clause_after_a_sql_procedure_is_refused() {
-        let call = "CALL db.index.vector.queryNodes('idx', 5, [1.0, 2.0]) YIELD node, score";
+        // Export still refuses a tail in its standalone shape (#1411);
+        // search calls with a tail route to the bound plan instead
+        // (#1678 rework), so only the export shape is refused here.
+        let call = "CALL apoc.export.csv.query('MATCH (u:User) RETURN u.name', 'u.csv', {})";
         assert!(sql_procedure_tail_refused(&parse(call)).is_ok());
-        for (rest, clause) in [(" WHERE score > 0.5", "WHERE"), (" RETURN node", "RETURN")] {
+        for (rest, clause) in [(" WHERE file = 'x'", "WHERE"), (" RETURN file", "RETURN")] {
             let q = format!("{call}{rest}");
             let err = sql_procedure_tail_refused(&parse(&q)).unwrap_err();
             assert!(
                 err.starts_with("Not supported") && err.contains(clause),
                 "{err}"
             );
+        }
+    }
+
+    #[test]
+    fn only_a_bare_search_call_is_standalone() {
+        let bare = "CALL db.index.vector.queryNodes('idx', 5, [1.0, 2.0]) YIELD node, score";
+        assert!(is_standalone_search_call(&parse(bare)));
+        let bare_ft = "CALL db.index.fulltext.queryNodes('idx', 'graph')";
+        assert!(is_standalone_search_call(&parse(bare_ft)));
+        // (A MATCH after the YIELD is the clause-list parser's shape —
+        // the legacy parser refuses it here, which is itself a
+        // fall-through signal in the handlers; the binder tests cover it.)
+        for q in [
+            "CALL db.index.vector.queryNodes('idx', 5, [1.0, 2.0]) YIELD node, score \
+             RETURN node.title",
+            "CALL db.index.vector.queryNodes('idx', 5, [1.0, 2.0]) YIELD node, score \
+             WHERE score > 0.5 RETURN node",
+            "CALL db.index.fulltext.queryNodes('idx', 'graph') YIELD node, score \
+             WITH node, score RETURN node",
+            "CALL apoc.export.csv.query('MATCH (u:User) RETURN u.name', 'u.csv', {})",
+            "CALL db.labels() YIELD label RETURN label",
+        ] {
+            assert!(!is_standalone_search_call(&parse(q)), "{q}");
         }
     }
 
