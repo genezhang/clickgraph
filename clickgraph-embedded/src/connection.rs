@@ -2304,7 +2304,10 @@ async fn resolve_select_writes(
             match kind {
                 DescribeCategory::Null => {}
                 DescribeCategory::Unknown => {
-                    if state == ColumnTypeState::Unset && empty {
+                    // A list into an undeclared column is its text and
+                    // sets no type, as a literal list is.
+                    let list = raw.starts_with("Array(");
+                    if state == ColumnTypeState::Unset && (empty || list) {
                         continue;
                     }
                     let target = match &state {
@@ -2319,9 +2322,28 @@ async fn resolve_select_writes(
                         sel.database, sel.table, column, target, raw,
                     )));
                 }
-                DescribeCategory::Typed(category, base) => {
+                DescribeCategory::Typed(mut category, base) => {
                     if state == ColumnTypeState::Unset && empty {
                         continue;
+                    }
+                    // Text into a date column is accepted when it spells
+                    // dates, as a literal is.
+                    if let (
+                        PropertyCategory::String,
+                        ColumnTypeState::Set {
+                            category: PropertyCategory::Temporal,
+                            ch_type,
+                        },
+                    ) = (category, &state)
+                    {
+                        let index = sel
+                            .columns
+                            .iter()
+                            .find(|(name, _)| *name == column)
+                            .map_or(0, |(_, index)| *index);
+                        if select_text_casts_to(executor, &sel.sql, index, ch_type).await? {
+                            category = PropertyCategory::TemporalText;
+                        }
                     }
                     let setting = if state == ColumnTypeState::Unset {
                         let s = property_types::setting_ch_type(category, &base);
@@ -2413,6 +2435,22 @@ async fn select_is_empty(
             "the count probe of a CREATE…SELECT (`{sql}`) found no count"
         ))),
     }
+}
+
+/// Whether every text a select gives for its column `index` reads as a
+/// `ch_type`, by the conversion the INSERT itself makes (a text it cannot
+/// read would be stored as NULL). One count; no row is read back.
+async fn select_text_casts_to(
+    executor: &Arc<dyn QueryExecutor>,
+    sql: &str,
+    index: usize,
+    ch_type: &str,
+) -> Result<bool, EmbeddedError> {
+    let unreadable = format!(
+        "SELECT * FROM ({sql}) AS __cg_text WHERE isNotNull(__cg_v{index}) \
+         AND isNull(CAST(__cg_v{index} AS Nullable({ch_type})))"
+    );
+    select_is_empty(executor, &unreadable).await
 }
 
 /// Type each computed value (#1665) and append the decided ones to

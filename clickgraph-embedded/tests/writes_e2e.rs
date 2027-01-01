@@ -55,6 +55,10 @@ graph_schema:
         f3: f3
         b1: b1
         n1: n1
+        born: born
+        l1: l1
+      property_types:
+        born: date
   edges:
     - type: KNOWS
       database: default
@@ -376,6 +380,49 @@ fn computed_set_values_are_type_checked() {
         .or_else(|| score.as_i64().map(|v| v as f64))
         .expect("score is numeric");
     assert_eq!(score, 41.0);
+}
+
+/// A CREATE in a statement that reads rows takes what the same CREATE of
+/// literals takes (#1681): text that spells a date into a date column,
+/// text that does not is an error, and a list into an undeclared column is
+/// its text and sets no type.
+#[test]
+fn create_from_rows_takes_date_text_and_lists_as_literals_are_taken() {
+    let Some(conn) = conn() else { return };
+    let read = |id: &str, property: &str| {
+        let q = format!("MATCH (a:Person) WHERE a.person_id = '{id}' RETURN a.{property} AS v");
+        let mut result = conn.query(&q).unwrap_or_else(|e| panic!("{q}: {e}"));
+        format!("{:?}", result.next().expect("one row").get("v").unwrap())
+    };
+    conn.query("CREATE (:Person {person_id: 'rowdate0', born: '2024-03-15', l1: [1, 2]})")
+        .expect("literals");
+    for (id, rows, value) in [
+        ("rowdate1", "UNWIND ['2024-03-15'] AS s", "s"),
+        ("rowdate2", "UNWIND [1] AS x", "'2024-03-15'"),
+        ("rowdate3", "UNWIND ['2024-03-15'] AS s", "date(s)"),
+    ] {
+        let create = format!("{rows} CREATE (:Person {{person_id: '{id}', born: {value}}})");
+        conn.query(&create)
+            .unwrap_or_else(|e| panic!("{create}: {e}"));
+        assert_eq!(read(id, "born"), read("rowdate0", "born"), "{create}");
+    }
+    conn.query("UNWIND [1] AS x CREATE (:Person {person_id: 'rowdate4', l1: [x, 2]})")
+        .expect("a list into an undeclared column");
+    assert_eq!(read("rowdate4", "l1"), read("rowdate0", "l1"));
+    let err = conn
+        .query(
+            "UNWIND ['2024-03-15', 'soon'] AS s CREATE (:Person {person_id: 'rowdate_' + s, born: s})",
+        )
+        .expect_err("text that is no date into a date column");
+    assert!(err.to_string().contains("property type mismatch"), "{err}");
+    assert_eq!(
+        count(
+            &conn,
+            "MATCH (a:Person) WHERE a.person_id STARTS WITH 'rowdate_' RETURN count(a) AS c"
+        ),
+        0,
+        "nothing written"
+    );
 }
 
 /// #1665b: CREATE values sourced from a variable or a column are typed

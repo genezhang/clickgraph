@@ -34,7 +34,8 @@
 //! (`DESCRIBE TABLE (<select>)`, #1681), never by reading rows back:
 //! [`describe_category`] maps each described type (nullability
 //! ignored, `Decimal` is float, `Variant`/`Array`/... unknown and
-//! refused), and [`setting_ch_type`] spells the type an undeclared
+//! refused, but for a list into an undeclared column, which is its text as
+//! a literal list is), and [`setting_ch_type`] spells the type an undeclared
 //! column takes — including a DESCRIBE `Bool`'s own `Bool` (a
 //! literal `true` still sets `UInt8`, above).
 //! The same check serves columns whose type a schema declares
