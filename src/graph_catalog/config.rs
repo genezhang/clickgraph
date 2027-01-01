@@ -3094,6 +3094,11 @@ fn resolve_vector_indexes(
         }
 
         let qualified_table = format!("{}.{}", node_schema.database, node_schema.table_name);
+        let filter = node_schema
+            .row_filter()
+            .map_err(|e| GraphSchemaError::InvalidConfig {
+                message: format!("Vector index '{}': {}", def.name, e),
+            })?;
 
         indexes.insert(
             def.name.clone(),
@@ -3103,6 +3108,7 @@ fn resolve_vector_indexes(
                 property: def.property.clone(),
                 column,
                 table: qualified_table,
+                filter,
                 dimensions: def.dimensions,
                 similarity,
             },
@@ -3184,6 +3190,11 @@ fn resolve_fulltext_indexes(
         }
 
         let qualified_table = format!("{}.{}", node_schema.database, node_schema.table_name);
+        let filter = node_schema
+            .row_filter()
+            .map_err(|e| GraphSchemaError::InvalidConfig {
+                message: format!("Fulltext index '{}': {}", def.name, e),
+            })?;
 
         indexes.insert(
             def.name.clone(),
@@ -3193,6 +3204,7 @@ fn resolve_fulltext_indexes(
                 properties: def.properties.clone(),
                 columns,
                 table: qualified_table,
+                filter,
                 analyzer,
             },
         );
@@ -5125,6 +5137,57 @@ graph_schema:
             "Error was: {}",
             err
         );
+    }
+
+    /// #1683: an index holds the condition for its label's rows: the node's
+    /// `filter:` and, when labels share the table, the label column's value.
+    #[test]
+    fn test_indexes_resolve_their_labels_rows() {
+        let mut nodes = make_test_nodes_for_vector();
+        let defs = vec![VectorIndexDefinition {
+            name: "v".to_string(),
+            label: "Article".to_string(),
+            property: "embedding".to_string(),
+            dimensions: None,
+            similarity: "cosine".to_string(),
+        }];
+        let fulltext = vec![FulltextIndexDefinition {
+            name: "t".to_string(),
+            label: "Article".to_string(),
+            properties: vec!["name".to_string()],
+            analyzer: "standard".to_string(),
+        }];
+        let sql = |nodes: &HashMap<String, NodeSchema>| {
+            let v = resolve_vector_indexes(&defs, nodes).unwrap()["v"]
+                .filter
+                .clone();
+            let t = resolve_fulltext_indexes(&fulltext, nodes).unwrap()["t"]
+                .filter
+                .clone();
+            assert_eq!(v, t);
+            v.map(|f| f.to_sql("n").unwrap())
+        };
+        assert_eq!(sql(&nodes), None);
+
+        let article = nodes.get_mut("Article").unwrap();
+        article.filter = Some(SchemaFilter::new("hidden = 0").unwrap());
+        assert_eq!(sql(&nodes).as_deref(), Some("(n.hidden = 0)"));
+
+        let article = nodes.get_mut("Article").unwrap();
+        article.label_column = Some("kind".to_string());
+        article.label_value = Some("Article".to_string());
+        let both = sql(&nodes).unwrap();
+        assert!(
+            both.contains("n.hidden = 0") && both.contains("kind") && both.contains("'Article'"),
+            "{both}"
+        );
+
+        // A value that cannot be written as a condition is refused: the search
+        // would return the other labels' rows.
+        nodes.get_mut("Article").unwrap().label_value = Some("it's".to_string());
+        let err = resolve_vector_indexes(&defs, &nodes).unwrap_err();
+        assert!(err.to_string().contains("Vector index 'v'"), "{err}");
+        assert!(resolve_fulltext_indexes(&fulltext, &nodes).is_err());
     }
 
     // ── resolve_fulltext_indexes tests ──

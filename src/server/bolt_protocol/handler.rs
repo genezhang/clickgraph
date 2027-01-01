@@ -3103,7 +3103,10 @@ impl BoltHandler {
                             crate::procedures::fulltext_search::build_fulltext_search_sql(
                                 &search_args,
                                 index_config,
-                            );
+                            )
+                            .map_err(|e| {
+                                BoltError::query(QueryErrorKind::ProcedureCallFailed, e)
+                            })?;
 
                         log::debug!(
                             "Bolt fulltext search: index='{}', query='{}'",

@@ -220,6 +220,13 @@ WHERE is_active = 1 AND deleted_at IS NULL
 - ✅ Improves query performance (filter applied at table scan)
 - ✅ Create multiple "views" of same table with different filters
 
+**Vector and full-text search**: `db.index.vector.queryNodes` and `db.index.fulltext.queryNodes`
+apply the filter of the index's label too, before they take the top K (#1683). On a node with a
+filter, a vector search compares every row the filter leaves instead of using a ClickHouse
+`vector_similarity` index: the index picks the nearest rows first, and the ones the filter then
+drops would be missing from the result. The same goes for a label that shares its table with others
+(`label_column`).
+
 ### 4. Edge Properties
 
 ```yaml

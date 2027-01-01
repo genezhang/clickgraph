@@ -102,9 +102,21 @@ pub fn build_vector_search_sql(
         &index_config.similarity,
     );
 
+    let (from, rows) = super::searched_rows(&index_config.table, index_config.filter.as_ref())?;
+    let Some(rows) = rows else {
+        return Ok(format!(
+            "SELECT *, {} AS score FROM {} ORDER BY {} ASC LIMIT {}",
+            score_expr, from, distance_expr, args.top_k,
+        ));
+    };
+    // The same order, by the score. Ordered by the distance, ClickHouse takes
+    // the nearest rows from a vector index and only then filters (them and
+    // their granules): rows that should be in the result are missing, or all
+    // of them. It has no index for the score: it filters, then compares every
+    // row that is left.
     Ok(format!(
-        "SELECT *, {} AS score FROM {} ORDER BY {} ASC LIMIT {}",
-        score_expr, index_config.table, distance_expr, args.top_k,
+        "SELECT *, {} AS score FROM {} WHERE {} ORDER BY {} DESC LIMIT {}",
+        score_expr, from, rows, score_expr, args.top_k,
     ))
 }
 
@@ -266,6 +278,7 @@ fn extract_single_float(item: &Expression<'_>) -> Result<f64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::graph_catalog::filter_parser::SchemaFilter;
     use crate::open_cypher_parser::ast::{Expression, Literal, Operator, OperatorApplication};
 
     fn make_test_index() -> VectorIndexConfig {
@@ -275,6 +288,7 @@ mod tests {
             property: "embedding".to_string(),
             column: "embedding_vec".to_string(),
             table: "brahmand.articles".to_string(),
+            filter: None,
             dimensions: Some(3),
             similarity: "cosine".to_string(),
         }
@@ -312,6 +326,26 @@ mod tests {
             "SELECT *, 1 - cosineDistance(embedding_vec, [0.1, 0.2, 0.3]) AS score \
              FROM brahmand.articles \
              ORDER BY cosineDistance(embedding_vec, [0.1, 0.2, 0.3]) ASC \
+             LIMIT 5"
+        );
+    }
+
+    /// #1683: the rows the schema hides are not searched, and a vector index
+    /// (only used when the order is the distance) cannot pick them.
+    #[test]
+    fn a_schema_filter_applies_before_the_limit() {
+        let args = VectorSearchArgs {
+            index_name: "article-embeddings".to_string(),
+            top_k: 5,
+            query_vector: vec![0.1, 0.2, 0.3],
+        };
+        let mut index = make_test_index();
+        index.filter = Some(SchemaFilter::new("hidden = 0").unwrap());
+        assert_eq!(
+            build_vector_search_sql(&args, &index).unwrap(),
+            "SELECT *, 1 - cosineDistance(embedding_vec, [0.1, 0.2, 0.3]) AS score \
+             FROM brahmand.articles AS __cg_node WHERE ((__cg_node.hidden = 0)) \
+             ORDER BY 1 - cosineDistance(embedding_vec, [0.1, 0.2, 0.3]) DESC \
              LIMIT 5"
         );
     }
