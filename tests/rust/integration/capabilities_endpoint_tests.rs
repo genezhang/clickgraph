@@ -268,6 +268,29 @@ async fn get_schema_carries_config_content_that_round_trips() {
     assert_eq!(parsed.graph_schema.nodes.len(), 1);
     assert_eq!(parsed.graph_schema.nodes[0].label, "Doc");
 
+    for value in ["TRUE", "True"] {
+        let (status, body) = get_json(
+            ServerConfig::default(),
+            &format!("/schemas/{name}?config={value}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "config={value} body: {body}");
+        assert!(
+            body.get("config_content").is_some(),
+            "config_content present when ?config={value}: {body}"
+        );
+    }
+    let (status, body) = get_json(
+        ServerConfig::default(),
+        &format!("/schemas/{name}?config=garbage"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert!(
+        body.get("config_content").is_none(),
+        "garbage config value excludes config_content: {body}"
+    );
+
     // Unknown schema keeps the pre-existing 404 shape.
     let (status, _) = get_json(
         ServerConfig::default(),
