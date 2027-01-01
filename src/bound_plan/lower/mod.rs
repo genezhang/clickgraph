@@ -596,6 +596,7 @@ impl Query<'_> {
             final_items: false,
             collect_by_any: false,
             grouped_with: None,
+            row_partition: None,
             grouped_elements: RefCell::new(HashSet::new()),
         }
     }
@@ -1871,6 +1872,11 @@ struct Lowerer<'s> {
     /// The last WITH, when it aggregates: its CTE's alias, its grouping
     /// keys and its aggregated values (each determined by the keys).
     grouped_with: Option<(String, Vec<VarId>, Vec<VarId>)>,
+    /// A `BoundOp::RowId` row number in scope (#1585 CALL retry): a
+    /// projection's LIMIT is per outer row, spelled `LIMIT n BY` this
+    /// row number's column. Updated as projections carry it (under a new
+    /// variable), cleared when one drops it.
+    row_partition: Option<VarId>,
     /// The elements the projection being lowered groups by their identity
     /// (an aggregating WITH's non-aggregate element items, #1425): their
     /// tuple slots (`elements.rs`) read as any one of their group's values.
@@ -2174,6 +2180,9 @@ struct Body {
     determined: Vec<String>,
     skip: Option<i64>,
     limit: Option<i64>,
+    /// A per-outer-row LIMIT (`LIMIT n BY` this partition column) in a
+    /// correlated CALL body over a row number.
+    limit_by_partition: Option<RenderExpr>,
     /// An UNWIND's lists, read in step (`unwind.rs`).
     array_join: Vec<ArrayJoin>,
 }
@@ -8528,8 +8537,21 @@ impl<'s> Lowerer<'s> {
             _ => HashSet::new(),
         };
         // What each item is, for this projection's ORDER BY / WHERE (and the
-        // next segment's reads of a WITH's).
+        // next segment's reads of a WITH's). A carried row number
+        // (`row_partition`) follows the item that reads it, under that
+        // item's variable; a projection not carrying it ends the scope.
+        let partition_in = self.row_partition;
+        let mut partition_out: Option<VarId> = None;
         for it in &p.items {
+            if !it.aggregate {
+                if let LogicalExpr::TableAlias(crate::query_planner::logical_expr::TableAlias(n)) =
+                    &it.expr
+                {
+                    if partition_in.is_some_and(|v| parse_var(n) == Some(v)) {
+                        partition_out = Some(it.var);
+                    }
+                }
+            }
             let kind = self.kind(&it.expr);
             self.record_kind(it.var, &it.expr, kind);
             if self.never_boolean(&it.expr) {
@@ -8554,6 +8576,29 @@ impl<'s> Lowerer<'s> {
             limit: p.limit,
             ..Body::default()
         };
+        // A LIMIT over a row number in scope is per outer row: LIMIT BY
+        // the number's column (the dialect spells it or this refuses).
+        if p.limit.is_some() {
+            if let Some(v) = partition_in {
+                if current_function_mapper()
+                    .cypher_union()
+                    .and_then(|u| u.limit_by)
+                    .is_none()
+                {
+                    return unsupported(
+                        "a CALL { } subquery with a per-row LIMIT in this SQL dialect \
+                         (no LIMIT BY spelling)",
+                    );
+                }
+                let Some(expr) = self.values.get(&v).cloned() else {
+                    return unsupported(
+                        "internal: a CALL { } row number not carried to its per-row LIMIT",
+                    );
+                };
+                body.limit_by_partition = Some(expr);
+            }
+        }
+        self.row_partition = partition_out;
         let mut exports = Exports::default();
         let mut shape = Vec::new();
         let mut items_env: HashMap<VarId, RenderExpr> = HashMap::new();
@@ -10144,6 +10189,7 @@ impl<'s> Lowerer<'s> {
         ));
         exports.values.push((var, col_at(&alias, &var.name())));
         self.grouped_with = None;
+        self.row_partition = Some(var);
         self.close_segment(body, exports, alias)
     }
 
@@ -10576,6 +10622,7 @@ impl<'s> Lowerer<'s> {
         let mut distinct = body.distinct;
         let mut grouped = body.grouped;
         let mut select = body.select;
+        let limit_by_partition = body.limit_by_partition.clone();
         let first_seen = body.first_seen.clone();
         let determined = |i: &SelectItem| {
             i.col_alias
@@ -10632,6 +10679,12 @@ impl<'s> Lowerer<'s> {
                 distinct = false;
                 grouped = true;
             }
+        }
+        // A per-outer-row LIMIT: LIMIT BY the row number joins any
+        // DISTINCT keys (the two never co-occur: a limited DISTINCT
+        // groups instead, above).
+        if let Some(partition) = limit_by_partition {
+            limit_by.insert(0, partition);
         }
         group_by.retain(|g| !is_constant(g));
         if grouped || !group_by.is_empty() {

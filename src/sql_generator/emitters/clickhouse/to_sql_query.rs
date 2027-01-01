@@ -1863,10 +1863,17 @@ fn plain_select_sql(mut plan: RenderPlan) -> String {
             .map(|e| e.to_sql())
             .collect::<Vec<_>>()
             .join(", ");
-        sql.push_str(&hook.expect("checked above")(&keys));
+        // The LIMIT BY count and offset are the plan's LIMIT / OFFSET:
+        // no global clause follows.
+        sql.push_str(&hook.expect("checked above")(
+            &keys,
+            plan.limit.0.unwrap_or(1),
+            plan.skip.0,
+        ));
         sql.push('\n');
+    } else {
+        sql.push_str(&limit_offset_clause(plan.skip.0, plan.limit.0));
     }
-    sql.push_str(&limit_offset_clause(plan.skip.0, plan.limit.0));
     sql
 }
 

@@ -608,6 +608,9 @@ pub(crate) struct Unwind {
     pub value_list: fn(&str) -> String,
 }
 
+/// A dialect's `LIMIT n [OFFSET m] BY` clause over joined key SQL.
+pub(crate) type LimitByHook = fn(&str, i64, Option<i64>) -> String;
+
 /// The dialect's parts of a Cypher UNION ([`FunctionMapper::cypher_union`]).
 /// The arms are one SQL `UNION ALL`; a column of values may hold values of
 /// different types in different arms (or rows), as in Cypher, so it must not
@@ -634,10 +637,11 @@ pub(crate) struct CypherUnion {
     pub any: fn(&str) -> String,
     /// The number of a row in the order of the keys `{0}` (`ORDER BY` text).
     pub row_number: fn(&str) -> String,
-    /// The `LIMIT 1 BY {0}` clause keeping the first row of each key
-    /// (`{0}` joined key SQL), where the dialect spells it; `None`
-    /// elsewhere, and the lowering then keeps `GROUP BY` + `any` (#1335).
-    pub limit_by: Option<fn(&str) -> String>,
+    /// The `LIMIT n BY {0}` clause keeping the first `n` rows (after
+    /// `OFFSET`) of each key (`{0}` joined key SQL), where the dialect
+    /// spells it; `None` elsewhere, and the lowering then keeps
+    /// `GROUP BY` + `any` (#1335).
+    pub limit_by: Option<LimitByHook>,
 }
 
 /// The shared `concat('P', …)` assembly of

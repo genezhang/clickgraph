@@ -635,9 +635,9 @@ impl Binder {
                         let (body, body_scope, _) =
                             self.bind_clauses(&c.query.first, Some((scope.clone(), op.clone())))?;
                         let body_ops = Self::op_depth(&body) - prefix_ops;
-                        if let Some(why) =
-                            Self::inexact_correlated_body(&body, body_ops, single, distinct, false)
-                        {
+                        if let Some(why) = Self::inexact_correlated_body(
+                            &body, body_ops, single, distinct, false, false,
+                        ) {
                             // Rebind over a per-row number: the body's
                             // DISTINCT / aggregation then keys by the outer
                             // row itself (duplicate rows included), which
@@ -1376,7 +1376,15 @@ impl Binder {
         };
         let (body, body_scope, _) = self.bind_clauses(q, Some((scope2, op2)))?;
         let body_ops = Self::op_depth(&body) - prefix_ops - 1;
-        if let Some(why) = Self::inexact_correlated_body(&body, body_ops, single, distinct, true) {
+        // An aggregate with no written grouping key over an empty group
+        // still gets its one row per outer row, if the body between the
+        // outer rows and that aggregate can be made row-preserving
+        // (its MATCHes optionalised: `preserve_empty_group`).
+        let mut body = body;
+        let empty_group = Self::preserve_empty_group(&mut body, body_ops);
+        if let Some(why) =
+            Self::inexact_correlated_body(&body, body_ops, single, distinct, true, empty_group)
+        {
             return Err(BindError::Unsupported(why));
         }
         let mut items = Vec::new();
@@ -1446,7 +1454,11 @@ impl Binder {
         // row: an arm that aggregates without an outer name among its
         // grouping keys would fold the rows together, and UNION (not ALL)
         // de-duplicates across them. Both need one outer row.
-        if !all && !single {
+        // With a row number the dedup keys by it (each arm carries it as
+        // its last column): one dedup per outer row, as Neo4j evaluates
+        // the UNION per row. The arms' numberings are over the same
+        // prefix rows in the same order, so they agree.
+        if !all && !single && rowid.is_none() {
             return Err(BindError::Unsupported(
                 "a CALL { } subquery with UNION (not ALL) over several outer rows".to_string(),
             ));
@@ -1474,19 +1486,31 @@ impl Binder {
         let mut arms = Vec::new();
         let mut arm_columns = Vec::new();
         for arm in std::iter::once(&q.first).chain(q.unions.iter().map(|(_, q)| q)) {
-            let (plan, _, cols) = self.bind_clauses_from(
+            let (mut plan, _, cols) = self.bind_clauses_from(
                 arm,
                 Some((scope.clone(), input.clone())),
                 carry.clone(),
                 false,
             )?;
-            if let Some(why) = Self::inexact_union_arm(
-                &plan,
-                Self::op_depth(&plan) - prefix_ops,
-                single,
-                rowid.is_some(),
-            ) {
+            let arm_ops = Self::op_depth(&plan) - prefix_ops;
+            // An arm aggregating with no written grouping key over an
+            // empty group: preserve the outer row (see the non-UNION
+            // body in `bind_correlated_with_rowid`) or refuse loudly.
+            let no_key = Self::final_projection(&plan).is_some_and(|p| {
+                p.aggregates() && !p.items.iter().any(|i| !i.aggregate && !i.carried)
+            });
+            let empty_group = no_key && Self::preserve_empty_group(&mut plan, arm_ops);
+            if let Some(why) =
+                Self::inexact_union_arm(&plan, arm_ops, single, rowid.is_some(), empty_group)
+            {
                 return Err(BindError::Unsupported(why));
+            }
+            if no_key && !empty_group {
+                return Err(BindError::Unsupported(
+                    "a CALL { } subquery with UNION whose arm aggregates with no \
+                     grouping key over an empty group"
+                        .to_string(),
+                ));
             }
             // The row number stays a UNION column (each arm's last): the
             // lowering's arm shapes are its RETURN items'. It is dropped
@@ -1574,6 +1598,17 @@ impl Binder {
         Ok((union, out))
     }
 
+    /// The RETURN a `CALL { }` arm ends in (under its SKIP / LIMIT).
+    fn final_projection(op: &BoundOp) -> Option<&Projection> {
+        match op {
+            BoundOp::Project { projection, .. } => Some(projection),
+            BoundOp::Sort { input, .. }
+            | BoundOp::Skip { input, .. }
+            | BoundOp::Limit { input, .. } => Self::final_projection(input),
+            _ => None,
+        }
+    }
+
     /// Why a UNION arm's row-shaping clauses are not per outer row, if they
     /// are not: the arm is lowered once over all the outer rows. `body_ops`
     /// stops at the outer plan, which is evaluated once as Neo4j does.
@@ -1582,6 +1617,7 @@ impl Binder {
         body_ops: usize,
         single: bool,
         rowid: bool,
+        empty_group: bool,
     ) -> Option<String> {
         if body_ops == 0 {
             return None;
@@ -1599,7 +1635,8 @@ impl Binder {
                     );
                 }
                 if !single && projection.aggregates() {
-                    if !projection.items.iter().any(|i| !i.aggregate && !i.carried) {
+                    if !projection.items.iter().any(|i| !i.aggregate && !i.carried) && !empty_group
+                    {
                         return Some(
                             "a CALL { } subquery with UNION whose arm aggregates with no \
                              grouping key over several outer rows: for a row with no match \
@@ -1615,14 +1652,24 @@ impl Binder {
                         );
                     }
                 }
-                if !single && (projection.skip.is_some() || projection.limit.is_some()) {
+                // With a row number and a LIMIT, the lowering's LIMIT BY
+                // the row number makes the arm's paging per outer row.
+                // SKIP without LIMIT has no such spelling and stays loud.
+                if !single && !rowid && (projection.skip.is_some() || projection.limit.is_some()) {
                     return Some(
                         "a CALL { } subquery with UNION whose arm has SKIP or LIMIT over \
                          several outer rows"
                             .to_string(),
                     );
                 }
-                Self::inexact_union_arm(input, rest, single, rowid)
+                if !single && rowid && projection.limit.is_none() && projection.skip.is_some() {
+                    return Some(
+                        "a CALL { } subquery with UNION whose arm has SKIP or LIMIT over \
+                         several outer rows"
+                            .to_string(),
+                    );
+                }
+                Self::inexact_union_arm(input, rest, single, rowid, empty_group)
             }
             BoundOp::Skip { input, .. } | BoundOp::Limit { input, .. } => {
                 if !single {
@@ -1632,7 +1679,7 @@ impl Binder {
                             .to_string(),
                     );
                 }
-                Self::inexact_union_arm(input, rest, single, rowid)
+                Self::inexact_union_arm(input, rest, single, rowid, empty_group)
             }
             BoundOp::Match { input, .. }
             | BoundOp::Unwind { input, .. }
@@ -1643,11 +1690,11 @@ impl Binder {
             | BoundOp::DropGraph { input, .. }
             | BoundOp::RowId { input, .. }
             | BoundOp::Dijkstra { input, .. } => {
-                Self::inexact_union_arm(input, rest, single, rowid)
+                Self::inexact_union_arm(input, rest, single, rowid, empty_group)
             }
             BoundOp::Union { arms, .. } => arms
                 .iter()
-                .find_map(|a| Self::inexact_union_arm(a, rest, single, rowid)),
+                .find_map(|a| Self::inexact_union_arm(a, rest, single, rowid, empty_group)),
             BoundOp::Unit | BoundOp::Input { .. } => None,
         }
     }
@@ -1703,6 +1750,180 @@ impl Binder {
         }
     }
 
+    /// Make a body whose final projection aggregates with no written
+    /// grouping key row-preserving per outer row, if it can be: its
+    /// MATCHes become OPTIONAL (their WHERE becomes the join condition,
+    /// never dropping the input record), so an outer row with no match
+    /// reaches the aggregate as one null-extended row and the aggregate
+    /// groups by the carried row number / outer names into its one
+    /// empty-group row. Later MATCHes must tie to an already-bound
+    /// variable (a fresh one would fan the null-extended row out), and
+    /// every aggregate must read a matched variable (null on the
+    /// null-extended row), with `count(*)` rewritten to count the
+    /// bottom-most match's first variable. Anything else (a FILTER, an
+    /// UNWIND, a `collect`, an aggregate over an outer name alone) keeps
+    /// the plan untouched and returns `false`: the caller stays loud.
+    /// `body_ops` counts the body's ops on top of the outer plan.
+    fn preserve_empty_group(plan: &mut BoundOp, body_ops: usize) -> bool {
+        use crate::query_planner::logical_expr::TableAlias;
+        // The body's ops, top first.
+        let mut ops: Vec<&BoundOp> = Vec::new();
+        let mut cur = Some(&*plan);
+        while ops.len() < body_ops {
+            let Some(op) = cur else { return false };
+            ops.push(op);
+            cur = match op {
+                BoundOp::Project { input, .. } | BoundOp::Match { input, .. } => Some(input),
+                _ => None,
+            };
+            if cur.is_none() && ops.len() < body_ops {
+                return false;
+            }
+        }
+        let BoundOp::Project {
+            projection: top, ..
+        } = ops[0]
+        else {
+            return false;
+        };
+        if !top.aggregates()
+            || top.items.iter().any(|i| !i.aggregate && !i.carried)
+            || !top.order_by.is_empty()
+            || top.skip.is_some()
+            || top.limit.is_some()
+            || top.filter.is_some()
+        {
+            return false;
+        }
+        // Bottom match first: a required MATCH after the first must tie
+        // to a bound variable, or the null-extended row would fan out.
+        let mut matches = 0usize;
+        let mut allowed: Vec<VarId> = Vec::new();
+        let mut star_var: Option<VarId> = None;
+        for op in ops[1..].iter().rev() {
+            match op {
+                BoundOp::Project { projection, .. } => {
+                    if projection.aggregates()
+                        || projection.distinct
+                        || !projection.order_by.is_empty()
+                        || projection.skip.is_some()
+                        || projection.limit.is_some()
+                        || projection.filter.is_some()
+                    {
+                        return false;
+                    }
+                    // A plain WITH over a matched variable rebinds it
+                    // (null on the null-extended row like the match's).
+                    for item in &projection.items {
+                        let root = match &item.expr {
+                            LogicalExpr::TableAlias(
+                                crate::query_planner::logical_expr::TableAlias(name),
+                            ) => parse_var(name),
+                            LogicalExpr::PropertyAccessExp(pa) => parse_var(&pa.table_alias.0),
+                            _ => None,
+                        };
+                        if root.is_some_and(|v| allowed.contains(&v)) && !item.aggregate {
+                            allowed.push(item.var);
+                        }
+                    }
+                }
+                BoundOp::Match {
+                    pattern,
+                    introduces,
+                    ..
+                } => {
+                    if pattern.parts.len() != 1
+                        || pattern.parts[0].path_var.is_some()
+                        || pattern.parts[0].shortest.is_some()
+                    {
+                        return false;
+                    }
+                    let tied = pattern.parts[0].nodes.iter().any(|n| n.bound_before)
+                        || pattern.parts[0].rels.iter().any(|r| r.bound_before);
+                    // Every later match, optional or not, must tie to a
+                    // bound variable: a fresh one would fan out over
+                    // the null-extended row.
+                    if matches > 0 && !tied {
+                        return false;
+                    }
+                    if star_var.is_none() {
+                        star_var = introduces.first().copied();
+                    }
+                    allowed.extend(introduces.iter().copied());
+                    matches += 1;
+                }
+                _ => return false,
+            }
+        }
+        // Every aggregate reads a matched variable (null on the
+        // null-extended row), or is count(*) (rewritten below when the
+        // body has a match; with none, its input rows are the outer
+        // rows themselves and are never empty per row).
+        let var_of = |name: &str| parse_var(name);
+        for item in &top.items {
+            if !item.aggregate {
+                continue;
+            }
+            let LogicalExpr::AggregateFnCall(agg) = &item.expr else {
+                return false;
+            };
+            if !matches!(agg.name.as_str(), "count" | "sum" | "avg" | "min" | "max")
+                || agg.args.len() != 1
+            {
+                return false;
+            }
+            match &agg.args[0] {
+                LogicalExpr::Star => {
+                    if agg.name != "count" || (matches > 0 && star_var.is_none()) {
+                        return false;
+                    }
+                }
+                LogicalExpr::TableAlias(TableAlias(name)) => {
+                    if !var_of(name).is_some_and(|v| allowed.contains(&v)) {
+                        return false;
+                    }
+                }
+                LogicalExpr::PropertyAccessExp(pa) => {
+                    if !var_of(&pa.table_alias.0).is_some_and(|v| allowed.contains(&v)) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        // Flip the MATCHes and rewrite count(*).
+        let mut cur = plan;
+        for i in 0..body_ops {
+            match cur {
+                BoundOp::Project { input, projection } => {
+                    if i == 0 {
+                        if let Some(star) = star_var {
+                            for item in projection.items.iter_mut() {
+                                if item.aggregate {
+                                    if let LogicalExpr::AggregateFnCall(agg) = &mut item.expr {
+                                        if matches!(&agg.args[0], LogicalExpr::Star) {
+                                            agg.args[0] =
+                                                LogicalExpr::TableAlias(TableAlias(star.name()));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    cur = input;
+                }
+                BoundOp::Match {
+                    input, optional, ..
+                } => {
+                    *optional = true;
+                    cur = input;
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
     /// Why inlining a correlated CALL body is not exact, if it is not.
     ///
     /// `body_ops` is the number of clauses the body adds on top of the outer
@@ -1719,6 +1940,7 @@ impl Binder {
         single: bool,
         outer_distinct: bool,
         rowid: bool,
+        empty_group: bool,
     ) -> Option<String> {
         if body_ops == 0 {
             return None;
@@ -1734,17 +1956,27 @@ impl Binder {
                         "a CALL { } subquery that is DISTINCT over several outer rows".to_string(),
                     );
                 }
-                if !single && (projection.skip.is_some() || projection.limit.is_some()) {
+                // With a row number and a LIMIT, the lowering's LIMIT BY
+                // the row number (after the ORDER BY) makes the paging
+                // per outer row. SKIP without LIMIT stays loud: there
+                // is no LIMIT BY count to spell it with.
+                if !(single || (rowid && projection.limit.is_some()))
+                    && (projection.skip.is_some() || projection.limit.is_some())
+                {
                     return Some(
                         "a CALL { } subquery with SKIP or LIMIT over several outer rows"
                             .to_string(),
                     );
                 }
-                if !single && !projection.order_by.is_empty() {
+                if !(single
+                    || projection.order_by.is_empty()
+                    || (rowid && projection.limit.is_some()))
+                {
                     return Some(ORDER_BY_OVER_SEVERAL_ROWS.to_string());
                 }
                 if projection.aggregates() {
-                    if !projection.items.iter().any(|i| !i.aggregate && !i.carried) {
+                    if !projection.items.iter().any(|i| !i.aggregate && !i.carried) && !empty_group
+                    {
                         return Some(
                             "a CALL { } subquery that aggregates with no grouping key: over an \
                              empty group it returns one row (count 0), an inlined body none"
@@ -1759,7 +1991,14 @@ impl Binder {
                         );
                     }
                 }
-                Self::inexact_correlated_body(input, rest, single, outer_distinct, rowid)
+                Self::inexact_correlated_body(
+                    input,
+                    rest,
+                    single,
+                    outer_distinct,
+                    rowid,
+                    empty_group,
+                )
             }
             BoundOp::Skip { input, .. } | BoundOp::Limit { input, .. } => {
                 if !single {
@@ -1768,13 +2007,27 @@ impl Binder {
                             .to_string(),
                     );
                 }
-                Self::inexact_correlated_body(input, rest, single, outer_distinct, rowid)
+                Self::inexact_correlated_body(
+                    input,
+                    rest,
+                    single,
+                    outer_distinct,
+                    rowid,
+                    empty_group,
+                )
             }
             BoundOp::Sort { input, .. } => {
                 if !single {
                     return Some(ORDER_BY_OVER_SEVERAL_ROWS.to_string());
                 }
-                Self::inexact_correlated_body(input, rest, single, outer_distinct, rowid)
+                Self::inexact_correlated_body(
+                    input,
+                    rest,
+                    single,
+                    outer_distinct,
+                    rowid,
+                    empty_group,
+                )
             }
             BoundOp::Match { input, .. }
             | BoundOp::Unwind { input, .. }
@@ -1782,16 +2035,26 @@ impl Binder {
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
             | BoundOp::RowId { input, .. }
-            | BoundOp::Dijkstra { input, .. } => {
-                Self::inexact_correlated_body(input, rest, single, outer_distinct, rowid)
-            }
+            | BoundOp::Dijkstra { input, .. } => Self::inexact_correlated_body(
+                input,
+                rest,
+                single,
+                outer_distinct,
+                rowid,
+                empty_group,
+            ),
             BoundOp::Input { .. } => None,
             BoundOp::Union { arms, .. } => arms.iter().find_map(|a| {
-                Self::inexact_correlated_body(a, rest, single, outer_distinct, rowid)
+                Self::inexact_correlated_body(a, rest, single, outer_distinct, rowid, empty_group)
             }),
-            BoundOp::Call { input, .. } => {
-                Self::inexact_correlated_body(input, rest, single, outer_distinct, rowid)
-            }
+            BoundOp::Call { input, .. } => Self::inexact_correlated_body(
+                input,
+                rest,
+                single,
+                outer_distinct,
+                rowid,
+                empty_group,
+            ),
             BoundOp::Unit => None,
         }
     }

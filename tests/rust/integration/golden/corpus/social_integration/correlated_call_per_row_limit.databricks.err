@@ -1,1 +1,1 @@
-not supported: a CALL { } subquery with SKIP or LIMIT over several outer rows
+not supported: a CALL { } subquery with a per-row LIMIT in this SQL dialect (no LIMIT BY spelling)
