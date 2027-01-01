@@ -139,7 +139,11 @@ class TestStandardSchema:
             "RETURN DISTINCT neighbor.user_id, neighbor.name LIMIT 20",
             self.config.schema_name
         )
-        assert_sql_generated(result, "RECURSIVE", "user_follows")
+        # *1..2 is bounded at FLAT_MAX_HOPS=2 (#1099): flat vlp CTE arms
+        # with literal hop counts, not a recursive CTE.
+        assert_sql_generated(result, "WITH vlp_", "UNION ALL",
+                             "1 as hop_count", "2 as hop_count", "user_follows")
+        assert "RECURSIVE" not in result["generated_sql"]
 
     def test_return_type_function(self):
         result = query_sql_only(
@@ -434,7 +438,10 @@ class TestCompositeIDSchema:
             "RETURN DISTINCT dest.bank_id, dest.account_number LIMIT 20",
             self.config.schema_name
         )
-        assert_sql_generated(result, "RECURSIVE", "transfers")
+        # *1..2 bounded at FLAT_MAX_HOPS=2 (#1099): flat spelling as above.
+        assert_sql_generated(result, "WITH vlp_", "UNION ALL",
+                             "1 as hop_count", "2 as hop_count", "transfers")
+        assert "RECURSIVE" not in result["generated_sql"]
 
     def test_return_edge_properties(self):
         result = query_sql_only(
