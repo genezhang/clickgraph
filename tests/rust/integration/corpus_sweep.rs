@@ -46,7 +46,7 @@ use clickgraph::{
     server::bolt_protocol::id_mapper::IdMapper,
     server::query_context::{set_current_schema, with_query_context, QueryContext},
     sql_generator::SqlDialect,
-    translate::{translate_read, ReadOptions, TranslateError},
+    translate::{translate_read, translate_text_read, ReadOptions, TranslateError},
 };
 
 #[derive(Debug, serde::Deserialize)]
@@ -175,22 +175,14 @@ async fn try_render(
             || -> Result<String, String> {
                 set_current_schema(Arc::new(schema.clone()));
                 let cleaned = strip_comments(&cypher);
-                let (_rest, statement) =
-                    parse_cypher_statement(&cleaned).map_err(|e| format!("parse error: {e}"))?;
-                // The production read seam (every entry point translates
-                // here, with the query text: the bound plan).
-                translate_read(
-                    statement,
-                    &schema,
-                    ReadOptions {
-                        cypher: cleaned.to_string(),
-                        // The server's options (Neo4j-compat, Bolt's ids).
-                        neo4j_compat: Some(compat),
-                        id_mapper: compat.then(IdMapper::new),
-                        ..Default::default()
-                    },
-                )
-                .map(|t| {
+                let options = ReadOptions {
+                    cypher: cleaned.to_string(),
+                    // The server's options (Neo4j-compat, Bolt's ids).
+                    neo4j_compat: Some(compat),
+                    id_mapper: compat.then(IdMapper::new),
+                    ..Default::default()
+                };
+                let render = |t: clickgraph::translate::ReadTranslation| {
                     // The result's shape (how the rows are read: HTTP,
                     // Bolt), locked with its SQL as comment lines.
                     let shape: String = t
@@ -199,12 +191,26 @@ async fn try_render(
                         .map(|c| format!("\n-- column {}: {:?} {:?}", c.name, c.kind, c.columns))
                         .collect();
                     format!("{}{shape}", t.sql)
-                })
-                .map_err(|e| match e {
+                };
+                let map_err = |e: TranslateError| match e {
                     TranslateError::Invalid(e) => format!("query error: {e}"),
                     TranslateError::Unsupported(e) => format!("not supported: {e}"),
                     TranslateError::Internal(e) => format!("internal error: {e}"),
-                })
+                };
+                // The production read seam (every entry point translates
+                // here, with the query text: the bound plan). Text only the
+                // clause-list parser reads (S10b) goes through
+                // `translate_text_read`, as the handlers do.
+                match parse_cypher_statement(&cleaned) {
+                    Ok((_rest, statement)) => translate_read(statement, &schema, options)
+                        .map(render)
+                        .map_err(map_err),
+                    Err(e) => match translate_text_read(&cleaned, &schema, options) {
+                        Ok(Some(t)) => Ok(render(t)),
+                        Ok(None) => Err(format!("parse error: {e}")),
+                        Err(e) => Err(map_err(e)),
+                    },
+                }
             },
         ));
         match outcome {

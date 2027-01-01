@@ -1,27 +1,28 @@
-WITH RECURSIVE vlp_v1_path AS (
+WITH vlp_v1_path AS (
     SELECT 
         start_node.commentId as start_id,
-        end_node.commentId as end_id,
+        node_1.commentId as end_id,
         1 as hop_count,
         CAST(array() AS ARRAY<STRING>) as path_relationships,
-        array(start_node.commentId, end_node.commentId) as path_nodes,
+        array(start_node.commentId, node_1.commentId) as path_nodes,
         array(struct(rel.commentId, rel.replyOfCommentId)) as path_edges
     FROM ldbc.comment AS start_node
     JOIN ldbc.comment AS rel ON start_node.commentId = rel.commentId
-    JOIN ldbc.comment AS end_node ON rel.replyOfCommentId = end_node.commentId
+    JOIN ldbc.comment AS node_1 ON rel.replyOfCommentId = node_1.commentId
     UNION ALL
-    SELECT
-        vp.start_id,
-        end_node.commentId as end_id,
-        vp.hop_count + 1 as hop_count,
+    SELECT 
+        start_node.commentId as start_id,
+        node_2.commentId as end_id,
+        2 as hop_count,
         CAST(array() AS ARRAY<STRING>) as path_relationships,
-        concat(vp.path_nodes, array(end_node.commentId)) as path_nodes,
-        concat(vp.path_edges, array(struct(rel.commentId, rel.replyOfCommentId))) as path_edges
-    FROM vlp_v1_path vp
-    JOIN ldbc.comment AS rel ON vp.end_id = rel.commentId
-    JOIN ldbc.comment AS end_node ON rel.replyOfCommentId = end_node.commentId
-    WHERE vp.hop_count < 2
-      AND NOT array_contains(vp.path_edges, struct(rel.commentId, rel.replyOfCommentId))
+        array(start_node.commentId, node_1.commentId, node_2.commentId) as path_nodes,
+        array(struct(rel.commentId, rel.replyOfCommentId), struct(rel_2.commentId, rel_2.replyOfCommentId)) as path_edges
+    FROM ldbc.comment AS start_node
+    JOIN ldbc.comment AS rel ON start_node.commentId = rel.commentId
+    JOIN ldbc.comment AS node_1 ON rel.replyOfCommentId = node_1.commentId
+    JOIN ldbc.comment AS rel_2 ON node_1.commentId = rel_2.commentId
+    JOIN ldbc.comment AS node_2 ON rel_2.replyOfCommentId = node_2.commentId
+    WHERE NOT (struct(rel.commentId, rel.replyOfCommentId) = struct(rel_2.commentId, rel_2.replyOfCommentId))
 )
 SELECT 
       count(*) AS `c`

@@ -1,14 +1,14 @@
-WITH RECURSIVE vlp_v1_path AS (
+WITH vlp_v1_path AS (
     SELECT 
         start_node.user_id as start_id,
-        end_node.user_id as end_id,
+        node_1.user_id as end_id,
         1 as hop_count,
         CAST([] AS Array(String)) as path_relationships,
-        [start_node.user_id, end_node.user_id] as path_nodes,
+        [start_node.user_id, node_1.user_id] as path_nodes,
         [rel.follow_id] as path_edges
     FROM test_integration.users_test AS start_node
     JOIN test_integration.user_follows_test AS rel ON start_node.user_id = rel.follower_id
-    JOIN test_integration.users_test AS end_node ON rel.followed_id = end_node.user_id
+    JOIN test_integration.users_test AS node_1 ON rel.followed_id = node_1.user_id
     WHERE (start_node.user_id = 1)
 )
 SELECT 

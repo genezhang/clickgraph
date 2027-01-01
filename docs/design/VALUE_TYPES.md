@@ -168,12 +168,12 @@ LOWERED count is recorded in the PR and any drop is justified line-by-line.
   value of mixed or container kind go through one recursive key on ClickHouse
   (#1396, #1482, #1491, #1362), with a sortable form for ORDER BY.
   Three-valued list equality is T4e (§3a).
-- [ ] **T4d — mixed lists keep element kind and NULL** (#1573, #1574):
+- [x] **T4d — mixed lists keep element kind and NULL** (#1573, #1574):
   bool-and-number literal lists spell as `Array(Dynamic)`; an element
   unwound from a list that may hold a Variant keeps its plain Variant
   export, and only the consumers that miscount its NULL (`count`,
   `count(DISTINCT)`, `collect`, `toString`) spell present-only (§3a).
-  #1574 merged (#1624); #1573 in PR #1621 (parameters keep main's
+  #1574 merged (#1624), #1573 merged 2026-12-31 (#1621; parameters keep main's
   spelling; an unwound bool-and-number `NULL` element counts
   present-only, as a Variant's does).
 - [x] **T4e — three-valued list equality** (#1478): `=`/`<>`/`IN` of lists
@@ -182,10 +182,11 @@ LOWERED count is recorded in the PR and any drop is justified line-by-line.
   A NULL inside a list parameter of all numbers or all strings answers
   NULL where the server bound the value (#1664); unbound, empty, mixed,
   nested and boolean list parameters still compare as values.
-- [ ] **T4f — proved operands spell typed; unproved keep today's SQL**
+- [x] **T4f — proved operands spell typed; unproved keep today's SQL**
   (#1605): a lowering-side operand classifier types integer division and
   cross-type equality where *both* sides are proved, and leaves today's
-  SQL everywhere else (§1, §3a; implementation PR #1627).
+  SQL everywhere else (§1, §3a; #1627, merged 2026-12-31). Arithmetic on
+  whole-number floats runs in floats (#1625; #1660, merged 2026-12-31).
 - [x] **T4g — a key read off a list element of maps** (#1607): the read is
   typed where the list proves the key's type, plain where it does not,
   and guarded null-safe only where it would become a join key (§3a;
@@ -194,7 +195,8 @@ LOWERED count is recorded in the PR and any drop is justified line-by-line.
   value (#1474, §3a; #1628, merged 2026-12-29); typed NULL predicates on Databricks (#1414);
   embedded writes create typed columns (#1436; user 2026-12-29: the
   first value written sets an undeclared property's type, a later value of
-  another type is an error).
+  another type is an error; #1647 and #1670, merged 2026-12-31; #1665 is open
+  for values read from `UNWIND` or `MATCH`).
   Done on this row: a negated whole-number float in `[2^63, 2^64)` spells
   in scientific form so it does not wrap as UInt64 (#1606, PR #1620).
 

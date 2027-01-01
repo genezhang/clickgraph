@@ -159,8 +159,11 @@ fn the_corpus_lowers_on_databricks() {
 /// #1625: eight whole-float arithmetic corpus rows (+8), plus two
 /// list-element rows (UNWIND over a whole-float element; a list
 /// literal of whole floats) (+2).
-const LOWERED_CLICKHOUSE: usize = 1580;
-const LOWERED_DATABRICKS: usize = 1579;
+/// #1099: eleven `w6_vlp_*` rows (all lower on both dialects, as their
+/// recursive spellings did; no existing row changed status).
+/// #1585 slice 1: `ldbc_official/bi_bi_10` (in-query `subgraphNodes` CALL; +1 both dialects).
+const LOWERED_CLICKHOUSE: usize = 1592;
+const LOWERED_DATABRICKS: usize = 1591;
 
 /// The census of the corpus (not of `CENSUS_CORPUS`) lowers its dialect's
 /// count above.

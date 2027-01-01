@@ -1,6 +1,6 @@
 # Spec: Server Security (TLS, Audit Logging, RBAC, Secrets)
 
-Status: Wave 7 spec — decisions picked, implementation follows per feature (issues #1560–#1563; #1098 recheck §6).
+Status: implemented (2026-12-31): TLS #1655, audit #1656, RBAC #1657, secrets #1659 (issues #1560–#1563 closed). #1098 (§6) is open: its fix belongs in `chdb-rust` or a fork of its own, not in this repo (user 2026-12-31).
 Grounding: codebase at `1d1c4557` (branch `docs/wave7-server-security-spec`). Every `file:line`
 citation below was grep/read-verified at that HEAD. Planned home for all new code:
 `src/server/security.rs`, declared beside the other server modules (`src/server/mod.rs:30-43`)

@@ -1,6 +1,7 @@
 # Performance/memory #1397 #1335 #1099 (Wave 6)
 
-Status: DRAFT for implementation. Programme:
+Status: implemented (#1397 in #1652, #1335 in #1653, #1099 up to two hops in
+#1658; #1099 stays open for longer ranges). Programme:
 `docs/superpowers/specs/2026-12-24-clickgraph-open-issues-37-design.md`
 (W6 row, after correctness). Base: upstream/main `1d1c4557`, branch
 `docs/wave6-performance-spec`. One implementation PR per issue, each

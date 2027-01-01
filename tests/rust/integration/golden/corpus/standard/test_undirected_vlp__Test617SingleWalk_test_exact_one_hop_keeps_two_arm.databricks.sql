@@ -1,4 +1,4 @@
-WITH RECURSIVE v1_both AS (
+WITH v1_both AS (
 SELECT 
       e.follow_date AS `follow_date`, 
       e.follow_id AS `follow_id`, 
@@ -22,14 +22,14 @@ WHERE e.follower_id <> e.followed_id
 vlp_v1_path AS (
     SELECT 
         start_node.user_id as start_id,
-        end_node.user_id as end_id,
+        node_1.user_id as end_id,
         1 as hop_count,
         CAST(array() AS ARRAY<STRING>) as path_relationships,
-        array(start_node.user_id, end_node.user_id) as path_nodes,
+        array(start_node.user_id, node_1.user_id) as path_nodes,
         array(rel.follow_id) as path_edges
     FROM test_integration.users_test AS start_node
     JOIN v1_both AS rel ON start_node.user_id = rel.__cg_start_0
-    JOIN test_integration.users_test AS end_node ON rel.__cg_end_0 = end_node.user_id
+    JOIN test_integration.users_test AS node_1 ON rel.__cg_end_0 = node_1.user_id
 )
 SELECT 
       count(*) AS `count(*)`

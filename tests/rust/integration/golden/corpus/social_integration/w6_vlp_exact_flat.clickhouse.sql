@@ -1,0 +1,22 @@
+WITH vlp_v1_path AS (
+    SELECT 
+        start_node.user_id as start_id,
+        node_2.user_id as end_id,
+        2 as hop_count,
+        CAST([] AS Array(String)) as path_relationships,
+        [start_node.user_id, node_1.user_id, node_2.user_id] as path_nodes,
+        [rel.follow_id, rel_2.follow_id] as path_edges
+    FROM test_integration.users_test AS start_node
+    JOIN test_integration.user_follows_test AS rel ON start_node.user_id = rel.follower_id
+    JOIN test_integration.users_test AS node_1 ON rel.followed_id = node_1.user_id
+    JOIN test_integration.user_follows_test AS rel_2 ON node_1.user_id = rel_2.follower_id
+    JOIN test_integration.users_test AS node_2 ON rel_2.followed_id = node_2.user_id
+    WHERE NOT (rel.follow_id = rel_2.follow_id)
+)
+SELECT 
+      count(*) AS "count(*)"
+FROM vlp_v1_path AS v1
+JOIN test_integration.users_test AS v0 ON v1.start_id = v0.user_id
+JOIN test_integration.users_test AS v2 ON v1.end_id = v2.user_id
+
+-- column count(*): Value [("count(*)", "count(*)")]

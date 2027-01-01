@@ -826,6 +826,12 @@ mod tests {
             m.percentile_aggregate("t.x", "0.9", false),
             "try_element_at(array_sort(collect_list(t.x)), greatest(1, cast(ceil(0.9 * count(t.x)) as int)))"
         );
+        // #1585 slice 1: the `subgraphNodes` walk rides the shortest-path
+        // search spellings: INT depth, no early stop, no grouped step, no
+        // nested recursion on Spark.
+        let sp = m.shortest_path_search().expect("Spark search spellings");
+        assert_eq!(sp.depth, "INT");
+        assert!(!sp.stops_early && !sp.grouped_steps && !sp.nested_recursion);
     }
 
     /// #1068 remainder (Spark amendment): flag-on `toString(datetime)` trims

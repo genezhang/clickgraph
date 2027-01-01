@@ -1,1 +1,1 @@
-parse error: Parsing Failure: OpenCypherParsingError { errors: [("CALL { WITH x UNWIND [1, 2] AS y RETURN y, count(*) AS c } RETURN x, y, c", "Unexpected tokens after query"), ("CALL { WITH x UNWIND [1, 2] AS y RETURN y, count(*) AS c } RETURN x, y, c", "Unparsed input")] }
+not supported: a CALL { } subquery that aggregates over several outer rows that may repeat

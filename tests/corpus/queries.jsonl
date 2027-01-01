@@ -1665,3 +1665,14 @@
 {"cypher": "RETURN 1e18 / 2", "name": "whole_float_division", "schema": "social_integration"}
 {"cypher": "UNWIND [1e18] AS x RETURN x * 100 AS v", "name": "whole_float_unwind_list_mul", "schema": "social_integration"}
 {"cypher": "RETURN [1e18, 1.0, 100.5] AS v", "name": "whole_float_list_literal", "schema": "social_integration"}
+{"cypher": "MATCH (a:User)-[:FOLLOWS*1..3]->(b:User) RETURN count(*)", "name": "w6_vlp_range_flat", "schema": "social_integration"}
+{"cypher": "MATCH (a:User)-[:FOLLOWS*2]->(b:User) RETURN count(*)", "name": "w6_vlp_exact_flat", "schema": "social_integration"}
+{"cypher": "MATCH (a:User)-[:FOLLOWS*0..2]->(b:User) RETURN count(*)", "name": "w6_vlp_zero_range_flat", "schema": "social_integration"}
+{"cypher": "MATCH (a:User)-[:FOLLOWS*1..2]-(b:User) RETURN count(*)", "name": "w6_vlp_undirected_range_flat", "schema": "social_integration"}
+{"cypher": "MATCH (a:User {user_id: 1})<-[:FOLLOWS*1..3]-(b:User) RETURN count(*)", "name": "w6_vlp_backward_range_flat", "schema": "social_integration"}
+{"cypher": "MATCH p=(a:User)-[:FOLLOWS*1..2]->(b:User) RETURN p", "name": "w6_vlp_range_value_flat", "schema": "social_integration"}
+{"cypher": "MATCH (a:User) OPTIONAL MATCH (a)-[:FOLLOWS*1..2]->(b:User) RETURN count(*)", "name": "w6_vlp_optional_range_recursive", "schema": "social_integration"}
+{"cypher": "MATCH (a:User)-[:FOLLOWS*1..2]->(b:User)-[:FOLLOWS]->(c:User) RETURN count(*)", "name": "w6_vlp_adjacent_range_recursive", "schema": "social_integration"}
+{"cypher": "MATCH (a:User)-[:FOLLOWS*1..2]->(a) RETURN count(*)", "name": "w6_vlp_closed_range_recursive", "schema": "social_integration"}
+{"cypher": "MATCH (a:Account)-[:TRANSFERRED*1..2]->(b:Account) WHERE a.bank_id = 'B001' AND a.account_number = 'ACC001' RETURN count(*)", "name": "w6_vlp_range_flat_composite", "schema": "composite_id"}
+{"cypher": "MATCH (a:Object)-[:PARENT*1..2]->(b:Object) RETURN count(*)", "name": "w6_vlp_fk_range_flat", "schema": "fk_edge_self_ref"}
