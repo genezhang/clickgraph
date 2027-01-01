@@ -427,6 +427,19 @@ pub fn fetch_is_complete(fetch: &ReplayFetch) -> bool {
     fetch.total_rows as usize == fetch.fetched && fetch.vanished == 0
 }
 
+/// The newest stamp in a fetch, whatever bucket its row is in (0: no rows).
+fn newest_stamp(fetch: &ReplayFetch) -> u64 {
+    fetch
+        .restorable
+        .iter()
+        .chain(&fetch.future_versioned)
+        .chain(&fetch.unknown_source)
+        .chain(&fetch.invalid_name)
+        .map(|row| row.registered_at_ms)
+        .max()
+        .unwrap_or(0)
+}
+
 /// What one refresh cycle should change in memory (pure — unit-tested).
 #[derive(Debug, Default)]
 pub struct RefreshPlan {
@@ -884,6 +897,14 @@ impl ClickhouseSchemaStore {
                 Err(actual) => current = actual,
             }
         }
+    }
+
+    /// Keep this process's next stamps above every stamp seen in the store.
+    /// Another replica's clock can be ahead; without this, a row written here
+    /// afterwards would carry a lower stamp and lose to the older row, while
+    /// the caller is told it was persisted.
+    fn raise_registered_at_floor(&self, seen: u64) {
+        self.registered_at_floor.fetch_max(seen, Ordering::Relaxed);
     }
 
     // ------------------------------------------------------- refresh tracker
@@ -1717,12 +1738,16 @@ pub async fn refresh_once(
     let Some(store) = app_state.schema_store.clickhouse_store() else {
         return Ok(());
     };
+    // Before the fetch: a schema registered while it runs is not in the
+    // fetched rows, and must not look like one that was deleted.
+    let applied = store.applied_snapshot().await;
     let fetch = store
         .load_replay_rows(
             config.schema_replay_max_rows,
             config.schema_replay_max_bytes,
         )
         .await?;
+    store.raise_registered_at_floor(newest_stamp(&fetch));
     let complete = fetch_is_complete(&fetch);
     if !complete {
         log::warn!(
@@ -1737,7 +1762,6 @@ pub async fn refresh_once(
         .await
         .into_iter()
         .collect();
-    let applied = store.applied_snapshot().await;
     let configured = store.configured_snapshot().await;
     let plan = plan_refresh(&applied, &configured, &live, &fetch);
 
@@ -1794,15 +1818,10 @@ pub async fn refresh_once(
     let mut n_removed = 0usize;
     for name in &plan.remove {
         let _gate = app_state.schema_registry_gate.clone().lock_owned().await;
-        // Re-check under the gate: still Live-applied, not configured, and
-        // still live (a local load since the fetch would have updated the
-        // tracker to the new stamp AND its store write made the name
-        // present again — either way the marker no longer says Live(old)
-        // for a name the store still holds under a newer row, and the
-        // next cycle's fetch reconciles the rest).
-        let applied_now = store.applied_snapshot().await;
-        let still_live_applied = matches!(applied_now.get(name), Some(AppliedStamp::Live(_)));
-        if !still_live_applied || configured.contains(name) {
+        // Re-check under the gate: the plan holds only for the registration
+        // it was made for. A load or delete here since then has changed the
+        // stamp, and the next cycle decides about that one.
+        if store.applied_snapshot().await.get(name) != applied.get(name) {
             continue;
         }
         match graph_catalog::remove_schema(name).await {
@@ -3484,6 +3503,72 @@ mod mutation_tests {
             Ok(Json(value)) => Ok(value),
             Err((status, Json(value))) => Err((status, value)),
         }
+    }
+
+    #[tokio::test]
+    async fn a_schema_registered_while_a_refresh_reads_the_store_stays_registered() {
+        ensure_globals().await;
+        let fake = FakeClickHouse::spawn().await;
+        let app = app_state(fake.client(), None, persisted_config());
+        let (before, during) = (unique_name("before"), unique_name("during"));
+        register(&app, &before).await;
+
+        // The refresh has read which rows there are, and waits for their
+        // payloads, when the second schema is registered.
+        fake.set_hang_on("SELECT name, registered_at_ms, payload");
+        let refreshing = tokio::spawn({
+            let app = app.clone();
+            async move { refresh_once(&app, &app.config).await }
+        });
+        fake.wait_for("the payload read", Duration::from_secs(10), |reqs| {
+            reqs.iter()
+                .any(|r| r.sql.contains("SELECT name, registered_at_ms, payload"))
+        })
+        .await;
+        register(&app, &during).await;
+        fake.release();
+        refreshing.await.expect("joins").expect("refreshes");
+
+        for name in [&before, &during] {
+            assert!(
+                graph_catalog::schema_exists(name).await,
+                "'{name}' is registered here and stored: a refresh must keep it"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_overwrite_here_outranks_a_row_from_a_replica_whose_clock_is_ahead() {
+        ensure_globals().await;
+        let fake = FakeClickHouse::spawn().await;
+        let app = app_state(fake.client(), None, persisted_config());
+        // This process has seeded its stamps before the other row appears.
+        register(&app, &unique_name("seeds-the-floor")).await;
+        let name = unique_name("skewed");
+        let ahead = Registration::now_ms() + 3_600_000;
+        fake.shared.rows.lock().unwrap().push(Registration {
+            payload: tiny_yaml(&name),
+            ..stored_row(&name, ahead)
+        });
+        refresh_once(&app, &app.config).await.expect("refreshes");
+
+        register(&app, &name).await;
+        let stored = fake.rows_snapshot();
+        let row = stored.iter().find(|r| r.name == name).expect("stored");
+        assert!(
+            row.registered_at_ms > ahead,
+            "the overwrite must replace the older row, not lose to it"
+        );
+    }
+
+    /// Register a schema the way `POST /schemas/load` does.
+    async fn register(app: &Arc<AppState>, name: &str) {
+        let body = body_json(
+            load_schema_handler(State(app.clone()), Json(load_request(name, None))).await,
+        )
+        .await
+        .expect("load 200");
+        assert_eq!(body["persisted"], serde_json::json!(true), "{body}");
     }
 
     #[tokio::test]
