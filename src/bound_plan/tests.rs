@@ -66,6 +66,7 @@ fn matches(op: &BoundOp) -> Vec<&BoundOp> {
             | BoundOp::Call { input, .. }
             | BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
+            | BoundOp::RowId { input, .. }
             | BoundOp::Dijkstra { input, .. } => cur = input,
             BoundOp::Input { .. } | BoundOp::Union { .. } => break,
         }
@@ -132,6 +133,7 @@ fn has_call(op: &BoundOp) -> bool {
         | BoundOp::Limit { input, .. }
         | BoundOp::ProjectGraph { input, .. }
         | BoundOp::DropGraph { input, .. }
+        | BoundOp::RowId { input, .. }
         | BoundOp::Dijkstra { input, .. } => has_call(input),
         BoundOp::Union { arms, .. } => arms.iter().any(has_call),
         BoundOp::Unit | BoundOp::Input { .. } => false,
@@ -162,14 +164,48 @@ fn a_correlated_call_keeps_the_outer_names_after_it() {
         CALL { WITH x RETURN x, count(*) AS c } RETURN x, y, c");
 }
 
+/// Whether a `RowId` operator is anywhere in the plan.
+fn has_rowid(op: &BoundOp) -> bool {
+    match op {
+        BoundOp::RowId { .. } => true,
+        BoundOp::Match { input, .. }
+        | BoundOp::Unwind { input, .. }
+        | BoundOp::Project { input, .. }
+        | BoundOp::Sort { input, .. }
+        | BoundOp::Filter { input, .. }
+        | BoundOp::Skip { input, .. }
+        | BoundOp::Limit { input, .. }
+        | BoundOp::ProjectGraph { input, .. }
+        | BoundOp::DropGraph { input, .. }
+        | BoundOp::Dijkstra { input, .. } => has_rowid(input),
+        BoundOp::Call { input, plan, .. } => has_rowid(input) || has_rowid(plan),
+        BoundOp::Union { arms, .. } => arms.iter().any(has_rowid),
+        BoundOp::Unit | BoundOp::Input { .. } => false,
+    }
+}
+
 #[test]
-fn a_correlated_call_refuses_duplicate_outer_rows_under_an_aggregate() {
+fn a_correlated_call_over_duplicate_outer_rows_carries_a_row_number() {
     // Neo4j evaluates the body once per row: two `x` rows are two groups of
-    // `y`, four rows; inlining groups by `x` and folds them into two.
-    unsupported(
-        "UNWIND [1, 1] AS x CALL { WITH x UNWIND [1, 2] AS y \
-         RETURN y, count(*) AS c } RETURN x, y, c",
+    // `y`, four rows. Grouping by `x` alone would fold them into two, so
+    // the body is rebound over a synthetic per-row number (dropped after).
+    let s = ok("UNWIND [1, 1] AS x CALL { WITH x UNWIND [1, 2] AS y \
+         RETURN y, count(*) AS c } RETURN x, y, c");
+    assert!(has_rowid(&s.plan), "{:?}", s.plan);
+    // The row number is not in the outer scope after the CALL.
+    assert_eq!(
+        bind(
+            "UNWIND [1, 1] AS x CALL { WITH x UNWIND [1, 2] AS y \
+             RETURN y, count(*) AS c } RETURN __cg_call_row"
+        ),
+        Err(BindError::UndefinedVariable("__cg_call_row".to_string()))
     );
+}
+
+#[test]
+fn a_correlated_call_distinct_over_several_rows_carries_a_row_number() {
+    let s = ok("UNWIND [1, 2] AS x CALL { WITH x RETURN DISTINCT x AS y } RETURN x, y");
+    assert!(has_rowid(&s.plan), "{:?}", s.plan);
 }
 
 #[test]
@@ -281,14 +317,29 @@ fn a_call_subquery_with_union_aggregates_per_outer_row() {
     ok("UNWIND [1, 2] AS x WITH collect(x) AS xs \
         CALL { WITH xs UNWIND xs AS x RETURN count(*) AS c UNION ALL WITH xs RETURN 0 AS c } \
         RETURN c");
-    // Several: such an arm would fold them together.
-    assert!(matches!(
-        bind(
-            "UNWIND [1, 2] AS x CALL { WITH x UNWIND [1, 2] AS y RETURN count(*) AS c \
-             UNION ALL WITH x RETURN 0 AS c } RETURN c"
-        ),
-        Err(BindError::Unsupported(m)) if m.contains("aggregates over several outer rows")
-    ));
+    // Several: such an arm would fold them together, so it is rebound with
+    // a per-row number carried by every arm, which it groups by instead,
+    // wherever in the arm the aggregate is.
+    for arm in [
+        "RETURN y, count(*) AS c",
+        "RETURN x AS y, count(*) AS c",
+        "WITH y, count(*) AS c RETURN y, c",
+        "WITH x, y, count(*) AS c RETURN y, c",
+    ] {
+        let s = ok(&format!(
+            "UNWIND [1, 2] AS x CALL {{ WITH x UNWIND [1, 2] AS y {arm} \
+             UNION ALL WITH x RETURN 0 AS y, 0 AS c }} RETURN y, c"
+        ));
+        assert!(has_rowid(&s.plan), "{arm}: {:?}", s.plan);
+    }
+    // With no grouping key an outer row that matches nothing is still one
+    // row (count 0), which grouping by the row number has none of.
+    for arm in ["RETURN count(*) AS c", "WITH count(*) AS c RETURN c"] {
+        unsupported(&format!(
+            "UNWIND [1, 9] AS x CALL {{ WITH x MATCH (u:User) WHERE u.user_id = x {arm} \
+             UNION ALL WITH x RETURN 0 AS c }} RETURN c"
+        ));
+    }
 }
 
 #[test]
@@ -310,11 +361,15 @@ fn a_call_subquery_with_union_distinct_needs_one_outer_row() {
 
 #[test]
 fn a_call_subquery_with_union_arm_paging_needs_one_outer_row() {
-    // `DISTINCT`, `SKIP` and `LIMIT` in an arm see all the outer rows at
-    // once, not one row's rows.
-    for q in [
+    // A carried row number makes an arm's `DISTINCT` per outer row (the
+    // retry in the CALL arm); `SKIP` and `LIMIT` still see all the outer
+    // rows at once, not one row's rows, and stay refused.
+    let s = ok(
         "UNWIND [1, 1] AS x CALL { WITH x RETURN DISTINCT 5 AS c UNION ALL WITH x RETURN 6 AS c } \
          RETURN c",
+    );
+    assert!(has_rowid(&s.plan), "{:?}", s.plan);
+    for q in [
         "UNWIND [1, 2, 3] AS x \
          CALL { WITH x RETURN x AS y ORDER BY y DESC LIMIT 1 UNION ALL WITH x RETURN 0 AS y } \
          RETURN y",
@@ -987,44 +1042,40 @@ fn subquery_scoping_rules() {
 #[test]
 fn a_correlated_call_proves_outer_rows_distinct_as_cypher_compares_them() {
     // Each pair is one value to Cypher and to the inlined GROUP BY, which
-    // folds the two outer rows (Neo4j: four rows of count 1; folded: two of
-    // count 2), so the aggregate must be refused.
+    // would fold the two outer rows (Neo4j: four rows of count 1; folded:
+    // two of count 2). Distinctness is no longer needed to prove the
+    // inlining exact: such a body is rebound over a per-row number.
+    // (ClickHouse also holds a boolean and a number in one column as one
+    // value, #1573, at any depth: the same folding, the same retry.)
     for outer in [
         "[1, 1.0]",
         "[{a: 1, b: 2}, {b: 2, a: 1}]",
         "[[1, 2], [1, 2.0]]",
         "[{a: 1}, {a: 1.0}]",
-    ] {
-        unsupported(&format!(
-            "UNWIND {outer} AS x CALL {{ WITH x UNWIND [1, 2] AS y \
-             RETURN y, count(*) AS c }} RETURN y, c"
-        ));
-    }
-    // ClickHouse holds a boolean and a number in one column as one value
-    // (#1573): not proven distinct either, at any depth.
-    for outer in [
         "[true, 1]",
         "[true, 2]",
         "[[true], [2]]",
         "[{a: true}, {a: 2}]",
     ] {
-        unsupported(&format!(
+        let s = ok(&format!(
             "UNWIND {outer} AS x CALL {{ WITH x UNWIND [1, 2] AS y \
              RETURN y, count(*) AS c }} RETURN y, c"
         ));
+        assert!(has_rowid(&s.plan), "{outer}: {:?}", s.plan);
     }
-    // Distinct values stay proven, a boolean and a number under different
-    // keys included.
+    // Distinct values stay proven (a boolean and a number under different
+    // keys included) and bind on the first attempt, with no row number.
     for outer in [
         "[1, 2.5]",
         "['1', '2']",
         "[{a: true, b: 1}, {a: false, b: 2}]",
         "[{a: 1, b: 2}, {a: 2, b: 1}]",
     ] {
-        ok(&format!(
+        let s = ok(&format!(
             "UNWIND {outer} AS x CALL {{ WITH x UNWIND [1, 2] AS y \
              RETURN y, count(*) AS c }} RETURN y, c"
         ));
+        assert!(!has_rowid(&s.plan), "{outer}: {:?}", s.plan);
     }
 }
 
@@ -1178,7 +1229,8 @@ fn host_ops(op: &BoundOp) -> Vec<&BoundOp> {
             | BoundOp::Filter { input, .. }
             | BoundOp::Skip { input, .. }
             | BoundOp::Limit { input, .. }
-            | BoundOp::Call { input, .. } => cur = input,
+            | BoundOp::Call { input, .. }
+            | BoundOp::RowId { input, .. } => cur = input,
             BoundOp::ProjectGraph { input, .. }
             | BoundOp::DropGraph { input, .. }
             | BoundOp::Dijkstra { input, .. } => {

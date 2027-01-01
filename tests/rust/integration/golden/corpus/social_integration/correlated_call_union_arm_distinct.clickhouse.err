@@ -1,1 +1,0 @@
-not supported: a CALL { } subquery with UNION whose arm is DISTINCT over several outer rows
