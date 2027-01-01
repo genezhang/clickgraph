@@ -3010,6 +3010,40 @@ impl Lowerer<'_> {
                     else_expr: Some(Box::new(value)),
                 })))
             }
+            // #1696: a `Variant` NULL compared plainly is a value on 25.8
+            // (`e <> 'a'` true where `e` is NULL) and refused on 26.7, so
+            // an equality over a variant-unwound element is NULL where the
+            // element is and the plain comparison elsewhere (live-proved
+            // 25.8; 26.7 keeps its loud refusal, no regression).
+            O::Equal | O::NotEqual
+                if (self.is_variant_unwound(a) || self.is_variant_unwound(b))
+                    && !nullish(a)
+                    && !nullish(b) =>
+            {
+                let operands = [self.expr(a, items)?, self.expr(b, items)?];
+                let mut nulls = Vec::new();
+                if self.is_variant_unwound(a) {
+                    nulls.push(RenderExpr::OperatorApplicationExp(OperatorApplication {
+                        operator: O::IsNull,
+                        operands: vec![operands[0].clone()],
+                    }));
+                }
+                if self.is_variant_unwound(b) {
+                    nulls.push(RenderExpr::OperatorApplicationExp(OperatorApplication {
+                        operator: O::IsNull,
+                        operands: vec![operands[1].clone()],
+                    }));
+                }
+                let plain = RenderExpr::OperatorApplicationExp(OperatorApplication {
+                    operator: op.operator,
+                    operands: operands.into_iter().collect(),
+                });
+                Ok(Some(RenderExpr::Case(RenderCase {
+                    expr: None,
+                    when_then: vec![(super::or_all(nulls), RenderExpr::Literal(Literal::Null))],
+                    else_expr: Some(Box::new(plain)),
+                })))
+            }
             O::LessThan | O::GreaterThan | O::LessThanEqual | O::GreaterThanEqual
                 if apart(a, b) || disjoint(a, b) =>
             {
@@ -5094,7 +5128,7 @@ impl Lowerer<'_> {
         // read it as NULL already; an ordered `collect()` already
         // conditions on `NOT isNull` below.
         if let (Some(arg), "count" | "collect") = (arg, name.as_str()) {
-            if self.is_variant_unwound(arg) {
+            if self.is_variant_unwound_counted(arg) {
                 let m = current_function_mapper();
                 if name == "count" {
                     let value = render_expr_to_sql_plain(&self.expr(arg, items)?);
