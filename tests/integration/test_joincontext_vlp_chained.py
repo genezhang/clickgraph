@@ -171,8 +171,14 @@ class TestJoinContextVLPOnlyPatterns:
         
         assert "generated_sql" in result
         sql = result["generated_sql"]
-        assert "WITH RECURSIVE" in sql
-        
+        # *1..2 is bounded at FLAT_MAX_HOPS=2 (#1099): a flat vlp CTE with
+        # one UNION ALL arm per hop count, not a recursive CTE.
+        assert "WITH vlp_v1_path AS (" in sql
+        assert "WITH RECURSIVE" not in sql
+        assert "1 as hop_count" in sql
+        assert "2 as hop_count" in sql
+        assert "NOT (rel.follow_id = rel_2.follow_id)" in sql
+
     def test_vlp_with_aggregation(self):
         """VLP pattern with aggregation on endpoint."""
         query = """
@@ -184,9 +190,28 @@ class TestJoinContextVLPOnlyPatterns:
         
         assert "generated_sql" in result
         sql = result["generated_sql"]
-        assert "WITH RECURSIVE" in sql
+        # Same flat *1..2 spelling as test_vlp_simple (#1099).
+        assert "WITH vlp_v1_path AS (" in sql
+        assert "WITH RECURSIVE" not in sql
+        assert "1 as hop_count" in sql
+        assert "2 as hop_count" in sql
+        assert sql.count("UNION ALL") == 1
         # count can be lowercase in ClickHouse SQL
         assert "count" in sql.lower()
+
+    def test_vlp_beyond_flat_bound_stays_recursive(self):
+        """Boundary pin (#1099): ranges past FLAT_MAX_HOPS=2 -- a finite
+        *1..3 and an unbounded *2.. -- stay a recursive CTE."""
+        for query in [
+            "MATCH (u1:User)-[:FOLLOWS*1..3]->(u2:User) "
+            "WHERE u1.user_id = 1 RETURN u2.user_id LIMIT 10",
+            "MATCH (u1:User)-[:FOLLOWS*2..]->(u2:User) "
+            "WHERE u1.user_id = 1 RETURN u2.user_id LIMIT 10",
+        ]:
+            result = query_api(query, sql_only=True)
+            assert "generated_sql" in result, result
+            sql = result["generated_sql"]
+            assert "WITH RECURSIVE vlp_" in sql, sql[:300]
 
 
 class TestJoinContextFixedLengthChained:
