@@ -71,6 +71,17 @@ static FIXTURE: LazyLock<&'static SharedFixture> = LazyLock::new(|| {
     )
     .expect("write follows.csv");
 
+    // `Doc` hides row 2, the nearest to [1, 0] and the best text match.
+    let docs_csv = dir.path().join("docs.csv");
+    std::fs::write(
+        &docs_csv,
+        "doc_id,title,embedding,hidden\n\
+         1,graph database intro,\"[0.9,0.1]\",0\n\
+         2,graph database,\"[1.0,0.0]\",1\n\
+         3,graph theory,\"[0.5,0.5]\",0\n",
+    )
+    .expect("write docs.csv");
+
     let schema_yaml = format!(
         r#"name: chdb_e2e
 graph_schema:
@@ -85,6 +96,24 @@ graph_schema:
         name: full_name
         age: age
         country: country
+    - label: Doc
+      database: default
+      table: docs
+      node_id: doc_id
+      filter: "hidden = 0"
+      source: "table_function:file('{docs}', 'CSVWithNames', 'doc_id UInt32, title String, embedding Array(Float32), hidden UInt8')"
+      property_mappings:
+        doc_id: doc_id
+        title: title
+        embedding: embedding
+  vector_indexes:
+    - name: doc_vectors
+      label: Doc
+      property: embedding
+  fulltext_indexes:
+    - name: doc_text
+      label: Doc
+      properties: [title]
   edges:
     - type: FOLLOWS
       database: default
@@ -99,6 +128,7 @@ graph_schema:
 "#,
         users = users_csv.display(),
         follows = follows_csv.display(),
+        docs = docs_csv.display(),
     );
 
     let schema_path = dir.path().join("schema.yaml");
@@ -312,4 +342,25 @@ fn chdb_export_to_sql_parquet() {
 
     assert!(sql.contains("/tmp/out.parquet"), "SQL: {}", sql);
     assert!(sql.to_uppercase().contains("PARQUET"), "SQL: {}", sql);
+}
+
+/// #1683: the searches return only rows the schema's `filter:` shows, and a
+/// hidden row takes no place in the top K.
+#[test]
+fn chdb_index_searches_respect_the_schema_filter() {
+    let Some(conn) = conn() else { return };
+    for call in [
+        "CALL db.index.vector.queryNodes('doc_vectors', 1, [1.0, 0.0])",
+        "CALL db.index.fulltext.queryNodes('doc_text', 'graph database')",
+    ] {
+        let result = conn.query(call).expect("search");
+        let id = result
+            .get_column_names()
+            .iter()
+            .position(|c| c == "doc_id")
+            .expect("doc_id column");
+        let ids: Vec<String> = result.map(|row| row[id].to_string()).collect();
+        assert_eq!(ids[0], "1", "{call}: {ids:?}");
+        assert!(!ids.contains(&"2".to_string()), "{call}: {ids:?}");
+    }
 }

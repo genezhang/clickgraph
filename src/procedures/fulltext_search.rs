@@ -20,6 +20,7 @@
 //! LIMIT 100
 //! ```
 
+use super::search_args::{self, Parameters};
 use crate::graph_catalog::graph_schema::{FulltextIndexConfig, GraphSchema};
 use crate::open_cypher_parser::ast::Expression;
 
@@ -46,7 +47,10 @@ pub struct FulltextSearchArgs {
 ///
 /// Expected: `db.index.fulltext.queryNodes('index-name', 'search text')`
 /// Optional third arg for limit: `db.index.fulltext.queryNodes('index-name', 'search text', 50)`
-pub fn parse_fulltext_search_args(args: &[&Expression<'_>]) -> Result<FulltextSearchArgs, String> {
+pub fn parse_fulltext_search_args(
+    args: &[&Expression<'_>],
+    parameters: Option<&Parameters>,
+) -> Result<FulltextSearchArgs, String> {
     if args.len() < 2 {
         return Err(format!(
             "Fulltext search requires at least 2 arguments (indexName, queryString), got {}",
@@ -54,20 +58,14 @@ pub fn parse_fulltext_search_args(args: &[&Expression<'_>]) -> Result<FulltextSe
         ));
     }
 
-    // Arg 1: index name (string literal)
-    let index_name = extract_string_literal(args[0], "index name")?;
-
-    // Arg 2: query text (string literal)
-    let query_text = extract_string_literal(args[1], "query string")?;
+    let index_name = search_args::string(args[0], parameters, "index name")?;
+    let query_text = search_args::string(args[1], parameters, "query string")?;
     if query_text.trim().is_empty() {
         return Err("queryString must not be empty".to_string());
     }
-
-    // Arg 3 (optional): limit
-    let limit = if args.len() >= 3 {
-        extract_integer_literal(args[2])?
-    } else {
-        DEFAULT_LIMIT
+    let limit = match args.get(2) {
+        Some(limit) => search_args::count(limit, parameters, "limit")?,
+        None => DEFAULT_LIMIT,
     };
 
     Ok(FulltextSearchArgs {
@@ -86,7 +84,7 @@ pub fn parse_fulltext_search_args(args: &[&Expression<'_>]) -> Result<FulltextSe
 pub fn build_fulltext_search_sql(
     args: &FulltextSearchArgs,
     index_config: &FulltextIndexConfig,
-) -> String {
+) -> Result<String, String> {
     let escaped_query = escape_sql_string(&args.query_text);
 
     match index_config.analyzer.as_str() {
@@ -101,14 +99,16 @@ fn build_standard_sql(
     args: &FulltextSearchArgs,
     config: &FulltextIndexConfig,
     escaped_query: &str,
-) -> String {
+) -> Result<String, String> {
     let score_expr = build_ngram_score_expr(&config.columns, escaped_query);
     let filter_expr = build_multi_search_filter(&config.columns, &args.query_text);
+    let (from, rows) = super::searched_rows(&config.table, config.filter.as_ref())?;
+    let filter = rows.map(|r| format!(" AND {r}")).unwrap_or_default();
 
-    format!(
-        "SELECT *, {} AS score FROM {} WHERE {} ORDER BY score DESC LIMIT {}",
-        score_expr, config.table, filter_expr, args.limit,
-    )
+    Ok(format!(
+        "SELECT *, {} AS score FROM {} WHERE {}{} ORDER BY score DESC LIMIT {}",
+        score_expr, from, filter_expr, filter, args.limit,
+    ))
 }
 
 /// Ngram analyzer: ngramDistance scoring without pre-filter (pure fuzzy)
@@ -116,13 +116,16 @@ fn build_ngram_sql(
     args: &FulltextSearchArgs,
     config: &FulltextIndexConfig,
     escaped_query: &str,
-) -> String {
+) -> Result<String, String> {
     let score_expr = build_ngram_score_expr(&config.columns, escaped_query);
 
-    format!(
-        "SELECT * FROM (SELECT *, {} AS score FROM {}) WHERE score > 0 ORDER BY score DESC LIMIT {}",
-        score_expr, config.table, args.limit,
-    )
+    let (from, rows) = super::searched_rows(&config.table, config.filter.as_ref())?;
+    let filter = rows.map(|r| format!(" WHERE {r}")).unwrap_or_default();
+
+    Ok(format!(
+        "SELECT * FROM (SELECT *, {} AS score FROM {}{}) WHERE score > 0 ORDER BY score DESC LIMIT {}",
+        score_expr, from, filter, args.limit,
+    ))
 }
 
 /// Exact analyzer: hasToken for exact word matching
@@ -130,13 +133,15 @@ fn build_exact_sql(
     args: &FulltextSearchArgs,
     config: &FulltextIndexConfig,
     _escaped_query: &str,
-) -> String {
+) -> Result<String, String> {
     let filter_expr = build_has_token_filter(&config.columns, &args.query_text);
+    let (from, rows) = super::searched_rows(&config.table, config.filter.as_ref())?;
+    let filter = rows.map(|r| format!(" AND {r}")).unwrap_or_default();
 
-    format!(
-        "SELECT *, 1.0 AS score FROM {} WHERE {} LIMIT {}",
-        config.table, filter_expr, args.limit,
-    )
+    Ok(format!(
+        "SELECT *, 1.0 AS score FROM {} WHERE {}{} LIMIT {}",
+        from, filter_expr, filter, args.limit,
+    ))
 }
 
 /// Build ngramDistance-based score expression across multiple columns.
@@ -258,47 +263,10 @@ fn escape_sql_string(s: &str) -> String {
     s.replace('\\', "\\\\").replace('\'', "\\'")
 }
 
-fn extract_string_literal(expr: &Expression<'_>, param_name: &str) -> Result<String, String> {
-    match expr {
-        Expression::Literal(lit) => match lit {
-            crate::open_cypher_parser::ast::Literal::String(s) => Ok(s.to_string()),
-            other => Err(format!(
-                "Expected string literal for {}, got {:?}",
-                param_name, other
-            )),
-        },
-        other => Err(format!(
-            "Expected string literal for {}, got {:?}",
-            param_name, other
-        )),
-    }
-}
-
-fn extract_integer_literal(expr: &Expression<'_>) -> Result<u64, String> {
-    match expr {
-        Expression::Literal(lit) => match lit {
-            crate::open_cypher_parser::ast::Literal::Integer(n) => {
-                if *n <= 0 {
-                    Err(format!("limit must be positive, got {}", n))
-                } else {
-                    Ok(*n as u64)
-                }
-            }
-            other => Err(format!(
-                "Expected integer literal for limit, got {:?}",
-                other
-            )),
-        },
-        other => Err(format!(
-            "Expected integer literal for limit, got {:?}",
-            other
-        )),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::graph_catalog::filter_parser::SchemaFilter;
     use crate::graph_catalog::graph_schema::FulltextIndexConfig;
 
     fn make_config(columns: Vec<&str>, analyzer: &str) -> FulltextIndexConfig {
@@ -308,7 +276,41 @@ mod tests {
             properties: columns.iter().map(|c| c.to_string()).collect(),
             columns: columns.iter().map(|c| c.to_string()).collect(),
             table: "db.articles".to_string(),
+            filter: None,
             analyzer: analyzer.to_string(),
+        }
+    }
+
+    /// #1683: each analyzer searches only the rows the schema shows.
+    #[test]
+    fn a_schema_filter_applies_before_the_limit() {
+        let args = FulltextSearchArgs {
+            index_name: "test-index".to_string(),
+            query_text: "graph".to_string(),
+            limit: 10,
+        };
+        for (analyzer, expected) in [
+            (
+                "standard",
+                "FROM db.articles AS __cg_node WHERE \
+                 multiSearchAnyCaseInsensitive(title, ['graph']) AND ((__cg_node.hidden = 0)) \
+                 ORDER BY score DESC LIMIT 10",
+            ),
+            (
+                "ngram",
+                "FROM db.articles AS __cg_node WHERE ((__cg_node.hidden = 0))) \
+                 WHERE score > 0 ORDER BY score DESC LIMIT 10",
+            ),
+            (
+                "exact",
+                "FROM db.articles AS __cg_node WHERE hasToken(lower(title), 'graph') \
+                 AND ((__cg_node.hidden = 0)) LIMIT 10",
+            ),
+        ] {
+            let mut config = make_config(vec!["title"], analyzer);
+            config.filter = Some(SchemaFilter::new("hidden = 0").unwrap());
+            let sql = build_fulltext_search_sql(&args, &config).unwrap();
+            assert!(sql.ends_with(expected), "{analyzer}: {sql}");
         }
     }
 
@@ -335,7 +337,7 @@ mod tests {
             limit: 10,
         };
         let config = make_config(vec!["title"], "standard");
-        let sql = build_fulltext_search_sql(&args, &config);
+        let sql = build_fulltext_search_sql(&args, &config).unwrap();
 
         assert!(sql.contains("1 - ngramDistance(title, 'machine learning')"));
         assert!(sql.contains("multiSearchAnyCaseInsensitive(title, ['machine', 'learning'])"));
@@ -351,7 +353,7 @@ mod tests {
             limit: 5,
         };
         let config = make_config(vec!["title", "content"], "standard");
-        let sql = build_fulltext_search_sql(&args, &config);
+        let sql = build_fulltext_search_sql(&args, &config).unwrap();
 
         assert!(sql.contains("greatest("));
         assert!(sql.contains("1 - ngramDistance(title, 'database')"));
@@ -370,7 +372,7 @@ mod tests {
             limit: 20,
         };
         let config = make_config(vec!["title"], "ngram");
-        let sql = build_fulltext_search_sql(&args, &config);
+        let sql = build_fulltext_search_sql(&args, &config).unwrap();
 
         assert!(sql.contains("1 - ngramDistance(title, 'fuzzy search')"));
         // Score computed once in subquery, filtered in outer query
@@ -390,7 +392,7 @@ mod tests {
             limit: 50,
         };
         let config = make_config(vec!["title"], "exact");
-        let sql = build_fulltext_search_sql(&args, &config);
+        let sql = build_fulltext_search_sql(&args, &config).unwrap();
 
         assert!(sql.contains("hasToken(lower(title), 'clickhouse')"));
         assert!(sql.contains("1.0 AS score"));
@@ -405,7 +407,7 @@ mod tests {
             limit: 10,
         };
         let config = make_config(vec!["title", "content"], "exact");
-        let sql = build_fulltext_search_sql(&args, &config);
+        let sql = build_fulltext_search_sql(&args, &config).unwrap();
 
         // Each word must match in at least one column
         assert!(
@@ -427,7 +429,7 @@ mod tests {
             limit: 10,
         };
         let config = make_config(vec!["title"], "standard");
-        let sql = build_fulltext_search_sql(&args, &config);
+        let sql = build_fulltext_search_sql(&args, &config).unwrap();
 
         assert!(sql.contains("O\\'Reilly\\'s book"));
         assert!(!sql.contains("O'Reilly's"));
@@ -472,7 +474,7 @@ mod tests {
             limit: DEFAULT_LIMIT,
         };
         let config = make_config(vec!["title"], "standard");
-        let sql = build_fulltext_search_sql(&args, &config);
+        let sql = build_fulltext_search_sql(&args, &config).unwrap();
         assert!(sql.contains("LIMIT 100"));
     }
 
@@ -483,7 +485,7 @@ mod tests {
         use crate::open_cypher_parser::ast::{Expression, Literal};
         let idx = Expression::Literal(Literal::String("my-index"));
         let query = Expression::Literal(Literal::String("search text"));
-        let args = parse_fulltext_search_args(&[&idx, &query]).unwrap();
+        let args = parse_fulltext_search_args(&[&idx, &query], None).unwrap();
         assert_eq!(args.index_name, "my-index");
         assert_eq!(args.query_text, "search text");
         assert_eq!(args.limit, DEFAULT_LIMIT);
@@ -495,7 +497,7 @@ mod tests {
         let idx = Expression::Literal(Literal::String("my-index"));
         let query = Expression::Literal(Literal::String("search text"));
         let limit = Expression::Literal(Literal::Integer(25));
-        let args = parse_fulltext_search_args(&[&idx, &query, &limit]).unwrap();
+        let args = parse_fulltext_search_args(&[&idx, &query, &limit], None).unwrap();
         assert_eq!(args.index_name, "my-index");
         assert_eq!(args.query_text, "search text");
         assert_eq!(args.limit, 25);
@@ -505,7 +507,7 @@ mod tests {
     fn test_parse_args_too_few() {
         use crate::open_cypher_parser::ast::{Expression, Literal};
         let idx = Expression::Literal(Literal::String("my-index"));
-        let err = parse_fulltext_search_args(&[&idx]).unwrap_err();
+        let err = parse_fulltext_search_args(&[&idx], None).unwrap_err();
         assert!(err.contains("at least 2 arguments"), "Error: {}", err);
     }
 
@@ -514,8 +516,8 @@ mod tests {
         use crate::open_cypher_parser::ast::{Expression, Literal};
         let idx = Expression::Literal(Literal::Integer(42));
         let query = Expression::Literal(Literal::String("text"));
-        let err = parse_fulltext_search_args(&[&idx, &query]).unwrap_err();
-        assert!(err.contains("Expected string literal"), "Error: {}", err);
+        let err = parse_fulltext_search_args(&[&idx, &query], None).unwrap_err();
+        assert!(err.contains("Expected string"), "Error: {}", err);
     }
 
     #[test]
@@ -523,7 +525,7 @@ mod tests {
         use crate::open_cypher_parser::ast::{Expression, Literal};
         let idx = Expression::Literal(Literal::String("idx"));
         let query = Expression::Literal(Literal::String(""));
-        let err = parse_fulltext_search_args(&[&idx, &query]).unwrap_err();
+        let err = parse_fulltext_search_args(&[&idx, &query], None).unwrap_err();
         assert!(err.contains("must not be empty"), "Error: {}", err);
     }
 
@@ -532,7 +534,7 @@ mod tests {
         use crate::open_cypher_parser::ast::{Expression, Literal};
         let idx = Expression::Literal(Literal::String("idx"));
         let query = Expression::Literal(Literal::String("   "));
-        let err = parse_fulltext_search_args(&[&idx, &query]).unwrap_err();
+        let err = parse_fulltext_search_args(&[&idx, &query], None).unwrap_err();
         assert!(err.contains("must not be empty"), "Error: {}", err);
     }
 
@@ -542,7 +544,7 @@ mod tests {
         let idx = Expression::Literal(Literal::String("idx"));
         let query = Expression::Literal(Literal::String("text"));
         let limit = Expression::Literal(Literal::Integer(0));
-        let err = parse_fulltext_search_args(&[&idx, &query, &limit]).unwrap_err();
+        let err = parse_fulltext_search_args(&[&idx, &query, &limit], None).unwrap_err();
         assert!(err.contains("must be positive"), "Error: {}", err);
     }
 
@@ -552,7 +554,7 @@ mod tests {
         let idx = Expression::Literal(Literal::String("idx"));
         let query = Expression::Literal(Literal::String("text"));
         let limit = Expression::Literal(Literal::Integer(-5));
-        let err = parse_fulltext_search_args(&[&idx, &query, &limit]).unwrap_err();
+        let err = parse_fulltext_search_args(&[&idx, &query, &limit], None).unwrap_err();
         assert!(err.contains("must be positive"), "Error: {}", err);
     }
 }
