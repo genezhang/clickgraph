@@ -198,6 +198,11 @@ Defer if Phase 1–4 burns more than estimated. CREATE/SET/DELETE covers the com
 
 ### #1436 — undeclared property types are created as String (rewritten 2026-12-29)
 
+**Status: done** (#1647 and #1670, merged 2026-12-31; `writes_e2e` 24 of 24 on
+Linux). Left, #1665: a value read from `UNWIND` or `MATCH` sets no type, and one
+of the wrong type is stored as NULL without an error. The rest of this section
+is the plan as written before the merge.
+
 **Problem.** On a writable schema with no declared property type, a value
 written by a Cypher write reads back as text: `SET a.age = 26` then
 `RETURN a.age` yields `String("26")`, and counts come back quoted the same
@@ -240,7 +245,7 @@ After `CREATE (:Person {age: 26})`, `age` is an integer column.
 `set_property_changes_value`) passes on a host where chdb links; the
 `COUNT { }` in `SET` test stays. The chdb session setting is dropped.
 
-### #1447 — write dispatch over every UNION arm (already fixed; live proof pending)
+### #1447 — write dispatch over every UNION arm (fixed; live proof 2026-12-31)
 
 **Evidence it is already fixed upstream.** The dispatcher no longer reads
 only the first arm's legacy parse: `Connection::query_async`

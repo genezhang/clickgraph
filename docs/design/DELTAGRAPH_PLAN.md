@@ -612,6 +612,10 @@ ordering for non-impossible aggregate-constant terms and any user
 
 ### #1585 — in-query procedure CALL, GDS/APOC procedures (remainder)
 
+**Status:** merged 2026-12-31 (#1645 `subgraphNodes`, #1646 project / drop /
+Dijkstra). Left: fewer rounds with fractional weights, and reading a node's
+properties after the search.
+
 **Problem.** From the #1576 reproducible runner: `bi-10`, `bi-15`,
 `bi-19`, `bi-20`, `complex-14` fail on in-query procedure `CALL`
 (`benchmarks/ldbc_snb/queries/official/bi/bi-{10,15,19,20}.cypher`,
@@ -646,20 +650,40 @@ handler text routing. Two kinds:
 - *Host-evaluated segment* — procedures whose result is not a SQL
   rewrite. `gds.graph.project.cypher(name, nodeQuery, relQuery)` parses
   its two Cypher string arguments through the clause-list parser and
-  binds them against the same schema; the projection's id/edge relations
-  are fetched once per statement through the active `QueryExecutor`
+  binds them against the same schema; the projection's node ids are
+  fetched once per statement through the active `QueryExecutor`
   (`src/executor/databricks_sql.rs:604` on Databricks) and registered
   query-scoped (a statement-scoped projection, not catalog state —
-  cross-statement named graphs are out of scope and loud if referenced).
+  cross-statement named graphs are out of scope and loud if referenced),
+  bounded at 1,000,000 held nodes. Its edges load once as CSR only when
+  the graph is small (at most 4096 nodes) or its relationship query
+  cannot be frontier-filtered cheaply — an aggregation over the whole
+  graph (`WITH … count(r) …`, complex-14/bi-15), say — and are then
+  bounded at 2,000,000 held edges; exceeding either limit is a loud
+  error naming the limit and the count, never a truncation. A large
+  filterable projection keeps its edges behind the relationship query
+  for the rounds search below.
   `YIELD graphName` emits one row. `gds.graph.drop(name, false)` removes
   the registration and echoes `graphName`; `false` + missing name is a
   no-op row, `true` + missing is a loud error.
   `gds.shortestPath.dijkstra.stream(graph, {sourceNode, targetNode,
   relationshipWeightProperty})` is a per-row host segment: the segment
   executor reads source/target ids from the prior segment's exported
-  columns, runs forward Dijkstra with early exit over the projection CSR
-  (built once per statement), deterministic tie-break `(totalCost,
-  nodeIds lexicographic)`, and emits typed rows — `index` BIGINT,
+  columns and runs bidirectional Dijkstra in rounds (the #1585 review
+  decision: SQL and local work combined, distances local). Each round
+  settles the cheapest frontier batch on one side and fetches only that
+  batch's edges — the frontier ids are pushed into the relationship
+  query as an `IN` predicate on its source (forward) or target
+  (backward) expression, spliced into its outermost `MATCH` — and the
+  search stops when the cheapest open node on each side sums to at
+  least the best complete path found. Local state is integer node
+  indexes (ids interned in id order) with previous-node pointers and
+  per-node edge weights: no string-keyed map per node, no path copy in
+  a queue entry; CSR building and expansion run under `spawn_blocking`.
+  The statement's query timeout (the server config on HTTP,
+  `CLICKGRAPH_QUERY_TIMEOUT_SECS` elsewhere) is checked between
+  rounds, so the search itself stops near on time. It emits typed
+  rows — `index` BIGINT,
   `sourceNode`/`targetNode` node ids, `totalCost` DOUBLE, `nodeIds`
   `ARRAY<BIGINT>`, `costs` `ARRAY<DOUBLE>`, `path` re-exported as the
   node-id list so `nodes(path)` reads downstream. The segment composes

@@ -1,4 +1,4 @@
-WITH RECURSIVE v1_both AS (
+WITH v1_both AS (
 SELECT 
       e.object_id AS `object_id`, 
       e.parent_id AS `parent_id`, 
@@ -15,33 +15,20 @@ SELECT
 FROM test_integration.fs_objects_single AS e
 WHERE e.object_id <> e.parent_id
 ), 
-vlp_v1_path_inner AS (
+vlp_v1_path AS (
     SELECT 
         start_node.object_id as start_id,
-        end_node.object_id as end_id,
-        1 as hop_count,
+        node_2.object_id as end_id,
+        2 as hop_count,
         CAST(array() AS ARRAY<STRING>) as path_relationships,
-        array(start_node.object_id, end_node.object_id) as path_nodes,
-        array(struct(rel.object_id, rel.parent_id)) as path_edges
+        array(start_node.object_id, node_1.object_id, node_2.object_id) as path_nodes,
+        array(struct(rel.object_id, rel.parent_id), struct(rel_2.object_id, rel_2.parent_id)) as path_edges
     FROM test_integration.fs_objects_single AS start_node
     JOIN v1_both AS rel ON start_node.object_id = rel.__cg_start_0
-    JOIN test_integration.fs_objects_single AS end_node ON rel.__cg_end_0 = end_node.object_id
-    UNION ALL
-    SELECT
-        vp.start_id,
-        end_node.object_id as end_id,
-        vp.hop_count + 1 as hop_count,
-        CAST(array() AS ARRAY<STRING>) as path_relationships,
-        concat(vp.path_nodes, array(end_node.object_id)) as path_nodes,
-        concat(vp.path_edges, array(struct(rel.object_id, rel.parent_id))) as path_edges
-    FROM vlp_v1_path_inner vp
-    JOIN v1_both AS rel ON vp.end_id = rel.__cg_start_0
-    JOIN test_integration.fs_objects_single AS end_node ON rel.__cg_end_0 = end_node.object_id
-    WHERE vp.hop_count < 2
-      AND NOT array_contains(vp.path_edges, struct(rel.object_id, rel.parent_id))
-),
-vlp_v1_path AS (
-    SELECT * FROM vlp_v1_path_inner WHERE hop_count >= 2
+    JOIN test_integration.fs_objects_single AS node_1 ON rel.__cg_end_0 = node_1.object_id
+    JOIN v1_both AS rel_2 ON node_1.object_id = rel_2.__cg_start_0
+    JOIN test_integration.fs_objects_single AS node_2 ON rel_2.__cg_end_0 = node_2.object_id
+    WHERE NOT (struct(rel.object_id, rel.parent_id) = struct(rel_2.object_id, rel_2.parent_id))
 )
 SELECT 
       v0.name AS `a.name`, 

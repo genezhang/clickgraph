@@ -1,1 +1,1 @@
-parse error: Parsing Failure: OpenCypherParsingError { errors: [("CALL { WITH x RETURN true AS v UNION ALL WITH x RETURN 5 AS v } RETURN v", "Unexpected tokens after query"), ("CALL { WITH x RETURN true AS v UNION ALL WITH x RETURN 5 AS v } RETURN v", "Unparsed input")] }
+not supported: UNION column `v` mixes a boolean and a number (or another scalar) in its arms: ClickHouse's common type reads the number as true
