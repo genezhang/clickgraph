@@ -752,6 +752,12 @@ impl FunctionMapper for ClickhouseFunctionMapper {
             null_list: |c, l| format!("if({c}, NULL, CAST({l}, 'Dynamic'))"),
             null_as_empty: true,
             aggregate_if: |f, v, c| format!("{f}If({v}, {c})"),
+            arg_by: |is_min, v, k, present| {
+                format!(
+                    "{}If({v}, {k}, {present})",
+                    if is_min { "argMin" } else { "argMax" }
+                )
+            },
             fingerprint: |v| format!("cityHash64({v})"),
             typed_empty: |t| format!("CAST([], 'Array({})')", elem_type_name(t)),
             null_safe_bool: |b| format!("ifNull({b}, false)"),

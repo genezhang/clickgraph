@@ -607,6 +607,17 @@ impl Lowerer<'_> {
             {
                 return unsupported("a NULL in a list of nodes or relationships");
             }
+            // A list holding a map that holds a node list (#1378b): the
+            // map's rendering at depth has no seam here — loud, never
+            // silent tuples. (A map holding a direct element is refused
+            // at the map itself, as before.)
+            LogicalExpr::List(xs)
+                if xs
+                    .iter()
+                    .any(|x| self.contains_map_holding_elements(x, false)) =>
+            {
+                return unsupported("a map of nodes or relationships of a list");
+            }
             LogicalExpr::List(xs) => {
                 // T4a (#1396): elements of no common type meet in one.
                 // (#1419 review round 2: the `Dynamic` meeting is only for
@@ -665,13 +676,17 @@ impl Lowerer<'_> {
                     .collect::<Result<_, _>>()?;
                 RenderExpr::List(elements)
             }
-            LogicalExpr::MapLiteral(entries)
-                if entries.iter().any(|(_, v)| self.holds_elements(v)) =>
-            {
-                return unsupported("a map of nodes or relationships of a list");
-            }
             // A map whose values keep their types (S7e3); `{}` stays a map.
-            LogicalExpr::MapLiteral(entries) => self.map_literal(entries, items)?,
+            // A map holding a node list (#1378b) holds its tuples here;
+            // only the refused entries above (`map_entries_refusal`: a
+            // direct element, a list that may be NULL, a nested such map)
+            // stay loud.
+            LogicalExpr::MapLiteral(entries) => {
+                if let Some(why) = self.map_entries_refusal(entries, items)? {
+                    return unsupported(why);
+                }
+                self.map_literal(entries, items)?
+            }
             // A subquery's value, applied to the rows before
             // (`subquery.rs`).
             LogicalExpr::ScalarFnCall(_) if subquery_var(e).is_some() => {
@@ -683,6 +698,17 @@ impl Lowerer<'_> {
             LogicalExpr::ScalarFnCall(f) => self.list_fn(e, f, items)?,
             LogicalExpr::AggregateFnCall(f) => self.aggregate_fn(f, items)?,
             LogicalExpr::Case(c) => {
+                // A CASE of maps holding node lists (#1378b): no rendering
+                // seam for the whole map — loud, as a list of them is.
+                if c.when_then
+                    .iter()
+                    .any(|(_, t)| self.contains_map_holding_elements(t, false))
+                    || c.else_expr
+                        .as_deref()
+                        .is_some_and(|e| self.contains_map_holding_elements(e, false))
+                {
+                    return unsupported("a map of nodes or relationships of a list");
+                }
                 if c.when_then.iter().any(|(_, t)| self.holds_elements(t))
                     || c.else_expr
                         .as_deref()
@@ -1641,6 +1667,12 @@ impl Lowerer<'_> {
         let (spell, body) = match how {
             Comprehension::Filter => (spelling.filter, self.expr(body, items)?),
             Comprehension::Map => {
+                // A map holding a node list as the element (#1378b): its
+                // rendering at depth has no seam — loud, as a list of
+                // such maps is.
+                if self.contains_map_holding_elements(body, false) {
+                    return unsupported("a map of nodes or relationships of a list");
+                }
                 self.no_null_element_list(body, items)?;
                 (spelling.map, self.element(body, items)?)
             }
@@ -3758,6 +3790,88 @@ impl Lowerer<'_> {
         holds(&self.kind(e))
     }
 
+    /// Whether `e` contains a map holding a node list (#1378b), at any
+    /// depth: a map literal, or a carried map, one of whose entries is a
+    /// list of nodes or relationships. With `any_element`, a map holding
+    /// any node or relationship in one (a direct value included). Such a
+    /// map read whole anywhere other than a RETURN item loses its
+    /// elements' kind (its tuples would print), so its other consumers
+    /// refuse it loudly (never silent wrong).
+    pub(super) fn contains_map_holding_elements(&self, e: &LogicalExpr, any_element: bool) -> bool {
+        fn holds(k: &Kind) -> bool {
+            match k {
+                Kind::Element(_) => true,
+                Kind::List(inner) => holds(inner),
+                Kind::Map(entries) => entries.iter().any(|(_, v)| holds(v)),
+                _ => false,
+            }
+        }
+        fn is_list_of_elements(k: &Kind) -> bool {
+            match k {
+                Kind::List(inner) => holds(inner),
+                _ => false,
+            }
+        }
+        let mut found = false;
+        crate::bound_plan::expr::visit(e, &mut |x| {
+            if found {
+                return;
+            }
+            let Kind::Map(entries) = self.kind(x) else {
+                return;
+            };
+            found = if any_element {
+                entries.iter().any(|(_, k)| holds(k))
+            } else {
+                entries.iter().any(|(_, k)| is_list_of_elements(k))
+            };
+        });
+        found
+    }
+
+    /// Why a map literal's entries must be refused (#1378b), or `None`:
+    /// a direct node or relationship value, a node list that may be NULL
+    /// (its held `[]` would read as the empty list in the map), or a map
+    /// inside the value holding elements (its key read back would lose
+    /// their kind). A node list of one shape, never NULL, is allowed:
+    /// the map holds its tuples internally and renders their values at
+    /// the final RETURN (`lower/mod.rs` `map_rendered_value`).
+    pub(super) fn map_entries_refusal(
+        &self,
+        entries: &[(String, LogicalExpr)],
+        items: &Items,
+    ) -> Result<Option<String>, LowerError> {
+        for (_, v) in entries {
+            if self.contains_map_holding_elements(v, true) {
+                return Ok(Some(
+                    "a map of nodes or relationships of a list".to_string(),
+                ));
+            }
+            match self.kind(v) {
+                Kind::Element(_) => {
+                    return Ok(Some("a node or relationship as a map value".to_string()));
+                }
+                Kind::List(_) if self.holds_elements(v) => {
+                    if null_list::null_as_empty() {
+                        let may_null = match self.list_null(v, items)? {
+                            null_list::ListNull::Never => false,
+                            null_list::ListNull::When(_) => true,
+                            null_list::ListNull::Unknown => !self.never_null_element_list(v),
+                        };
+                        if may_null {
+                            return Ok(Some(
+                                "a list of nodes or relationships that may be NULL as a map value"
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+
     /// `value` for an element, NULL where the element tuple `t` is NULL.
     fn elem_unless_null(
         &self,
@@ -4554,17 +4668,19 @@ impl Lowerer<'_> {
                 _ => unsupported(format!("{}() of a node or relationship", f.name)),
             };
         }
-        // `head` / `last` / `tail` of a list of nodes or relationships, at
-        // any depth (#1378 residual): the held list read as a subscript /
-        // slice of it is (S15b). Of one element, `bs[0]`'s bounds-checked
-        // tuple-or-NULLs (`arrayElementOrNull` of an empty tuple list reads
-        // slot defaults); of a list of them, the held list's element (NULL
-        // out of range held as `[]`, told by `list_null`); `tail` the slice
-        // from the second element. Both spellings are the emitter's
-        // (`head`/`last`/`tail` map to them in every dialect).
+        // `head` / `last` / `tail` / `reverse` of a list of nodes or
+        // relationships, at any depth (#1378 residual, `reverse` #1378b):
+        // the held list read as a subscript / slice of it is (S15b). Of one
+        // element, `bs[0]`'s bounds-checked tuple-or-NULLs
+        // (`arrayElementOrNull` of an empty tuple list reads slot
+        // defaults); of a list of them, the held list's element (NULL out
+        // of range held as `[]`, told by `list_null`); `tail` the slice
+        // from the second element, `reverse` the held list reversed.
+        // Both spellings are the emitter's (`head`/`last`/`tail`/`reverse`
+        // map to them in every dialect).
         if let [arg] = f.args.as_slice() {
             let lower = f.name.to_ascii_lowercase();
-            if matches!(lower.as_str(), "head" | "last" | "tail")
+            if matches!(lower.as_str(), "head" | "last" | "tail" | "reverse")
                 && matches!(self.kind(arg), Kind::List(_))
                 && self.holds_elements(arg)
             {
@@ -4573,7 +4689,7 @@ impl Lowerer<'_> {
                     self.kind(arg),
                     Kind::List(inner) if matches!(*inner, Kind::Element(_))
                 );
-                if lower == "tail" || !element {
+                if lower == "tail" || lower == "reverse" || !element {
                     return Ok(RenderExpr::ScalarFnCall(ScalarFnCall {
                         name: f.name.clone(),
                         args: vec![held],
@@ -4755,6 +4871,20 @@ impl Lowerer<'_> {
             if let [LogicalExpr::MapLiteral(entries)] = f.args.as_slice() {
                 return Ok(RenderExpr::Raw(self.duration_interval_sql(entries, items)?));
             }
+        }
+        // A map holding a node list given to a function (#1378b): naming
+        // it precisely, before the general map refusal below (`keys()`
+        // and the constructors above read such a map by its keys or
+        // components, never its values whole).
+        if !constructor
+            && f.args
+                .iter()
+                .any(|a| self.contains_map_holding_elements(a, false))
+        {
+            return unsupported(format!(
+                "{}() of a map of nodes or relationships of a list",
+                f.name
+            ));
         }
         // A map given to another function: its values are held as values of
         // any type.
@@ -4984,6 +5114,27 @@ impl Lowerer<'_> {
                 name: f.name.clone(),
                 args: vec![arg],
             }));
+        }
+        // Aggregating a map that holds a node list (#1378b): a collected
+        // such map read whole would print its tuples — loud (a collected
+        // map holding a direct element keeps its S11o8 key reads).
+        if arg.is_some_and(|a| self.contains_map_holding_elements(a, false)) {
+            return unsupported(format!(
+                "{}() of a map of nodes or relationships of a list",
+                f.name
+            ));
+        }
+        // `min`/`max` of a list of nodes or relationships (#1378b): the
+        // least/greatest list by its elements' order keys, present-only
+        // (`min_max_list`); held, its NULL told by `list_null` of the
+        // aggregate, as a scalar list's is.
+        if matches!(name.as_str(), "min" | "max") {
+            if let Some(_arg) = arg.filter(|a| self.holds_elements(a)) {
+                return match self.min_max_list(f, items)? {
+                    Some((_, held)) => Ok(held),
+                    None => unsupported(format!("{}() of lists of nodes or relationships", f.name)),
+                };
+            }
         }
         // A list's node or relationship (`elements.rs`).
         // A map's values are of any type (`Dynamic`): DISTINCT would tell
@@ -5505,7 +5656,7 @@ fn literal(l: &lx::Literal) -> Literal {
 
 /// Whether `e` is an empty list literal, or a list or map literal holding
 /// one (a list of elements of no type).
-fn holds_empty_list(e: &LogicalExpr) -> bool {
+pub(super) fn holds_empty_list(e: &LogicalExpr) -> bool {
     match e {
         LogicalExpr::List(items) => items.is_empty() || items.iter().any(holds_empty_list),
         LogicalExpr::MapLiteral(entries) => entries.iter().any(|(_, v)| holds_empty_list(v)),

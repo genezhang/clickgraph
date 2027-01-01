@@ -453,28 +453,54 @@ impl Lowerer<'_> {
             // A list property (an `Array` column, VALUE_TYPES.md T2, #1485)
             // holds no NULL: it is NULL where an OPTIONAL MATCH left its node
             // or relationship NULL.
-            LogicalExpr::PropertyAccessExp(pa) => match parse_var(&pa.table_alias.0) {
-                // Of a node or relationship only: a map's missing key is NULL
-                // too (review finding).
-                Some(v)
-                    if !matches!(
-                        self.binding(v).kind,
-                        crate::bound_plan::types::BindingKind::Node { .. }
-                            | crate::bound_plan::types::BindingKind::Rel { .. }
-                    ) =>
-                {
-                    ListNull::Unknown
+            LogicalExpr::PropertyAccessExp(pa) => {
+                // A node-list key of a map (#1378b): never NULL — a map
+                // holding one that may be NULL is refused where it is
+                // built (`lower/expr.rs`), so its carried key column is a
+                // list on every row.
+                fn holds(k: &Kind) -> bool {
+                    match k {
+                        Kind::Element(_) => true,
+                        Kind::List(k) => holds(k),
+                        _ => false,
+                    }
                 }
-                Some(v) if !self.binding(v).nullable => ListNull::Never,
-                Some(_) => ListNull::When(self.expr(
-                    &LogicalExpr::OperatorApplicationExp(LOp {
-                        operator: O::IsNull,
-                        operands: vec![LogicalExpr::TableAlias(pa.table_alias.clone())],
-                    }),
-                    items,
-                )?),
-                None => ListNull::Unknown,
-            },
+                if let (
+                    Some(v),
+                    crate::graph_catalog::expression_parser::PropertyValue::Column(p),
+                ) = (parse_var(&pa.table_alias.0), &pa.column)
+                {
+                    if matches!(
+                        self.var_kind(v),
+                        Some(Kind::Map(entries))
+                            if entries.iter().any(|(key, k)| key == p && holds(k))
+                    ) {
+                        return Ok(ListNull::Never);
+                    }
+                }
+                match parse_var(&pa.table_alias.0) {
+                    // Of a node or relationship only: a map's missing key is NULL
+                    // too (review finding).
+                    Some(v)
+                        if !matches!(
+                            self.binding(v).kind,
+                            crate::bound_plan::types::BindingKind::Node { .. }
+                                | crate::bound_plan::types::BindingKind::Rel { .. }
+                        ) =>
+                    {
+                        ListNull::Unknown
+                    }
+                    Some(v) if !self.binding(v).nullable => ListNull::Never,
+                    Some(_) => ListNull::When(self.expr(
+                        &LogicalExpr::OperatorApplicationExp(LOp {
+                            operator: O::IsNull,
+                            operands: vec![LogicalExpr::TableAlias(pa.table_alias.clone())],
+                        }),
+                        items,
+                    )?),
+                    None => ListNull::Unknown,
+                }
+            }
             _ => ListNull::Unknown,
         })
     }
@@ -753,6 +779,13 @@ impl Lowerer<'_> {
     /// `min(l)` / `max(l)` (DISTINCT or not) of a list `l` that may be NULL:
     /// when it is NULL — of a group with no list that is not NULL — and its
     /// value held (of the lists that are not NULL; `[]` of none).
+    ///
+    /// Of a list of nodes or relationships (#1378b): always `Some` — the
+    /// least/greatest list by its elements' order keys (`list_order_key`),
+    /// present-only, held as `[]` where none is present and told by the
+    /// count-of-present condition, as a scalar list's is above. An empty
+    /// list is present and smaller than any non-empty one (a shorter
+    /// prefix), so it is the minimum where a group holds one.
     pub(super) fn min_max_list(
         &self,
         f: &lx::AggregateFnCall,
@@ -763,18 +796,57 @@ impl Lowerer<'_> {
         let Some(arg) = min_max_arg(f) else {
             return Ok(None);
         };
-        if !matches!(self.kind(arg), Kind::List(_)) || self.holds_elements(arg) {
+        if !matches!(self.kind(arg), Kind::List(_)) {
             return Ok(None);
         }
-        let ListNull::When(c) = self.list_null(arg, items)? else {
-            return Ok(None);
-        };
         let m = crate::sql_generator::function_mapper::current_function_mapper();
         let Some(spelling) = m.lists() else {
             return super::unsupported(format!("{name}() of lists in this SQL dialect"));
         };
         let plain =
             crate::sql_generator::emitters::clickhouse::to_sql_query::render_expr_to_sql_plain;
+        if self.holds_elements(arg) {
+            let kind = self.kind(arg);
+            let value = plain(&self.held_list(arg, items)?);
+            let key = self.list_order_key(&kind, &value, 0)?;
+            let (present, counted) = match self.list_null(arg, items)? {
+                ListNull::When(c) => {
+                    let present = plain(&RenderExpr::OperatorApplicationExp(OperatorApplication {
+                        operator: lx::Operator::Not,
+                        operands: vec![c.clone()],
+                    }));
+                    let counted = RenderExpr::AggregateFnCall(AggregateFnCall {
+                        name: "count".to_string(),
+                        args: vec![RenderExpr::Case(RenderCase {
+                            expr: None,
+                            when_then: vec![(c, RenderExpr::Literal(Literal::Null))],
+                            else_expr: Some(Box::new(RenderExpr::Literal(Literal::Integer(1)))),
+                        })],
+                    });
+                    (present, counted)
+                }
+                // Never NULL here, or not known (a dialect with NULL lists
+                // keys a NULL list NULL, which `arg_by` ignores): every row
+                // is present, and a group of no rows is none.
+                _ => (
+                    "true".to_string(),
+                    RenderExpr::AggregateFnCall(AggregateFnCall {
+                        name: "count".to_string(),
+                        args: vec![RenderExpr::Star],
+                    }),
+                ),
+            };
+            // (DISTINCT changes no least or greatest.)
+            let held = RenderExpr::Raw((spelling.arg_by)(name == "min", &value, &key, &present));
+            let none = RenderExpr::OperatorApplicationExp(OperatorApplication {
+                operator: lx::Operator::Equal,
+                operands: vec![counted, RenderExpr::Literal(Literal::Integer(0))],
+            });
+            return Ok(Some((none, held)));
+        }
+        let ListNull::When(c) = self.list_null(arg, items)? else {
+            return Ok(None);
+        };
         let present = plain(&RenderExpr::OperatorApplicationExp(OperatorApplication {
             operator: lx::Operator::Not,
             operands: vec![c.clone()],

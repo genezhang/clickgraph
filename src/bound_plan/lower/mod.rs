@@ -8930,6 +8930,21 @@ impl<'s> Lowerer<'s> {
                     });
                     continue;
                 }
+                // A map holding a node list, returned whole (#1378b): its
+                // entries' values at depth. (Its grouping/DISTINCT key
+                // above is the tuple map's, as a list's is its tuples.)
+                if let Some(rendered) = self.map_rendered_value(&it.expr)? {
+                    let column = body.column(RenderExpr::Raw(rendered), &it.name);
+                    if map_key.is_some() {
+                        body.determined.push(column.clone());
+                    }
+                    shape.push(ResultColumn {
+                        name: it.name.clone(),
+                        kind: ResultKind::Value,
+                        columns: vec![(it.name.clone(), column)],
+                    });
+                    continue;
+                }
             }
             if let (Some(Some(c)), true) = (&list_null, aggregating && !it.aggregate) {
                 body.group_by.push(c.clone());
@@ -9665,6 +9680,93 @@ impl<'s> Lowerer<'s> {
                 Ok(parse_var(n).and_then(|v| self.map_keys.get(&v).cloned()))
             }
             _ => Ok(None),
+        }
+    }
+
+    /// A map holding a node list as a final RETURN item (#1378b), rendered
+    /// whole: its node-list entries as their elements' values (at depth),
+    /// its other entries as they are. `None`: not such a map (its entries
+    /// are of no element list, or its keys are not known here — a
+    /// collected map is refused elsewhere, by its keys). The map itself
+    /// holds tuple lists internally (`expr`'s map literal); only this
+    /// rendering turns them into values, as `elements_value` does for a
+    /// top-level list.
+    fn map_rendered_value(&self, e: &LogicalExpr) -> Result<Option<String>, LowerError> {
+        use crate::sql_generator::function_mapper::MapEntry;
+        fn holds(k: &unwind::Kind) -> bool {
+            match k {
+                unwind::Kind::Element(_) => true,
+                unwind::Kind::List(k) => holds(k),
+                _ => false,
+            }
+        }
+        let is_element_list = |k: &unwind::Kind| matches!(k, unwind::Kind::List(_)) && holds(k);
+        // (key, entry kind, entry SQL) per entry, in key order.
+        let mut entries: Vec<(String, unwind::Kind, String, bool)> = Vec::new();
+        match e {
+            LogicalExpr::MapLiteral(es) => {
+                for (k, v) in es {
+                    let kind = self.kind(v);
+                    let (sql, empty) = match &kind {
+                        k if is_element_list(k) => {
+                            let tuples = self.element(v, &HashMap::new())?;
+                            let tuples = render_expr_to_sql_plain(&tuples);
+                            (
+                                self.list_kind_value(&kind, &tuples)?.1,
+                                expr::holds_empty_list(v),
+                            )
+                        }
+                        _ => {
+                            let value = self.element(v, &HashMap::new())?;
+                            (render_expr_to_sql_plain(&value), expr::holds_empty_list(v))
+                        }
+                    };
+                    entries.push((k.clone(), kind, sql, empty));
+                }
+            }
+            LogicalExpr::TableAlias(crate::query_planner::logical_expr::TableAlias(n)) => {
+                let Some(v) = parse_var(n) else {
+                    return Ok(None);
+                };
+                let (Some(keys), Some(unwind::Kind::Map(kinds))) =
+                    (self.map_keys.get(&v), self.var_kind(v))
+                else {
+                    return Ok(None);
+                };
+                for (k, col) in keys {
+                    let Some((_, kind)) = kinds.iter().find(|(key, _)| key == k) else {
+                        return Ok(None);
+                    };
+                    let sql = match kind {
+                        k if is_element_list(k) => {
+                            self.list_kind_value(kind, &render_expr_to_sql_plain(col))?
+                                .1
+                        }
+                        _ => render_expr_to_sql_plain(col),
+                    };
+                    entries.push((k.clone(), kind.clone(), sql, false));
+                }
+            }
+            _ => return Ok(None),
+        }
+        if !entries.iter().any(|(_, k, _, _)| is_element_list(k)) {
+            return Ok(None);
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let Some(spelling) = current_function_mapper().lists() else {
+            return unsupported("a map literal in this SQL dialect");
+        };
+        let map_entries: Vec<MapEntry> = entries
+            .into_iter()
+            .map(|(key, _, value, holds_empty_list)| MapEntry {
+                key,
+                value,
+                holds_empty_list,
+            })
+            .collect();
+        match (spelling.map_of)(&map_entries) {
+            Some(map) => Ok(Some(map)),
+            None => unsupported("a map holding an empty list in this SQL dialect"),
         }
     }
 
