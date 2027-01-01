@@ -119,6 +119,7 @@ async fn bolt_handler(db: Option<&str>) -> BoltHandler {
         Arc::new(Executor),
         Arc::new(clickgraph::server::security::SecurityServices::env_default()),
         authenticator,
+        Arc::new(clickgraph::server::schema_registry::SchemaRestoreProgress::new()),
         "127.0.0.1:0".to_string(),
     );
     let mut extra = json!({ "user_agent": "test/1" });

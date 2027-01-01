@@ -130,6 +130,7 @@ async fn procedure_failure(
     graph: &str,
     registry: &crate::procedures::ProcedureRegistry,
     message: String,
+    restoring: bool,
 ) -> BoltError {
     if !registry.contains(name) {
         return BoltError::query(
@@ -142,9 +143,22 @@ async fn procedure_failure(
             .await
             .is_err()
     {
-        return BoltError::database_not_found(message);
+        return graph_not_found_error(message, restoring);
     }
     BoltError::query(QueryErrorKind::ProcedureCallFailed, message)
+}
+
+/// The error for a graph that is not registered: while background boot
+/// replay is still restoring (`restoring`), that may mean "not restored
+/// yet", which only the retryable `DatabaseUnavailable` says honestly
+/// (drivers' managed transactions retry on it); otherwise it is the
+/// plain `DatabaseNotFound`.
+fn graph_not_found_error(message: String, restoring: bool) -> BoltError {
+    if restoring {
+        BoltError::database_unavailable("schema restore in progress")
+    } else {
+        BoltError::database_not_found(message)
+    }
 }
 
 /// Resolve the graph schema a RUN/BEGIN message should route to from its Bolt
@@ -734,6 +748,11 @@ pub struct BoltHandler {
     /// The shared authenticator (§3.2): built once by `BoltServer`
     /// (RBAC-provisioned under RBAC, today's construction otherwise).
     authenticator: Arc<Authenticator>,
+    /// Background boot-replay progress, shared with HTTP `AppState`:
+    /// while `in_progress`, an unregistered graph answers the retryable
+    /// `DatabaseUnavailable` instead of `DatabaseNotFound` (#1674
+    /// follow-up).
+    schema_restore: Arc<crate::server::schema_registry::SchemaRestoreProgress>,
     /// Current authenticated user
     authenticated_user: Option<AuthenticatedUser>,
     /// SQL executor for query execution
@@ -757,12 +776,14 @@ impl BoltHandler {
         executor: Arc<dyn QueryExecutor>,
         security: Arc<crate::server::security::SecurityServices>,
         authenticator: Arc<Authenticator>,
+        schema_restore: Arc<crate::server::schema_registry::SchemaRestoreProgress>,
         peer_addr: String,
     ) -> Self {
         BoltHandler {
             context,
             config: config.clone(),
             authenticator,
+            schema_restore,
             authenticated_user: None,
             executor,
             security,
@@ -779,6 +800,11 @@ impl BoltHandler {
     /// inside a guard scope pass `context.version` directly instead.
     fn negotiated_version(&self) -> Option<u32> {
         self.context.lock().ok().and_then(|c| c.version)
+    }
+
+    /// [`graph_not_found_error`] at this handler's restore phase.
+    fn graph_not_found(&self, message: String) -> BoltError {
+        graph_not_found_error(message, self.schema_restore.is_in_progress())
     }
 
     /// Record one Bolt auth attempt (#1561, §2.2): the attempted
@@ -1933,7 +1959,7 @@ impl BoltHandler {
                 .ok_or_else(|| BoltError::internal("Schema registry not initialized"))?;
             let schemas = schema_guard.read().await;
             let schema = schemas.get(&effective_schema).ok_or_else(|| {
-                BoltError::database_not_found(format!("Graph not found: {effective_schema}"))
+                self.graph_not_found(format!("Graph not found: {effective_schema}"))
             })?;
 
             let fields = build_schema_visualization_fields(schema);
@@ -1994,7 +2020,7 @@ impl BoltHandler {
                 .ok_or_else(|| BoltError::internal("Schema registry not initialized"))?;
             let schemas = schema_guard.read().await;
             let schema = schemas.get(&effective_schema).ok_or_else(|| {
-                BoltError::database_not_found(format!("Graph not found: {effective_schema}"))
+                self.graph_not_found(format!("Graph not found: {effective_schema}"))
             })?;
 
             // Distinct underlying tables — polymorphic schemas can map several labels
@@ -2087,7 +2113,7 @@ impl BoltHandler {
                 .ok_or_else(|| BoltError::internal("Schema registry not initialized"))?;
             let schemas = schema_guard.read().await;
             let schema = schemas.get(&effective_schema).ok_or_else(|| {
-                BoltError::database_not_found(format!("Graph not found: {effective_schema}"))
+                self.graph_not_found(format!("Graph not found: {effective_schema}"))
             })?;
 
             let collect_column = |records: Vec<HashMap<String, serde_json::Value>>,
@@ -2164,7 +2190,7 @@ impl BoltHandler {
                 .ok_or_else(|| BoltError::internal("Schema registry not initialized"))?;
             let schemas = schema_guard.read().await;
             let schema = schemas.get(&effective_schema).ok_or_else(|| {
-                BoltError::database_not_found(format!("Graph not found: {effective_schema}"))
+                self.graph_not_found(format!("Graph not found: {effective_schema}"))
             })?;
 
             match crate::procedures::apoc_meta_schema::execute_unwound(schema) {
@@ -2476,9 +2502,10 @@ impl BoltHandler {
 
         if !schema_exists {
             log::warn!("ROUTE requested for non-existent database: {}", db_name);
+            let err = self.graph_not_found(format!("Database '{}' not found", db_name));
             return Ok(vec![BoltMessage::failure(
-                "Neo.ClientError.Database.DatabaseNotFound".to_string(),
-                format!("Database '{}' not found", db_name),
+                err.error_code().to_string(),
+                err.to_string(),
                 self.negotiated_version(),
             )]);
         }
@@ -2656,7 +2683,7 @@ impl BoltHandler {
 
             let graph_schema_obj = graph_catalog::get_graph_schema_by_name(&effective_schema)
                 .await
-                .map_err(BoltError::database_not_found)?;
+                .map_err(|e| self.graph_not_found(e))?;
             crate::server::query_context::set_current_schema(Arc::new(graph_schema_obj.clone()));
 
             // Translate inner Cypher → SQL
@@ -2914,7 +2941,7 @@ impl BoltHandler {
                         let graph_schema =
                             graph_catalog::get_graph_schema_by_name(&effective_schema)
                                 .await
-                                .map_err(BoltError::database_not_found)?;
+                                .map_err(|e| self.graph_not_found(e))?;
                         crate::server::query_context::set_current_schema(Arc::new(
                             graph_schema.clone(),
                         ));
@@ -3005,7 +3032,7 @@ impl BoltHandler {
                         let graph_schema =
                             graph_catalog::get_graph_schema_by_name(&effective_schema)
                                 .await
-                                .map_err(BoltError::database_not_found)?;
+                                .map_err(|e| self.graph_not_found(e))?;
 
                         let index_config = crate::procedures::vector_search::resolve_vector_index(
                             &graph_schema,
@@ -3090,7 +3117,7 @@ impl BoltHandler {
                         let graph_schema =
                             graph_catalog::get_graph_schema_by_name(&effective_schema)
                                 .await
-                                .map_err(BoltError::database_not_found)?;
+                                .map_err(|e| self.graph_not_found(e))?;
 
                         let index_config =
                             crate::procedures::fulltext_search::resolve_fulltext_index(
@@ -3158,6 +3185,7 @@ impl BoltHandler {
                                     &effective_schema,
                                     &registry,
                                     format!("Procedure execution failed: {}", e),
+                                    self.schema_restore.is_in_progress(),
                                 )
                                 .await)
                             }
@@ -3185,6 +3213,7 @@ impl BoltHandler {
                                 &effective_schema,
                                 &registry,
                                 e,
+                                self.schema_restore.is_in_progress(),
                             )
                             .await)
                         }
@@ -3219,6 +3248,7 @@ impl BoltHandler {
                                         &effective_schema,
                                         &registry,
                                         e,
+                                        self.schema_restore.is_in_progress(),
                                     )
                                     .await)
                                 }
@@ -3291,10 +3321,7 @@ impl BoltHandler {
         let graph_schema = match graph_catalog::get_graph_schema_by_name(&effective_schema).await {
             Ok(schema) => schema,
             Err(e) => {
-                return Err(BoltError::database_not_found(format!(
-                    "Schema error: {}",
-                    e
-                )));
+                return Err(self.graph_not_found(format!("Schema error: {}", e)));
             }
         };
 
@@ -3849,6 +3876,7 @@ mod tests {
             executor,
             Arc::new(crate::server::security::SecurityServices::env_default()),
             authenticator,
+            Arc::new(crate::server::schema_registry::SchemaRestoreProgress::new()),
             "127.0.0.1:0".to_string(),
         )
     }
@@ -3886,6 +3914,7 @@ mod tests {
                 Arc::new(StubExecutor),
                 Arc::new(security),
                 Arc::new(Authenticator::new(true, None)),
+                Arc::new(crate::server::schema_registry::SchemaRestoreProgress::new()),
                 "127.0.0.1:0".to_string(),
             );
             handler.authenticated_user =
@@ -3974,6 +4003,77 @@ mod tests {
             Some(FORBIDDEN),
             "write principal CREATE is authorized (today's downstream refusal \
              is not a Forbidden)"
+        );
+    }
+
+    /// Background boot replay: a RUN naming a schema that is not (yet)
+    /// registered must answer the retryable
+    /// `Neo.TransientError.General.DatabaseUnavailable` while the restore
+    /// is `in_progress` (drivers' managed transactions retry on it), on
+    /// both the explicit-db and the session-default (HELLO) paths; after
+    /// the restore completes it is today's `DatabaseNotFound` again.
+    #[tokio::test]
+    async fn run_unknown_schema_during_restore_is_database_unavailable() {
+        use crate::server::schema_registry::SchemaRestoreProgress;
+
+        let restore = Arc::new(SchemaRestoreProgress::new());
+        let context = Arc::new(Mutex::new(BoltContext::new()));
+        {
+            let mut ctx = context.lock().unwrap();
+            ctx.set_user("neo4j".to_string());
+        }
+        let config = Arc::new(BoltConfig::default());
+        let authenticator = Arc::new(Authenticator::new(
+            config.enable_auth,
+            config.default_user.clone(),
+        ));
+        let mut handler = BoltHandler::new(
+            context,
+            config,
+            Arc::new(StubExecutor),
+            Arc::new(crate::server::security::SecurityServices::env_default()),
+            authenticator,
+            restore.clone(),
+            "127.0.0.1:0".to_string(),
+        );
+
+        async fn run_code(handler: &mut BoltHandler, db: Option<&str>) -> String {
+            let extra =
+                db.map(|db| HashMap::from([("db".to_string(), Value::String(db.to_string()))]));
+            let r = handler
+                .handle_message(BoltMessage::run(
+                    "MATCH (n) RETURN n".to_string(),
+                    HashMap::new(),
+                    extra,
+                ))
+                .await
+                .unwrap();
+            let code = failure_code(&r[0]);
+            let _ = handler.handle_message(BoltMessage::reset()).await;
+            code
+        }
+
+        restore.begin();
+        assert_eq!(
+            run_code(&mut handler, Some("restore-probe-missing")).await,
+            "Neo.TransientError.General.DatabaseUnavailable",
+            "explicit db while restoring"
+        );
+        {
+            handler.context.lock().unwrap().schema_name = Some("restore-probe-missing".to_string());
+        }
+        assert_eq!(
+            run_code(&mut handler, None).await,
+            "Neo.TransientError.General.DatabaseUnavailable",
+            "session-default schema while restoring"
+        );
+
+        restore.finish();
+        assert_eq!(
+            run_code(&mut handler, Some("restore-probe-missing")).await,
+            "Neo.ClientError.Database.DatabaseNotFound",
+            "after the restore completes, a truly absent schema is \
+             DatabaseNotFound again"
         );
     }
 

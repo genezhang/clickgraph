@@ -240,6 +240,9 @@ pub struct BoltServer {
     /// The one shared authenticator (§3.2), built once here and handed
     /// to every connection's handler.
     authenticator: Arc<auth::Authenticator>,
+    /// Background boot-replay progress (the same `Arc` HTTP `AppState`
+    /// carries), handed to every connection's handler (#1674 follow-up).
+    schema_restore: Arc<crate::server::schema_registry::SchemaRestoreProgress>,
 }
 
 impl BoltServer {
@@ -250,6 +253,7 @@ impl BoltServer {
         config: BoltConfig,
         executor: Arc<dyn QueryExecutor>,
         security: Arc<SecurityServices>,
+        schema_restore: Arc<crate::server::schema_registry::SchemaRestoreProgress>,
     ) -> Result<Self, SecurityError> {
         let authenticator = build_bolt_authenticator(&config, &security)?;
         Ok(BoltServer {
@@ -257,6 +261,7 @@ impl BoltServer {
             executor,
             security,
             authenticator,
+            schema_restore,
         })
     }
 
@@ -274,6 +279,7 @@ impl BoltServer {
             self.executor.clone(),
             self.security.clone(),
             self.authenticator.clone(),
+            self.schema_restore.clone(),
             peer_addr,
         );
         connection.handle().await?;
@@ -442,8 +448,13 @@ mod tests {
         }
         let config = BoltConfig::default();
         let executor: Arc<dyn QueryExecutor> = Arc::new(StubExec);
-        let _server = BoltServer::new(config, executor, Arc::new(SecurityServices::env_default()))
-            .expect("RBAC-off server builds");
+        let _server = BoltServer::new(
+            config,
+            executor,
+            Arc::new(SecurityServices::env_default()),
+            Arc::new(crate::server::schema_registry::SchemaRestoreProgress::new()),
+        )
+        .expect("RBAC-off server builds");
     }
 
     /// §3.5 provisioning: with RBAC on, each mapped principal's
