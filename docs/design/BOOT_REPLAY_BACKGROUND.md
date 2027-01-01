@@ -1,6 +1,6 @@
 # Spec: Background Boot Replay (listen first, restore after)
 
-Status: DRAFT v1 - awaiting human review
+Status: implemented (2026-12-31): #1674 (background restore, `/ready`), #1675 (ClickHouse ping). Open: Bolt and `POST /query/sql` during a restore, and the Helm chart's readiness probe.
 Owner: hari2353
 Extends: `docs/design/SCHEMA_PERSISTENCE.md` (boot replay, section "Boot replay")
 

@@ -1,6 +1,6 @@
 # Spec: Server Security (TLS, Audit Logging, RBAC, Secrets)
 
-Status: implemented (2026-12-31): TLS #1655, audit #1656, RBAC #1657, secrets #1659 (issues #1560–#1563 closed). #1098 (§6) is open: its fix belongs in `chdb-rust` or a fork of its own, not in this repo (user 2026-12-31).
+Status: implemented (2026-12-31): TLS #1655, audit #1656, RBAC #1657, secrets #1659 (issues #1560–#1563 closed). #1098 (§6) is closed by #1672 (2026-12-31): `chdb-rust` comes from a fork pinned to one commit until chdb-io/chdb-rust#81 is released.
 Grounding: codebase at `1d1c4557` (branch `docs/wave7-server-security-spec`). Every `file:line`
 citation below was grep/read-verified at that HEAD. Planned home for all new code:
 `src/server/security.rs`, declared beside the other server modules (`src/server/mod.rs:30-43`)
@@ -769,6 +769,8 @@ all are read in both `ServerConfig::from_env` and `from_cli` so the live startup
 honours them.
 
 ## 6. #1098 recheck — 2026-12-28 (dated subsection; docs-only, no dep bumps here)
+
+**Since then:** fixed by #1672 (2026-12-31); what follows is the state before it.
 
 **Question:** can the `RUSTSEC-2026-0258` (h2 0.3.27) suppression be dropped today —
 i.e. does a `chdb-rust` on `reqwest 0.12`/`h2 0.4` exist in the tree now?
